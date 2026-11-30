@@ -1,0 +1,353 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Thread, Logic } from "theme.slint";
+import { Icon, IconButton, Divider } from "widgets.slint";
+
+export global AgentColors {
+    public pure function of(agent: string) -> color {
+        return agent == "Claude Code" ? #d97757 : agent == "Codex" ? #10a37f : agent == "OpenCode" ? #a78bfa : Theme.muted;
+    }
+}
+
+component ThreadRow inherits Rectangle {
+    in property <Thread> thread;
+    in property <bool> selected;
+    in-out property <bool> editing;
+    callback select;
+    callback rename(string);
+    callback remove;
+
+    height: 52px;
+    border-radius: 7px;
+    background: selected ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
+    animate background { duration: 90ms; }
+
+    // Keep the row hovered while either action handles the pointer.
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.select(); }
+        double-clicked => {
+            root.editing = true;
+            input.text = root.thread.title;
+            input.focus();
+            input.select-all();
+        }
+
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 6px;
+            spacing: 10px;
+
+            // Agent avatar
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 26px;
+                height: 26px;
+                border-radius: 7px;
+                background: AgentColors.of(root.thread.agent).with-alpha(18%);
+                Text {
+                    text: Logic.initial(root.thread.agent);
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: AgentColors.of(root.thread.agent);
+                }
+                if root.thread.running: Rectangle {
+                    x: parent.width - 7px;
+                    y: -2px;
+                    width: 9px;
+                    height: 9px;
+                    border-radius: 4.5px;
+                    border-width: 2px;
+                    border-color: Theme.panel;
+                    background: Theme.success;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 3px;
+                horizontal-stretch: 1;
+
+                if !root.editing: Text {
+                    text: root.thread.title;
+                    font-size: 13px;
+                    font-weight: root.selected ? 600 : 500;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                if root.editing: Rectangle {
+                    height: 20px;
+                    border-radius: 4px;
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: Theme.accent;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.thread.running ? "Running…" : root.thread.agent;
+                        font-size: 11px;
+                        color: root.thread.running ? Theme.success : Theme.faint;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: root.thread.time;
+                        font-size: 11px;
+                        color: Theme.faint;
+                    }
+                }
+            }
+
+            if ta.has-hover && !root.editing: HorizontalLayout {
+                alignment: center;
+                spacing: 0;
+                IconButton {
+                    size: 24px;
+                    icon-size: 13px;
+                    icon: @image-url("icons/pencil.svg");
+                    clicked => {
+                        root.editing = true;
+                        input.text = root.thread.title;
+                        input.focus();
+                        input.select-all();
+                    }
+                }
+                IconButton {
+                    size: 24px;
+                    icon-size: 13px;
+                    icon: @image-url("icons/trash.svg");
+                    clicked => { root.remove(); }
+                }
+            }
+        }
+
+        // Inline rename field, overlays the title line.
+        input := TextInput {
+            x: 46px;
+            y: 9px;
+            width: root.width - 56px;
+            height: 20px;
+            visible: root.editing;
+            enabled: root.editing;
+            font-size: 13px;
+            color: Theme.text;
+            selection-background-color: Theme.accent-soft;
+            vertical-alignment: center;
+            single-line: true;
+            accepted => {
+                if self.text != "" { root.rename(self.text); }
+                root.editing = false;
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.editing = false;
+                    return accept;
+                }
+                return reject;
+            }
+        }
+    }
+}
+
+export component Sidebar inherits Rectangle {
+    in property <[Thread]> threads;
+    in-out property <int> current;
+    in property <[string]> import-sources;
+    callback select(int);
+    callback rename(int, string);
+    callback remove(int);
+    callback new-thread;
+    callback import-from(int);
+    callback open-settings;
+
+    property <string> query;
+
+    background: Theme.panel;
+
+    VerticalLayout {
+        // Header
+        HorizontalLayout {
+            height: 44px;
+            padding-left: 14px;
+            padding-right: 8px;
+            spacing: 2px;
+            Text {
+                text: "Threads";
+                font-size: 13px;
+                font-weight: 700;
+                color: Theme.text;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            import-btn := IconButton {
+                y: (parent.height - self.height) / 2;
+                icon: @image-url("icons/import.svg");
+                clicked => { import-menu.show(); }
+            }
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                icon: @image-url("icons/plus.svg");
+                clicked => { root.new-thread(); }
+            }
+        }
+
+        // Search
+        Rectangle {
+            height: 40px;
+            Rectangle {
+                x: 10px;
+                width: parent.width - 20px;
+                height: 30px;
+                border-radius: 7px;
+                background: Theme.bg;
+                border-width: 1px;
+                border-color: search.has-focus ? Theme.accent : Theme.border;
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    spacing: 7px;
+                    Icon {
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/search.svg");
+                        size: 14px;
+                        colorize: Theme.faint;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        search := TextInput {
+                            width: 100%;
+                            height: 100%;
+                            font-size: 12px;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            single-line: true;
+                            edited => { root.query = self.text; }
+                        }
+                        if search.text == "": Text {
+                            x: 0;
+                            text: "Search threads";
+                            font-size: 12px;
+                            color: Theme.faint;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                padding-top: 2px;
+                padding-bottom: 8px;
+                for t[i] in root.threads: VerticalLayout {
+                    if Logic.matches(t.title + " " + t.agent, root.query): ThreadRow {
+                        thread: t;
+                        selected: i == root.current;
+                        select => {
+                            root.current = i;
+                            root.select(i);
+                        }
+                        rename(title) => { root.rename(i, title); }
+                        remove => { root.remove(i); }
+                    }
+                }
+            }
+        }
+
+        Divider { }
+
+        // Footer: settings
+        HorizontalLayout {
+            height: 48px;
+            padding: 8px;
+            Rectangle {
+                border-radius: 7px;
+                background: settings-ta.has-hover ? Theme.hover : transparent;
+                animate background { duration: 90ms; }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    spacing: 10px;
+                    Icon {
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/settings.svg");
+                        size: 18px;
+                        colorize: settings-ta.has-hover ? Theme.text : Theme.muted;
+                    }
+                    Text {
+                        text: "Settings";
+                        font-size: 13px;
+                        font-weight: 500;
+                        color: settings-ta.has-hover ? Theme.text : Theme.muted;
+                        vertical-alignment: center;
+                    }
+                }
+                settings-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.open-settings(); }
+                }
+            }
+        }
+    }
+
+    import-menu := PopupWindow {
+        x: root.width - 200px;
+        y: 40px;
+        width: 210px;
+        height: root.import-sources.length * 32px + 40px;
+
+        Rectangle {
+            background: Theme.elevated;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 18px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: #00000066;
+
+            VerticalLayout {
+                padding: 5px;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    height: 28px;
+                    Text {
+                    text: "Import thread from";
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                    }
+                }
+                for src[i] in root.import-sources: Rectangle {
+                    height: 32px;
+                    border-radius: 5px;
+                    background: menu-ta.has-hover ? Theme.hover : transparent;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        spacing: 9px;
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: AgentColors.of(src);
+                        }
+                        Text {
+                            text: src;
+                            font-size: 13px;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                    }
+                    menu-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.import-from(i); }
+                    }
+                }
+            }
+        }
+    }
+}

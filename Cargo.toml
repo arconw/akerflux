@@ -1,0 +1,15 @@
+[package]
+name = "akerflux"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+slint = { version = "1.19", features = ["renderer-skia", "unstable-winit-030"] }
+tempfile = "3"
+
+[build-dependencies]
+slint-build = "1.19"
+
+# Load fontconfig at runtime: no pkg-config needed to build on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+fontique = { version = "0.12", features = ["fontconfig-dlopen"] }

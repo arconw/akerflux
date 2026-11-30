@@ -1,0 +1,208 @@
+import "fonts/AdwaitaSans-Regular.ttf";
+import "fonts/AdwaitaMono-Regular.ttf";
+import { Palette } from "std-widgets.slint";
+import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig } from "theme.slint";
+import { AgentPane } from "agent.slint";
+import { Sidebar } from "sidebar.slint";
+import { ChatPane } from "chat.slint";
+import { DiffPane } from "diff.slint";
+import { SettingsDialog } from "settings.slint";
+import { Divider, Segmented } from "widgets.slint";
+
+export { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig }
+
+// Draggable vertical divider; reports horizontal drag deltas.
+component Splitter inherits Rectangle {
+    callback dragged(length);
+    width: 5px;
+
+    Rectangle {
+        width: ta.has-hover || ta.pressed ? 2px : 1px;
+        background: ta.pressed ? Theme.accent : ta.has-hover ? Theme.accent.with-alpha(60%) : Theme.border;
+        animate background { duration: 90ms; }
+    }
+    ta := TouchArea {
+        mouse-cursor: col-resize;
+        moved => {
+            if self.pressed {
+                root.dragged(self.mouse-x - self.pressed-x);
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Akerflux";
+    preferred-width: 1480px;
+    preferred-height: 900px;
+    min-width: 960px;
+    min-height: 560px;
+    default-font-family: "Adwaita Sans";
+    background: Theme.bg;
+
+    in property <[Thread]> threads;
+    in-out property <int> current-thread;
+    in property <[ChatItem]> items;
+    in property <[Queued]> queue;
+    in property <[DiffFile]> diff-files;
+    in property <string> branch;
+    // Names of enabled agents.
+    in property <[string]> agents;
+    in property <[AgentConfig]> agent-configs;
+
+    in property <[string]> modes;
+    in-out property <int> mode-index;
+    in property <[string]> fast-options;
+    in-out property <int> fast-index;
+    in property <[string]> reasoning-levels;
+    in-out property <int> reasoning-index;
+    in property <[string]> models;
+    in-out property <int> model-index;
+    in property <string> context-usage;
+
+    callback select-thread(int);
+    callback rename-thread(int, string);
+    callback delete-thread(int);
+    callback new-thread;
+    callback import-from(int);
+    callback send(string);
+    callback stop;
+    callback fork;
+    callback compact;
+    callback queue-send-now(int);
+    callback queue-cancel(int);
+    callback option-changed(string, int);
+    callback refresh-diff;
+    // "path:from-to" for file index + selection byte range (whole file when empty).
+    pure callback diff-reference(int, int, int) -> string;
+    callback agent-edited(int, string, string);
+    callback agent-test(int);
+    callback agents-rescan;
+    callback scale-changed(int);
+
+    property <bool> right-visible: true;
+    property <int> right-tab: 1;
+    property <length> right-width: 420px;
+    property <length> sidebar-width: 272px;
+    // Keep both side panes reachable at high zoom in a small window.
+    property <length> compact-inset: max(0px, 810px - root.width) / 2;
+    property <length> right-min: max(170px, 260px - compact-inset);
+    property <length> sidebar-min: max(114px, 200px - compact-inset);
+    property <length> side-space: root.width - 480px - (root.right-visible ? 10px : 5px);
+    property <length> sidebar-actual: clamp(sidebar-width, sidebar-min,
+        max(sidebar-min, side-space - (root.right-visible ? right-min : 0px)));
+    property <length> right-actual: clamp(right-width, right-min, max(right-min, side-space - sidebar-actual));
+    property <bool> settings-open;
+    property <int> scale-percent: Settings.scale-percent;
+    changed scale-percent => { root.scale-changed(root.scale-percent); }
+
+    property <Thread> active-thread: root.current-thread >= 0 && root.current-thread < root.threads.length
+        ? root.threads[root.current-thread] : { title: "No thread", agent: "" };
+
+    // Std widgets (scrollbars) follow the app theme.
+    property <bool> dark: Theme.dark;
+    init => { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+
+    HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        Sidebar {
+            width: root.sidebar-actual;
+            threads: root.threads;
+            current <=> root.current-thread;
+            import-sources: root.agents;
+            select(i) => { root.select-thread(i); }
+            rename(i, t) => { root.rename-thread(i, t); }
+            remove(i) => { root.delete-thread(i); }
+            new-thread => { root.new-thread(); }
+            import-from(i) => { root.import-from(i); }
+            open-settings => { root.settings-open = true; }
+        }
+        Splitter {
+            dragged(dx) => {
+                root.sidebar-width = clamp(root.sidebar-actual + dx, root.sidebar-min,
+                    max(root.sidebar-min, min(480px, root.side-space - (root.right-visible ? root.right-actual : 0px))));
+            }
+        }
+        chat := ChatPane {
+            horizontal-stretch: 1;
+            thread: root.active-thread;
+            items: root.items;
+            queue: root.queue;
+            right-visible: root.right-visible;
+            modes: root.modes;
+            mode-index <=> root.mode-index;
+            fast-options: root.fast-options;
+            fast-index <=> root.fast-index;
+            reasoning-levels: root.reasoning-levels;
+            reasoning-index <=> root.reasoning-index;
+            models: root.models;
+            model-index <=> root.model-index;
+            context-usage: root.context-usage;
+            send(t) => { root.send(t); }
+            stop => { root.stop(); }
+            fork => { root.fork(); }
+            compact => { root.compact(); }
+            toggle-right-panel => { root.right-visible = !root.right-visible; }
+            queue-send-now(i) => { root.queue-send-now(i); }
+            queue-cancel(i) => { root.queue-cancel(i); }
+            option-changed(k, i) => { root.option-changed(k, i); }
+        }
+        if root.right-visible: Splitter {
+            dragged(dx) => { root.right-width = clamp(root.right-actual - dx, root.right-min, max(root.right-min, root.side-space - root.sidebar-actual)); }
+        }
+        if root.right-visible: Rectangle {
+            width: root.right-actual;
+            background: Theme.panel;
+
+            VerticalLayout {
+                HorizontalLayout {
+                    height: 44px;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Segmented {
+                        y: (parent.height - self.height) / 2;
+                        options: ["Agent", "File Diff"];
+                        index <=> root.right-tab;
+                    }
+                }
+                Divider { }
+                Rectangle {
+                    vertical-stretch: 1;
+                    AgentPane {
+                        visible: root.right-tab == 0;
+                        width: parent.width;
+                        height: parent.height;
+                        agent: root.active-thread.agent;
+                        configs: root.agent-configs;
+                        model: root.models[root.model-index];
+                        mode: root.modes[root.mode-index];
+                        reasoning: root.reasoning-levels[root.reasoning-index];
+                    }
+                    DiffPane {
+                        visible: root.right-tab == 1;
+                        width: parent.width;
+                        height: parent.height;
+                        files: root.diff-files;
+                        branch: root.branch;
+                        refresh => { root.refresh-diff(); }
+                        ask(file, from, to) => { chat.append-draft(root.diff-reference(file, from, to)); }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.settings-open: SettingsDialog {
+        width: 100%;
+        height: 100%;
+        agents: root.agent-configs;
+        close => { root.settings-open = false; }
+        agent-edited(i, f, v) => { root.agent-edited(i, f, v); }
+        agent-test(i) => { root.agent-test(i); }
+        agents-rescan => { root.agents-rescan(); }
+    }
+}

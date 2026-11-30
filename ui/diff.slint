@@ -1,0 +1,231 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, DiffFile, DiffLine } from "theme.slint";
+import { Icon, IconButton, Button, Divider } from "widgets.slint";
+
+// Gutter + colored text for one line; the text itself is drawn here,
+// selection comes from a transparent TextInput layered on top.
+component DiffRow inherits Rectangle {
+    in property <DiffLine> line;
+    in property <length> text-x;
+    background: line.kind == 1 ? Theme.add-bg : line.kind == 2 ? Theme.del-bg : line.kind == 3 ? Theme.hunk-bg : transparent;
+
+    HorizontalLayout {
+        Text {
+            width: 34px;
+            text: root.line.old-no;
+            font-family: "Adwaita Mono";
+            font-size: 11px;
+            color: Theme.faint;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        Text {
+            width: 34px;
+            text: root.line.new-no;
+            font-family: "Adwaita Mono";
+            font-size: 11px;
+            color: Theme.faint;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        Text {
+            width: 18px;
+            text: root.line.kind == 1 ? "+" : root.line.kind == 2 ? "−" : "";
+            font-family: "Adwaita Mono";
+            font-size: 12px;
+            color: root.line.kind == 1 ? Theme.add-fg : Theme.del-fg;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        Rectangle { }
+    }
+    Text {
+        x: root.text-x;
+        y: 0;
+        height: root.height;
+        text: root.line.text;
+        font-family: "Adwaita Mono";
+        font-size: 12px;
+        color: root.line.kind == 3 ? Theme.info : root.line.kind == 1 ? Theme.add-fg : root.line.kind == 2 ? Theme.del-fg : Theme.text;
+        vertical-alignment: top;
+    }
+}
+
+component FileSection inherits VerticalLayout {
+    in property <DiffFile> file;
+    // Returns "path:from-to" for the given byte range of `file.body`.
+    callback ask(int, int);
+    property <bool> expanded: true;
+    property <length> text-x: 86px;
+
+    // Wrapping TouchArea only tracks hover; children still get the events.
+    hover := TouchArea {
+        VerticalLayout {
+            Rectangle {
+                height: 34px;
+                background: header-ta.has-hover ? Theme.hover : transparent;
+                header-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.expanded = !root.expanded; }
+                }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 12px;
+                    spacing: 7px;
+                    Icon {
+                        y: (parent.height - self.height) / 2;
+                        source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                        size: 12px;
+                        colorize: Theme.faint;
+                    }
+                    Icon {
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/file.svg");
+                        size: 14px;
+                    }
+                    Text {
+                        text: root.file.path;
+                        font-size: 12px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    if hover.has-hover: Button {
+                        y: (parent.height - self.height) / 2;
+                        height: 24px;
+                        has-icon: true;
+                        icon: @image-url("icons/chat.svg");
+                        text: body.has-selection ? "Ask selection" : "Ask";
+                        font-size: 11px;
+                        clicked => {
+                            root.ask(min(body.anchor-position-byte-offset, body.cursor-position-byte-offset),
+                                     max(body.anchor-position-byte-offset, body.cursor-position-byte-offset));
+                        }
+                    }
+                    Text {
+                        text: "+" + root.file.added;
+                        font-family: "Adwaita Mono";
+                        font-size: 11px;
+                        color: Theme.add-fg;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "−" + root.file.removed;
+                        font-family: "Adwaita Mono";
+                        font-size: 11px;
+                        color: Theme.del-fg;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                visible: root.expanded;
+                height: root.expanded ? body.preferred-height + 6px : 0;
+                clip: true;
+                property <length> row-h: body.preferred-height / max(1, root.file.lines.length);
+
+                for l[i] in root.file.lines: DiffRow {
+                    y: i * parent.row-h;
+                    width: parent.width;
+                    height: parent.row-h;
+                    line: l;
+                    text-x: root.text-x;
+                }
+
+                body := TextInput {
+                    x: root.text-x;
+                    y: 0;
+                    width: parent.width - root.text-x;
+                    height: self.preferred-height;
+                    text: root.file.body;
+                    read-only: true;
+                    single-line: false;
+                    wrap: no-wrap;
+                    font-family: "Adwaita Mono";
+                    font-size: 12px;
+                    // Glyphs come from DiffRow; this layer only shows the selection.
+                    color: transparent;
+                    selection-foreground-color: transparent;
+                    selection-background-color: Theme.accent.with-alpha(35%);
+                }
+            }
+            Divider { }
+        }
+    }
+}
+
+export component DiffPane inherits Rectangle {
+    in property <[DiffFile]> files;
+    in property <string> branch;
+    callback refresh;
+    // file index, selection start/end byte offsets in its body
+    callback ask(int, int, int);
+
+    property <int> added;
+    property <int> removed;
+
+    background: Theme.panel;
+
+    VerticalLayout {
+        Rectangle {
+            height: 44px;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 8px;
+                spacing: 8px;
+                Text {
+                    text: "Changes";
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.files.length + (root.files.length == 1 ? " file" : " files");
+                    font-size: 11px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.branch;
+                    font-family: "Adwaita Mono";
+                    font-size: 11px;
+                    color: Theme.muted;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    icon: @image-url("icons/refresh.svg");
+                    icon-size: 14px;
+                    clicked => { root.refresh(); }
+                }
+            }
+            Divider { y: parent.height - 1px; width: parent.width; }
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                for f[i] in root.files: FileSection {
+                    file: f;
+                    ask(from, to) => { root.ask(i, from, to); }
+                }
+                if root.files.length == 0: Text {
+                    text: "Working tree clean";
+                    font-size: 12px;
+                    color: Theme.faint;
+                    horizontal-alignment: center;
+                    height: 80px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

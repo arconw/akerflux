@@ -1,0 +1,102 @@
+// Shared data types, theme palette, user settings and Rust-backed helpers.
+
+export enum ItemKind { user, agent, thinking, tool, compacted }
+
+export struct ChatItem {
+    kind: ItemKind,
+    text: string,
+    // tool: command line; thinking: label
+    title: string,
+    // tool: "running" | "ok" | "failed"
+    status: string,
+    // short trailing info: duration, exit code, …
+    meta: string,
+}
+
+export struct Thread {
+    title: string,
+    agent: string,
+    time: string,
+    running: bool,
+}
+
+export struct Queued { text: string }
+
+// kind: 0 context, 1 added, 2 removed, 3 hunk header
+export struct DiffLine { kind: int, old-no: string, new-no: string, text: string }
+
+// body: all line texts joined with "\n" (selectable layer)
+export struct DiffFile { path: string, added: int, removed: int, lines: [DiffLine], body: string }
+
+// An ACP agent server: `command args` speaks ACP over stdio; `cli` is the agent itself.
+export struct AgentConfig {
+    name: string,
+    cli: string,
+    cli-path: string,
+    command: string,
+    args: string,
+    env: string,
+    command-path: string,
+    enabled: bool,
+    // "ready" | "no-adapter" | "missing" | "connected" | "failed"
+    status: string,
+}
+
+export global Theme {
+    // 0 Midnight, 1 Daylight, 2 Ember
+    in-out property <int> index: 0;
+    out property <[string]> names: ["Midnight", "Daylight", "Ember"];
+    out property <bool> dark: index != 1;
+
+    pure function pick(a: color, b: color, c: color) -> color {
+        return index == 0 ? a : index == 1 ? b : c;
+    }
+
+    out property <color> bg: pick(#181a1f, #f6f7f9, #1a1715);
+    out property <color> panel: pick(#1e2127, #eef0f3, #211d1a);
+    out property <color> surface: pick(#252932, #ffffff, #29241f);
+    out property <color> elevated: pick(#2c313b, #ffffff, #322c26);
+    out property <color> border: pick(#2f343e, #dde1e7, #3a332d);
+    out property <color> border-strong: pick(#3e4552, #c9ced7, #4b4239);
+    out property <color> text: pick(#dfe3ea, #1e2228, #eee6dd);
+    out property <color> muted: pick(#8e96a5, #5c6470, #a69888);
+    out property <color> faint: pick(#5f6674, #9aa1ac, #6f6359);
+    out property <color> accent: pick(#74a7ff, #2d6be0, #f2a65e);
+    out property <color> accent-fg: pick(#0f1520, #ffffff, #1d140b);
+    out property <color> accent-soft: pick(#74a7ff26, #2d6be01f, #f2a65e26);
+    out property <color> hover: pick(#ffffff0d, #0000000a, #ffffff0d);
+    out property <color> selected: pick(#74a7ff1f, #2d6be01a, #f2a65e1f);
+    out property <color> add-bg: pick(#3fb9501f, #2ea0431f, #8fc76a1f);
+    out property <color> add-fg: pick(#7fd48f, #1a7f37, #a9d68c);
+    out property <color> del-bg: pick(#f851491f, #cf222e17, #f0786a1f);
+    out property <color> del-fg: pick(#f29191, #b3261e, #f2a090);
+    out property <color> hunk-bg: pick(#74a7ff14, #2d6be010, #f2a65e14);
+    out property <color> success: pick(#6fd08c, #1f9d55, #9ccf7a);
+    out property <color> warning: pick(#e8c27a, #a76a00, #ebc36f);
+    out property <color> danger: pick(#f07178, #d33a3a, #ef7a68);
+    out property <color> info: pick(#7cc7ff, #1b7fc4, #8cc4e8);
+    out property <color> scrim: pick(#00000099, #1e222859, #00000099);
+}
+
+export global Settings {
+    in-out property <int> scale-percent: 100;
+    in-out property <length> chat-font: 13px;
+    in-out property <length> input-font: 14px;
+    in-out property <length> agent-font: 14px;
+    in-out property <length> user-font: 14px;
+    in-out property <bool> thinking-expanded: false;
+    in-out property <int> thinking-lines: 3;
+    in-out property <bool> tool-expanded: false;
+    in-out property <int> tool-lines: 2;
+}
+
+// Small string helpers implemented in Rust.
+export global Logic {
+    // First `n` lines of `text`.
+    pure callback head-lines(string, int) -> string;
+    pure callback line-count(string) -> int;
+    // Case-insensitive substring match.
+    pure callback matches(string, string) -> bool;
+    // First letter, uppercased.
+    pure callback initial(string) -> string;
+}
