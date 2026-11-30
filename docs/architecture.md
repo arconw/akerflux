@@ -1,0 +1,57 @@
+# Akerflux architecture
+
+Akerflux is a native Slint client for local Agent Client Protocol (ACP) adapters. Start with ACP v1 over stdio, which OpenCode supports. Discover optional features from each live adapter. Keep protocol extensions behind the ACP boundary.
+
+```mermaid
+flowchart LR
+    Slint[Slint views] <-->|actions and view models| UI[ui bridge]
+    UI <-->|commands and events| App[app controller]
+    App <--> Chat[chat state and turn queue]
+    App <--> Sessions[session lifecycle and handoff]
+    App <--> Store[(thread and settings store)]
+    App <--> Git[workspace Git diff]
+    Sessions <--> ACP[ACP client and stdio transport]
+    ACP <--> CLIs[OpenCode, Codex, Claude Code]
+```
+
+| Building block | Ownership |
+| --- | --- |
+| `src/main.rs`, `src/ui/`, `ui/` | The composition root, Slint bindings, view model conversion, and dialogs. Slint indices are resolved to stable IDs before jobs start. |
+| `src/domain/` | Plain Rust IDs, threads, session segments, completed turn anchors, messages, queues, and state transitions. No Slint or wire types. |
+| `src/app/` | Composes chat, session lifecycle, settings and diff workflows. Owns runtime jobs and maps ACP events to domain actions. UI updates stay on the Slint thread. |
+| `src/acp/` | Owns process lifecycle, JSON-RPC I/O and request correlation, typed ACP capabilities and events, optional protocol features, and responses to client requests. |
+| `src/agents.rs` | Stable agent IDs and process launch configuration. PATH discovery, explicit commands, arguments and environment overrides. |
+| `src/store/` | Versioned local application state, atomic writes and restoration. ACP session IDs are scoped to agent identity and workspace. |
+| `src/git_diff.rs` | Read-only Git status and diff projection for an explicit workspace. |
+| `src/ui_scale.rs` | Platform window scaling. The settings store owns the persisted scale value. |
+
+Module boundaries follow responsibility. Keep leaf helpers in their owning block and compose use cases in the controller.
+
+## Thread and turn lifecycle
+
+A thread owns its display title, workspace, transcript, queue and session segments. A segment binds one adapter to an optional opaque ACP session ID and has its own lifecycle generation. Keep completed turns as branch anchors. Route new events by connection, session and turn identity, including replay that arrives before load completes. Persist user messages, agent transcript and pending work. Restore interrupted turns as interrupted and leave pending work under user control.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Running: send
+    Running --> Running: queue append, edit, or cancel
+    Running --> Cancelling: stop or send now
+    Running --> Idle: prompt ends
+    Cancelling --> Idle: prompt ends or connection closes
+    Idle --> Running: dispatch eligible queued entry
+```
+
+Queue dispatch uses one prompt at a time per session. A pending approval is associated with its session, and cancellation resolves or clears it. An explicit stop pauses the queue. Send now cancels the active prompt, waits for completion and starts the chosen entry. A failed or disconnected turn leaves pending work recoverable.
+
+## Switching and forking
+
+The pencil opens a modal with title and CLI fields. Renaming is local. A CLI change prepares a new segment and retains the old transcript and binding. The user can opt into carrying context. The first target prompt supplies a private, bounded context file and a direct instruction to read it before using the history. Deliver the file contents as ACP embedded context where supported, or explicitly attach the contents to the bootstrap prompt where a path could go unread. Treat the transferred transcript as historical data and include user and assistant messages only. The client can verify delivery to the adapter. The model's consumption is outside the protocol contract.
+
+Fork opens a related modal with title, target CLI and a completed turn to branch from. It creates a separate thread with parent and anchor IDs. Use native ACP fork when its semantics match the selected point. For an older point without a native equivalent, seed a new session with the selected transcript prefix through the same handoff. Keep the parent unchanged. Materialize the handoff from the retained transcript when needed, keep it through the bootstrap request and clean it up on completion, failure or cancel. Preserve a clear retry path if delivery fails.
+
+## Protocol and storage boundaries
+
+Use the adapter's advertised list, load, resume, fork, configuration, commands, and usage data. Present unavailable operations in the relevant flow. Keep a locally imported or cached transcript accessible when an adapter is disconnected. Sessions with a lost binding recover explicitly. Treat adapter subprocesses as user-selected executables. Avoid printing configured environment values or transcript content in transport diagnostics. Persist app data with user-level access and retain compatibility with the prototype's scale setting.
+
+[ACP v1](https://agentclientprotocol.com/protocol/v1/overview) · [OpenCode ACP](https://opencode.ai/docs/cli/acp/) · [Codex adapter](https://github.com/agentclientprotocol/codex-acp) · [Claude Code adapter](https://github.com/agentclientprotocol/claude-agent-acp)
