@@ -55,3 +55,5 @@ Fork opens a related modal with title, target CLI and a completed turn to branch
 Use the adapter's advertised list, load, resume, fork, configuration, commands, and usage data. Present unavailable operations in the relevant flow. Keep a locally imported or cached transcript accessible when an adapter is disconnected. Sessions with a lost binding recover explicitly. Treat adapter subprocesses as user-selected executables. Avoid printing configured environment values or transcript content in transport diagnostics. Persist app data with user-level access and retain compatibility with the prototype's scale setting.
 
 [ACP v1](https://agentclientprotocol.com/protocol/v1/overview) · [OpenCode ACP](https://opencode.ai/docs/cli/acp/) · [Codex adapter](https://github.com/agentclientprotocol/codex-acp) · [Claude Code adapter](https://github.com/agentclientprotocol/claude-agent-acp)
+
+See [Akerflux extensions and automation](extensions.md) for the plugin host, CLI, MCP and terminal permission architecture.
