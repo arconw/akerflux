@@ -180,6 +180,32 @@ guard for desktop and API sends, before any transcript or worker side effect.
 Timeouts, crashes and invalid decisions fail open (the action continues) and
 are visible as hook failures/errors.
 
+## Views and URL surfaces
+
+Manifest `ui` entries are live view registrations while the plugin runs. The
+stable view ID is `<plugin>/view/<id>`; disable, uninstall or a crash removes it
+immediately. The host opens a panel-like surface with a `view` request:
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"view","params":{
+  "id":"panel","action":"open","message":null
+}}
+```
+
+The result is `{"schema":{...},"content":{...}}`; both are bounded JSON. Later
+host messages use `action: "message"` and return the updated content. A plugin
+can push one scoped message with the notification
+`{"jsonrpc":"2.0","method":"view.event","params":{"view":"panel","message":{...}}}`.
+The host accepts only its own registered surface ID, so one plugin cannot post
+into another plugin's view. An open desktop panel applies the pushed message as
+its current content. Disabled or uninstalled plugins have no view bridge.
+
+`kind: "url"` surfaces are validated HTTP(S) URLs and open through the system
+browser (or `AKERFLUX_BROWSER` for portable installations and tests). This build
+does not embed a webview, so URL pages have no privileged host bridge and
+`plugins.view.message` rejects them. Panel surfaces are the supported
+bidirectional custom-content path.
+
 ## Lifecycle and permissions
 
 `plugins.json` in the profile directory stores identity, active version,
@@ -227,10 +253,11 @@ akerflux --owner --json plugins uninstall dev.example.notes
 
 Local IPC operations are `plugins.list`, `plugins.inspect`, `plugins.install`,
 `plugins.configure`, `plugins.enable`, `plugins.disable`, `plugins.update`,
-`plugins.uninstall`, `plugins.invoke` and `plugins.health`. `configure` merges
-the supplied typed values into the stored settings. Lifecycle and invocation
-operations are owner-only; listing and inspection may be granted to scoped
-agent callers. Plugin state changes publish the `plugins` event scope.
+`plugins.uninstall`, `plugins.invoke`, `plugins.health`, `plugins.views`,
+`plugins.view.open` and `plugins.view.message`. `configure` merges the supplied
+typed values into the stored settings. Lifecycle, invocation and view actions
+are owner-only; listing, inspection and view discovery may be granted to scoped
+agent callers. Plugin state and view changes publish the `plugins` event scope.
 
 ## Compatibility
 

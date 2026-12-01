@@ -105,6 +105,15 @@ fn main() {
             }
             "session/new" => {
                 mark(marker, "session/new");
+                if let Some(servers) = message.pointer("/params/mcpServers") {
+                    mark(
+                        marker,
+                        &format!(
+                            "session/new mcp:{}",
+                            serde_json::to_string(servers).unwrap_or_default()
+                        ),
+                    );
+                }
                 active_session = "fixture-session".to_owned();
                 if mode == "new-fail" {
                     respond_error(&mut writer, id, -32000, "fixture session setup failure");
@@ -249,6 +258,15 @@ fn main() {
             }
             "session/load" => {
                 mark(marker, "session/load");
+                if let Some(servers) = message.pointer("/params/mcpServers") {
+                    mark(
+                        marker,
+                        &format!(
+                            "session/load mcp:{}",
+                            serde_json::to_string(servers).unwrap_or_default()
+                        ),
+                    );
+                }
                 active_session = message
                     .pointer("/params/sessionId")
                     .and_then(Value::as_str)
@@ -271,6 +289,15 @@ fn main() {
             }
             "session/resume" => {
                 mark(marker, "session/resume");
+                if let Some(servers) = message.pointer("/params/mcpServers") {
+                    mark(
+                        marker,
+                        &format!(
+                            "session/resume mcp:{}",
+                            serde_json::to_string(servers).unwrap_or_default()
+                        ),
+                    );
+                }
                 active_session = message
                     .pointer("/params/sessionId")
                     .and_then(Value::as_str)

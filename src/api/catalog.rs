@@ -835,6 +835,33 @@ pub fn operations() -> Vec<OperationSpec> {
             true,
         ),
         spec(
+            "plugins.views",
+            "plugins",
+            "List live contributed views with their stable registration IDs.",
+            empty_params(),
+            result(json!({ "views": json!({ "type": "array" }) }), &["views"]),
+            false,
+            false,
+        ),
+        spec(
+            "plugins.view.open",
+            "plugins",
+            "Open a live panel view or external URL surface owned by a plugin.",
+            params(json!({ "view": string() }), &["view"]),
+            result(json!({ "view": object() }), &["view"]),
+            false,
+            true,
+        ),
+        spec(
+            "plugins.view.message",
+            "plugins",
+            "Deliver one scoped message to a live panel view and return its update.",
+            params(json!({ "view": string(), "message": json!({}) }), &["view"]),
+            result(json!({ "view": object() }), &["view"]),
+            false,
+            true,
+        ),
+        spec(
             "grant.issue",
             "grants",
             "Issue a revocable scoped terminal grant to an agent caller.",
@@ -931,6 +958,9 @@ pub fn catalog_json(group: Option<&str>) -> Value {
             "headless_host": true,
             "error_codes": true,
             "plugin_operations": true,
+            "plugin_views": true,
+            "mcp_bridge": true,
+            "embedded_webview": false,
             "terminal_policy_ui": false
         }
     })

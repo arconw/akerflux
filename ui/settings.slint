@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Settings, AgentConfig, Logic } from "theme.slint";
+import { Theme, Settings, AgentConfig, Logic, PluginRow, PluginViewRow, PluginCommandRow } from "theme.slint";
 import { Icon, IconButton, Button, Badge, Segmented, Stepper, Switch, Field, Divider } from "widgets.slint";
 import { AgentColors } from "sidebar.slint";
 
@@ -322,13 +322,361 @@ component AgentsPage inherits VerticalLayout {
     }
 }
 
+component PluginCard inherits Rectangle {
+    in property <PluginRow> plugin;
+    callback edited(string, string);
+    callback test;
+    callback enable;
+    callback disable;
+    callback configure(string);
+    callback request-update(string);
+    callback request-uninstall;
+
+    property <bool> open: true;
+    property <string> settings-text: plugin.settings;
+    property <string> update-source;
+    property <color> status-color: plugin.state == "running" ? Theme.success
+        : plugin.state == "starting" ? Theme.warning
+        : plugin.state == "error" ? Theme.danger
+        : Theme.faint;
+    property <string> status-text: plugin.state == "running" ? "Running"
+        : plugin.state == "starting" ? "Starting..."
+        : plugin.state == "error" ? "Error"
+        : plugin.state == "stopped" ? "Stopped"
+        : "Disabled";
+
+    border-radius: 10px;
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: Theme.border;
+    opacity: plugin.enabled ? 1 : 0.78;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            height: 28px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: plugin.name + "  " + plugin.version;
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+                Text {
+                    text: plugin.id;
+                    font-family: "Adwaita Mono";
+                    font-size: 10px;
+                    color: Theme.faint;
+                }
+            }
+            Badge {
+                y: (parent.height - self.height) / 2;
+                text: root.status-text;
+                fg: root.status-color;
+                bg: root.status-color.with-alpha(14%);
+            }
+            if plugin.review: Badge {
+                y: (parent.height - self.height) / 2;
+                text: "Capability review";
+                fg: Theme.warning;
+                bg: Theme.warning.with-alpha(14%);
+            }
+            Switch {
+                y: (parent.height - self.height) / 2;
+                checked: plugin.enabled;
+                toggled(on) => {
+                    if on { root.enable(); } else { root.disable(); }
+                }
+            }
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                icon: root.open ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                icon-size: 14px;
+                clicked => { root.open = !root.open; }
+            }
+        }
+
+        if plugin.capabilities != "": Text {
+            text: "Capabilities: " + plugin.capabilities;
+            font-size: 11px;
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+        if plugin.review: Text {
+            text: "Some declared capabilities are not granted; enable will ask for review.";
+            font-size: 11px;
+            color: Theme.warning;
+            wrap: word-wrap;
+        }
+        if plugin.error != "": Text {
+            text: plugin.error;
+            font-size: 11px;
+            color: Theme.danger;
+            wrap: word-wrap;
+        }
+
+        if root.open: VerticalLayout {
+            padding-top: 4px;
+            spacing: 8px;
+            Text { text: "Configuration (typed JSON settings)"; font-size: 11px; font-weight: 600; color: Theme.faint; }
+            HorizontalLayout {
+                spacing: 8px;
+                Field {
+                    horizontal-stretch: 1;
+                    text <=> root.settings-text;
+                    mono: true;
+                    placeholder: "{ \"greeting\": \"hi\" }";
+                    edited(v) => { root.settings-text = v; }
+                }
+                Button {
+                    y: (parent.height - self.height) / 2;
+                    text: "Apply";
+                    clicked => { root.configure(root.settings-text); }
+                }
+            }
+            Text { text: "Update package"; font-size: 11px; font-weight: 600; color: Theme.faint; }
+            HorizontalLayout {
+                spacing: 8px;
+                Field {
+                    horizontal-stretch: 1;
+                    text <=> root.update-source;
+                    mono: true;
+                    placeholder: "local directory or .tar.gz";
+                    edited(v) => { root.update-source = v; }
+                }
+                Button {
+                    y: (parent.height - self.height) / 2;
+                    text: "Update";
+                    clicked => { root.request-update(root.update-source); }
+                }
+                Button {
+                    y: (parent.height - self.height) / 2;
+                    subtle: true;
+                    text: "Uninstall";
+                    clicked => { root.request-uninstall(); }
+                }
+            }
+        }
+    }
+}
+
+component PluginsPage inherits VerticalLayout {
+    in property <[PluginRow]> plugins;
+    in property <[PluginViewRow]> views;
+    in property <[PluginCommandRow]> commands;
+    in property <string> notice;
+    in property <string> error;
+    in property <bool> busy;
+    in property <bool> confirm-open;
+    in property <string> confirm-title;
+    in property <string> confirm-detail;
+
+    callback install(string);
+    callback inspect-source(string);
+    callback refresh;
+    callback enable(string);
+    callback disable(string);
+    callback configure(string, string);
+    callback request-update(string, string);
+    callback request-uninstall(string);
+    callback confirm;
+    callback cancel-confirm;
+    callback open-view(string);
+    callback run-command(string, string);
+
+    property <string> source;
+
+    spacing: 10px;
+
+    HorizontalLayout {
+        padding-top: 14px;
+        spacing: 10px;
+        Text {
+            text: "Plugins are native packages installed by the operator. Lifecycle changes update this list without restarting Akerflux.";
+            font-size: 12px;
+            color: Theme.muted;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+        Button {
+            y: (parent.height - self.height) / 2;
+            has-icon: true;
+            icon: @image-url("icons/refresh.svg");
+            text: "Refresh";
+            enabled: !root.busy;
+            clicked => { root.refresh(); }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        Field {
+            horizontal-stretch: 1;
+            text <=> root.source;
+            mono: true;
+            placeholder: "package directory or .tar.gz";
+            edited(v) => { root.source = v; }
+        }
+        Button {
+            y: (parent.height - self.height) / 2;
+            text: "Inspect";
+            enabled: !root.busy;
+            clicked => { root.inspect-source(root.source); }
+        }
+        Button {
+            y: (parent.height - self.height) / 2;
+            primary: true;
+            text: "Install";
+            enabled: !root.busy;
+            clicked => { root.install(root.source); }
+        }
+    }
+
+    if root.busy: Text {
+        text: "Working... lifecycle changes run on the application state owner.";
+        font-size: 11px;
+        color: Theme.warning;
+    }
+    if root.notice != "": Text {
+        text: root.notice;
+        font-size: 11px;
+        color: Theme.success;
+        wrap: word-wrap;
+    }
+    if root.error != "": Text {
+        text: root.error;
+        font-size: 11px;
+        color: Theme.danger;
+        wrap: word-wrap;
+    }
+
+    if root.confirm-open: Rectangle {
+        border-radius: 8px;
+        background: Theme.elevated;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        VerticalLayout {
+            padding: 10px;
+            spacing: 8px;
+            Text { text: root.confirm-title; font-size: 12px; font-weight: 600; color: Theme.text; }
+            Text { text: root.confirm-detail; font-size: 11px; color: Theme.muted; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Cancel"; subtle: true; clicked => { root.cancel-confirm(); } }
+                Button { text: "Confirm"; primary: true; clicked => { root.confirm(); } }
+            }
+        }
+    }
+
+    for p[i] in root.plugins: PluginCard {
+        plugin: p;
+        edited(field, value) => { }
+        test => { }
+        enable => { root.enable(p.id); }
+        disable => { root.disable(p.id); }
+        configure(settings) => { root.configure(p.id, settings); }
+        request-update(source) => { root.request-update(p.id, source); }
+        request-uninstall => { root.request-uninstall(p.id); }
+    }
+    if root.plugins.length == 0: Text {
+        text: "No plugins installed.";
+        font-size: 12px;
+        color: Theme.faint;
+    }
+
+    Section { text: "CONTRIBUTED VIEWS"; }
+    if root.views.length == 0: Text {
+        text: "No live views. Enable a plugin that declares a UI surface.";
+        font-size: 11px;
+        color: Theme.faint;
+    }
+    for v in root.views: Rectangle {
+        height: 42px;
+        border-radius: 8px;
+        background: Theme.bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text { text: v.title; font-size: 12px; font-weight: 600; color: Theme.text; }
+                Text { text: v.plugin + " · " + v.kind + (v.url != "" ? " · " + v.url : ""); font-size: 10px; color: Theme.faint; overflow: elide; }
+            }
+            Button {
+                y: (parent.height - self.height) / 2;
+                text: v.kind == "url" ? "Open browser" : "Open";
+                enabled: !root.busy;
+                clicked => { root.open-view(v.id); }
+            }
+        }
+    }
+
+    Section { text: "CONTRIBUTED COMMANDS"; }
+    if root.commands.length == 0: Text {
+        text: "No live commands.";
+        font-size: 11px;
+        color: Theme.faint;
+    }
+    for c in root.commands: Rectangle {
+        height: 36px;
+        border-radius: 8px;
+        background: Theme.bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 8px;
+            Text { text: c.title; font-size: 12px; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+            Text { text: c.plugin; font-size: 10px; color: Theme.faint; vertical-alignment: center; }
+            Button {
+                y: (parent.height - self.height) / 2;
+                text: "Run";
+                enabled: !root.busy;
+                clicked => { root.run-command(c.plugin, c.id); }
+            }
+        }
+    }
+}
+
 export component SettingsDialog inherits Rectangle {
     in property <[AgentConfig]> agents;
+    in property <[PluginRow]> plugins;
+    in property <[PluginViewRow]> plugin-views;
+    in property <[PluginCommandRow]> plugin-commands;
+    in property <string> plugin-notice;
+    in property <string> plugin-error;
+    in property <bool> plugin-busy;
+    in property <bool> plugin-confirm-open;
+    in property <string> plugin-confirm-title;
+    in property <string> plugin-confirm-detail;
     in-out property <int> page: 0;
     callback close;
     callback agent-edited(int, string, string);
     callback agent-test(int);
     callback agents-rescan;
+    callback plugin-install(string);
+    callback plugin-inspect-source(string);
+    callback plugin-refresh;
+    callback plugin-enable(string);
+    callback plugin-disable(string);
+    callback plugin-configure(string, string);
+    callback plugin-request-update(string, string);
+    callback plugin-request-uninstall(string);
+    callback plugin-confirm;
+    callback plugin-cancel-confirm;
+    callback plugin-open-view(string);
+    callback plugin-run-command(string, string);
 
     background: Theme.scrim;
 
@@ -380,7 +728,7 @@ export component SettingsDialog inherits Rectangle {
                             vertical-alignment: center;
                         }
                     }
-                    for name[i] in ["General", "Agents"]: Rectangle {
+                    for name[i] in ["General", "Agents", "Plugins"]: Rectangle {
                         height: 32px;
                         border-radius: 6px;
                         background: i == root.page ? Theme.selected : nav-ta.has-hover ? Theme.hover : transparent;
@@ -389,7 +737,9 @@ export component SettingsDialog inherits Rectangle {
                             spacing: 8px;
                             Icon {
                                 y: (parent.height - self.height) / 2;
-                                source: i == 0 ? @image-url("icons/settings.svg") : @image-url("icons/terminal.svg");
+                                source: i == 0 ? @image-url("icons/settings.svg")
+                                    : i == 1 ? @image-url("icons/terminal.svg")
+                                    : @image-url("icons/panel.svg");
                                 size: 14px;
                                 colorize: i == root.page ? Theme.text : Theme.muted;
                             }
@@ -418,7 +768,7 @@ export component SettingsDialog inherits Rectangle {
                     padding-left: 22px;
                     padding-right: 12px;
                     Text {
-                        text: root.page == 0 ? "General" : "Agents";
+                        text: root.page == 0 ? "General" : root.page == 1 ? "Agents" : "Plugins";
                         font-size: 15px;
                         font-weight: 700;
                         color: Theme.text;
@@ -445,6 +795,29 @@ export component SettingsDialog inherits Rectangle {
                             edited(i, f, v) => { root.agent-edited(i, f, v); }
                             test(i) => { root.agent-test(i); }
                             rescan => { root.agents-rescan(); }
+                        }
+                        if root.page == 2: PluginsPage {
+                            plugins: root.plugins;
+                            views: root.plugin-views;
+                            commands: root.plugin-commands;
+                            notice: root.plugin-notice;
+                            error: root.plugin-error;
+                            busy: root.plugin-busy;
+                            confirm-open: root.plugin-confirm-open;
+                            confirm-title: root.plugin-confirm-title;
+                            confirm-detail: root.plugin-confirm-detail;
+                            install(source) => { root.plugin-install(source); }
+                            inspect-source(source) => { root.plugin-inspect-source(source); }
+                            refresh => { root.plugin-refresh(); }
+                            enable(id) => { root.plugin-enable(id); }
+                            disable(id) => { root.plugin-disable(id); }
+                            configure(id, settings) => { root.plugin-configure(id, settings); }
+                            request-update(id, source) => { root.plugin-request-update(id, source); }
+                            request-uninstall(id) => { root.plugin-request-uninstall(id); }
+                            confirm => { root.plugin-confirm(); }
+                            cancel-confirm => { root.plugin-cancel-confirm(); }
+                            open-view(id) => { root.plugin-open-view(id); }
+                            run-command(plugin, id) => { root.plugin-run-command(plugin, id); }
                         }
                     }
                 }

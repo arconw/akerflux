@@ -179,6 +179,7 @@ fn execute(globals: &Globals, rest: &[String]) -> Result<i32, CliError> {
         "permissions" => command_permissions(globals, &rest[1..]),
         "plugins" => command_plugins(globals, &rest[1..]),
         "grant" => command_grant(globals, &rest[1..]),
+        "mcp" => command_mcp(globals, &rest[1..]),
         command => Err(CliError::Usage(format!("unknown command {command}"))),
     }
 }
@@ -256,6 +257,7 @@ fn run_host(globals: &Globals) -> Result<i32, CliError> {
     let store = Store::new(profile.store_path());
     let mut controller = Controller::production(Some(store));
     server.apply_launch_environment(&mut controller);
+    controller.set_mcp_servers(crate::mcp::acp_servers(&profile));
     controller.refresh_selected_diff();
     if let Some(error) = controller.startup_error() {
         eprintln!("[store] {error}");
@@ -828,6 +830,45 @@ fn command_permissions(globals: &Globals, args: &[String]) -> Result<i32, CliErr
     Ok(0)
 }
 
+fn command_mcp(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err(CliError::Usage("mcp requires serve or policy".into()));
+    };
+    match action {
+        "serve" => {
+            if args.len() > 1 {
+                return Err(CliError::Usage("mcp serve takes no arguments".into()));
+            }
+            let profile = resolve_profile(globals)?;
+            if let Err(error) = crate::mcp::serve(&profile) {
+                // stdout belongs to the MCP transport; startup diagnostics must
+                // never become a malformed protocol frame.
+                eprintln!("{error}");
+                return Ok(1);
+            }
+            Ok(0)
+        }
+        "policy" => {
+            if args.len() > 1 {
+                return Err(CliError::Usage("mcp policy takes no arguments".into()));
+            }
+            let profile = resolve_profile(globals)?;
+            let path = crate::mcp::McpConfig::path(&profile);
+            let policy = crate::mcp::McpConfig::load(&profile).map_err(CliError::Usage)?;
+            print_value(
+                globals,
+                "mcp.policy",
+                &json!({
+                    "path": path.display().to_string(),
+                    "policy": policy
+                }),
+            );
+            Ok(0)
+        }
+        other => Err(CliError::Usage(format!("unknown mcp action {other}"))),
+    }
+}
+
 fn command_plugins(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     let Some(action) = args.first().map(String::as_str) else {
         return Err(CliError::Usage(
@@ -1116,6 +1157,17 @@ fn print_value(globals: &Globals, command: &str, value: &Value) {
         "agents.list" => print_agents(value),
         "plugins.list" => print_plugins(value),
         "preferences.get" | "preferences.set" => print_preferences(value),
+        "mcp.policy" => {
+            if let Some(path) = value.get("path").and_then(Value::as_str) {
+                println!("{path}");
+            }
+            if let Some(policy) = value.get("policy") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(policy).unwrap_or_default()
+                );
+            }
+        }
         "grant.issue" => {
             if let Some(token) = value.get("token").and_then(Value::as_str) {
                 println!("token {token}");
@@ -1371,6 +1423,8 @@ Commands:
   events watch                      Stream scoped change events as JSON
   permissions list|resolve          List or explicitly resolve approvals
   grant issue|list|revoke           Manage scoped terminal grants
+  mcp serve                         Run the scoped MCP stdio bridge for this profile
+  mcp policy                        Show the MCP tool/resource policy and its path
   plugins list                      List installed plugins and runtime state
   plugins inspect <source|plugin>   Validate a package or inspect an installed plugin
   plugins install <source>          Install a local directory or .tar.gz package
@@ -1391,6 +1445,8 @@ Examples:
       --allow threads.list --allow threads.read
   akerflux --owner --json plugins install /path/to/package --digest <sha256>
   akerflux --owner --json plugins enable dev.example.notes
+  akerflux --owner --json mcp policy
+  akerflux mcp serve --profile ~/.config/akerflux
   akerflux --owner --json plugins update dev.example.notes /path/to/next \
       --accept-capabilities
 

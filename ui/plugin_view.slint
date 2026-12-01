@@ -1,0 +1,155 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Button, Divider, Field, IconButton } from "widgets.slint";
+
+// Owner-scoped presentation for one live plugin panel or URL surface.
+export component PluginViewDialog inherits Rectangle {
+    in property <string> view-title;
+    in property <string> view-kind;
+    in property <string> view-url;
+    in property <string> view-content;
+    in property <string> view-schema;
+    in property <bool> view-busy;
+    in property <string> view-error;
+    in property <bool> can-message;
+    in-out property <string> view-message;
+
+    callback close;
+    callback send(string);
+    callback browse;
+
+    background: Theme.scrim;
+
+    TouchArea { clicked => { root.close(); } }
+
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle {
+        width: min(root.width - 80px, 720px);
+        height: min(root.height - 80px, 620px);
+        border-radius: 14px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: #00000080;
+        clip: true;
+
+        TouchArea { }
+
+        VerticalLayout {
+            HorizontalLayout {
+                height: 54px;
+                padding-left: 22px;
+                padding-right: 12px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: root.view-title;
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.view-kind + (root.view-url != "" ? " · " + root.view-url : "");
+                        font-size: 11px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    icon: @image-url("icons/close.svg");
+                    clicked => { root.close(); }
+                }
+            }
+            Divider { }
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+
+                if root.is-url: HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "This URL surface opens in your external browser. External pages have no privileged Akerflux bridge.";
+                        font-size: 11px;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        y: (parent.height - self.height) / 2;
+                        text: "Open browser";
+                        primary: true;
+                        clicked => { root.browse(); }
+                    }
+                }
+
+                if root.view-content != "": ScrollView {
+                    vertical-stretch: 1;
+                    Text {
+                        text: root.view-content;
+                        font-family: "Adwaita Mono";
+                        font-size: 11px;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if root.view-schema != "": Text {
+                    text: "Schema: " + root.view-schema;
+                    font-family: "Adwaita Mono";
+                    font-size: 10px;
+                    color: Theme.faint;
+                    wrap: word-wrap;
+                }
+
+                if root.can-message: HorizontalLayout {
+                    spacing: 8px;
+                    Field {
+                        horizontal-stretch: 1;
+                        text <=> root.view-message;
+                        placeholder: "message for the owning plugin view";
+                        edited(v) => { root.view-message = v; }
+                    }
+                    Button {
+                        y: (parent.height - self.height) / 2;
+                        text: "Send";
+                        enabled: !root.view-busy;
+                        clicked => { root.send(root.view-message); }
+                    }
+                }
+
+                if root.view-busy: Text {
+                    text: "Waiting for the plugin...";
+                    font-size: 11px;
+                    color: Theme.warning;
+                }
+                if root.view-error != "": Text {
+                    text: root.view-error;
+                    font-size: 11px;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    property <bool> is-url: root.view-kind == "url";
+}

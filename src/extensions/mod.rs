@@ -10,8 +10,8 @@ pub mod registry;
 mod runtime;
 
 pub use host::{
-    ContributionSummary, ExtensionHost, HookOutcome, PackageInspection, PluginSummary,
-    PublishedEvent, RuntimeState,
+    ContributionSummary, ExtensionHost, HookOutcome, PackageInspection, PluginSummary, PluginView,
+    PublishedEvent, RuntimeState, SurfaceSummary,
 };
 pub use manifest::{
     ContributionKind, HOST_API_VERSION, MANIFEST_FILE, MANIFEST_VERSION, Manifest,

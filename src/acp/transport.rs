@@ -1157,6 +1157,16 @@ impl Connection {
         cwd: impl AsRef<std::path::Path>,
         timeout: Duration,
     ) -> Result<crate::acp::wire::SessionSetup> {
+        self.new_session_with(cwd, Vec::new(), timeout)
+    }
+
+    /// Creates a session with explicitly scoped MCP servers for this session.
+    pub fn new_session_with(
+        &self,
+        cwd: impl AsRef<std::path::Path>,
+        mcp_servers: Vec<crate::acp::wire::McpServer>,
+        timeout: Duration,
+    ) -> Result<crate::acp::wire::SessionSetup> {
         let cwd = cwd.as_ref();
         if !cwd.is_absolute() {
             return Err(Error::InvalidArgument {
@@ -1164,7 +1174,8 @@ impl Connection {
             });
         }
         let method = crate::acp::wire::AGENT_METHOD_NAMES.session_new;
-        let request = crate::acp::wire::NewSessionRequest::new(cwd.to_path_buf());
+        let request =
+            crate::acp::wire::NewSessionRequest::new(cwd.to_path_buf()).mcp_servers(mcp_servers);
         let params = serde_json::to_value(&request).map_err(|error| Error::InvalidArgument {
             message: format!("could not encode {method} params: {error}"),
         })?;
@@ -1229,6 +1240,16 @@ impl Connection {
         session_id: &crate::acp::wire::SessionId,
         cwd: impl AsRef<std::path::Path>,
     ) -> Result<RequestId> {
+        self.start_load_session_with(session_id, cwd, Vec::new())
+    }
+
+    /// Starts `session/load` with MCP servers scoped to the reopened session.
+    pub fn start_load_session_with(
+        &self,
+        session_id: &crate::acp::wire::SessionId,
+        cwd: impl AsRef<std::path::Path>,
+        mcp_servers: Vec<crate::acp::wire::McpServer>,
+    ) -> Result<RequestId> {
         let cwd = cwd.as_ref();
         if !cwd.is_absolute() {
             return Err(Error::InvalidArgument {
@@ -1236,7 +1257,8 @@ impl Connection {
             });
         }
         let request =
-            crate::acp::wire::LoadSessionRequest::new(session_id.clone(), cwd.to_path_buf());
+            crate::acp::wire::LoadSessionRequest::new(session_id.clone(), cwd.to_path_buf())
+                .mcp_servers(mcp_servers);
         let method = crate::acp::wire::AGENT_METHOD_NAMES.session_load;
         let params = serde_json::to_value(request).map_err(|error| Error::InvalidArgument {
             message: format!("could not encode {method} params: {error}"),
@@ -1252,6 +1274,17 @@ impl Connection {
         cwd: impl AsRef<std::path::Path>,
         timeout: Duration,
     ) -> Result<crate::acp::wire::ResumeSessionResponse> {
+        self.resume_session_with(session_id, cwd, Vec::new(), timeout)
+    }
+
+    /// Resumes a session with the same scoped MCP servers as a new session.
+    pub fn resume_session_with(
+        &self,
+        session_id: &crate::acp::wire::SessionId,
+        cwd: impl AsRef<std::path::Path>,
+        mcp_servers: Vec<crate::acp::wire::McpServer>,
+        timeout: Duration,
+    ) -> Result<crate::acp::wire::ResumeSessionResponse> {
         let cwd = cwd.as_ref();
         if !cwd.is_absolute() {
             return Err(Error::InvalidArgument {
@@ -1259,7 +1292,8 @@ impl Connection {
             });
         }
         let request =
-            crate::acp::wire::ResumeSessionRequest::new(session_id.clone(), cwd.to_path_buf());
+            crate::acp::wire::ResumeSessionRequest::new(session_id.clone(), cwd.to_path_buf())
+                .mcp_servers(mcp_servers);
         self.control_request_typed(
             crate::acp::wire::AGENT_METHOD_NAMES.session_resume,
             &request,

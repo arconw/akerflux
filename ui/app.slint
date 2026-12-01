@@ -1,7 +1,7 @@
 import "fonts/AdwaitaSans-Regular.ttf";
 import "fonts/AdwaitaMono-Regular.ttf";
 import { Palette } from "std-widgets.slint";
-import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, ImportRow } from "theme.slint";
+import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, ImportRow, PluginRow, PluginViewRow, PluginCommandRow } from "theme.slint";
 import { AgentPane } from "agent.slint";
 import { Sidebar } from "sidebar.slint";
 import { ChatPane } from "chat.slint";
@@ -9,9 +9,10 @@ import { DiffPane } from "diff.slint";
 import { SettingsDialog } from "settings.slint";
 import { ImportDialog } from "import.slint";
 import { ThreadDialog, ForkDialog } from "edit.slint";
+import { PluginViewDialog } from "plugin_view.slint";
 import { Divider, Segmented } from "widgets.slint";
 
-export { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, ImportRow }
+export { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, ImportRow, PluginRow, PluginViewRow, PluginCommandRow }
 
 // Draggable vertical divider; reports horizontal drag deltas.
 component Splitter inherits Rectangle {
@@ -53,6 +54,25 @@ export component AppWindow inherits Window {
     // Names of enabled agents.
     in property <[string]> agents;
     in property <[AgentConfig]> agent-configs;
+    in property <[PluginRow]> plugins;
+    in property <[PluginViewRow]> plugin-views;
+    in property <[PluginCommandRow]> plugin-commands;
+    in property <string> plugin-notice;
+    in property <string> plugin-error;
+    in property <bool> plugin-busy;
+    in property <bool> plugin-confirm-open;
+    in property <string> plugin-confirm-title;
+    in property <string> plugin-confirm-detail;
+    in-out property <bool> plugin-view-open;
+    in property <string> plugin-view-title;
+    in property <string> plugin-view-kind;
+    in property <string> plugin-view-url;
+    in property <string> plugin-view-content;
+    in property <string> plugin-view-schema;
+    in property <bool> plugin-view-busy;
+    in property <string> plugin-view-error;
+    in property <bool> plugin-view-can-message;
+    in-out property <string> plugin-view-message;
 
     in property <[ConfigOption]> config-options;
     in property <string> context-usage;
@@ -122,6 +142,21 @@ export component AppWindow inherits Window {
     callback agent-edited(int, string, string);
     callback agent-test(int);
     callback agents-rescan;
+    callback plugin-install(string);
+    callback plugin-inspect-source(string);
+    callback plugin-refresh;
+    callback plugin-enable(string);
+    callback plugin-disable(string);
+    callback plugin-configure(string, string);
+    callback plugin-request-update(string, string);
+    callback plugin-request-uninstall(string);
+    callback plugin-confirm;
+    callback plugin-cancel-confirm;
+    callback plugin-open-view(string);
+    callback plugin-run-command(string, string);
+    callback plugin-view-close;
+    callback plugin-view-send(string);
+    callback plugin-view-browse;
     callback scale-changed(int);
     callback layout-changed;
 
@@ -254,10 +289,48 @@ export component AppWindow inherits Window {
         width: 100%;
         height: 100%;
         agents: root.agent-configs;
+        plugins: root.plugins;
+        plugin-views: root.plugin-views;
+        plugin-commands: root.plugin-commands;
+        plugin-notice: root.plugin-notice;
+        plugin-error: root.plugin-error;
+        plugin-busy: root.plugin-busy;
+        plugin-confirm-open: root.plugin-confirm-open;
+        plugin-confirm-title: root.plugin-confirm-title;
+        plugin-confirm-detail: root.plugin-confirm-detail;
         close => { root.settings-open = false; }
         agent-edited(i, f, v) => { root.agent-edited(i, f, v); }
         agent-test(i) => { root.agent-test(i); }
         agents-rescan => { root.agents-rescan(); }
+        plugin-install(source) => { root.plugin-install(source); }
+        plugin-inspect-source(source) => { root.plugin-inspect-source(source); }
+        plugin-refresh => { root.plugin-refresh(); }
+        plugin-enable(id) => { root.plugin-enable(id); }
+        plugin-disable(id) => { root.plugin-disable(id); }
+        plugin-configure(id, settings) => { root.plugin-configure(id, settings); }
+        plugin-request-update(id, source) => { root.plugin-request-update(id, source); }
+        plugin-request-uninstall(id) => { root.plugin-request-uninstall(id); }
+        plugin-confirm => { root.plugin-confirm(); }
+        plugin-cancel-confirm => { root.plugin-cancel-confirm(); }
+        plugin-open-view(id) => { root.plugin-open-view(id); }
+        plugin-run-command(plugin, id) => { root.plugin-run-command(plugin, id); }
+    }
+
+    if root.plugin-view-open: PluginViewDialog {
+        width: 100%;
+        height: 100%;
+        view-title: root.plugin-view-title;
+        view-kind: root.plugin-view-kind;
+        view-url: root.plugin-view-url;
+        view-content: root.plugin-view-content;
+        view-schema: root.plugin-view-schema;
+        view-busy: root.plugin-view-busy;
+        view-error: root.plugin-view-error;
+        can-message: root.plugin-view-can-message;
+        view-message <=> root.plugin-view-message;
+        close => { root.plugin-view-close(); }
+        send(message) => { root.plugin-view-send(message); }
+        browse => { root.plugin-view-browse(); }
     }
 
     if root.import-open: ImportDialog {

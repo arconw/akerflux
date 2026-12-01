@@ -89,6 +89,60 @@ fn main() {
                     break;
                 }
             }
+            "view" => {
+                let contribution = message
+                    .pointer("/params/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let action = message
+                    .pointer("/params/action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("open");
+                let view_message = message
+                    .pointer("/params/message")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                mark(
+                    marker.as_deref(),
+                    &format!(
+                        "view {contribution} {action} {}",
+                        serde_json::to_string(&view_message).unwrap_or_default()
+                    ),
+                );
+                if view_message.as_str() == Some("push") {
+                    let _ = writeln!(
+                        writer,
+                        "{}",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "view.event",
+                            "params": {
+                                "view": contribution,
+                                "message": { "pushed": true, "panel": contribution }
+                            }
+                        })
+                    );
+                }
+                let content = if action == "message" {
+                    json!({ "panel": contribution, "echo": view_message })
+                } else {
+                    json!({ "panel": contribution, "greeting": "hello", "items": [1, 2] })
+                };
+                respond(
+                    &mut writer,
+                    id,
+                    json!({
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "panel": { "type": "string" },
+                                "greeting": { "type": "string" }
+                            }
+                        },
+                        "content": content
+                    }),
+                );
+            }
             "command" | "query" | "update" | "tool" => {
                 if mode == "exit-on-command" {
                     break;

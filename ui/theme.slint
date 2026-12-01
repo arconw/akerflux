@@ -69,6 +69,42 @@ export struct ConfigOption {
     group-count: int,
 }
 
+// One installed plugin row in the Settings plugin manager.
+export struct PluginRow {
+    id: string,
+    name: string,
+    version: string,
+    // "disabled" | "starting" | "running" | "stopped" | "error"
+    state: string,
+    enabled: bool,
+    capabilities: string,
+    granted: string,
+    // True when the manifest declares capabilities that are not currently granted.
+    review: bool,
+    settings: string,
+    error: string,
+    source: string,
+}
+
+// A live contributed view registered by a running plugin.
+export struct PluginViewRow {
+    // Stable global view ID written by the host.
+    id: string,
+    plugin: string,
+    title: string,
+    // "panel" | "command" | "settings" | "url"
+    kind: string,
+    description: string,
+    url: string,
+}
+
+// A live contributed command that can be invoked from the plugin manager.
+export struct PluginCommandRow {
+    plugin: string,
+    id: string,
+    title: string,
+}
+
 // An ACP agent server: `command args` speaks ACP over stdio; `cli` is the agent itself.
 export struct AgentConfig {
     // Stable provider id: "claude-code" | "codex" | "opencode".

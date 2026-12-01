@@ -15,6 +15,8 @@ Threads list (left) · Agent chat (center) · Agent and File Diff tabs (right).
 - **Composer controls:** permission mode (manual, accept, plan, bypass), fast mode, reasoning, model.
 - **Settings:** theme, interface scale, font sizes, and expansion defaults for thinking and tool calls.
 - **Agents (settings):** like Zed's agent servers: each agent is a local ACP server over stdio (`command`, `args`, `env`), detected from PATH (CLI + ACP adapter), can be enabled and tested. Fixed set: Claude Code, Codex, OpenCode.
+- **Plugins (settings):** install, inspect, configure, enable, disable, update and uninstall local plugin packages, with live status, capabilities, contributed commands, panel views and external URL surfaces.
+- **MCP:** `akerflux mcp serve` exposes a policy-scoped stdio MCP tool and resource set to ACP agents without inheriting terminal grants.
 - **Layout:** the threads list and right panel are resizable. The right panel can be hidden.
 - **Persistence:** the app remembers UI state between runs: panel sizes and visibility, all settings, agent configs.
 - **Dynamic:** modes, models, reasoning levels and options are fetched from the target CLI and changed on it directly. Nothing is hardcoded.

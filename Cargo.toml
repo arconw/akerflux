@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 agent-client-protocol-schema = { version = "1.22", default-features = false }
 flate2 = "1"
+rmcp = { version = "3", default-features = false, features = ["server", "transport-io"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -13,12 +14,15 @@ shell-words = "1"
 slint = { version = "1.19", features = ["renderer-skia", "unstable-winit-030"] }
 tar = "0.4"
 tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 [build-dependencies]
 slint-build = "1.19"
 
 [dev-dependencies]
 i-slint-backend-testing = "1.19"
+rmcp = { version = "3", default-features = false, features = ["client", "transport-child-process", "transport-io"] }
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "time"] }
 
 # Load fontconfig at runtime: no pkg-config needed to build on Linux.
 [target.'cfg(target_os = "linux")'.dependencies]

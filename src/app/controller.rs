@@ -24,7 +24,8 @@ use crate::domain::{
     ToolStatus, TurnEffect, TurnOutcome, TurnTicket,
 };
 use crate::extensions::{
-    ContributionKind, ExtensionHost, HookOutcome, PackageInspection, PluginSummary,
+    ContributionKind, ExtensionHost, HookOutcome, PackageInspection, PluginSummary, PluginView,
+    SurfaceSummary,
 };
 use crate::store::{AgentSetting, AgentSettings, PersistedState, Store, UiSettings};
 use serde::Serialize;
@@ -444,6 +445,7 @@ pub struct Controller {
     launch: LaunchProvider,
     launch_settings: Option<Arc<Mutex<AgentSettings>>>,
     launch_env: HashMap<AgentId, Vec<(OsString, OsString)>>,
+    mcp_servers: Vec<crate::acp::wire::McpServer>,
     workers: HashMap<SegmentId, WorkerHandle>,
     events_tx: Sender<WorkerEvent>,
     events_rx: Receiver<WorkerEvent>,
@@ -532,6 +534,7 @@ impl Controller {
             launch,
             launch_settings: None,
             launch_env: HashMap::new(),
+            mcp_servers: Vec::new(),
             workers: HashMap::new(),
             events_tx,
             events_rx,
@@ -717,6 +720,40 @@ impl Controller {
         let result = self.plugin_host_mut()?.health(id);
         self.touch();
         result
+    }
+
+    pub fn plugin_views(&self) -> Result<Vec<SurfaceSummary>, String> {
+        Ok(self.plugin_host()?.surfaces())
+    }
+
+    /// Opens a live contributed view. URL surfaces open in the external
+    /// browser; panel surfaces return the owner-bound custom content.
+    pub fn plugin_open_view(&mut self, view_id: &str) -> Result<PluginView, String> {
+        let view = self.plugin_host_mut()?.open_view(view_id);
+        if let Ok(view) = &view
+            && view.kind == "url"
+            && let Some(url) = &view.url
+        {
+            crate::browser::open_external_url(url)?;
+        }
+        self.touch();
+        view
+    }
+
+    pub fn plugin_view_message(
+        &mut self,
+        view_id: &str,
+        message: serde_json::Value,
+    ) -> Result<PluginView, String> {
+        let result = self.plugin_host_mut()?.send_view_message(view_id, message);
+        self.touch();
+        result
+    }
+
+    /// Re-evaluates supervised runtimes so a lifecycle change or a revoked
+    /// grant becomes visible without restarting the desktop.
+    pub fn plugin_refresh(&mut self) -> bool {
+        self.poll()
     }
 
     pub fn plugin_pre_action(&mut self, action: &str, input: serde_json::Value) -> HookOutcome {
@@ -1368,6 +1405,12 @@ impl Controller {
 
     pub fn clear_agent_launch_env(&mut self, agent: AgentId) {
         self.launch_env.remove(&agent);
+    }
+
+    /// Sets the MCP servers offered to newly created and reopened ACP
+    /// sessions. The host registers one scoped stdio bridge per profile.
+    pub fn set_mcp_servers(&mut self, servers: Vec<crate::acp::wire::McpServer>) {
+        self.mcp_servers = servers;
     }
 
     /// Finished turns that can anchor a fork, oldest first.
@@ -2024,6 +2067,7 @@ impl Controller {
             initial,
             existing,
             extra_env: self.launch_env.get(&agent).cloned().unwrap_or_default(),
+            mcp_servers: self.mcp_servers.clone(),
             stop: Arc::clone(&stop),
         };
         let join = thread::Builder::new()
@@ -4109,6 +4153,7 @@ struct WorkerSetup {
     initial: Option<(TurnTicket, String, Option<HandoffPrompt>)>,
     existing: Option<ExistingSession>,
     extra_env: Vec<(OsString, OsString)>,
+    mcp_servers: Vec<crate::acp::wire::McpServer>,
     stop: Arc<AtomicBool>,
 }
 
@@ -4143,6 +4188,7 @@ fn worker_main(
         initial,
         existing,
         extra_env,
+        mcp_servers,
         stop,
     } = setup;
     let outcome = match setup_connection(
@@ -4151,6 +4197,7 @@ fn worker_main(
         existing.as_ref(),
         &launch,
         &extra_env,
+        &mcp_servers,
         &stop,
         &commands,
     ) {
@@ -4410,12 +4457,14 @@ fn worker_main(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn setup_connection(
     agent: AgentId,
     workspace: &Path,
     existing: Option<&ExistingSession>,
     launch: &LaunchProvider,
     extra_env: &[(OsString, OsString)],
+    mcp_servers: &[crate::acp::wire::McpServer],
     stop: &AtomicBool,
     commands: &Receiver<WorkerCommand>,
 ) -> Result<SetupOutcome, String> {
@@ -4465,6 +4514,7 @@ fn setup_connection(
                 workspace,
                 &initialized.auth_methods,
                 embedded_context,
+                mcp_servers,
                 stop,
                 commands,
                 pending,
@@ -4477,6 +4527,7 @@ fn setup_connection(
                 &session_id,
                 workspace,
                 embedded_context,
+                mcp_servers,
                 stop,
                 commands,
                 pending,
@@ -4490,6 +4541,7 @@ fn setup_connection(
                 workspace,
                 &initialized.auth_methods,
                 embedded_context,
+                mcp_servers,
                 stop,
                 commands,
                 pending,
@@ -4503,7 +4555,8 @@ fn setup_connection(
             agent.display_name()
         ));
     }
-    let response = match connection.new_session(workspace, SETUP_TIMEOUT) {
+    let response = match connection.new_session_with(workspace, mcp_servers.to_vec(), SETUP_TIMEOUT)
+    {
         Ok(response) => response,
         Err(error) => {
             let _ = connection.shutdown();
@@ -4538,18 +4591,23 @@ fn resume_existing(
     workspace: &Path,
     auth_methods: &[acp::AuthMethod],
     embedded_context: bool,
+    mcp_servers: &[crate::acp::wire::McpServer],
     stop: &AtomicBool,
     commands: &Receiver<WorkerCommand>,
     mut pending: Vec<WorkerCommand>,
 ) -> Result<SetupOutcome, String> {
-    let response: ResumeSessionResponse =
-        match connection.resume_session(session_id, workspace, SETUP_TIMEOUT) {
-            Ok(response) => response,
-            Err(error) => {
-                let _ = connection.shutdown();
-                return Err(session_setup_error(agent, &error, auth_methods));
-            }
-        };
+    let response: ResumeSessionResponse = match connection.resume_session_with(
+        session_id,
+        workspace,
+        mcp_servers.to_vec(),
+        SETUP_TIMEOUT,
+    ) {
+        Ok(response) => response,
+        Err(error) => {
+            let _ = connection.shutdown();
+            return Err(session_setup_error(agent, &error, auth_methods));
+        }
+    };
     if !setup_allows_continue(stop, commands, &mut pending) {
         let _ = connection.shutdown();
         return Ok(SetupOutcome::Stopped { pending });
@@ -4573,17 +4631,19 @@ fn load_existing(
     session_id: &SessionId,
     workspace: &Path,
     embedded_context: bool,
+    mcp_servers: &[crate::acp::wire::McpServer],
     stop: &AtomicBool,
     commands: &Receiver<WorkerCommand>,
     mut pending: Vec<WorkerCommand>,
 ) -> Result<SetupOutcome, String> {
-    let request_id = match connection.start_load_session(session_id, workspace) {
-        Ok(id) => id,
-        Err(error) => {
-            let _ = connection.shutdown();
-            return Err(format!("session/load could not start: {error}"));
-        }
-    };
+    let request_id =
+        match connection.start_load_session_with(session_id, workspace, mcp_servers.to_vec()) {
+            Ok(id) => id,
+            Err(error) => {
+                let _ = connection.shutdown();
+                return Err(format!("session/load could not start: {error}"));
+            }
+        };
     let deadline = Instant::now() + SETUP_TIMEOUT;
     let mut replay = Vec::new();
     loop {

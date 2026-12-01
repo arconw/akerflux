@@ -73,6 +73,30 @@ pub struct PluginSummary {
     pub updated_at: u64,
 }
 
+/// A live plugin-owned view registration. The global ID is stable across
+/// refreshes and is the only identifier accepted by host view operations.
+#[derive(Clone, Debug, Serialize)]
+pub struct SurfaceSummary {
+    pub plugin: String,
+    pub id: String,
+    pub view_id: String,
+    pub kind: String,
+    pub title: String,
+    pub description: String,
+    pub url: Option<String>,
+}
+
+/// The custom content and optional schema returned by a panel view.
+#[derive(Clone, Debug, Serialize)]
+pub struct PluginView {
+    pub view_id: String,
+    pub kind: String,
+    pub title: String,
+    pub url: Option<String>,
+    pub schema: Option<Value>,
+    pub content: Value,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PackageInspection {
     pub source: SourceRecord,
@@ -131,6 +155,17 @@ struct RuntimeSlot {
 }
 
 #[derive(Clone, Debug)]
+struct LiveSurface {
+    plugin: String,
+    id: String,
+    view_id: String,
+    kind: String,
+    title: String,
+    description: String,
+    url: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 struct LiveContribution {
     plugin: String,
     kind: ContributionKind,
@@ -153,6 +188,7 @@ pub struct ExtensionHost {
     load_error: Option<String>,
     runtimes: BTreeMap<String, RuntimeSlot>,
     contributions: BTreeMap<String, LiveContribution>,
+    surfaces: BTreeMap<String, LiveSurface>,
     events_tx: SyncSender<RuntimeEvent>,
     events_rx: Receiver<RuntimeEvent>,
     completed: BTreeMap<(String, u64), Result<Value, String>>,
@@ -188,6 +224,7 @@ impl ExtensionHost {
             load_error,
             runtimes: BTreeMap::new(),
             contributions: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
             events_tx,
             events_rx,
             completed: BTreeMap::new(),
@@ -958,6 +995,22 @@ impl ExtensionHost {
         self.event_log.iter().cloned().collect()
     }
 
+    /// View pushes newer than `seq`, oldest first. The event log bounds the
+    /// result, and each event is already owner-checked by the host.
+    #[must_use]
+    pub fn view_events_after(&self, seq: u64) -> Vec<PublishedEvent> {
+        self.event_log
+            .iter()
+            .filter(|event| event.seq > seq && event.event == "view.event")
+            .cloned()
+            .collect()
+    }
+
+    #[must_use]
+    pub fn latest_event_seq(&self) -> u64 {
+        self.next_event_seq
+    }
+
     #[must_use]
     pub fn contributions(&self) -> Vec<ContributionSummary> {
         self.contributions
@@ -975,6 +1028,173 @@ impl ExtensionHost {
     #[must_use]
     pub fn has_contribution(&self, global_id: &str) -> bool {
         self.contributions.contains_key(global_id)
+    }
+
+    /// Live view registrations in stable ID order. Disable, uninstall and a
+    /// crashed runtime remove them before this is next observed.
+    #[must_use]
+    pub fn surfaces(&self) -> Vec<SurfaceSummary> {
+        let mut surfaces = self.surfaces.values().collect::<Vec<_>>();
+        surfaces.sort_by(|left, right| left.view_id.cmp(&right.view_id));
+        surfaces
+            .into_iter()
+            .map(|surface| SurfaceSummary {
+                plugin: surface.plugin.clone(),
+                id: surface.id.clone(),
+                view_id: surface.view_id.clone(),
+                kind: surface.kind.clone(),
+                title: surface.title.clone(),
+                description: surface.description.clone(),
+                url: surface.url.clone(),
+            })
+            .collect()
+    }
+
+    /// Opens one live view. URL surfaces return their validated URL and are
+    /// rendered by the caller; panel-like surfaces ask their owning plugin for
+    /// schema-backed content.
+    pub fn open_view(&mut self, view_id: &str) -> Result<PluginView, String> {
+        let surface = self
+            .surfaces
+            .get(view_id)
+            .cloned()
+            .ok_or_else(|| format!("plugin view {view_id} is not live"))?;
+        if !self
+            .runtimes
+            .get(&surface.plugin)
+            .is_some_and(|slot| slot.state == RuntimeState::Running)
+        {
+            return Err(format!("plugin {} is not running", surface.plugin));
+        }
+        if surface.kind == "url" {
+            let url = surface
+                .url
+                .clone()
+                .ok_or_else(|| format!("plugin view {view_id} has no URL"))?;
+            crate::browser::validate_url(&url)?;
+            return Ok(PluginView {
+                view_id: surface.view_id,
+                kind: surface.kind,
+                title: surface.title,
+                url: Some(url.clone()),
+                schema: None,
+                content: json!({ "url": url }),
+            });
+        }
+        let result = self.request_view(&surface, "open", json!({}))?;
+        Ok(view_from_result(surface, result))
+    }
+
+    /// Delivers one scoped host message to a panel-like view. External URL
+    /// surfaces have no privileged bridge and are rejected here.
+    pub fn send_view_message(
+        &mut self,
+        view_id: &str,
+        message: Value,
+    ) -> Result<PluginView, String> {
+        if serde_json::to_vec(&message).map_or(true, |bytes| bytes.len() > MAX_HOOK_INPUT_BYTES) {
+            return Err("the view message is too large".into());
+        }
+        let surface = self
+            .surfaces
+            .get(view_id)
+            .cloned()
+            .ok_or_else(|| format!("plugin view {view_id} is not live"))?;
+        if surface.kind == "url" {
+            return Err(
+                "external URL surfaces do not accept host bridge messages; use a panel view".into(),
+            );
+        }
+        if !self
+            .runtimes
+            .get(&surface.plugin)
+            .is_some_and(|slot| slot.state == RuntimeState::Running)
+        {
+            return Err(format!("plugin {} is not running", surface.plugin));
+        }
+        let result = self.request_view(&surface, "message", message)?;
+        Ok(view_from_result(surface, result))
+    }
+
+    fn request_view(
+        &mut self,
+        surface: &LiveSurface,
+        action: &str,
+        message: Value,
+    ) -> Result<Value, String> {
+        let timeout = 5_000;
+        let request = self.send_request(
+            &surface.plugin,
+            "view",
+            json!({
+                "id": surface.id,
+                "action": action,
+                "message": message
+            }),
+            timeout,
+        )?;
+        let result = self.wait_response(&surface.plugin, request, timeout)?;
+        let object = result.as_object().ok_or_else(|| {
+            format!(
+                "plugin view {} returned a non-object result",
+                surface.view_id
+            )
+        })?;
+        if let Some(schema) = object.get("schema")
+            && !schema.is_null()
+            && !schema.is_object()
+        {
+            return Err(format!(
+                "plugin view {} returned a non-object schema",
+                surface.view_id
+            ));
+        }
+        if !object.contains_key("content") {
+            return Err(format!(
+                "plugin view {} returned no content",
+                surface.view_id
+            ));
+        }
+        for key in ["content", "schema"] {
+            let Some(value) = object.get(key) else {
+                continue;
+            };
+            if serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() > MAX_EVENT_DATA_BYTES * 4) {
+                return Err(format!(
+                    "plugin view {} returned an oversized {key}",
+                    surface.view_id
+                ));
+            }
+        }
+        Ok(result)
+    }
+
+    fn handle_view_event(&mut self, plugin: &str, value: &Value) {
+        let Some(surface_id) = value.pointer("/params/view").and_then(Value::as_str) else {
+            return;
+        };
+        let message = value
+            .pointer("/params/message")
+            .cloned()
+            .unwrap_or(Value::Null);
+        if serde_json::to_vec(&message).map_or(true, |bytes| bytes.len() > MAX_HOOK_INPUT_BYTES) {
+            return;
+        }
+        let view_id = surface_registration_id(plugin, surface_id);
+        let Some(surface) = self.surfaces.get(&view_id) else {
+            return;
+        };
+        if surface.plugin != plugin {
+            return;
+        }
+        let view_id = surface.view_id.clone();
+        self.emit_event(
+            "view.event",
+            None,
+            &["plugins".to_owned()],
+            json!({ "plugin": plugin, "view": view_id, "message": message }),
+        );
+        self.changed = true;
     }
 
     fn ensure_registry_writable(&self) -> Result<(), String> {
@@ -1162,6 +1382,7 @@ impl ExtensionHost {
         }
         self.contributions
             .retain(|_, contribution| contribution.plugin != plugin);
+        self.surfaces.retain(|_, surface| surface.plugin != plugin);
         self.changed = true;
     }
 
@@ -1186,6 +1407,7 @@ impl ExtensionHost {
         slot.last_error = Some(error.to_owned());
         self.contributions
             .retain(|_, contribution| contribution.plugin != plugin);
+        self.surfaces.retain(|_, surface| surface.plugin != plugin);
         if let Some(record) = self.registry.get_mut(plugin) {
             record.last_error = Some(error.to_owned());
             let _ = self.registry.save();
@@ -1200,6 +1422,7 @@ impl ExtensionHost {
     fn stop_runtime(&mut self, plugin: &str) -> bool {
         self.contributions
             .retain(|_, contribution| contribution.plugin != plugin);
+        self.surfaces.retain(|_, surface| surface.plugin != plugin);
         let Some(slot) = self.runtimes.remove(plugin) else {
             return false;
         };
@@ -1225,6 +1448,21 @@ impl ExtensionHost {
                     title: contribution.title.clone(),
                     description: contribution.description.clone(),
                     global_id,
+                },
+            );
+        }
+        for surface in &manifest.surfaces {
+            let view_id = surface_registration_id(plugin, &surface.id);
+            self.surfaces.insert(
+                view_id.clone(),
+                LiveSurface {
+                    plugin: plugin.to_owned(),
+                    id: surface.id.clone(),
+                    view_id,
+                    kind: surface.kind.clone(),
+                    title: surface.title.clone(),
+                    description: surface.description.clone(),
+                    url: surface.url.clone(),
                 },
             );
         }
@@ -1405,6 +1643,10 @@ impl ExtensionHost {
             return false;
         };
         if let Some(method) = value.get("method").and_then(Value::as_str) {
+            if value.get("id").is_none() && method == "view.event" {
+                self.handle_view_event(plugin, &value);
+                return true;
+            }
             self.handle_plugin_request(plugin, &value, method);
             return false;
         }
@@ -1716,6 +1958,25 @@ fn restore_trash(
         return Err(errors.join("; "));
     }
     remove_trash(trash, marker)
+}
+
+#[must_use]
+pub fn surface_registration_id(plugin: &str, surface: &str) -> String {
+    format!("{plugin}/view/{surface}")
+}
+
+fn view_from_result(surface: LiveSurface, result: Value) -> PluginView {
+    PluginView {
+        view_id: surface.view_id,
+        kind: surface.kind,
+        title: surface.title,
+        url: surface.url,
+        schema: result
+            .get("schema")
+            .cloned()
+            .filter(|value| !value.is_null()),
+        content: result.get("content").cloned().unwrap_or(Value::Null),
+    }
 }
 
 fn subscription_matches(

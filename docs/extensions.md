@@ -33,6 +33,33 @@ An ACP-launched agent receives a scoped terminal grant through its launch contex
 
 MCP is a distinct, scoped interface with its own tool exposure and consent. Use a standard stdio MCP server that proxies to the active Akerflux instance. Pin a negotiated revision compatible with the supported adapter clients. Leave native event subscriptions and full command discovery on local IPC and the CLI. Publish an Agent Skills package that leads agents to `akerflux --help` and the live command catalog.
 
+The `rmcp` stdio bridge is `akerflux mcp serve --profile <dir>`. New and reopened
+ACP sessions receive it as a scoped stdio `mcpServers` entry. Its policy lives in
+`<profile>/mcp.json`, separately from terminal grants:
+
+```json
+{
+  "version": 1,
+  "enabled": true,
+  "allow": ["catalog.list", "threads.list", "threads.read", "plugins.list", "plugins.views"],
+  "plugin_tools": false,
+  "resources": true
+}
+```
+
+A missing `mcp.json` uses read-only defaults. `allow` accepts operation IDs and
+group patterns. Owner-only operations such as plugin lifecycle and grants are
+never exposed, even if listed. `plugin_tools`
+opts in tools exported by running, enabled plugins; disabling a plugin removes
+its tool from the next `tools/list` and rejects a stale `tools/call`. Plugin
+tool names escape the full plugin and contribution IDs (`.` becomes `_2e`, for
+example), so a lifecycle change cannot move a name to another plugin. Resources
+are `akerflux://catalog`, `akerflux://threads`, `akerflux://thread/<id>` and
+`akerflux://plugins`, filtered by the same operation policy. Run
+`akerflux mcp policy` to print the active policy and path. Embedded web content is
+not supported in this build; URL surfaces use the external browser with no
+privileged page bridge.
+
 [JSON-RPC 2.0](https://www.jsonrpc.org/specification) · [MCP transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP Rust SDK](https://github.com/modelcontextprotocol/rust-sdk) · [Agent Skills specification](https://agentskills.io/specification)
 
 ## Extension contract

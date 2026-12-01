@@ -965,6 +965,7 @@ impl ApiServer {
         }
         if everything || scopes.contains("plugins") {
             state["plugins"] = json!(plugin_rows(controller));
+            state["views"] = json!(controller.plugin_views().unwrap_or_default());
         }
         if everything
             || scopes.contains("session")
@@ -1638,6 +1639,22 @@ impl ApiServer {
                     .unwrap_or("unknown");
                 Ok(json!({ "status": status, "result": result }))
             }
+            "plugins.views" => Ok(json!({
+                "views": controller.plugin_views().map_err(plugin_error)?
+            })),
+            "plugins.view.open" => {
+                let view = params.required_str("view")?;
+                let opened = controller.plugin_open_view(view).map_err(plugin_error)?;
+                Ok(json!({ "view": opened }))
+            }
+            "plugins.view.message" => {
+                let view = params.required_str("view")?;
+                let message = params.get("message").cloned().unwrap_or(Value::Null);
+                let updated = controller
+                    .plugin_view_message(view, message)
+                    .map_err(plugin_error)?;
+                Ok(json!({ "view": updated }))
+            }
             "grant.issue" => {
                 let caller = params.required_str("caller")?;
                 if caller.trim().is_empty() {
@@ -2274,6 +2291,9 @@ fn capabilities() -> Value {
         "owner_authorization": true,
         "headless_host": true,
         "plugin_operations": true,
+        "plugin_views": true,
+        "mcp_bridge": true,
+        "embedded_webview": false,
         "terminal_policy_ui": false
     })
 }
