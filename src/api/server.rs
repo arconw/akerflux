@@ -5,8 +5,9 @@ use super::error::ApiError;
 use super::grants::{GrantStore, random_token, set_owner_token, unix_now};
 use super::profile::Profile;
 use crate::agents::{self, AgentId};
-use crate::app::{ConfigControl, ConfigSelection, Controller, PermissionView};
+use crate::app::{ConfigControl, ConfigSelection, Controller, PermissionView, SendRejection};
 use crate::domain::{QueueEntryId, Thread, ThreadId, TurnId};
+use crate::extensions::ContributionKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -181,6 +182,7 @@ struct Fingerprints {
     permissions: BTreeMap<u64, String>,
     configs: BTreeMap<u64, String>,
     diffs: BTreeMap<u64, String>,
+    plugins: String,
 }
 
 impl Fingerprints {
@@ -240,6 +242,7 @@ impl Fingerprints {
             permissions,
             configs,
             diffs,
+            plugins: serde_json::to_string(&plugin_rows(controller)).unwrap_or_default(),
         }
     }
 
@@ -274,6 +277,9 @@ impl Fingerprints {
         }
         if self.import != next.import {
             scopes.push("import".to_owned());
+        }
+        if self.plugins != next.plugins {
+            scopes.push("plugins".to_owned());
         }
         let mut session_changed = false;
         for (id, value) in &next.configs {
@@ -424,6 +430,7 @@ impl ApiServer {
                 permissions: BTreeMap::new(),
                 configs: BTreeMap::new(),
                 diffs: BTreeMap::new(),
+                plugins: "[]".to_owned(),
             },
             published_revision: 0,
             check_tx,
@@ -729,6 +736,11 @@ impl ApiServer {
                 }),
             _ => self.dispatch(&caller, &method, params, controller),
         };
+        if let Ok(result) = &outcome
+            && !matches!(method.as_str(), "events.subscribe" | "events.unsubscribe")
+        {
+            controller.plugin_action_post(&method, result);
+        }
         if let Some(peer) = self.peers.get_mut(index) {
             match outcome {
                 Ok(result) => peer.queue_result(id, result),
@@ -950,6 +962,9 @@ impl ApiServer {
                     .map(permission_json)
                     .collect::<Vec<_>>()
             );
+        }
+        if everything || scopes.contains("plugins") {
+            state["plugins"] = json!(plugin_rows(controller));
         }
         if everything
             || scopes.contains("session")
@@ -1204,10 +1219,22 @@ impl ApiServer {
                 }
                 let was_idle =
                     expect_thread(controller, id)?.status == crate::domain::ThreadStatus::Idle;
-                if !controller.send(id, text) {
-                    return Err(ApiError::invalid_state(
-                        "the thread cannot accept a prompt now",
-                    ));
+                match controller.send_checked(id, text) {
+                    Ok(true) => {}
+                    Ok(false) | Err(SendRejection::Rejected) => {
+                        return Err(ApiError::invalid_state(
+                            "the thread cannot accept a prompt now",
+                        ));
+                    }
+                    Err(SendRejection::HookDenied {
+                        plugin,
+                        hook,
+                        message,
+                    }) => {
+                        return Err(ApiError::hook_denied(format!(
+                            "plugin {plugin} hook {hook} denied threads.send: {message}"
+                        )));
+                    }
                 }
                 let thread = expect_thread(controller, id)?;
                 let queue_entry = thread.queue.last().map(|entry| entry.id.get());
@@ -1514,6 +1541,103 @@ impl ApiServer {
                 }
                 Ok(json!({ "resolved": true }))
             }
+            "plugins.list" => Ok(json!({
+                "plugins": plugin_rows(controller),
+                "error": controller.plugin_startup_error()
+            })),
+            "plugins.inspect" => {
+                let source = params.optional_str("source")?;
+                let plugin = params.optional_str("plugin")?;
+                let digest = params.optional_str("digest")?;
+                match (source, plugin) {
+                    (Some(source), None) => {
+                        let source = local_source(source)?;
+                        let package = controller
+                            .plugin_inspect_source(&source, digest)
+                            .map_err(plugin_error)?;
+                        Ok(json!({ "package": package }))
+                    }
+                    (None, Some(plugin)) => {
+                        let summary = controller
+                            .plugin_inspect_installed(plugin)
+                            .map_err(plugin_error)?;
+                        Ok(json!({ "plugin": summary }))
+                    }
+                    _ => Err(ApiError::invalid_params(
+                        "plugins.inspect requires exactly one of source or plugin",
+                    )),
+                }
+            }
+            "plugins.install" => {
+                let source = local_source(params.required_str("source")?)?;
+                let digest = params.optional_str("digest")?;
+                let summary = controller
+                    .plugin_install(&source, digest)
+                    .map_err(plugin_error)?;
+                Ok(json!({ "plugin": summary }))
+            }
+            "plugins.configure" => {
+                let plugin = params.required_str("plugin")?;
+                let settings = params
+                    .get("settings")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| ApiError::invalid_params("settings must be an object"))?;
+                let settings = settings
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<BTreeMap<_, _>>();
+                let summary = controller
+                    .plugin_configure(plugin, &settings)
+                    .map_err(plugin_error)?;
+                Ok(json!({ "plugin": summary }))
+            }
+            "plugins.enable" => {
+                let plugin = params.required_str("plugin")?;
+                let summary = controller.plugin_enable(plugin).map_err(plugin_error)?;
+                Ok(json!({ "plugin": summary }))
+            }
+            "plugins.disable" => {
+                let plugin = params.required_str("plugin")?;
+                let summary = controller.plugin_disable(plugin).map_err(plugin_error)?;
+                Ok(json!({ "plugin": summary }))
+            }
+            "plugins.update" => {
+                let plugin = params.required_str("plugin")?;
+                let source = local_source(params.required_str("source")?)?;
+                let digest = params.optional_str("digest")?;
+                let accept = params
+                    .optional_bool("accept_capabilities")?
+                    .unwrap_or(false);
+                let summary = controller
+                    .plugin_update(plugin, &source, digest, accept)
+                    .map_err(plugin_error)?;
+                Ok(json!({ "plugin": summary }))
+            }
+            "plugins.uninstall" => {
+                let plugin = params.required_str("plugin")?;
+                let summary = controller.plugin_uninstall(plugin).map_err(plugin_error)?;
+                Ok(json!({ "plugin": summary, "removed": true }))
+            }
+            "plugins.invoke" => {
+                let plugin = params.required_str("plugin")?;
+                let kind = ContributionKind::parse(params.required_str("kind")?)
+                    .ok_or_else(|| ApiError::invalid_params("unknown plugin contribution kind"))?;
+                let contribution = params.required_str("contribution")?;
+                let input = params.get("input").cloned().unwrap_or(Value::Null);
+                let timeout = params.optional_u64("timeout_ms")?;
+                controller
+                    .plugin_invoke(plugin, kind, contribution, input, timeout)
+                    .map_err(plugin_error)
+            }
+            "plugins.health" => {
+                let plugin = params.required_str("plugin")?;
+                let result = controller.plugin_health(plugin).map_err(plugin_error)?;
+                let status = result
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                Ok(json!({ "status": status, "result": result }))
+            }
             "grant.issue" => {
                 let caller = params.required_str("caller")?;
                 if caller.trim().is_empty() {
@@ -1720,6 +1844,7 @@ fn validate_scope(scope: &str) -> Result<(), ApiError> {
             | "permissions"
             | "session"
             | "diff"
+            | "plugins"
     ) {
         return Ok(());
     }
@@ -1853,6 +1978,71 @@ impl Params {
             Some(_) => Err(ApiError::invalid_params(format!("{key} must be an array"))),
         }
     }
+}
+
+fn local_source(value: &str) -> Result<PathBuf, ApiError> {
+    if value.trim().is_empty() {
+        return Err(ApiError::invalid_params("source must not be empty"));
+    }
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    std::env::current_dir()
+        .map(|directory| directory.join(path))
+        .map_err(|error| ApiError::internal(format!("could not resolve the package path: {error}")))
+}
+
+fn plugin_error(message: String) -> ApiError {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("not installed")
+        || lower.contains("not running")
+        || lower.contains("does not exist")
+    {
+        ApiError::not_found(message)
+    } else if lower.contains("needs review") || lower.contains("accept_capabilities") {
+        ApiError::capability_review(message)
+    } else if lower.contains("already installed")
+        || lower.contains("already has version")
+        || lower.contains("already exists")
+        || lower.contains("does not match")
+        || lower.contains("digest mismatch")
+        || lower.contains("invalid")
+        || lower.contains("must ")
+        || lower.contains("exceeds")
+        || lower.contains("unknown")
+        || lower.contains("unsupported")
+        || lower.contains("no entry for this platform")
+    {
+        ApiError::invalid_params(message)
+    } else if lower.contains("timed out")
+        || lower.contains("did not answer")
+        || lower.contains("exited")
+        || lower.contains("failed")
+        || lower.contains("not writable")
+        || lower.contains("queue is full")
+    {
+        ApiError::invalid_state(message)
+    } else if lower.contains("could not read")
+        || lower.contains("could not write")
+        || lower.contains("could not create")
+        || lower.contains("could not replace")
+        || lower.contains("could not sync")
+        || lower.contains("registry")
+    {
+        ApiError::store(message)
+    } else {
+        ApiError::invalid_state(message)
+    }
+}
+
+fn plugin_rows(controller: &Controller) -> Vec<Value> {
+    controller
+        .plugin_list()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|plugin| serde_json::to_value(plugin).unwrap_or(Value::Null))
+        .collect()
 }
 
 fn parse_agent(value: &str) -> Result<AgentId, ApiError> {
@@ -2083,7 +2273,7 @@ fn capabilities() -> Value {
         "scoped_grants": true,
         "owner_authorization": true,
         "headless_host": true,
-        "plugin_operations": false,
+        "plugin_operations": true,
         "terminal_policy_ui": false
     })
 }

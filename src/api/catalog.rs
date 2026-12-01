@@ -703,6 +703,138 @@ pub fn operations() -> Vec<OperationSpec> {
             true,
         ),
         spec(
+            "plugins.list",
+            "plugins",
+            "List installed plugins, versions, runtime state, capabilities and contributions.",
+            empty_params(),
+            result(
+                json!({
+                    "plugins": json!({ "type": "array" }),
+                    "error": json!({ "type": ["string", "null"] })
+                }),
+                &["plugins"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "plugins.inspect",
+            "plugins",
+            "Inspect an installed plugin or validate a local package without installing it.",
+            params(
+                json!({
+                    "source": string(),
+                    "plugin": string(),
+                    "digest": string()
+                }),
+                &[],
+            ),
+            result(json!({ "plugin": object(), "package": object() }), &[]),
+            false,
+            false,
+        ),
+        spec(
+            "plugins.install",
+            "plugins",
+            "Validate and install a local package without enabling it.",
+            params(
+                json!({ "source": string(), "digest": string() }),
+                &["source"],
+            ),
+            result(json!({ "plugin": object() }), &["plugin"]),
+            false,
+            true,
+        ),
+        spec(
+            "plugins.configure",
+            "plugins",
+            "Validate and persist typed plugin settings.",
+            params(
+                json!({ "plugin": string(), "settings": object() }),
+                &["plugin", "settings"],
+            ),
+            result(json!({ "plugin": object() }), &["plugin"]),
+            false,
+            true,
+        ),
+        spec(
+            "plugins.enable",
+            "plugins",
+            "Start a plugin, negotiate the protocol and run its health check.",
+            params(json!({ "plugin": string() }), &["plugin"]),
+            result(json!({ "plugin": object() }), &["plugin"]),
+            false,
+            true,
+        ),
+        spec(
+            "plugins.disable",
+            "plugins",
+            "Stop a plugin and revoke its live registrations and subscriptions.",
+            params(json!({ "plugin": string() }), &["plugin"]),
+            result(json!({ "plugin": object() }), &["plugin"]),
+            false,
+            true,
+        ),
+        spec(
+            "plugins.update",
+            "plugins",
+            "Stage a package update and roll back the current version on startup or health failure.",
+            params(
+                json!({
+                    "plugin": string(),
+                    "source": string(),
+                    "digest": string(),
+                    "accept_capabilities": boolean()
+                }),
+                &["plugin", "source"],
+            ),
+            result(json!({ "plugin": object() }), &["plugin"]),
+            false,
+            true,
+        ),
+        spec(
+            "plugins.uninstall",
+            "plugins",
+            "Stop and remove a plugin, its package files and plugin data.",
+            params(json!({ "plugin": string() }), &["plugin"]),
+            result(
+                json!({ "plugin": object(), "removed": boolean() }),
+                &["plugin", "removed"],
+            ),
+            false,
+            true,
+        ),
+        spec(
+            "plugins.invoke",
+            "plugins",
+            "Invoke a registered plugin command, query, update or exported tool by stable ID.",
+            params(
+                json!({
+                    "plugin": string(),
+                    "kind": string(),
+                    "contribution": string(),
+                    "input": json!({}),
+                    "timeout_ms": json!({ "type": "integer", "minimum": 1 })
+                }),
+                &["plugin", "kind", "contribution"],
+            ),
+            result(json!({ "output": json!({}) }), &["output"]),
+            true,
+            true,
+        ),
+        spec(
+            "plugins.health",
+            "plugins",
+            "Run a bounded live health check against a running plugin.",
+            params(json!({ "plugin": string() }), &["plugin"]),
+            result(
+                json!({ "status": string(), "result": object() }),
+                &["status"],
+            ),
+            false,
+            true,
+        ),
+        spec(
             "grant.issue",
             "grants",
             "Issue a revocable scoped terminal grant to an agent caller.",
@@ -781,7 +913,7 @@ pub fn catalog_json(group: Option<&str>) -> Value {
         "events": {
             "method": "event",
             "framing": "jsonrpc-notification",
-            "scopes": ["app", "threads", "selection", "session", "agents", "preferences", "import", "permissions", "diff", "thread:<id>"],
+            "scopes": ["app", "threads", "selection", "session", "agents", "preferences", "import", "permissions", "diff", "plugins", "thread:<id>"],
             "kinds": ["changed", "resync_required", "grant_revoked"],
             "non_replayable_kinds": ["grant_revoked"],
             "replay": true,
@@ -798,7 +930,7 @@ pub fn catalog_json(group: Option<&str>) -> Value {
             "owner_authorization": true,
             "headless_host": true,
             "error_codes": true,
-            "plugin_operations": false,
+            "plugin_operations": true,
             "terminal_policy_ui": false
         }
     })
@@ -821,5 +953,7 @@ pub fn error_codes() -> Vec<Value> {
         json!({ "code": codes::INVALID_STATE, "machine": "invalid_state", "summary": "The application state does not allow the operation." }),
         json!({ "code": codes::RESYNC_REQUIRED, "machine": "resync_required", "summary": "The event stream fell behind and needs a full snapshot." }),
         json!({ "code": codes::STORE_ERROR, "machine": "store_error", "summary": "Persisted state could not be read or written." }),
+        json!({ "code": codes::HOOK_DENIED, "machine": "hook_denied", "summary": "A plugin pre-action hook denied the operation." }),
+        json!({ "code": codes::CAPABILITY_REVIEW, "machine": "capability_review_required", "summary": "An update adds capabilities that must be accepted." }),
     ]
 }

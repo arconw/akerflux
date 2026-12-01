@@ -1417,8 +1417,17 @@ impl AppBridge {
                 let Some(id) = current_thread(&ui, &view.borrow()) else {
                     return false;
                 };
-                if !controller.borrow_mut().send(id, text.to_string()) {
-                    return false;
+                let result = controller.borrow_mut().send_checked(id, text.to_string());
+                match result {
+                    Ok(true) => {
+                        ui.set_startup_notice("".into());
+                    }
+                    Ok(false) => return false,
+                    Err(error) => {
+                        ui.set_startup_notice(error.to_string().into());
+                        refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                        return false;
+                    }
                 }
                 refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
                 true

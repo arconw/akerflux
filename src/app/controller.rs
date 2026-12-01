@@ -23,6 +23,9 @@ use crate::domain::{
     SegmentId, SendNowOutcome, SendOutcome, StopOutcome, Thread, ThreadId, ThreadStatus,
     ToolStatus, TurnEffect, TurnOutcome, TurnTicket,
 };
+use crate::extensions::{
+    ContributionKind, ExtensionHost, HookOutcome, PackageInspection, PluginSummary,
+};
 use crate::store::{AgentSetting, AgentSettings, PersistedState, Store, UiSettings};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -61,6 +64,34 @@ pub struct PermissionView {
     pub thread: ThreadId,
     pub title: String,
     pub options: Vec<String>,
+}
+
+/// Why a send was rejected. Hook denials are returned with the plugin and hook
+/// identity so both the desktop and the API can report the same reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendRejection {
+    HookDenied {
+        plugin: String,
+        hook: String,
+        message: String,
+    },
+    Rejected,
+}
+
+impl std::fmt::Display for SendRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HookDenied {
+                plugin,
+                hook,
+                message,
+            } => write!(
+                formatter,
+                "Plugin {plugin} hook {hook} denied the message: {message}"
+            ),
+            Self::Rejected => formatter.write_str("The thread cannot accept a prompt now"),
+        }
+    }
 }
 
 /// One selectable value in an adapter-advertised session config option.
@@ -441,6 +472,7 @@ pub struct Controller {
     revision: u64,
     dirty: bool,
     startup_error: Option<String>,
+    extensions: Option<ExtensionHost>,
 }
 
 impl Controller {
@@ -528,6 +560,7 @@ impl Controller {
             revision: 1,
             dirty: false,
             startup_error,
+            extensions: None,
         }
     }
 
@@ -556,7 +589,149 @@ impl Controller {
         });
         let mut controller = Self::new(store, state, error, launch);
         controller.launch_settings = Some(settings);
+        if let Some(directory) = controller
+            .store
+            .as_ref()
+            .and_then(|store| store.path().parent())
+            .map(Path::to_path_buf)
+        {
+            let mut host = ExtensionHost::open(directory);
+            host.start_enabled();
+            controller.extensions = Some(host);
+        }
         controller
+    }
+
+    #[must_use]
+    pub fn extensions(&self) -> Option<&ExtensionHost> {
+        self.extensions.as_ref()
+    }
+
+    fn plugin_host(&self) -> Result<&ExtensionHost, String> {
+        self.extensions
+            .as_ref()
+            .ok_or_else(|| "plugin support is unavailable for this profile".to_owned())
+    }
+
+    fn plugin_host_mut(&mut self) -> Result<&mut ExtensionHost, String> {
+        self.extensions
+            .as_mut()
+            .ok_or_else(|| "plugin support is unavailable for this profile".to_owned())
+    }
+
+    pub fn plugin_list(&self) -> Result<Vec<PluginSummary>, String> {
+        Ok(self.plugin_host()?.list())
+    }
+
+    #[must_use]
+    pub fn plugin_startup_error(&self) -> Option<&str> {
+        self.extensions
+            .as_ref()
+            .and_then(ExtensionHost::startup_error)
+    }
+
+    pub fn plugin_inspect_installed(&self, id: &str) -> Result<PluginSummary, String> {
+        self.plugin_host()?
+            .summary(id)
+            .ok_or_else(|| format!("plugin {id} is not installed"))
+    }
+
+    pub fn plugin_inspect_source(
+        &mut self,
+        source: &Path,
+        digest: Option<&str>,
+    ) -> Result<PackageInspection, String> {
+        let result = self.plugin_host_mut()?.inspect_source(source, digest);
+        self.touch();
+        result
+    }
+
+    pub fn plugin_install(
+        &mut self,
+        source: &Path,
+        digest: Option<&str>,
+    ) -> Result<PluginSummary, String> {
+        let result = self.plugin_host_mut()?.install(source, digest);
+        self.touch();
+        result
+    }
+
+    pub fn plugin_configure(
+        &mut self,
+        id: &str,
+        settings: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Result<PluginSummary, String> {
+        let result = self.plugin_host_mut()?.configure(id, settings);
+        self.touch();
+        result
+    }
+
+    pub fn plugin_enable(&mut self, id: &str) -> Result<PluginSummary, String> {
+        let result = self.plugin_host_mut()?.enable(id);
+        self.touch();
+        result
+    }
+
+    pub fn plugin_disable(&mut self, id: &str) -> Result<PluginSummary, String> {
+        let result = self.plugin_host_mut()?.disable(id);
+        self.touch();
+        result
+    }
+
+    pub fn plugin_update(
+        &mut self,
+        id: &str,
+        source: &Path,
+        digest: Option<&str>,
+        accept_capabilities: bool,
+    ) -> Result<PluginSummary, String> {
+        let result = self
+            .plugin_host_mut()?
+            .update(id, source, digest, accept_capabilities);
+        self.touch();
+        result
+    }
+
+    pub fn plugin_uninstall(&mut self, id: &str) -> Result<PluginSummary, String> {
+        let result = self.plugin_host_mut()?.uninstall(id);
+        self.touch();
+        result
+    }
+
+    pub fn plugin_invoke(
+        &mut self,
+        id: &str,
+        kind: ContributionKind,
+        contribution: &str,
+        input: serde_json::Value,
+        timeout_ms: Option<u64>,
+    ) -> Result<serde_json::Value, String> {
+        let result = self
+            .plugin_host_mut()?
+            .invoke(id, kind, contribution, input, timeout_ms);
+        self.touch();
+        result
+    }
+
+    pub fn plugin_health(&mut self, id: &str) -> Result<serde_json::Value, String> {
+        let result = self.plugin_host_mut()?.health(id);
+        self.touch();
+        result
+    }
+
+    pub fn plugin_pre_action(&mut self, action: &str, input: serde_json::Value) -> HookOutcome {
+        let Some(host) = &mut self.extensions else {
+            return HookOutcome::Continue;
+        };
+        let outcome = host.run_pre_action(action, input);
+        self.touch();
+        outcome
+    }
+
+    pub fn plugin_action_post(&mut self, action: &str, result: &serde_json::Value) {
+        if let Some(host) = &mut self.extensions {
+            host.emit_action_post(action, result);
+        }
     }
 
     #[must_use]
@@ -1295,19 +1470,59 @@ impl Controller {
         true
     }
 
-    pub fn send(&mut self, id: ThreadId, text: impl Into<String>) -> bool {
+    /// The shared send operation used by the desktop and the local API. It runs
+    /// the deterministic `threads.send` pre-action hooks before any domain or
+    /// worker side effects and reports a typed denial to either caller.
+    pub fn send_checked(
+        &mut self,
+        id: ThreadId,
+        text: impl Into<String>,
+    ) -> Result<bool, SendRejection> {
         let text = text.into();
         if text.trim().is_empty() || self.pending_cli.contains_key(&id) {
-            return false;
+            return Err(SendRejection::Rejected);
+        }
+        let hook_input = {
+            let thread = self.chat.thread(id).ok_or(SendRejection::Rejected)?;
+            let preview = text.chars().take(4096).collect::<String>();
+            let truncated = preview.chars().count() != text.chars().count();
+            serde_json::json!({
+                "action": "threads.send",
+                "thread": {
+                    "id": thread.id.get(),
+                    "agent": thread.agent.as_str(),
+                    "workspace": thread.workspace,
+                    "status": thread.status,
+                    "queued": thread.queue.len()
+                },
+                "text": preview,
+                "text_truncated": truncated
+            })
+        };
+        if let HookOutcome::Deny {
+            plugin,
+            hook,
+            message,
+        } = self.plugin_pre_action("threads.send", hook_input)
+        {
+            return Err(SendRejection::HookDenied {
+                plugin,
+                hook,
+                message,
+            });
         }
         let Some(outcome) = self.chat.send(id, text) else {
-            return false;
+            return Err(SendRejection::Rejected);
         };
         if let SendOutcome::Started(effect) = outcome {
             self.dispatch(effect);
         }
         self.touch();
-        true
+        Ok(true)
+    }
+
+    pub fn send(&mut self, id: ThreadId, text: impl Into<String>) -> bool {
+        self.send_checked(id, text).unwrap_or(false)
     }
 
     pub fn stop(&mut self, id: ThreadId) -> bool {
@@ -1549,6 +1764,9 @@ impl Controller {
     /// Applies every queued worker event. Returns whether the UI should refresh.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        if let Some(host) = &mut self.extensions {
+            changed |= host.poll();
+        }
         while let Ok(event) = self.events_rx.try_recv() {
             changed |= self.apply(event);
         }
@@ -1603,6 +1821,9 @@ impl Controller {
 
     /// Stops every worker and drops outstanding permissions.
     pub fn shutdown(&mut self) {
+        if let Some(host) = &mut self.extensions {
+            host.shutdown();
+        }
         self.close_import();
         for (_, mut worker) in self.workers.drain() {
             worker.stop.store(true, Ordering::SeqCst);

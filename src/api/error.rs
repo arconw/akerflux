@@ -17,6 +17,8 @@ pub mod codes {
     pub const INVALID_STATE: i32 = -32005;
     pub const RESYNC_REQUIRED: i32 = -32007;
     pub const STORE_ERROR: i32 = -32008;
+    pub const HOOK_DENIED: i32 = -32009;
+    pub const CAPABILITY_REVIEW: i32 = -32010;
 }
 
 /// One application failure. `machine` is the stable code for scripts; the
@@ -94,6 +96,20 @@ impl ApiError {
     #[must_use]
     pub fn store(message: impl Into<String>) -> Self {
         Self::new(codes::STORE_ERROR, "store_error", message)
+    }
+
+    #[must_use]
+    pub fn hook_denied(message: impl Into<String>) -> Self {
+        Self::new(codes::HOOK_DENIED, "hook_denied", message)
+    }
+
+    #[must_use]
+    pub fn capability_review(message: impl Into<String>) -> Self {
+        Self::new(
+            codes::CAPABILITY_REVIEW,
+            "capability_review_required",
+            message,
+        )
     }
 
     #[must_use]

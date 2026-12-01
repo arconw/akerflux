@@ -6,6 +6,7 @@ pub mod api;
 pub mod app;
 pub mod cli;
 pub mod domain;
+pub mod extensions;
 pub mod git_diff;
 pub mod store;
 pub mod ui;

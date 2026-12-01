@@ -175,14 +175,17 @@ name = "akerflux"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol-schema",
+ "flate2",
  "fontique",
  "i-slint-backend-testing",
  "libc",
+ "semver",
  "serde",
  "serde_json",
  "shell-words",
  "slint",
  "slint-build",
+ "tar",
  "tempfile",
 ]
 

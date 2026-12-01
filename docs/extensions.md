@@ -41,4 +41,7 @@ A plugin is a versioned manifest, its declared executable and optional assets. I
 
 Use lifecycle and action events for observation. Hooks are named, typed extension points with deadlines, deterministic ordering and documented output behavior. Keep the application responsive if a plugin stalls or crashes. Register UI contributions by ID. Support arbitrary plugin-owned web content through a URL surface and a pluggable presentation backend. Keep the Slint integration portable by providing a system-browser launcher and isolating optional WebView dependencies. Origin-bound bridge messages use the same permissioned dispatcher, with no privileged bridge for arbitrary remote pages.
 
+See the [plugin developer contract](plugins.md) for the manifest, protocol,
+lifecycle and trust boundary.
+
 [VS Code contribution points](https://code.visualstudio.com/api/extension-capabilities/overview) · [VS Code Webview API](https://code.visualstudio.com/api/extension-guides/webview) · [Wry platform support](https://github.com/tauri-apps/wry)
