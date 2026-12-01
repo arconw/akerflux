@@ -30,6 +30,8 @@ export struct DiffFile { path: string, added: int, removed: int, lines: [DiffLin
 
 // An ACP agent server: `command args` speaks ACP over stdio; `cli` is the agent itself.
 export struct AgentConfig {
+    // Stable provider id: "claude-code" | "codex" | "opencode".
+    id: string,
     name: string,
     cli: string,
     cli-path: string,

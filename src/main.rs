@@ -1,9 +1,15 @@
-mod agents;
 mod mock;
 mod ui_scale;
 
-use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, VecModel, Weak};
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use akerflux::agents;
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 slint::include_modules!();
 
@@ -27,6 +33,12 @@ struct State {
 }
 
 type Shared = Rc<RefCell<State>>;
+
+struct AgentCheckOutcome {
+    row: usize,
+    revision: u64,
+    result: Result<agents::AgentCheck, agents::CheckError>,
+}
 
 impl State {
     fn add(&mut self, row: usize, thread: Thread, items: Vec<ChatItem>) {
@@ -173,6 +185,46 @@ fn sync_enabled_agents(ui: &AppWindow, cfgs: &VecModel<AgentConfig>) {
     ui.set_agents(ModelRc::new(VecModel::from(names)));
 }
 
+/// Builds the Slint agent rows from the stable provider specs.
+fn agent_defaults() -> Vec<AgentConfig> {
+    agents::SPECS
+        .iter()
+        .map(|spec| {
+            let mut config = AgentConfig {
+                id: spec.id.as_str().into(),
+                name: spec.id.display_name().into(),
+                cli: spec.cli.into(),
+                command: spec.command.into(),
+                args: spec.args.into(),
+                ..Default::default()
+            };
+            detect_agent(&mut config);
+            config.enabled = !config.cli_path.is_empty();
+            config
+        })
+        .collect()
+}
+
+/// Resolves the CLI and ACP command paths and derives the status.
+fn detect_agent(config: &mut AgentConfig) {
+    config.cli_path = agents::resolve(&config.cli)
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
+        .into();
+    config.command_path = agents::resolve(&config.command)
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
+        .into();
+    config.status = if !config.command_path.is_empty() {
+        "ready"
+    } else if !config.cli_path.is_empty() {
+        "no-adapter"
+    } else {
+        "missing"
+    }
+    .into();
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     ui_scale::init(&ui);
@@ -200,9 +252,52 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_threads(ModelRc::from(st.threads.clone()));
         show_thread(&ui, &st, 0);
     }
-    let agent_configs = Rc::new(VecModel::from(agents::defaults()));
+    let agent_configs = Rc::new(VecModel::from(agent_defaults()));
     ui.set_agent_configs(ModelRc::from(agent_configs.clone()));
     sync_enabled_agents(&ui, &agent_configs);
+
+    let agent_checks = Rc::new(RefCell::new(HashMap::<usize, u64>::new()));
+    let agent_check_result: Arc<Mutex<Vec<AgentCheckOutcome>>> = Arc::new(Mutex::new(Vec::new()));
+    let check_timer = Timer::default();
+    {
+        let cfgs = agent_configs.clone();
+        let checks = agent_checks.clone();
+        let results = agent_check_result.clone();
+        check_timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+            let outcomes = results
+                .lock()
+                .map(|mut pending| std::mem::take(&mut *pending))
+                .unwrap_or_default();
+            for outcome in outcomes {
+                if checks.borrow().get(&outcome.row).copied() != Some(outcome.revision) {
+                    continue;
+                }
+                let Some(mut config) = cfgs.row_data(outcome.row) else { continue };
+                match outcome.result {
+                    Ok(check) => {
+                        config.status = "connected".into();
+                        let agent = check
+                            .agent_info
+                            .as_ref()
+                            .map(|info| info.name.as_str())
+                            .unwrap_or("unknown");
+                        println!(
+                            "[acp] {}: protocol v{}, adapter {agent}, loadSession={}, {} auth method(s)",
+                            config.name,
+                            check.protocol_version,
+                            check.capabilities.load_session,
+                            check.auth_methods.len()
+                        );
+                    }
+                    Err(error) => {
+                        config.status = "failed".into();
+                        println!("[acp] {}: {error}", config.name);
+                    }
+                }
+                cfgs.set_row_data(outcome.row, config);
+            }
+        });
+    }
     ui.set_branch(mock::branch().into());
     let diff_files = mock::diff();
     ui.set_diff_files(ModelRc::new(VecModel::from(diff_files.clone())));
@@ -342,6 +437,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_refresh_diff(|| println!("[git] refresh diff"));
 
     let (weak, cfgs) = (ui.as_weak(), agent_configs.clone());
+    let checks = agent_checks.clone();
     ui.on_agent_edited(move |i, field, value| {
         let i = i as usize;
         let Some(mut a) = cfgs.row_data(i) else { return };
@@ -352,24 +448,43 @@ fn main() -> Result<(), slint::PlatformError> {
             "env" => a.env = value,
             _ => return,
         }
-        agents::detect(&mut a);
+        *checks.borrow_mut().entry(i).or_insert(0) += 1;
+        detect_agent(&mut a);
         cfgs.set_row_data(i, a);
         sync_enabled_agents(&weak.unwrap(), &cfgs);
     });
 
     let cfgs = agent_configs.clone();
+    let checks = agent_checks.clone();
+    let results = agent_check_result.clone();
     ui.on_agent_test(move |i| {
-        let Some(mut a) = cfgs.row_data(i as usize) else { return };
-        agents::test(&mut a);
-        println!("[acp] test {}: {} {} -> {}", a.name, a.command, a.args, a.status);
-        cfgs.set_row_data(i as usize, a);
+        let i = i as usize;
+        let Some(mut config) = cfgs.row_data(i) else { return };
+        let revision = {
+            let mut checks = checks.borrow_mut();
+            let revision = checks.entry(i).or_insert(0);
+            *revision += 1;
+            *revision
+        };
+        config.status = "checking".into();
+        cfgs.set_row_data(i, config.clone());
+        let command = config.command.to_string();
+        let args = config.args.to_string();
+        let env = config.env.to_string();
+        let slot = results.clone();
+        std::thread::spawn(move || {
+            let result = agents::check_fields(&command, &args, &env, Duration::from_secs(8));
+            if let Ok(mut pending) = slot.lock() {
+                pending.push(AgentCheckOutcome { row: i, revision, result });
+            }
+        });
     });
 
     let cfgs = agent_configs.clone();
     ui.on_agents_rescan(move || {
         for i in 0..cfgs.row_count() {
             if let Some(mut a) = cfgs.row_data(i) {
-                agents::detect(&mut a);
+                detect_agent(&mut a);
                 cfgs.set_row_data(i, a);
             }
         }

@@ -176,10 +176,11 @@ component AgentCard inherits Rectangle {
 
     property <bool> open;
     property <color> status-color: agent.status == "connected" || agent.status == "ready" ? Theme.success
-        : agent.status == "no-adapter" ? Theme.warning : Theme.danger;
+        : agent.status == "no-adapter" || agent.status == "checking" ? Theme.warning : Theme.danger;
     property <string> status-text: agent.status == "connected" ? "Connected"
         : agent.status == "ready" ? "Detected"
         : agent.status == "no-adapter" ? "ACP adapter missing"
+        : agent.status == "checking" ? "Checking..."
         : agent.status == "failed" ? "Connection failed" : "Not installed";
 
     border-radius: 10px;

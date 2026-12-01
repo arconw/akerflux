@@ -1,84 +1,361 @@
-//! ACP agent server configs and their detection on this machine.
+//! Stable agent identities, launch configuration and PATH discovery.
+//!
+//! This module is part of the headless library so tests and later tasks can
+//! exercise the same launch path as the application. Slint view conversion
+//! stays in the binary.
 
-use crate::AgentConfig;
+use crate::acp::{self, Launch};
+use std::ffi::OsString;
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-/// Known agents: (name, CLI binary, ACP command, ACP args).
-const BUILTIN: [(&str, &str, &str, &str); 3] = [
-    ("Claude Code", "claude", "claude-code-acp", ""),
-    ("Codex", "codex", "codex-acp", ""),
-    ("OpenCode", "opencode", "opencode", "acp"),
+/// Stable provider identity, independent of display name and UI order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AgentId {
+    ClaudeCode,
+    Codex,
+    OpenCode,
+}
+
+impl AgentId {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::OpenCode => "OpenCode",
+        }
+    }
+
+    /// The underlying agent CLI used for PATH detection.
+    #[must_use]
+    pub const fn cli(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    /// Current official ACP adapter executable name.
+    #[must_use]
+    pub const fn adapter(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-agent-acp",
+            Self::Codex => "codex-acp",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    /// Default adapter arguments.
+    #[must_use]
+    pub const fn default_args(self) -> &'static str {
+        match self {
+            Self::OpenCode => "acp",
+            Self::ClaudeCode | Self::Codex => "",
+        }
+    }
+}
+
+/// A built-in provider definition.
+#[derive(Clone, Copy, Debug)]
+pub struct AgentSpec {
+    pub id: AgentId,
+    pub cli: &'static str,
+    pub command: &'static str,
+    pub args: &'static str,
+}
+
+pub const SPECS: [AgentSpec; 3] = [
+    AgentSpec {
+        id: AgentId::ClaudeCode,
+        cli: AgentId::ClaudeCode.cli(),
+        command: AgentId::ClaudeCode.adapter(),
+        args: AgentId::ClaudeCode.default_args(),
+    },
+    AgentSpec {
+        id: AgentId::Codex,
+        cli: AgentId::Codex.cli(),
+        command: AgentId::Codex.adapter(),
+        args: AgentId::Codex.default_args(),
+    },
+    AgentSpec {
+        id: AgentId::OpenCode,
+        cli: AgentId::OpenCode.cli(),
+        command: AgentId::OpenCode.adapter(),
+        args: AgentId::OpenCode.default_args(),
+    },
 ];
 
-pub fn defaults() -> Vec<AgentConfig> {
-    BUILTIN
-        .iter()
-        .map(|(name, cli, command, args)| {
-            let mut a = AgentConfig {
-                name: (*name).into(),
-                cli: (*cli).into(),
-                command: (*command).into(),
-                args: (*args).into(),
-                ..Default::default()
-            };
-            detect(&mut a);
-            a.enabled = !a.cli_path.is_empty();
-            a
-        })
-        .collect()
+/// Failure to turn UI fields into a launch configuration. Messages never
+/// include environment values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchError {
+    MissingCommand,
+    CommandNotFound { command: String },
+    InvalidArguments { message: String },
+    InvalidEnvironment { message: String },
 }
 
-/// Resolves the CLI and ACP command paths and derives the status.
-pub fn detect(a: &mut AgentConfig) {
-    a.cli_path = resolve(&a.cli).unwrap_or_default().into();
-    a.command_path = resolve(&a.command).unwrap_or_default().into();
-    a.status = if !a.command_path.is_empty() {
-        "ready"
-    } else if !a.cli_path.is_empty() {
-        "no-adapter"
-    } else {
-        "missing"
+impl fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingCommand => f.write_str("no ACP command is configured"),
+            Self::CommandNotFound { command } => write!(f, "ACP command not found: {command}"),
+            Self::InvalidArguments { message } => write!(f, "invalid arguments: {message}"),
+            Self::InvalidEnvironment { message } => {
+                write!(f, "invalid environment assignment: {message}")
+            }
+        }
     }
-    .into();
 }
 
-/// Stand-in for an ACP `initialize` handshake.
-pub fn test(a: &mut AgentConfig) {
-    detect(a);
-    a.status = if a.command_path.is_empty() { "failed" } else { "connected" }.into();
+impl std::error::Error for LaunchError {}
+
+impl From<LaunchError> for CheckError {
+    fn from(error: LaunchError) -> Self {
+        Self::Launch(error)
+    }
+}
+
+/// Failure while probing an adapter with `initialize`.
+#[derive(Debug)]
+pub enum CheckError {
+    Launch(LaunchError),
+    Acp(acp::Error),
+}
+
+impl fmt::Display for CheckError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Launch(error) => error.fmt(f),
+            Self::Acp(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CheckError {}
+
+/// Result of an initialize handshake, including advertised auth information.
+#[derive(Debug, Clone)]
+pub struct AgentCheck {
+    pub protocol_version: u16,
+    pub agent_info: Option<acp::Implementation>,
+    pub capabilities: acp::AgentCapabilities,
+    pub auth_methods: Vec<acp::AuthMethod>,
+}
+
+/// Builds a launch configuration from the UI's editable agent fields.
+pub fn launch_from_fields(command: &str, args: &str, env: &str) -> Result<Launch, LaunchError> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Err(LaunchError::MissingCommand);
+    }
+    let command = resolve(command).ok_or_else(|| LaunchError::CommandNotFound {
+        command: command.to_owned(),
+    })?;
+    Ok(Launch::new(command)
+        .args(parse_args(args)?)
+        .envs(parse_env(env)?))
+}
+
+/// Builds the production launch configuration for a stable agent identity.
+pub fn launch_for(agent: AgentId) -> Result<Launch, LaunchError> {
+    launch_from_fields(agent.adapter(), agent.default_args(), "")
+}
+
+/// Runs a bounded initialize handshake from plain field values. Safe to call
+/// from a worker thread.
+pub fn check_fields(
+    command: &str,
+    args: &str,
+    env: &str,
+    timeout: Duration,
+) -> Result<AgentCheck, CheckError> {
+    probe(launch_from_fields(command, args, env)?, timeout)
+}
+
+fn probe(launch: Launch, timeout: Duration) -> Result<AgentCheck, CheckError> {
+    let connection = acp::Connection::spawn(launch).map_err(CheckError::Acp)?;
+    let result = (|| {
+        let response = connection.initialize(timeout)?;
+        Ok(AgentCheck {
+            protocol_version: response.protocol_version.as_u16(),
+            agent_info: response.agent_info.clone(),
+            capabilities: response.agent_capabilities.clone(),
+            auth_methods: response.auth_methods.clone(),
+        })
+    })();
+    let _ = connection.shutdown();
+    result.map_err(CheckError::Acp)
+}
+
+/// Parses the adapter argument field with shell-like quoting but no shell
+/// expansion, command substitution or globbing.
+pub fn parse_args(text: &str) -> Result<Vec<OsString>, LaunchError> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    shell_words::split(text)
+        .map(|args| args.into_iter().map(OsString::from).collect())
+        .map_err(|error| LaunchError::InvalidArguments {
+            message: error.to_string(),
+        })
+}
+
+/// Parses whitespace/quote-separated `KEY=value` pairs without a shell.
+pub fn parse_env(text: &str) -> Result<Vec<(OsString, OsString)>, LaunchError> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let tokens = shell_words::split(text).map_err(|error| LaunchError::InvalidEnvironment {
+        message: error.to_string(),
+    })?;
+    let mut parsed = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let Some((key, value)) = token.split_once('=') else {
+            return Err(LaunchError::InvalidEnvironment {
+                message: "expected KEY=value".into(),
+            });
+        };
+        if !valid_env_name(key) {
+            return Err(LaunchError::InvalidEnvironment {
+                message: "invalid variable name".into(),
+            });
+        }
+        parsed.push((OsString::from(key), OsString::from(value)));
+    }
+    Ok(parsed)
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
 /// Finds `cmd` like a shell would: absolute/relative path or a PATH lookup.
-fn resolve(cmd: &str) -> Option<String> {
-    let cmd = cmd.trim();
-    if cmd.is_empty() {
+#[must_use]
+pub fn resolve(command: &str) -> Option<PathBuf> {
+    let command = command.trim();
+    if command.is_empty() {
         return None;
     }
-    let found = if cmd.contains(std::path::MAIN_SEPARATOR) {
-        Some(PathBuf::from(cmd)).filter(|p| is_executable(p))
-    } else {
-        std::env::var_os("PATH").and_then(|paths| {
-            std::env::split_paths(&paths).find_map(|dir| {
-                executable_names(cmd).map(|n| dir.join(n)).find(|p| is_executable(p))
-            })
+    if command.contains(std::path::MAIN_SEPARATOR) {
+        return Some(PathBuf::from(command)).filter(|path| is_executable(path));
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths).find_map(|dir| {
+            executable_names(command)
+                .map(|name| dir.join(name))
+                .find(|path| is_executable(path))
         })
+    })
+}
+
+fn executable_names(command: &str) -> impl Iterator<Item = String> + '_ {
+    let extensions: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
     };
-    found.map(|p| p.display().to_string())
+    extensions
+        .iter()
+        .map(move |extension| format!("{command}{extension}"))
 }
 
-fn executable_names(cmd: &str) -> impl Iterator<Item = String> + '_ {
-    let exts: &[&str] = if cfg!(windows) { &["", ".exe", ".cmd", ".bat"] } else { &[""] };
-    exts.iter().map(move |e| format!("{cmd}{e}"))
-}
-
-fn is_executable(p: &Path) -> bool {
+fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        path.metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
     {
-        p.is_file()
+        path.is_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_ids_and_official_adapter_names() {
+        let ids: Vec<&str> = SPECS.iter().map(|spec| spec.id.as_str()).collect();
+        assert_eq!(ids, ["claude-code", "codex", "opencode"]);
+        assert_eq!(AgentId::ClaudeCode.adapter(), "claude-agent-acp");
+        assert_eq!(AgentId::Codex.adapter(), "codex-acp");
+        assert_eq!(AgentId::OpenCode.adapter(), "opencode");
+        assert_eq!(AgentId::OpenCode.default_args(), "acp");
+    }
+
+    #[test]
+    fn arguments_honor_quotes_without_shell_expansion() {
+        let parsed = parse_args(r#"--flag "two words" '$HOME' plain"#).unwrap();
+        let parsed: Vec<String> = parsed
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into())
+            .collect();
+        assert_eq!(parsed, ["--flag", "two words", "$HOME", "plain"]);
+    }
+
+    #[test]
+    fn environment_parses_quotes_and_equals() {
+        let parsed = parse_env(r#"FOO=bar BAZ="two words" EQUALS=a=b EMPTY="#).unwrap();
+        let parsed: Vec<(String, String)> = parsed
+            .into_iter()
+            .map(|(key, value)| (key.to_string_lossy().into(), value.to_string_lossy().into()))
+            .collect();
+        assert_eq!(
+            parsed,
+            [
+                ("FOO".to_owned(), "bar".to_owned()),
+                ("BAZ".to_owned(), "two words".to_owned()),
+                ("EQUALS".to_owned(), "a=b".to_owned()),
+                ("EMPTY".to_owned(), String::new()),
+            ]
+        );
+        assert!(parse_env("1BAD=value").is_err());
+        assert!(parse_env("MISSING").is_err());
+    }
+
+    #[test]
+    fn launch_keeps_command_arguments_and_environment_separate() {
+        let launch = launch_from_fields("sh", r#"-c "exit 0""#, r#"FOO="a b""#).unwrap();
+        assert!(launch.command.ends_with("sh"));
+        assert_eq!(
+            launch.args,
+            [OsString::from("-c"), OsString::from("exit 0")]
+        );
+        assert_eq!(launch.env, [(OsString::from("FOO"), OsString::from("a b"))]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_resolution_finds_existing_binary() {
+        let resolved = resolve("sh").expect("sh should be on PATH on Unix");
+        assert!(resolved.is_absolute());
+        assert!(resolved.exists());
+    }
+
+    #[test]
+    fn missing_command_is_reported_without_invoking_a_shell() {
+        let error = launch_from_fields("", "", "").unwrap_err();
+        assert_eq!(error, LaunchError::MissingCommand);
     }
 }
