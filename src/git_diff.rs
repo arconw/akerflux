@@ -5,6 +5,7 @@
 //! read-only plumbing is used. Results are bounded so a pathological working
 //! tree cannot exhaust memory or freeze the caller.
 
+use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
@@ -22,7 +23,8 @@ pub const MAX_LINES: usize = 20_000;
 pub const MAX_FILE_BYTES: u64 = 512 * 1024;
 
 /// One line in a projected file diff.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LineKind {
     Context,
     Added,
@@ -32,7 +34,7 @@ pub enum LineKind {
 
 /// One displayable diff line. Line numbers are one-based and absent for hunk
 /// headers and synthetic notes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DiffLine {
     pub kind: LineKind,
     pub old_no: Option<u32>,
@@ -42,7 +44,7 @@ pub struct DiffLine {
 
 /// One changed file. `body` is the exact text joined by newlines so selection
 /// byte offsets and line references refer to the displayed snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DiffFile {
     pub path: String,
     pub added: usize,
@@ -54,7 +56,7 @@ pub struct DiffFile {
 }
 
 /// A workspace branch and its working-tree changes relative to HEAD.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct WorkspaceDiff {
     pub branch: String,
     pub files: Vec<DiffFile>,

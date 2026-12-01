@@ -1,4 +1,7 @@
 use crate::agents::{self, AgentId};
+#[cfg(unix)]
+use crate::api::HostStartError;
+use crate::api::{ApiServer, Profile};
 use crate::app::{
     ConfigControl, ConfigSelection, Controller, DiffSnapshot, PermissionId, SessionConfigState,
     login_hint,
@@ -838,9 +841,34 @@ fn queue_entry(
 
 /// Runs the desktop application with the production store and agent discovery.
 pub fn run() -> Result<(), slint::PlatformError> {
+    let profile = match Profile::from_env() {
+        Ok(profile) => profile,
+        Err(error) => {
+            eprintln!("[host] {error}");
+            return Ok(());
+        }
+    };
+    #[cfg(unix)]
+    let api = match ApiServer::start(&profile) {
+        Ok(server) => Some(server),
+        Err(HostStartError::AlreadyRunning { endpoint }) => {
+            eprintln!("[host] another Akerflux host is already running at {endpoint}");
+            return Ok(());
+        }
+        Err(error) => {
+            eprintln!("[host] could not start the local application API for this profile: {error}");
+            return Ok(());
+        }
+    };
+    #[cfg(not(unix))]
+    let api: Option<ApiServer> = None;
     let ui = AppWindow::new()?;
-    let controller: Shared<Controller> =
-        Rc::new(RefCell::new(Controller::production(Store::open_default())));
+    let controller: Shared<Controller> = Rc::new(RefCell::new(Controller::production(Some(
+        Store::new(profile.store_path()),
+    ))));
+    if let Some(server) = api.as_ref() {
+        server.apply_launch_environment(&mut controller.borrow_mut());
+    }
     controller.borrow_mut().refresh_selected_diff();
     let initial_ui = controller.borrow().ui_settings().clone();
     apply_ui_settings(&ui, &initial_ui);
@@ -848,12 +876,15 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let agent_configs = Rc::new(VecModel::from(agent_defaults(&controller.borrow())));
     ui.set_agent_configs(ModelRc::from(agent_configs.clone()));
     sync_enabled_agents(&ui, &agent_configs);
-    let _bridge = AppBridge::attach(&ui, controller.clone(), agent_configs);
+    let bridge = AppBridge::attach_with_api(&ui, controller.clone(), agent_configs, api);
     let result = ui.run();
     if let Err(error) = controller.borrow_mut().save() {
         eprintln!("[store] {error}");
     }
     controller.borrow_mut().shutdown();
+    // The API host holds the profile lock until here so no other host can load
+    // the profile between the final save and the controller shutdown.
+    drop(bridge);
     result
 }
 
@@ -861,6 +892,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
 pub struct AppBridge {
     pub controller: Shared<Controller>,
     pub view: Shared<ViewState>,
+    api: Shared<Option<ApiServer>>,
     _check_timer: Timer,
     _poll_timer: Timer,
     _save_timer: Timer,
@@ -873,6 +905,26 @@ impl AppBridge {
         controller: Shared<Controller>,
         agent_configs: Rc<VecModel<AgentConfig>>,
     ) -> Self {
+        Self::attach_inner(ui, controller, agent_configs, None)
+    }
+
+    /// Wires the window and serves the local application API on the UI thread.
+    pub fn attach_with_api(
+        ui: &AppWindow,
+        controller: Shared<Controller>,
+        agent_configs: Rc<VecModel<AgentConfig>>,
+        api: Option<ApiServer>,
+    ) -> Self {
+        Self::attach_inner(ui, controller, agent_configs, api)
+    }
+
+    fn attach_inner(
+        ui: &AppWindow,
+        controller: Shared<Controller>,
+        agent_configs: Rc<VecModel<AgentConfig>>,
+        api: Option<ApiServer>,
+    ) -> Self {
+        let api: Shared<Option<ApiServer>> = Rc::new(RefCell::new(api));
         let logic = ui.global::<Logic>();
         logic.on_head_lines(|text, n| {
             text.lines()
@@ -1629,9 +1681,16 @@ impl AppBridge {
 
         let poll_timer = Timer::default();
         {
-            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            let (weak, controller, view, api) =
+                (ui.as_weak(), controller.clone(), view.clone(), api.clone());
             poll_timer.start(TimerMode::Repeated, Duration::from_millis(40), move || {
-                let changed = controller.borrow_mut().poll();
+                let mut changed = controller.borrow_mut().poll();
+                let (api_changed, stopped) = service_api(&api, &controller);
+                changed |= api_changed;
+                if stopped {
+                    let _ = slint::quit_event_loop();
+                    return;
+                }
                 if !changed {
                     return;
                 }
@@ -1654,6 +1713,7 @@ impl AppBridge {
         Self {
             controller,
             view,
+            api,
             _check_timer: check_timer,
             _poll_timer: poll_timer,
             _save_timer: save_timer,
@@ -1662,7 +1722,12 @@ impl AppBridge {
 
     /// Applies pending controller events and refreshes the window models.
     pub fn pump(&self, ui: &AppWindow) -> bool {
-        let changed = self.controller.borrow_mut().poll();
+        let mut changed = self.controller.borrow_mut().poll();
+        let (api_changed, stopped) = service_api(&self.api, &self.controller);
+        changed |= api_changed;
+        if stopped {
+            let _ = slint::quit_event_loop();
+        }
         if changed {
             refresh(ui, &self.controller.borrow(), &mut self.view.borrow_mut());
         }
@@ -1678,6 +1743,35 @@ impl AppBridge {
     pub fn save(&self) -> Result<bool, crate::store::StoreError> {
         save_if_dirty(&self.controller)
     }
+
+    #[must_use]
+    pub fn stop_requested(&self) -> bool {
+        self.api
+            .borrow()
+            .as_ref()
+            .is_some_and(ApiServer::shutdown_requested)
+    }
+}
+
+/// Serves one API poll. After a shutdown request it stops servicing requests
+/// but keeps the host object, profile lock and owner token alive until the
+/// state owner has saved and shut down.
+fn service_api(api: &Shared<Option<ApiServer>>, controller: &Shared<Controller>) -> (bool, bool) {
+    let mut api = api.borrow_mut();
+    let Some(server) = api.as_mut() else {
+        return (false, false);
+    };
+    if server.shutdown_requested() {
+        return (false, true);
+    }
+    let mut controller = controller.borrow_mut();
+    let changed = server.poll(&mut controller);
+    // Publishing is revision-gated, so this also forwards changes applied by
+    // controller polls and by the desktop itself, not only API requests.
+    server.publish(&controller);
+    let stopped = server.shutdown_requested();
+    drop(controller);
+    (changed, stopped)
 }
 
 #[cfg(test)]
@@ -1992,6 +2086,39 @@ mod tests {
             ..snapshot
         };
         assert_eq!(diff_status(Some(&snapshot)), "Changes truncated");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_api_publishes_desktop_controller_changes() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".tmp/akerflux-acp/09-local-api-cli/unit");
+        std::fs::create_dir_all(&root).expect("test root");
+        let dir = tempfile::Builder::new()
+            .prefix("service-api-")
+            .tempdir_in(root)
+            .expect("temporary profile");
+        let profile = crate::api::Profile::new(dir.path());
+        let server = crate::api::ApiServer::start(&profile).expect("start host");
+        let api: Shared<Option<crate::api::ApiServer>> = Rc::new(RefCell::new(Some(server)));
+        let controller: Shared<Controller> = Rc::new(RefCell::new(Controller::production(None)));
+
+        service_api(&api, &controller);
+        let baseline = api.borrow().as_ref().expect("host").event_sequence();
+
+        let mut settings = controller.borrow().ui_settings().clone();
+        settings.theme = "ember".into();
+        assert!(controller.borrow_mut().set_ui_settings(settings));
+
+        let (changed, stopped) = service_api(&api, &controller);
+        assert!(!changed, "no API request changed the controller");
+        assert!(!stopped);
+        let published = api.borrow().as_ref().expect("host").event_sequence();
+        assert_eq!(
+            published,
+            baseline + 1,
+            "a controller-only change must publish one event"
+        );
     }
 
     #[test]

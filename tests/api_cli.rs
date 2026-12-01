@@ -1,0 +1,1078 @@
+//! End-to-end local API and CLI checks against disposable hosts.
+//!
+//! Every profile and workspace lives under `.tmp/akerflux-acp/09-local-api-cli`.
+//! The tests use the deterministic ACP fixture through the saved agent launch
+//! settings, so no Claude Code adapter is started.
+
+use akerflux::api::{ApiServer, HostStartError, Profile};
+use akerflux::app::Controller;
+use akerflux::store::{AgentSetting, AgentSettings, PersistedState, Store, UiSettings};
+use akerflux::ui::{AgentConfig, AppBridge, AppWindow};
+use serde_json::Value;
+use slint::{ModelRc, VecModel};
+use std::cell::RefCell;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::rc::Rc;
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_akerflux");
+const FIXTURE: &str = env!("CARGO_BIN_EXE_acp-fixture");
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+fn scratch() -> tempfile::TempDir {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp/akerflux-acp/09-local-api-cli/tests");
+    std::fs::create_dir_all(&root).expect("create API test root");
+    tempfile::Builder::new()
+        .prefix("api-")
+        .tempdir_in(root)
+        .expect("temporary API profile")
+}
+
+fn workspace(root: &Path, name: &str) -> PathBuf {
+    let path = root.join(name);
+    std::fs::create_dir_all(&path).expect("workspace directory");
+    path
+}
+
+struct Host {
+    child: Child,
+    profile: PathBuf,
+}
+
+impl Host {
+    fn start(profile: &Path) -> Self {
+        let child = Command::new(BIN)
+            .arg("--json")
+            .arg("--profile")
+            .arg(profile)
+            .args(["host", "start"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start headless host");
+        let mut host = Self {
+            child,
+            profile: profile.to_path_buf(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let output = cli_raw(&host.profile, None, &["version"]);
+            if output.status.success() {
+                return host;
+            }
+            if let Some(status) = host.child.try_wait().expect("host status") {
+                panic!("host exited early with {status}");
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for host");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = cli_raw(&self.profile, None, &["host", "stop"]);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while self.child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+            }
+        }
+        let _ = self.child.wait();
+    }
+}
+
+struct Watch {
+    child: Child,
+    reader: BufReader<ChildStdout>,
+}
+
+impl Watch {
+    fn start(profile: &Path, args: &[&str]) -> Self {
+        Self::start_with_grant(profile, None, args)
+    }
+
+    fn start_with_grant(profile: &Path, grant: Option<&str>, args: &[&str]) -> Self {
+        let mut command = Command::new(BIN);
+        command.arg("--json").arg("--profile").arg(profile);
+        if let Some(grant) = grant {
+            command.arg("--grant").arg(grant);
+        } else {
+            command.arg("--owner");
+        }
+        let mut child = command
+            .arg("events")
+            .arg("watch")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start event watch");
+        let reader = BufReader::new(child.stdout.take().expect("watch stdout"));
+        Self { child, reader }
+    }
+
+    fn next(&mut self) -> Value {
+        let mut line = String::new();
+        let read = self.reader.read_line(&mut line).expect("read event line");
+        assert!(read > 0, "event watch closed unexpectedly");
+        serde_json::from_str(&line).expect("valid event JSON")
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn cli_raw(profile: &Path, grant: Option<&str>, args: &[&str]) -> Output {
+    let mut command = Command::new(BIN);
+    command.arg("--json").arg("--profile").arg(profile);
+    if let Some(grant) = grant {
+        command.arg("--grant").arg(grant);
+    } else {
+        command.arg("--owner");
+    }
+    command.args(args).output().expect("run akerflux CLI")
+}
+
+fn cli_raw_bare(profile: &Path, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .arg("--json")
+        .arg("--profile")
+        .arg(profile)
+        .args(args)
+        .output()
+        .expect("run akerflux CLI without credentials")
+}
+
+fn cli_json(profile: &Path, grant: Option<&str>, args: &[&str]) -> Value {
+    let output = cli_raw(profile, grant, args);
+    assert!(
+        output.status.success(),
+        "CLI {:?} failed with {:?}: {}",
+        args,
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("machine JSON output")
+}
+
+fn cli_failure(profile: &Path, grant: Option<&str>, args: &[&str]) -> (i32, Value, String) {
+    let output = cli_raw(profile, grant, args);
+    assert!(
+        !output.status.success(),
+        "CLI {:?} unexpectedly succeeded",
+        args
+    );
+    let stdout: Value = serde_json::from_slice(&output.stdout).expect("machine error JSON");
+    (
+        output.status.code().unwrap_or(-1),
+        stdout,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn wait_for(profile: &Path, mut condition: impl FnMut(&Value) -> bool, args: &[&str]) -> Value {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let value = cli_json(profile, None, args);
+        if condition(&value) {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {:?}: {value}",
+            args
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn thread_id(value: &Value) -> u64 {
+    value
+        .pointer("/thread/id")
+        .and_then(Value::as_u64)
+        .expect("thread id")
+}
+
+fn issue_token(profile: &Path, caller: &str, allow: &[&str]) -> (String, String) {
+    let mut args = vec!["grant", "issue", "--caller", caller];
+    for allow in allow {
+        args.push("--allow");
+        args.push(allow);
+    }
+    let value = cli_json(profile, None, &args);
+    (
+        value["token"].as_str().expect("grant token").to_owned(),
+        value["grant"]["id"].as_str().expect("grant id").to_owned(),
+    )
+}
+
+fn save_agent_state(profile: &Path, mode: &str) {
+    save_agent_state_with_args(profile, mode, "");
+}
+
+fn save_agent_state_with_args(profile: &Path, mode: &str, extra: &str) {
+    let mut state = PersistedState::empty(UiSettings::default());
+    state.agents = AgentSettings {
+        agents: vec![AgentSetting {
+            id: "opencode".into(),
+            enabled: true,
+            command: FIXTURE.into(),
+            args: format!("--mode {mode}{extra}"),
+            env: String::new(),
+        }],
+    };
+    Store::new(profile.join("state.json"))
+        .save(&state)
+        .expect("seed agent setting");
+}
+
+#[test]
+fn host_cli_catalog_preferences_grants_events_and_profile_ownership() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let first_workspace = workspace(scratch.path(), "first");
+    let second_workspace = workspace(scratch.path(), "second");
+    let host = Host::start(&profile);
+
+    let version = cli_json(&profile, None, &["version"]);
+    assert_eq!(version["api_version"], 1);
+    assert_eq!(version["caller"]["kind"], "owner");
+    assert_eq!(version["capabilities"]["events"], true);
+
+    let catalog = cli_json(&profile, None, &["catalog"]);
+    let operations = catalog["operations"].as_array().expect("operations");
+    assert!(
+        operations
+            .iter()
+            .any(|operation| { operation["id"] == "threads.send" && operation["async"] == true })
+    );
+    assert!(
+        operations
+            .iter()
+            .any(|operation| { operation["id"] == "sessions.reconnect" })
+    );
+    assert!(
+        operations
+            .iter()
+            .any(|operation| { operation["id"] == "agents.check" && operation["async"] == true })
+    );
+    assert!(
+        catalog["groups"]
+            .as_array()
+            .is_some_and(|groups| groups.iter().any(|group| group == "threads"))
+    );
+
+    let created = cli_json(
+        &profile,
+        None,
+        &[
+            "threads",
+            "create",
+            "opencode",
+            first_workspace.to_str().expect("workspace"),
+        ],
+    );
+    let thread = thread_id(&created);
+    let renamed = cli_json(
+        &profile,
+        None,
+        &["threads", "rename", &thread.to_string(), "Renamed"],
+    );
+    assert_eq!(renamed["thread"]["title"], "Renamed");
+    let unchanged = cli_json(
+        &profile,
+        None,
+        &["threads", "rename", &thread.to_string(), "Renamed"],
+    );
+    assert_eq!(unchanged["thread"]["title"], "Renamed");
+    assert_eq!(
+        cli_json(&profile, None, &["threads", "select", &thread.to_string()])["selection"],
+        thread
+    );
+
+    let read = cli_json(&profile, None, &["threads", "read", &thread.to_string()]);
+    assert_eq!(
+        read["thread"]["workspace"],
+        first_workspace.to_str().unwrap()
+    );
+    assert_eq!(read["queue"], serde_json::json!([]));
+
+    let set_workspace = cli_json(
+        &profile,
+        None,
+        &[
+            "workspace",
+            "set",
+            &thread.to_string(),
+            second_workspace.to_str().expect("workspace"),
+        ],
+    );
+    assert_eq!(
+        set_workspace["thread"]["workspace"],
+        second_workspace.to_str().unwrap()
+    );
+    let refresh = cli_json(
+        &profile,
+        None,
+        &["workspace", "diff", &thread.to_string(), "--refresh"],
+    );
+    assert_eq!(refresh["loading"], true);
+    wait_for(
+        &profile,
+        |value| value["diff"]["loading"] == false,
+        &["workspace", "diff", &thread.to_string()],
+    );
+
+    let relative = cli_failure(
+        &profile,
+        None,
+        &["threads", "create", "opencode", "relative/path"],
+    );
+    assert_eq!(relative.0, 2);
+
+    cli_json(&profile, None, &["preferences", "set", "theme", "ember"]);
+    let preferences = cli_json(&profile, None, &["preferences", "get"]);
+    assert_eq!(preferences["preferences"]["theme"], "ember");
+
+    let zero_expiry = cli_failure(
+        &profile,
+        None,
+        &[
+            "grant",
+            "issue",
+            "--caller",
+            "zero-expiry",
+            "--allow",
+            "threads.list",
+            "--expires",
+            "0",
+        ],
+    );
+    assert_eq!(zero_expiry.0, 2);
+    assert_eq!(zero_expiry.1["error"]["code"], "invalid_argument");
+    let grants = cli_json(&profile, None, &["grant", "list"]);
+    assert!(
+        grants["grants"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(|grant| grant["caller"] != "zero-expiry"))
+    );
+
+    let misspelled_expiry = cli_failure(
+        &profile,
+        None,
+        &[
+            "call",
+            "grant.issue",
+            r#"{"caller":"misspelled","allow":["threads.list"],"expires":3600}"#,
+        ],
+    );
+    assert_eq!(misspelled_expiry.0, 2);
+    assert_eq!(misspelled_expiry.1["error"]["code"], "invalid_argument");
+    let grants = cli_json(&profile, None, &["grant", "list"]);
+    assert!(
+        grants["grants"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(|grant| grant["caller"] != "misspelled"))
+    );
+
+    let (token_a, grant_a) = issue_token(&profile, "agent-a", &["threads.list", "threads.read"]);
+    let listed = cli_json(&profile, Some(&token_a), &["threads", "list"]);
+    assert!(
+        listed["threads"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
+
+    let denied = cli_failure(&profile, Some(&token_a), &["agents", "list"]);
+    assert_eq!(denied.0, 4);
+    assert_eq!(denied.1["error"]["code"], "permission_denied");
+    assert!(denied.2.to_lowercase().contains("permission denied"));
+
+    let generic = cli_failure(
+        &profile,
+        Some(&token_a),
+        &[
+            "call",
+            "preferences.set",
+            r#"{"preferences":{"theme":"daylight"}}"#,
+        ],
+    );
+    assert_eq!(generic.0, 4);
+    assert_eq!(generic.1["error"]["code"], "permission_denied");
+    let still_ember = cli_json(&profile, None, &["preferences", "get"]);
+    assert_eq!(still_ember["preferences"]["theme"], "ember");
+
+    let (token_b, _) = issue_token(&profile, "agent-b", &["agents.list"]);
+    let isolated = cli_failure(&profile, Some(&token_b), &["threads", "list"]);
+    assert_eq!(isolated.0, 4);
+    assert_eq!(isolated.1["error"]["code"], "permission_denied");
+
+    let mut replay = Watch::start(&profile, &["--scope", "threads", "--last-seq", "0"]);
+    let replay_result = replay.next();
+    assert_eq!(replay_result["resync"], false);
+    assert!(
+        replay_result["replay"]
+            .as_array()
+            .is_some_and(|events| !events.is_empty())
+    );
+    drop(replay);
+
+    let current = cli_json(
+        &profile,
+        None,
+        &["call", "events.subscribe", r#"{"scopes":["threads"]}"#],
+    );
+    let current_seq = current["seq"].as_u64().expect("current event sequence");
+    let mut watch = Watch::start(
+        &profile,
+        &["--scope", "threads", "--last-seq", &current_seq.to_string()],
+    );
+    let subscribed = watch.next();
+    assert_eq!(subscribed["subscribed"], true);
+    cli_json(
+        &profile,
+        None,
+        &["threads", "rename", &thread.to_string(), "Event title"],
+    );
+    let event = watch.next();
+    assert_eq!(event["kind"], "changed");
+    assert!(event["scopes"].as_array().is_some_and(|scopes| {
+        scopes
+            .iter()
+            .any(|scope| scope == &format!("thread:{thread}"))
+    }));
+    drop(watch);
+
+    let (event_token, event_grant) = issue_token(
+        &profile,
+        "agent-events",
+        &["threads.list", "events.subscribe"],
+    );
+    let mut agent_watch = Watch::start_with_grant(
+        &profile,
+        Some(&event_token),
+        &["--scope", "threads", "--last-seq", &current_seq.to_string()],
+    );
+    assert_eq!(agent_watch.next()["subscribed"], true);
+    cli_json(&profile, None, &["grant", "revoke", &event_grant]);
+    let revoked_event = agent_watch.next();
+    assert_eq!(revoked_event["kind"], "grant_revoked");
+    assert!(
+        revoked_event["seq"].as_u64().is_some(),
+        "grant_revoked must carry a host sequence number: {revoked_event}"
+    );
+    drop(agent_watch);
+    let revoked_subscribe = cli_failure(
+        &profile,
+        Some(&event_token),
+        &["events", "watch", "--scope", "threads"],
+    );
+    assert_eq!(revoked_subscribe.0, 4);
+    assert_eq!(revoked_subscribe.1["error"]["code"], "permission_denied");
+
+    let (limited_token, _) = issue_token(&profile, "agent-limited", &["threads.list"]);
+    let denied_subscribe = cli_failure(
+        &profile,
+        Some(&limited_token),
+        &["events", "watch", "--scope", "threads"],
+    );
+    assert_eq!(denied_subscribe.0, 4);
+    assert_eq!(denied_subscribe.1["error"]["code"], "permission_denied");
+
+    let mut resync_watch = Watch::start(
+        &profile,
+        &[
+            "--scope",
+            "threads",
+            "--last-seq",
+            "0",
+            "--instance",
+            "stale",
+        ],
+    );
+    let resync = resync_watch.next();
+    assert_eq!(resync["resync"], true);
+    assert!(
+        resync["state"]["threads"]
+            .as_array()
+            .is_some_and(|threads| threads
+                .iter()
+                .any(|item| item["id"] == serde_json::json!(thread)))
+    );
+    drop(resync_watch);
+
+    cli_json(&profile, None, &["grant", "revoke", &grant_a]);
+    let revoked = cli_failure(&profile, Some(&token_a), &["threads", "list"]);
+    assert_eq!(revoked.0, 4);
+    assert_eq!(revoked.1["error"]["code"], "permission_denied");
+
+    let competing = Command::new(BIN)
+        .arg("--profile")
+        .arg(&profile)
+        .args(["host", "start"])
+        .output()
+        .expect("run competing host");
+    assert_eq!(competing.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&competing.stderr).contains("already running"));
+
+    drop(host);
+    assert!(!profile.join("host.sock").exists());
+    assert!(!profile.join("host.lock").exists());
+    assert!(!profile.join("owner.token").exists());
+
+    let missing = cli_failure(&profile.join("missing"), None, &["threads", "list"]);
+    assert_eq!(missing.0, 3);
+    assert_eq!(missing.1["error"]["code"], "host_unavailable");
+
+    let state = Store::new(profile.join("state.json"))
+        .load()
+        .expect("persisted state");
+    assert_eq!(state.ui.theme, "ember");
+    assert!(
+        state
+            .threads
+            .iter()
+            .any(|thread| thread.title == "Event title")
+    );
+
+    std::fs::write(
+        profile.join("host.lock"),
+        r#"{"pid":999999,"instance":"stale","endpoint":"unix:stale","started_at":0}"#,
+    )
+    .expect("stale lock");
+    std::fs::write(profile.join("host.sock"), b"stale").expect("stale socket");
+    let restarted = Host::start(&profile);
+    assert!(restarted.profile.join("host.sock").exists());
+}
+
+#[test]
+fn cli_requires_explicit_owner_and_agent_context_cannot_escalate() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let _host = Host::start(&profile);
+
+    let no_credentials = cli_raw_bare(&profile, &["version"]);
+    assert_eq!(no_credentials.status.code(), Some(2));
+    let error: Value = serde_json::from_slice(&no_credentials.stdout).expect("machine error JSON");
+    assert_eq!(error["error"]["code"], "invalid_argument");
+
+    let (token, _) = issue_token(&profile, "agent-env", &["threads.list", "system.version"]);
+    let agent_version = Command::new(BIN)
+        .arg("--json")
+        .arg("--profile")
+        .arg(&profile)
+        .arg("version")
+        .env("AKERFLUX_GRANT", &token)
+        .env("AKERFLUX_CALLER", "agent")
+        .output()
+        .expect("run agent CLI");
+    assert!(
+        agent_version.status.success(),
+        "an inherited grant should authenticate: {}",
+        String::from_utf8_lossy(&agent_version.stderr)
+    );
+    let agent_version: Value =
+        serde_json::from_slice(&agent_version.stdout).expect("agent version JSON");
+    assert_eq!(agent_version["caller"]["kind"], "agent");
+
+    let owner_from_agent = Command::new(BIN)
+        .arg("--json")
+        .arg("--profile")
+        .arg(&profile)
+        .arg("--owner")
+        .arg("version")
+        .env("AKERFLUX_GRANT", &token)
+        .env("AKERFLUX_CALLER", "agent")
+        .output()
+        .expect("run agent CLI with owner flag");
+    assert_eq!(owner_from_agent.status.code(), Some(4));
+    let owner_error: Value =
+        serde_json::from_slice(&owner_from_agent.stdout).expect("owner denial JSON");
+    assert_eq!(owner_error["error"]["code"], "permission_denied");
+    assert!(
+        String::from_utf8_lossy(&owner_from_agent.stderr)
+            .to_lowercase()
+            .contains("permission denied")
+    );
+
+    let owner_without_grant = Command::new(BIN)
+        .arg("--json")
+        .arg("--profile")
+        .arg(&profile)
+        .arg("--owner")
+        .arg("version")
+        .env_remove("AKERFLUX_GRANT")
+        .env("AKERFLUX_CALLER", "agent")
+        .output()
+        .expect("run agent CLI without grant");
+    assert_eq!(owner_without_grant.status.code(), Some(4));
+
+    let owner_only = Command::new(BIN)
+        .arg("--json")
+        .arg("--profile")
+        .arg(&profile)
+        .args(["grant", "list"])
+        .env("AKERFLUX_GRANT", &token)
+        .env("AKERFLUX_CALLER", "agent")
+        .output()
+        .expect("run owner-only CLI as agent");
+    assert_eq!(owner_only.status.code(), Some(4));
+    let owner_only: Value =
+        serde_json::from_slice(&owner_only.stdout).expect("owner-only denial JSON");
+    assert_eq!(owner_only["error"]["code"], "permission_denied");
+
+    let agent_host_start = Command::new(BIN)
+        .arg("--profile")
+        .arg(&profile)
+        .args(["host", "start"])
+        .env("AKERFLUX_CALLER", "agent")
+        .env_remove("AKERFLUX_GRANT")
+        .output()
+        .expect("run agent host start");
+    assert_eq!(agent_host_start.status.code(), Some(4));
+    assert!(
+        String::from_utf8_lossy(&agent_host_start.stderr)
+            .to_lowercase()
+            .contains("permission denied")
+    );
+}
+
+#[test]
+fn acp_launch_marks_agent_identity_and_injects_a_grant() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let workspace = workspace(scratch.path(), "workspace");
+    save_agent_state(&profile, "launch-auth");
+    let _host = Host::start(&profile);
+
+    let created = cli_json(
+        &profile,
+        None,
+        &["threads", "create", "opencode", workspace.to_str().unwrap()],
+    );
+    let thread = thread_id(&created);
+    let thread_arg = thread.to_string();
+    let grant = cli_json(
+        &profile,
+        None,
+        &[
+            "grant",
+            "issue",
+            "--caller",
+            "agent-launch",
+            "--agent",
+            "opencode",
+            "--allow",
+            "threads.list",
+            "--inject",
+        ],
+    );
+    assert!(
+        grant["token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty())
+    );
+    assert_eq!(grant["grant"]["inject"], true);
+
+    cli_json(
+        &profile,
+        None,
+        &["threads", "send", &thread_arg, "inspect the launch context"],
+    );
+    let read = wait_for(
+        &profile,
+        |value| {
+            value.pointer("/thread/completed_turns/0/outcome")
+                == Some(&Value::String("completed".into()))
+        },
+        &["threads", "read", &thread_arg],
+    );
+    let transcript = read["thread"]["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|message| message["kind"] == "agent")
+        .filter_map(|message| message["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        transcript.contains("launch-auth:caller=agent:grant=true:endpoint=true:profile=true"),
+        "the ACP launch must carry the agent marker and injected grant: {transcript}"
+    );
+}
+
+#[test]
+fn host_cli_drives_fixture_turns_options_and_queue() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let workspace = workspace(scratch.path(), "workspace");
+    save_agent_state(&profile, "config-running");
+    let _host = Host::start(&profile);
+
+    let mut check_events = Watch::start(&profile, &["--scope", "agents"]);
+    assert_eq!(check_events.next()["subscribed"], true);
+    let check = cli_json(
+        &profile,
+        None,
+        &["agents", "check", "opencode", "--timeout-ms", "5000"],
+    );
+    assert_eq!(check["available"], true);
+    assert_eq!(check["protocol_version"], 1);
+    assert_eq!(check["agent_info"]["name"], "fixture-agent");
+    let check_event = check_events.next();
+    assert_eq!(check_event["kind"], "agents.check");
+    assert_eq!(check_event["agent"], "opencode");
+    assert_eq!(check_event["available"], true);
+    drop(check_events);
+
+    let created = cli_json(
+        &profile,
+        None,
+        &["threads", "create", "opencode", workspace.to_str().unwrap()],
+    );
+    let thread = thread_id(&created);
+    let thread_arg = thread.to_string();
+    let sent = cli_json(
+        &profile,
+        None,
+        &["threads", "send", &thread_arg, "hold one"],
+    );
+    assert_eq!(sent["status"], "started");
+    wait_for(
+        &profile,
+        |value| value.pointer("/thread/segments/0/session_id").is_some(),
+        &["threads", "read", &thread_arg],
+    );
+
+    let options = cli_json(&profile, None, &["session", "options", &thread_arg]);
+    assert!(
+        options["options"]
+            .as_array()
+            .is_some_and(|options| options.iter().any(|option| option["id"] == "model"))
+    );
+    cli_json(
+        &profile,
+        None,
+        &["session", "configure", &thread_arg, "thought_level", "high"],
+    );
+    wait_for(
+        &profile,
+        |value| {
+            value["options"].as_array().is_some_and(|options| {
+                options.iter().any(|option| {
+                    option["id"] == "thought_level" && option["control"]["current"] == "high"
+                })
+            })
+        },
+        &["session", "options", &thread_arg],
+    );
+
+    let second = cli_json(
+        &profile,
+        None,
+        &["threads", "send", &thread_arg, "queued second"],
+    );
+    assert_eq!(second["status"], "queued");
+    let second_entry = second["queue_entry"].as_u64().expect("queue entry");
+    let third = cli_json(
+        &profile,
+        None,
+        &["threads", "send", &thread_arg, "remove me"],
+    );
+    assert_eq!(third["status"], "queued");
+    let third_entry = third["queue_entry"].as_u64().expect("queue entry");
+
+    let queue = cli_json(&profile, None, &["queue", "list", &thread_arg]);
+    assert_eq!(queue["queue"].as_array().map(Vec::len), Some(2));
+    cli_json(
+        &profile,
+        None,
+        &[
+            "queue",
+            "edit",
+            &thread_arg,
+            &second_entry.to_string(),
+            "edited second",
+        ],
+    );
+    cli_json(
+        &profile,
+        None,
+        &["queue", "remove", &thread_arg, &third_entry.to_string()],
+    );
+    let queue = cli_json(&profile, None, &["queue", "list", &thread_arg]);
+    assert_eq!(
+        queue["queue"][0]["text"], "edited second",
+        "queue edit keeps order and text"
+    );
+    assert_eq!(queue["queue"].as_array().map(Vec::len), Some(1));
+
+    cli_json(
+        &profile,
+        None,
+        &["queue", "send-now", &thread_arg, &second_entry.to_string()],
+    );
+    wait_for(
+        &profile,
+        |value| {
+            value.pointer("/thread/completed_turns/0/outcome")
+                == Some(&Value::String("cancelled".into()))
+                && value["state"] == "running"
+        },
+        &["threads", "read", &thread_arg],
+    );
+    cli_json(&profile, None, &["threads", "stop", &thread_arg]);
+    let finished = wait_for(
+        &profile,
+        |value| {
+            value["state"] == "idle" && value.pointer("/thread/completed_turns/1/outcome").is_some()
+        },
+        &["threads", "read", &thread_arg],
+    );
+    assert_eq!(
+        finished.pointer("/thread/completed_turns/1/outcome"),
+        Some(&Value::String("cancelled".into()))
+    );
+}
+
+#[test]
+fn host_cli_lists_imports_and_reconnects_adapter_sessions() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let workspace = workspace(scratch.path(), "workspace");
+    let marker = scratch.path().join("reconnect.marker");
+    save_agent_state_with_args(
+        &profile,
+        "list-load-resume-exit-after-turn",
+        &format!(" --marker-file {}", marker.display()),
+    );
+    let _host = Host::start(&profile);
+
+    let created = cli_json(
+        &profile,
+        None,
+        &["threads", "create", "opencode", workspace.to_str().unwrap()],
+    );
+    let thread = thread_id(&created);
+    let thread_arg = thread.to_string();
+    cli_json(
+        &profile,
+        None,
+        &["threads", "send", &thread_arg, "hello session"],
+    );
+    wait_for(
+        &profile,
+        |value| {
+            value["state"] == "idle"
+                && value.pointer("/thread/completed_turns/0/outcome")
+                    == Some(&Value::String("completed".into()))
+        },
+        &["threads", "read", &thread_arg],
+    );
+
+    let listing = cli_json(&profile, None, &["sessions", "list", "opencode"]);
+    assert_eq!(listing["started"], true);
+    let listed = wait_for(
+        &profile,
+        |value| {
+            value["loading"] == false
+                && value["sessions"]
+                    .as_array()
+                    .is_some_and(|sessions| sessions.len() == 2)
+        },
+        &["sessions", "state"],
+    );
+    assert_eq!(listed["next_cursor"], "page-2");
+    assert_eq!(listed["sessions"][0]["session_id"], "list-a");
+
+    let imported = cli_json(&profile, None, &["sessions", "import", "1"]);
+    let imported_thread = thread_id(&imported);
+    assert_ne!(imported_thread, thread);
+    let imported_read = cli_json(
+        &profile,
+        None,
+        &["threads", "read", &imported_thread.to_string()],
+    );
+    assert_eq!(
+        imported_read["thread"]["workspace"],
+        listed["sessions"][1]["workspace"]
+    );
+
+    let live = cli_json(&profile, None, &["sessions", "reconnect", &thread_arg]);
+    assert_eq!(
+        live["status"], "already_connected",
+        "a live worker must be reported as a no-op"
+    );
+    cli_json(
+        &profile,
+        None,
+        &["threads", "send", &thread_arg, "hello again"],
+    );
+    wait_for(
+        &profile,
+        |value| {
+            value["state"] == "disconnected"
+                && value.pointer("/thread/completed_turns/1/outcome")
+                    == Some(&Value::String("completed".into()))
+        },
+        &["threads", "read", &thread_arg],
+    );
+
+    let reconnect = cli_json(&profile, None, &["sessions", "reconnect", &thread_arg]);
+    assert_eq!(
+        reconnect["status"], "reconnecting",
+        "a disconnected worker must reopen its bound session"
+    );
+    wait_for(
+        &profile,
+        |value| value["state"] == "idle",
+        &["threads", "read", &thread_arg],
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let marked = std::fs::read_to_string(&marker).unwrap_or_default();
+        if marked.contains("session/resume") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reconnect did not reopen the bound session: {marked}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cli_json(
+        &profile,
+        None,
+        &["threads", "send", &thread_arg, "hello after reconnect"],
+    );
+    wait_for(
+        &profile,
+        |value| {
+            value.pointer("/thread/completed_turns/2/outcome")
+                == Some(&Value::String("completed".into()))
+        },
+        &["threads", "read", &thread_arg],
+    );
+}
+
+#[test]
+fn desktop_host_stop_releases_the_endpoint_and_profile() {
+    i_slint_backend_testing::init_no_event_loop();
+    let scratch = scratch();
+    let profile_dir = scratch.path().join("profile");
+    let profile = Profile::new(&profile_dir);
+    let server = ApiServer::start(&profile).expect("start the desktop host");
+    let ui = AppWindow::new().expect("headless Slint window");
+    let configs = Rc::new(VecModel::from(Vec::<AgentConfig>::new()));
+    ui.set_agent_configs(ModelRc::from(configs.clone()));
+    let controller = Rc::new(RefCell::new(Controller::production(Some(Store::new(
+        profile.store_path(),
+    )))));
+    let bridge = AppBridge::attach_with_api(&ui, controller, configs, Some(server));
+
+    let stop_profile = profile_dir.clone();
+    let stopper = std::thread::spawn(move || cli_raw(&stop_profile, None, &["host", "stop"]));
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        bridge.pump(&ui);
+        if bridge.stop_requested() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the desktop host did not acknowledge host.stop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stopped = stopper.join().expect("host stop thread");
+    assert!(
+        stopped.status.success(),
+        "host stop failed: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    assert!(
+        !profile_dir.join("host.sock").exists(),
+        "host.stop must stop accepting new callers"
+    );
+    assert!(
+        profile_dir.join("host.lock").exists(),
+        "the desktop must keep the profile lock until the final save"
+    );
+    assert!(
+        profile_dir.join("owner.token").exists(),
+        "the desktop must keep its owner token until shutdown completes"
+    );
+    drop(bridge);
+    assert!(!profile_dir.join("host.lock").exists());
+    assert!(!profile_dir.join("owner.token").exists());
+}
+
+#[test]
+fn concurrent_host_starts_have_exactly_one_owner() {
+    let scratch = scratch();
+    let profile_dir = scratch.path().join("profile");
+    let profile = Profile::new(&profile_dir);
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let profile = profile.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            ApiServer::start(&profile)
+        }));
+    }
+    let mut owners = Vec::new();
+    let mut failures = Vec::new();
+    for handle in handles {
+        match handle.join().expect("host starter") {
+            Ok(server) => owners.push(server),
+            Err(error) => failures.push(error),
+        }
+    }
+    assert_eq!(owners.len(), 1, "exactly one starter must own the profile");
+    assert_eq!(failures.len(), 1);
+    assert!(
+        matches!(failures[0], HostStartError::AlreadyRunning { .. }),
+        "the competing starter must observe the owner lock"
+    );
+    drop(owners);
+    assert!(!profile_dir.join("host.sock").exists());
+    assert!(!profile_dir.join("host.lock").exists());
+    assert!(!profile_dir.join("owner.token").exists());
+}
+
+#[test]
+fn host_start_failure_cleans_endpoint_and_lock() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    std::fs::create_dir_all(&profile).expect("profile directory");
+    std::fs::write(profile.join("grants.json"), b"not json").expect("invalid grants");
+    let failed = Command::new(BIN)
+        .arg("--profile")
+        .arg(&profile)
+        .args(["host", "start"])
+        .output()
+        .expect("run host with invalid grants");
+    assert_eq!(failed.status.code(), Some(3));
+    assert!(!profile.join("host.lock").exists());
+    assert!(!profile.join("host.sock").exists());
+    assert!(!profile.join("owner.token").exists());
+
+    std::fs::write(profile.join("grants.json"), br#"{"version":1,"grants":[]}"#)
+        .expect("valid grants");
+    let _host = Host::start(&profile);
+    assert!(profile.join("host.lock").exists());
+}

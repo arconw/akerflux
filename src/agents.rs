@@ -67,6 +67,15 @@ impl AgentId {
             Self::ClaudeCode | Self::Codex => "",
         }
     }
+
+    /// Resolves the stable ID used by the store, IPC and CLI.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        SPECS
+            .iter()
+            .find(|spec| spec.id.as_str() == value)
+            .map(|spec| spec.id)
+    }
 }
 
 /// A built-in provider definition.

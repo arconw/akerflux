@@ -1,0 +1,2130 @@
+//! Private Unix-socket JSON-RPC host bound to authenticated callers.
+
+use super::catalog::{self, OperationSpec};
+use super::error::ApiError;
+use super::grants::{GrantStore, random_token, set_owner_token, unix_now};
+use super::profile::Profile;
+use crate::agents::{self, AgentId};
+use crate::app::{ConfigControl, ConfigSelection, Controller, PermissionView};
+use crate::domain::{QueueEntryId, Thread, ThreadId, TurnId};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+
+const MAX_CONNECTIONS: usize = 64;
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_EVENT_QUEUE_BYTES: usize = 512 * 1024;
+const EVENT_RETENTION: usize = 256;
+const MAX_SCOPES: usize = 64;
+
+#[derive(Debug)]
+pub enum HostStartError {
+    AlreadyRunning { endpoint: String },
+    Io(String),
+    Path(String),
+}
+
+impl fmt::Display for HostStartError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyRunning { endpoint } => {
+                write!(
+                    formatter,
+                    "another Akerflux host is already running at {endpoint}"
+                )
+            }
+            Self::Io(message) | Self::Path(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for HostStartError {}
+
+/// The authenticated identity bound to one IPC connection. Agent connections
+/// can never be promoted to owner access.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Caller {
+    Owner {
+        client: String,
+    },
+    Agent {
+        id: String,
+        grant: String,
+        agent: Option<String>,
+    },
+}
+
+impl Caller {
+    #[must_use]
+    pub fn is_owner(&self) -> bool {
+        matches!(self, Self::Owner { .. })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HostLock {
+    instance: String,
+    endpoint: String,
+    started_at: u64,
+}
+
+struct Peer {
+    id: u64,
+    stream: UnixStream,
+    read: Vec<u8>,
+    write: Vec<u8>,
+    events: Vec<u8>,
+    caller: Option<Caller>,
+    subscriptions: BTreeSet<String>,
+    last_seq: u64,
+    resync_pending: bool,
+    closed: bool,
+}
+
+impl Peer {
+    fn new(id: u64, stream: UnixStream) -> Self {
+        Self {
+            id,
+            stream,
+            read: Vec::new(),
+            write: Vec::new(),
+            events: Vec::new(),
+            caller: None,
+            subscriptions: BTreeSet::new(),
+            last_seq: 0,
+            resync_pending: false,
+            closed: false,
+        }
+    }
+
+    fn queue_json(&mut self, value: &Value) {
+        let Ok(line) = serialize_line(value) else {
+            self.closed = true;
+            return;
+        };
+        if self.write.len().saturating_add(line.len()) > MAX_WRITE_BYTES {
+            self.closed = true;
+            return;
+        }
+        self.write.extend_from_slice(&line);
+    }
+
+    fn queue_event_json(&mut self, value: &Value) {
+        let Ok(line) = serialize_line(value) else {
+            self.closed = true;
+            return;
+        };
+        if self.events.len().saturating_add(line.len()) > MAX_WRITE_BYTES {
+            self.closed = true;
+            return;
+        }
+        self.events.extend_from_slice(&line);
+    }
+
+    fn overflow_event_queue(&mut self) -> bool {
+        if self.events.len() <= MAX_EVENT_QUEUE_BYTES {
+            return false;
+        }
+        self.events.clear();
+        self.resync_pending = true;
+        true
+    }
+
+    fn queue_result(&mut self, id: Value, result: Value) {
+        self.queue_json(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+    }
+
+    fn queue_error(&mut self, id: Value, error: &ApiError) {
+        self.queue_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": error.to_json()
+        }));
+    }
+
+    fn queue_notification(&mut self, method: &str, params: Value) {
+        self.queue_event_json(&json!({ "jsonrpc": "2.0", "method": method, "params": params }));
+    }
+}
+
+fn serialize_line(value: &Value) -> Result<Vec<u8>, serde_json::Error> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+struct CompletedCheck {
+    peer: u64,
+    id: Value,
+    result: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Fingerprints {
+    threads: BTreeMap<u64, String>,
+    selection: Option<u64>,
+    agents: String,
+    preferences: String,
+    import: String,
+    permissions: BTreeMap<u64, String>,
+    configs: BTreeMap<u64, String>,
+    diffs: BTreeMap<u64, String>,
+}
+
+impl Fingerprints {
+    fn read(controller: &Controller) -> Self {
+        let threads = controller
+            .threads()
+            .iter()
+            .map(|thread| {
+                (
+                    thread.id.get(),
+                    serde_json::to_string(thread).unwrap_or_default(),
+                )
+            })
+            .collect();
+        let configs = controller
+            .threads()
+            .iter()
+            .map(|thread| {
+                (
+                    thread.id.get(),
+                    serde_json::to_string(&config_state_json(
+                        &controller.session_config(thread.id),
+                        controller.can_compact(thread.id),
+                    ))
+                    .unwrap_or_default(),
+                )
+            })
+            .collect();
+        let diffs = controller
+            .threads()
+            .iter()
+            .map(|thread| {
+                (
+                    thread.id.get(),
+                    controller
+                        .diff_snapshot(thread.id)
+                        .and_then(|snapshot| serde_json::to_string(snapshot).ok())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        let permissions = controller
+            .threads()
+            .iter()
+            .filter_map(|thread| {
+                controller
+                    .permission_for(thread.id)
+                    .map(|permission| (thread.id.get(), permission_json(permission).to_string()))
+            })
+            .collect();
+        Self {
+            threads,
+            selection: controller.selection().map(ThreadId::get),
+            agents: serde_json::to_string(controller.agent_settings()).unwrap_or_default(),
+            preferences: serde_json::to_string(controller.ui_settings()).unwrap_or_default(),
+            import: import_json(controller.import_state()).to_string(),
+            permissions,
+            configs,
+            diffs,
+        }
+    }
+
+    fn changes(&self, next: &Self) -> Vec<String> {
+        let mut scopes = Vec::new();
+        let mut thread_changes = BTreeSet::new();
+        for (id, value) in &next.threads {
+            if self.threads.get(id) != Some(value) {
+                thread_changes.insert(*id);
+            }
+        }
+        for id in self.threads.keys() {
+            if !next.threads.contains_key(id) {
+                thread_changes.insert(*id);
+            }
+        }
+        if !thread_changes.is_empty() {
+            scopes.push("threads".to_owned());
+            for id in thread_changes {
+                scopes.push(format!("thread:{id}"));
+            }
+        }
+        if self.selection != next.selection {
+            scopes.push("selection".to_owned());
+            scopes.push("threads".to_owned());
+        }
+        if self.agents != next.agents {
+            scopes.push("agents".to_owned());
+        }
+        if self.preferences != next.preferences {
+            scopes.push("preferences".to_owned());
+        }
+        if self.import != next.import {
+            scopes.push("import".to_owned());
+        }
+        let mut session_changed = false;
+        for (id, value) in &next.configs {
+            if self.configs.get(id) != Some(value) {
+                scopes.push(format!("thread:{id}"));
+                session_changed = true;
+            }
+        }
+        let mut diff_changed = false;
+        for (id, value) in &next.diffs {
+            if self.diffs.get(id) != Some(value) {
+                scopes.push(format!("thread:{id}"));
+                diff_changed = true;
+            }
+        }
+        if diff_changed {
+            scopes.push("diff".to_owned());
+        }
+        let mut permission_changed = false;
+        for (id, value) in &next.permissions {
+            if self.permissions.get(id) != Some(value) {
+                scopes.push(format!("thread:{id}"));
+                permission_changed = true;
+            }
+        }
+        for id in self.permissions.keys() {
+            if !next.permissions.contains_key(id) {
+                scopes.push(format!("thread:{id}"));
+                permission_changed = true;
+            }
+        }
+        if permission_changed {
+            scopes.push("permissions".to_owned());
+        }
+        if session_changed {
+            scopes.push("session".to_owned());
+        }
+        if scopes.is_empty() {
+            scopes.push("app".to_owned());
+        }
+        scopes.sort();
+        scopes.dedup();
+        scopes
+    }
+}
+
+struct EventRecord {
+    seq: u64,
+    scopes: Vec<String>,
+    params: Value,
+}
+
+/// The local application host. It is polled by the UI thread or the headless
+/// loop, which keeps exactly one controller as the state owner.
+pub struct ApiServer {
+    profile: Profile,
+    listener: UnixListener,
+    lock: File,
+    endpoint: String,
+    instance: String,
+    pid: u32,
+    started_at: u64,
+    owner_token: String,
+    grants: GrantStore,
+    peers: Vec<Peer>,
+    next_peer_id: u64,
+    next_seq: u64,
+    event_log: VecDeque<EventRecord>,
+    fingerprints: Fingerprints,
+    published_revision: u64,
+    check_tx: Sender<CompletedCheck>,
+    check_rx: Receiver<CompletedCheck>,
+    shutdown: bool,
+}
+
+impl ApiServer {
+    pub fn start(profile: &Profile) -> Result<Self, HostStartError> {
+        if profile.socket_path().as_os_str().as_encoded_bytes().len() > 100 {
+            return Err(HostStartError::Path(
+                "the profile socket path is too long for a Unix socket".into(),
+            ));
+        }
+        profile.ensure_dir().map_err(|error| {
+            HostStartError::Io(format!("could not create the profile directory: {error}"))
+        })?;
+        let instance = random_token(8, "host instance").map_err(HostStartError::Io)?;
+        let owner_token = random_token(32, "owner token").map_err(HostStartError::Io)?;
+        let started_at = unix_now();
+        let mut lock = acquire_lock(profile)?;
+        if endpoint_reachable(&profile.socket_path()) {
+            let endpoint =
+                read_lock_endpoint(profile).unwrap_or_else(|| profile.endpoint().to_string());
+            return Err(HostStartError::AlreadyRunning { endpoint });
+        }
+        let _ = std::fs::remove_file(profile.socket_path());
+        let lock_value = serde_json::to_vec_pretty(&HostLock {
+            instance: instance.clone(),
+            endpoint: profile.endpoint(),
+            started_at,
+        })
+        .map_err(|error| HostStartError::Io(format!("could not encode the host lock: {error}")))?;
+        if let Err(error) = write_lock(&mut lock, &lock_value) {
+            cleanup_owned(profile, &lock, false);
+            return Err(HostStartError::Io(format!(
+                "could not write the host lock: {error}"
+            )));
+        }
+        let listener = match bind_listener(profile) {
+            Ok(listener) => listener,
+            Err(error) => {
+                cleanup_owned(profile, &lock, false);
+                return Err(error);
+            }
+        };
+        set_private(&profile.socket_path());
+        if let Err(error) = set_owner_token(&profile.owner_token_path(), &owner_token) {
+            cleanup_owned(profile, &lock, true);
+            return Err(HostStartError::Io(error));
+        }
+        let grants = match GrantStore::load(profile.grants_path()) {
+            Ok(grants) => grants,
+            Err(error) => {
+                cleanup_owned(profile, &lock, true);
+                return Err(HostStartError::Io(error));
+            }
+        };
+        let (check_tx, check_rx) = mpsc::channel();
+        Ok(Self {
+            profile: profile.clone(),
+            listener,
+            lock,
+            endpoint: profile.endpoint(),
+            instance,
+            pid: std::process::id(),
+            started_at,
+            owner_token,
+            grants,
+            peers: Vec::new(),
+            next_peer_id: 1,
+            next_seq: 0,
+            event_log: VecDeque::new(),
+            fingerprints: Fingerprints {
+                threads: BTreeMap::new(),
+                selection: None,
+                agents: String::new(),
+                preferences: String::new(),
+                import: String::new(),
+                permissions: BTreeMap::new(),
+                configs: BTreeMap::new(),
+                diffs: BTreeMap::new(),
+            },
+            published_revision: 0,
+            check_tx,
+            check_rx,
+            shutdown: false,
+        })
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    #[must_use]
+    pub fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    #[must_use]
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    #[must_use]
+    pub fn shutdown_requested(&self) -> bool {
+        self.shutdown
+    }
+
+    #[cfg(test)]
+    pub(crate) fn event_sequence(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Injects the current revocable grant into each built-in ACP launch
+    /// context. Every ACP launch is marked as an agent caller so the CLI never
+    /// falls back to ambient owner-token discovery; a caller without a grant
+    /// gets no token and therefore only default-deny access.
+    pub fn apply_launch_environment(&self, controller: &mut Controller) {
+        for spec in agents::SPECS {
+            let mut env = vec![
+                ("AKERFLUX_ENDPOINT".to_owned(), self.endpoint.clone()),
+                ("AKERFLUX_CALLER".to_owned(), "agent".to_owned()),
+                (
+                    "AKERFLUX_PROFILE".to_owned(),
+                    self.profile.dir().display().to_string(),
+                ),
+            ];
+            if let Some(grant) = self.grants.active_injected_for_agent(spec.id.as_str()) {
+                env.push(("AKERFLUX_GRANT".to_owned(), grant.token.clone()));
+            }
+            controller.set_agent_launch_env(spec.id, env);
+        }
+    }
+
+    /// Accepts connections and applies complete request frames.
+    pub fn poll(&mut self, controller: &mut Controller) -> bool {
+        self.accept_connections();
+        self.drain_completed_checks(controller);
+        let mut changed = false;
+        let mut index = 0;
+        while index < self.peers.len() && !self.shutdown {
+            let lines = self.read_peer(index);
+            for line in lines {
+                if self.peers.get(index).is_none_or(|peer| peer.closed) {
+                    break;
+                }
+                let before = controller.revision();
+                self.process_line(index, &line, controller);
+                if controller.revision() != before {
+                    changed = true;
+                }
+                if self.shutdown {
+                    break;
+                }
+            }
+            index += 1;
+        }
+        self.flush_all();
+        changed
+    }
+
+    /// Publishes one scoped change event when the controller revision advanced
+    /// and the observable state differs from the last published snapshot. The
+    /// revision check keeps polling cheap; the fingerprint check suppresses
+    /// events for revisions without observable changes.
+    pub fn publish(&mut self, controller: &Controller) {
+        let revision = controller.revision();
+        if revision == self.published_revision {
+            return;
+        }
+        self.published_revision = revision;
+        let next = Fingerprints::read(controller);
+        if next == self.fingerprints {
+            return;
+        }
+        let scopes = self.fingerprints.changes(&next);
+        self.fingerprints = next;
+        let extra = json!({ "scopes": scopes });
+        self.emit(controller, scopes, "changed", extra);
+    }
+
+    fn emit(&mut self, controller: &Controller, scopes: Vec<String>, kind: &str, extra: Value) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        let mut params = json!({
+            "seq": seq,
+            "revision": controller.revision(),
+            "instance": self.instance,
+            "kind": kind
+        });
+        if let (Some(target), Value::Object(values)) = (params.as_object_mut(), extra) {
+            for (key, value) in values {
+                target.insert(key, value);
+            }
+        }
+        self.event_log.push_back(EventRecord {
+            seq,
+            scopes: scopes.clone(),
+            params: params.clone(),
+        });
+        while self.event_log.len() > EVENT_RETENTION {
+            self.event_log.pop_front();
+        }
+        for index in 0..self.peers.len() {
+            if !self.peer_may_receive_events(index) {
+                self.peers[index].subscriptions.clear();
+                continue;
+            }
+            if !matches_scopes(&self.peers[index].subscriptions, &scopes) {
+                continue;
+            }
+            if self.peers[index].overflow_event_queue() {
+                continue;
+            }
+            if !self.peers[index].resync_pending {
+                self.peers[index].queue_notification("event", params.clone());
+                self.peers[index].last_seq = seq;
+            }
+        }
+        let resync = (0..self.peers.len())
+            .filter(|index| self.peers[*index].resync_pending)
+            .collect::<Vec<_>>();
+        for index in resync {
+            let subscriptions = self.peers[index].subscriptions.clone();
+            let state = self.snapshot(controller, &subscriptions);
+            self.peers[index].resync_pending = false;
+            self.peers[index].last_seq = seq;
+            self.peers[index].queue_notification(
+                "event",
+                json!({
+                    "seq": seq,
+                    "revision": controller.revision(),
+                    "instance": self.instance,
+                    "kind": "resync_required",
+                    "state": state
+                }),
+            );
+        }
+        self.flush_all();
+    }
+
+    fn drain_completed_checks(&mut self, controller: &mut Controller) {
+        let mut completed = Vec::new();
+        while let Ok(check) = self.check_rx.try_recv() {
+            completed.push(check);
+        }
+        for check in completed {
+            if let Some(peer) = self
+                .peers
+                .iter_mut()
+                .find(|peer| peer.id == check.peer && !peer.closed)
+            {
+                peer.queue_result(check.id, check.result.clone());
+            }
+            self.emit(
+                controller,
+                vec!["agents".into()],
+                "agents.check",
+                check.result,
+            );
+        }
+    }
+
+    fn accept_connections(&mut self) {
+        while self.peers.len() < MAX_CONNECTIONS {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(true);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
+                    let id = self.next_peer_id;
+                    self.next_peer_id = self.next_peer_id.wrapping_add(1);
+                    self.peers.push(Peer::new(id, stream));
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn read_peer(&mut self, index: usize) -> Vec<String> {
+        let Some(peer) = self.peers.get_mut(index) else {
+            return Vec::new();
+        };
+        if peer.closed {
+            return Vec::new();
+        }
+        let mut buffer = [0u8; 8192];
+        loop {
+            match peer.stream.read(&mut buffer) {
+                Ok(0) => {
+                    peer.closed = true;
+                    break;
+                }
+                Ok(read) => peer.read.extend_from_slice(&buffer[..read]),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::TimedOut => break,
+                Err(_) => {
+                    peer.closed = true;
+                    break;
+                }
+            }
+        }
+        let mut lines = Vec::new();
+        while let Some(position) = peer.read.iter().position(|byte| *byte == b'\n') {
+            let line = peer.read.drain(..=position).collect::<Vec<_>>();
+            let line = String::from_utf8_lossy(&line[..line.len().saturating_sub(1)]).into_owned();
+            if !line.trim().is_empty() {
+                lines.push(line);
+            }
+        }
+        if peer.read.len() > MAX_REQUEST_BYTES {
+            peer.closed = true;
+        }
+        lines
+    }
+
+    fn process_line(&mut self, index: usize, line: &str, controller: &mut Controller) {
+        let value: Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(error) => {
+                if let Some(peer) = self.peers.get_mut(index) {
+                    peer.queue_error(Value::Null, &ApiError::parse(error.to_string()));
+                }
+                return;
+            }
+        };
+        let Some(id) = value.get("id").cloned() else {
+            return;
+        };
+        if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            if let Some(peer) = self.peers.get_mut(index) {
+                peer.queue_error(id, &ApiError::invalid_request("jsonrpc must be \"2.0\""));
+            }
+            return;
+        }
+        let method = value
+            .get("method")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let Some(method) = method else {
+            if let Some(peer) = self.peers.get_mut(index) {
+                peer.queue_error(id, &ApiError::invalid_request("method must be a string"));
+            }
+            return;
+        };
+        let params = value.get("params").cloned().unwrap_or(Value::Null);
+        if method == "auth" {
+            let (result, error) = self.authenticate(index, params);
+            if let Some(peer) = self.peers.get_mut(index) {
+                match (result, error) {
+                    (Some(result), _) => peer.queue_result(id, result),
+                    (_, Some(error)) => peer.queue_error(id, &error),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        let Some(caller) = self.peers.get(index).and_then(|peer| peer.caller.clone()) else {
+            if let Some(peer) = self.peers.get_mut(index) {
+                peer.queue_error(id, &ApiError::permission_denied());
+            }
+            return;
+        };
+        if method == "agents.check" {
+            self.start_agent_check(index, id, params, controller);
+            return;
+        }
+        let outcome = match method.as_str() {
+            "events.subscribe" => self
+                .authorize(&caller, &method)
+                .and_then(|spec| self.subscribe(index, params, controller, &spec)),
+            "events.unsubscribe" => self
+                .authorize(&caller, &method)
+                .and_then(|spec| {
+                    Params::new(params)?.validate(&spec)?;
+                    Ok(())
+                })
+                .map(|()| {
+                    if let Some(peer) = self.peers.get_mut(index) {
+                        peer.subscriptions.clear();
+                    }
+                    json!({ "subscribed": false })
+                }),
+            _ => self.dispatch(&caller, &method, params, controller),
+        };
+        if let Some(peer) = self.peers.get_mut(index) {
+            match outcome {
+                Ok(result) => peer.queue_result(id, result),
+                Err(error) => peer.queue_error(id, &error),
+            }
+        }
+    }
+
+    /// Runs one ACP initialize handshake on a worker so a stalled adapter never
+    /// blocks the state-owning loop. The result is written when the worker
+    /// completes and is also published as a scoped `agents.check` event.
+    fn start_agent_check(
+        &mut self,
+        index: usize,
+        id: Value,
+        params: Value,
+        controller: &Controller,
+    ) {
+        let prepared = self
+            .peers
+            .get(index)
+            .and_then(|peer| peer.caller.clone())
+            .ok_or_else(ApiError::permission_denied)
+            .and_then(|caller| self.authorize(&caller, "agents.check"))
+            .and_then(|spec| {
+                let params = Params::new(params)?;
+                params.validate(&spec)?;
+                let agent = parse_agent(params.required_str("agent")?)?;
+                let timeout = params
+                    .optional_u64("timeout_ms")?
+                    .unwrap_or(8000)
+                    .clamp(1, 120_000);
+                let spec = agents::SPECS
+                    .iter()
+                    .find(|spec| spec.id == agent)
+                    .expect("known agents have a spec");
+                let setting = controller
+                    .agent_settings()
+                    .agents
+                    .iter()
+                    .find(|setting| setting.id == agent.as_str());
+                let (command, args, env) = setting.map_or(
+                    (spec.command.to_owned(), spec.args.to_owned(), String::new()),
+                    |setting| {
+                        (
+                            setting.command.clone(),
+                            setting.args.clone(),
+                            setting.env.clone(),
+                        )
+                    },
+                );
+                Ok((agent, command, args, env, Duration::from_millis(timeout)))
+            });
+        let (agent, command, args, env, timeout) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if let Some(peer) = self.peers.get_mut(index) {
+                    peer.queue_error(id, &error);
+                }
+                return;
+            }
+        };
+        let Some(peer) = self.peers.get(index).map(|peer| peer.id) else {
+            return;
+        };
+        let tx = self.check_tx.clone();
+        let error_id = id.clone();
+        let spawn = thread::Builder::new()
+            .name(format!("akerflux-check-{}", agent.as_str()))
+            .spawn(move || {
+                let result = check_json(agent, &command, &args, &env, timeout);
+                let _ = tx.send(CompletedCheck { peer, id, result });
+            });
+        if let Err(error) = spawn
+            && let Some(peer) = self.peers.get_mut(index)
+        {
+            peer.queue_error(
+                error_id,
+                &ApiError::internal(format!("could not start the agent check: {error}")),
+            );
+        }
+    }
+
+    fn authenticate(&mut self, index: usize, params: Value) -> (Option<Value>, Option<ApiError>) {
+        let Some(token) = params
+            .get("token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+        else {
+            return (None, Some(ApiError::permission_denied()));
+        };
+        let caller = if token == self.owner_token {
+            Caller::Owner {
+                client: "owner".into(),
+            }
+        } else if let Some(grant) = self.grants.by_token(token) {
+            let now = unix_now();
+            if !grant.active(now) {
+                return (None, Some(ApiError::permission_denied()));
+            }
+            Caller::Agent {
+                id: grant.caller.clone(),
+                grant: grant.id.clone(),
+                agent: grant.agent.clone(),
+            }
+        } else {
+            return (None, Some(ApiError::permission_denied()));
+        };
+        if let Some(peer) = self.peers.get_mut(index) {
+            peer.caller = Some(caller.clone());
+        }
+        (Some(json!({ "authorized": true, "caller": caller })), None)
+    }
+
+    fn subscribe(
+        &mut self,
+        index: usize,
+        params: Value,
+        controller: &Controller,
+        spec: &OperationSpec,
+    ) -> Result<Value, ApiError> {
+        let params = Params::new(params)?;
+        params.validate(spec)?;
+        let scopes = params
+            .optional_string_array("scopes")?
+            .unwrap_or_else(|| vec!["app".into()]);
+        if scopes.len() > MAX_SCOPES {
+            return Err(ApiError::invalid_params("too many scopes"));
+        }
+        for scope in &scopes {
+            validate_scope(scope)?;
+        }
+        let last_seq = params.optional_u64("last_seq")?;
+        let requested_instance = params.optional_str("instance")?;
+        let min_retained = self
+            .event_log
+            .front()
+            .map_or(self.next_seq, |event| event.seq);
+        let too_old = last_seq
+            .is_some_and(|last| last < self.next_seq && last.saturating_add(1) < min_retained);
+        let too_new = last_seq.is_some_and(|last| last > self.next_seq);
+        let instance_mismatch =
+            requested_instance.is_some_and(|instance| instance != self.instance);
+        let resync = too_old || too_new || instance_mismatch;
+        let subscription: BTreeSet<String> = scopes.iter().cloned().collect();
+        let mut replay = Vec::new();
+        if !resync && let Some(last_seq) = last_seq {
+            replay = self
+                .event_log
+                .iter()
+                .filter(|event| {
+                    event.seq > last_seq && matches_scopes(&subscription, &event.scopes)
+                })
+                .map(|event| event.params.clone())
+                .collect();
+        }
+        if let Some(peer) = self.peers.get_mut(index) {
+            peer.subscriptions = subscription.clone();
+            peer.last_seq = self.next_seq;
+        }
+        Ok(json!({
+            "subscribed": true,
+            "seq": self.next_seq,
+            "instance": self.instance,
+            "resync": resync,
+            "replay": replay,
+            "state": resync.then(|| self.snapshot(controller, &subscription))
+        }))
+    }
+
+    fn snapshot(&self, controller: &Controller, scopes: &BTreeSet<String>) -> Value {
+        let everything = scopes.contains("all") || scopes.contains("app");
+        let wants_thread = |id: u64| {
+            everything || scopes.contains("threads") || scopes.contains(&format!("thread:{id}"))
+        };
+        let threads = if everything || scopes.contains("threads") {
+            controller
+                .threads()
+                .iter()
+                .map(|thread| thread_summary(controller, thread))
+                .collect::<Vec<_>>()
+        } else {
+            controller
+                .threads()
+                .iter()
+                .filter(|thread| wants_thread(thread.id.get()))
+                .map(|thread| thread_summary(controller, thread))
+                .collect()
+        };
+        let mut state = json!({
+            "instance": self.instance,
+            "seq": self.next_seq,
+            "revision": controller.revision()
+        });
+        if everything || scopes.contains("threads") || scopes.contains("selection") {
+            state["selection"] = json!(controller.selection().map(ThreadId::get));
+        }
+        if everything
+            || scopes.contains("threads")
+            || scopes.iter().any(|scope| scope.starts_with("thread:"))
+        {
+            state["threads"] = json!(threads);
+        }
+        if everything || scopes.contains("agents") {
+            state["agents"] = json!(agent_rows(controller));
+        }
+        if everything || scopes.contains("preferences") {
+            state["preferences"] = json!(controller.ui_settings());
+        }
+        if everything || scopes.contains("import") {
+            state["import"] = import_json(controller.import_state());
+        }
+        if everything || scopes.contains("permissions") {
+            state["permissions"] = json!(
+                controller
+                    .threads()
+                    .iter()
+                    .filter_map(|thread| controller.permission_for(thread.id))
+                    .map(permission_json)
+                    .collect::<Vec<_>>()
+            );
+        }
+        if everything
+            || scopes.contains("session")
+            || scopes.iter().any(|scope| scope.starts_with("thread:"))
+        {
+            let configs = controller
+                .threads()
+                .iter()
+                .filter(|thread| wants_thread(thread.id.get()))
+                .map(|thread| {
+                    (
+                        thread.id.get().to_string(),
+                        config_state_json(
+                            &controller.session_config(thread.id),
+                            controller.can_compact(thread.id),
+                        ),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            state["configs"] = json!(configs);
+        }
+        if everything
+            || scopes.contains("diff")
+            || scopes.iter().any(|scope| scope.starts_with("thread:"))
+        {
+            let diffs = controller
+                .threads()
+                .iter()
+                .filter(|thread| wants_thread(thread.id.get()))
+                .filter_map(|thread| {
+                    controller.diff_snapshot(thread.id).and_then(|snapshot| {
+                        serde_json::to_value(snapshot)
+                            .ok()
+                            .map(|value| (thread.id.get().to_string(), value))
+                    })
+                })
+                .collect::<BTreeMap<_, _>>();
+            state["diffs"] = json!(diffs);
+        }
+        state
+    }
+
+    fn authorize(&self, caller: &Caller, operation: &str) -> Result<OperationSpec, ApiError> {
+        let spec = catalog::operation(operation).ok_or_else(ApiError::method_not_found)?;
+        if !caller.is_owner() {
+            let Caller::Agent { grant, .. } = caller else {
+                return Err(ApiError::permission_denied());
+            };
+            let Some(grant) = self.grants.get(grant) else {
+                return Err(ApiError::permission_denied());
+            };
+            if !grant.allows(spec.id, spec.group, spec.owner_only, unix_now()) {
+                return Err(ApiError::permission_denied());
+            }
+        }
+        if spec.owner_only && !caller.is_owner() {
+            return Err(ApiError::permission_denied());
+        }
+        Ok(spec)
+    }
+
+    fn peer_may_receive_events(&self, index: usize) -> bool {
+        let Some(peer) = self.peers.get(index) else {
+            return false;
+        };
+        let Some(caller) = peer.caller.as_ref() else {
+            return false;
+        };
+        self.authorize(caller, "events.subscribe").is_ok()
+    }
+
+    fn revoke_peer_grants(&mut self, grant_id: &str) {
+        // Revocation notices are targeted at the revoked caller and are not
+        // replayed, but they still consume a monotonic host sequence number.
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        let params = json!({
+            "seq": seq,
+            "instance": self.instance,
+            "kind": "grant_revoked",
+            "grant": grant_id
+        });
+        for peer in &mut self.peers {
+            if let Some(Caller::Agent { grant, .. }) = &peer.caller
+                && grant == grant_id
+            {
+                peer.subscriptions.clear();
+                peer.last_seq = seq;
+                peer.queue_notification("event", params.clone());
+            }
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        caller: &Caller,
+        method: &str,
+        params: Value,
+        controller: &mut Controller,
+    ) -> Result<Value, ApiError> {
+        let spec = self.authorize(caller, method)?;
+        let params = Params::new(params)?;
+        params.validate(&spec)?;
+        match spec.id {
+            "system.version" => Ok(json!({
+                "app_version": env!("CARGO_PKG_VERSION"),
+                "api_version": catalog::API_VERSION,
+                "protocol": catalog::PROTOCOL,
+                "instance": self.instance,
+                "endpoint": self.endpoint,
+                "profile": self.profile.dir().display().to_string(),
+                "caller": caller,
+                "capabilities": capabilities()
+            })),
+            "catalog.list" => {
+                let group = params.optional_str("group")?;
+                if let Some(group) = group
+                    && !catalog::groups().contains(&group)
+                {
+                    return Err(ApiError::invalid_params(format!("unknown group {group}")));
+                }
+                Ok(catalog::catalog_json(group))
+            }
+            "host.status" => Ok(host_status(
+                &self.endpoint,
+                &self.profile,
+                self.pid,
+                &self.instance,
+                self.started_at,
+            )),
+            "host.stop" => {
+                self.shutdown = true;
+                // Stop accepting new callers right away. The profile lock and
+                // owner token stay until the state owner has saved and shut
+                // down, so a competing host cannot load the profile early.
+                let _ = std::fs::remove_file(self.profile.socket_path());
+                Ok(json!({ "stopping": true }))
+            }
+            "threads.list" => {
+                let threads = controller
+                    .threads()
+                    .iter()
+                    .map(|thread| thread_summary(controller, thread))
+                    .collect::<Vec<_>>();
+                Ok(json!({
+                    "threads": threads,
+                    "selection": controller.selection().map(ThreadId::get)
+                }))
+            }
+            "threads.create" => {
+                let agent = parse_agent(params.required_str("agent")?)?;
+                let workspace = params.required_str("workspace")?;
+                let workspace = absolute_workspace(workspace)?;
+                if !workspace.is_dir() {
+                    return Err(ApiError::invalid_params(
+                        "workspace must be an existing directory",
+                    ));
+                }
+                let id = controller.create_thread(agent, workspace);
+                Ok(json!({ "thread": thread_summary(controller, expect_thread(controller, id)?) }))
+            }
+            "threads.select" => {
+                let id = thread_id(&params)?;
+                if !controller.select(id) {
+                    return Err(ApiError::not_found("thread does not exist"));
+                }
+                Ok(json!({ "selection": id.get() }))
+            }
+            "threads.read" => {
+                let id = thread_id(&params)?;
+                thread_read(controller, id)
+            }
+            "threads.rename" => {
+                let id = thread_id(&params)?;
+                let title = params.required_str("title")?;
+                if title.trim().is_empty() {
+                    return Err(ApiError::invalid_params("title must not be empty"));
+                }
+                expect_thread(controller, id)?;
+                controller.rename(id, title);
+                Ok(json!({ "thread": thread_summary(controller, expect_thread(controller, id)?) }))
+            }
+            "threads.edit" => {
+                let id = thread_id(&params)?;
+                let title = params.required_str("title")?;
+                if title.trim().is_empty() {
+                    return Err(ApiError::invalid_params("title must not be empty"));
+                }
+                let thread = expect_thread(controller, id)?;
+                let agent = params
+                    .optional_str("agent")?
+                    .map(parse_agent)
+                    .transpose()?
+                    .unwrap_or(thread.agent);
+                let carry = params.optional_bool("carry_context")?.unwrap_or(true);
+                controller
+                    .edit_thread(id, title, agent, carry)
+                    .map_err(ApiError::from_controller)?;
+                let thread = expect_thread(controller, id)?;
+                Ok(json!({
+                    "thread": thread_summary(controller, thread),
+                    "cli_change_pending": controller.cli_change_pending(id),
+                    "error": controller.cli_change_error(id)
+                }))
+            }
+            "threads.switch" => {
+                let id = thread_id(&params)?;
+                let agent = parse_agent(params.required_str("agent")?)?;
+                let carry = params.optional_bool("carry_context")?.unwrap_or(true);
+                controller
+                    .change_cli(id, agent, carry)
+                    .map_err(ApiError::from_controller)?;
+                let thread = expect_thread(controller, id)?;
+                Ok(json!({
+                    "thread": thread_summary(controller, thread),
+                    "cli_change_pending": controller.cli_change_pending(id),
+                    "error": controller.cli_change_error(id)
+                }))
+            }
+            "threads.fork" => {
+                let id = thread_id(&params)?;
+                let anchor = TurnId::new(params.required_u64("anchor")?);
+                let thread = expect_thread(controller, id)?;
+                let title = params.optional_str("title")?.unwrap_or("Forked thread");
+                let agent = params
+                    .optional_str("agent")?
+                    .map(parse_agent)
+                    .transpose()?
+                    .unwrap_or(thread.agent);
+                let forked = controller
+                    .fork(id, title, agent, anchor)
+                    .map_err(ApiError::from_controller)?;
+                Ok(
+                    json!({ "thread": thread_summary(controller, expect_thread(controller, forked)?) }),
+                )
+            }
+            "threads.delete" => {
+                let id = thread_id(&params)?;
+                if !controller.delete(id) {
+                    return Err(ApiError::not_found("thread does not exist"));
+                }
+                Ok(json!({
+                    "deleted": true,
+                    "selection": controller.selection().map(ThreadId::get)
+                }))
+            }
+            "threads.send" => {
+                let id = thread_id(&params)?;
+                let text = params.required_str("text")?;
+                if text.trim().is_empty() {
+                    return Err(ApiError::invalid_params("text must not be empty"));
+                }
+                let was_idle =
+                    expect_thread(controller, id)?.status == crate::domain::ThreadStatus::Idle;
+                if !controller.send(id, text) {
+                    return Err(ApiError::invalid_state(
+                        "the thread cannot accept a prompt now",
+                    ));
+                }
+                let thread = expect_thread(controller, id)?;
+                let queue_entry = thread.queue.last().map(|entry| entry.id.get());
+                Ok(json!({
+                    "status": if was_idle { "started" } else { "queued" },
+                    "queue_entry": queue_entry,
+                    "thread": thread_summary(controller, thread)
+                }))
+            }
+            "threads.stop" => {
+                let id = thread_id(&params)?;
+                let before = expect_thread(controller, id)?.status;
+                let stopped = controller.stop(id);
+                let status = match (stopped, before) {
+                    (_, crate::domain::ThreadStatus::Cancelling) => "already_cancelling",
+                    (true, _) => "cancelling",
+                    (false, _) => "idle",
+                };
+                Ok(json!({ "status": status }))
+            }
+            "threads.compact" => {
+                let id = thread_id(&params)?;
+                controller.compact(id).map_err(ApiError::from_controller)?;
+                Ok(json!({ "status": "started" }))
+            }
+            "queue.list" => {
+                let id = thread_id(&params)?;
+                Ok(json!({ "queue": expect_thread(controller, id)?.queue }))
+            }
+            "queue.edit" => {
+                let id = thread_id(&params)?;
+                let entry = QueueEntryId::new(params.required_u64("entry")?);
+                let text = params.required_str("text")?;
+                if text.trim().is_empty() {
+                    return Err(ApiError::invalid_params("text must not be empty"));
+                }
+                if !controller.edit_queue(id, entry, text) {
+                    return Err(ApiError::not_found("queue entry does not exist"));
+                }
+                Ok(json!({ "queue": expect_thread(controller, id)?.queue }))
+            }
+            "queue.remove" => {
+                let id = thread_id(&params)?;
+                let entry = QueueEntryId::new(params.required_u64("entry")?);
+                if !controller.remove_queue(id, entry) {
+                    return Err(ApiError::not_found("queue entry does not exist"));
+                }
+                Ok(json!({
+                    "removed": true,
+                    "queue": expect_thread(controller, id)?.queue
+                }))
+            }
+            "queue.send_now" => {
+                let id = thread_id(&params)?;
+                let entry = QueueEntryId::new(params.required_u64("entry")?);
+                let exists = expect_thread(controller, id)?
+                    .queue
+                    .iter()
+                    .any(|queued| queued.id == entry);
+                if !exists {
+                    return Err(ApiError::not_found("queue entry does not exist"));
+                }
+                if !controller.send_now(id, entry) {
+                    return Err(ApiError::invalid_state("the queue entry was not accepted"));
+                }
+                Ok(json!({
+                    "status": "accepted",
+                    "queue": expect_thread(controller, id)?.queue
+                }))
+            }
+            "workspace.set" => {
+                let id = thread_id(&params)?;
+                let workspace = params.required_str("workspace")?;
+                let workspace = absolute_workspace(workspace)?;
+                if !workspace.is_dir() {
+                    return Err(ApiError::invalid_params(
+                        "workspace must be an existing directory",
+                    ));
+                }
+                controller
+                    .set_workspace(id, workspace)
+                    .map_err(ApiError::from_controller)?;
+                Ok(json!({
+                    "thread": thread_summary(controller, expect_thread(controller, id)?),
+                    "diff": controller.diff_snapshot(id).and_then(|diff| serde_json::to_value(diff).ok())
+                }))
+            }
+            "diff.get" => {
+                let id = thread_id(&params)?;
+                expect_thread(controller, id)?;
+                Ok(json!({
+                    "diff": controller.diff_snapshot(id).and_then(|diff| serde_json::to_value(diff).ok())
+                }))
+            }
+            "diff.refresh" => {
+                let id = thread_id(&params)?;
+                if !controller.refresh_diff(id) {
+                    return Err(ApiError::not_found(
+                        "thread does not exist or the diff job could not start",
+                    ));
+                }
+                let snapshot = controller.diff_snapshot(id);
+                Ok(json!({
+                    "diff": snapshot.and_then(|diff| serde_json::to_value(diff).ok()),
+                    "loading": snapshot.is_some_and(|diff| diff.loading)
+                }))
+            }
+            "sessions.list" => {
+                let agent = parse_agent(params.required_str("agent")?)?;
+                let more = params.optional_bool("more")?.unwrap_or(false);
+                let started = if more {
+                    controller.import_more()
+                } else {
+                    controller.start_import(agent)
+                };
+                Ok(sessions_json(controller, started))
+            }
+            "sessions.state" => Ok(import_json(controller.import_state())),
+            "sessions.import" => {
+                let index = usize::try_from(params.required_u64("index")?)
+                    .map_err(|_| ApiError::invalid_params("index is too large"))?;
+                let id = controller
+                    .select_import(index)
+                    .map_err(ApiError::from_controller)?;
+                Ok(json!({
+                    "thread": thread_summary(controller, expect_thread(controller, id)?),
+                    "import": import_json(controller.import_state())
+                }))
+            }
+            "sessions.reconnect" => {
+                let id = thread_id(&params)?;
+                let outcome = controller
+                    .reconnect(id)
+                    .map_err(ApiError::from_controller)?;
+                let status = match outcome {
+                    crate::app::ReconnectOutcome::AlreadyConnected => "already_connected",
+                    crate::app::ReconnectOutcome::Reopening => "reconnecting",
+                };
+                Ok(json!({
+                    "thread": thread_summary(controller, expect_thread(controller, id)?),
+                    "status": status
+                }))
+            }
+            "agents.list" => Ok(json!({ "agents": agent_rows(controller) })),
+            "agents.config" => {
+                let agent = parse_agent(params.required_str("agent")?)?;
+                let spec = agents::SPECS
+                    .iter()
+                    .find(|spec| spec.id == agent)
+                    .expect("known agents have a spec");
+                let mut setting = controller
+                    .agent_settings()
+                    .agents
+                    .iter()
+                    .find(|setting| setting.id == agent.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| crate::store::AgentSetting {
+                        id: agent.as_str().to_owned(),
+                        enabled: true,
+                        command: spec.command.to_owned(),
+                        args: spec.args.to_owned(),
+                        env: String::new(),
+                    });
+                if let Some(enabled) = params.optional_bool("enabled")? {
+                    setting.enabled = enabled;
+                }
+                if let Some(command) = params.optional_str("command")? {
+                    if command.trim().is_empty() {
+                        return Err(ApiError::invalid_params("command must not be empty"));
+                    }
+                    setting.command = command.to_owned();
+                }
+                if let Some(args) = params.optional_str("args")? {
+                    agents::parse_args(args)
+                        .map_err(|error| ApiError::invalid_params(error.to_string()))?;
+                    setting.args = args.to_owned();
+                }
+                if let Some(env) = params.optional_str("env")? {
+                    agents::parse_env(env)
+                        .map_err(|error| ApiError::invalid_params(error.to_string()))?;
+                    setting.env = env.to_owned();
+                }
+                controller.upsert_agent_setting(setting);
+                let row = agent_rows(controller)
+                    .into_iter()
+                    .find(|row| row.get("id").and_then(Value::as_str) == Some(agent.as_str()))
+                    .unwrap_or(Value::Null);
+                Ok(json!({ "agent": row }))
+            }
+            "session.options" => {
+                let id = thread_id(&params)?;
+                expect_thread(controller, id)?;
+                Ok(config_state_json(
+                    &controller.session_config(id),
+                    controller.can_compact(id),
+                ))
+            }
+            "session.configure" => {
+                let id = thread_id(&params)?;
+                let option = params.required_str("option")?;
+                let value = params
+                    .get("value")
+                    .ok_or_else(|| ApiError::invalid_params("missing field value"))?;
+                let selection = match value {
+                    Value::String(value) => ConfigSelection::Value(value.clone()),
+                    Value::Bool(value) => ConfigSelection::Boolean(*value),
+                    _ => {
+                        return Err(ApiError::invalid_params(
+                            "value must be a string or boolean",
+                        ));
+                    }
+                };
+                if !controller.configure(id, option, selection) {
+                    return Err(ApiError::invalid_params(
+                        "the option is unavailable or the value is not offered",
+                    ));
+                }
+                Ok(config_state_json(
+                    &controller.session_config(id),
+                    controller.can_compact(id),
+                ))
+            }
+            "preferences.get" => Ok(json!({ "preferences": controller.ui_settings() })),
+            "preferences.set" => {
+                let object = params
+                    .get("preferences")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| ApiError::invalid_params("preferences must be an object"))?;
+                let allowed = serde_json::to_value(crate::store::UiSettings::default())
+                    .ok()
+                    .and_then(|value| value.as_object().cloned())
+                    .unwrap_or_default();
+                for key in object.keys() {
+                    if !allowed.contains_key(key) {
+                        return Err(ApiError::invalid_params(format!(
+                            "unknown preference {key}"
+                        )));
+                    }
+                }
+                let mut current =
+                    serde_json::to_value(controller.ui_settings()).map_err(|error| {
+                        ApiError::internal(format!("could not read preferences: {error}"))
+                    })?;
+                if let Value::Object(current) = &mut current {
+                    for (key, value) in object {
+                        current.insert(key.clone(), value.clone());
+                    }
+                }
+                let settings: crate::store::UiSettings =
+                    serde_json::from_value(current).map_err(|error| {
+                        ApiError::invalid_params(format!("invalid preferences: {error}"))
+                    })?;
+                settings.validate().map_err(ApiError::invalid_params)?;
+                controller.set_ui_settings(settings);
+                Ok(json!({ "preferences": controller.ui_settings() }))
+            }
+            "permissions.list" => {
+                let permissions = match params.optional_u64("thread")? {
+                    Some(thread) => controller
+                        .permission_for(ThreadId::new(thread))
+                        .map(permission_json)
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                    None => controller
+                        .threads()
+                        .iter()
+                        .filter_map(|thread| controller.permission_for(thread.id))
+                        .map(permission_json)
+                        .collect::<Vec<_>>(),
+                };
+                Ok(json!({ "permissions": permissions }))
+            }
+            "permissions.resolve" => {
+                let thread = thread_id(&params)?;
+                let permission_id = params.required_u64("permission")?;
+                let cancel = params.optional_bool("cancel")?.unwrap_or(false);
+                let choice = params.optional_u64("choice")?;
+                if cancel && choice.is_some() {
+                    return Err(ApiError::invalid_params(
+                        "use either choice or cancel, not both",
+                    ));
+                }
+                if !cancel && choice.is_none() {
+                    return Err(ApiError::invalid_params(
+                        "an explicit choice or cancel is required",
+                    ));
+                }
+                let pending = controller
+                    .permission_for(thread)
+                    .ok_or_else(|| ApiError::not_found("no approval is pending for this thread"))?;
+                if pending.id.get() != permission_id {
+                    return Err(ApiError::not_found("the approval is no longer pending"));
+                }
+                let choice = if cancel {
+                    None
+                } else {
+                    Some(
+                        usize::try_from(choice.unwrap())
+                            .map_err(|_| ApiError::invalid_params("choice is too large"))?,
+                    )
+                };
+                if !controller.resolve_permission(pending.id, choice) {
+                    return Err(ApiError::conflict("the approval could not be resolved"));
+                }
+                Ok(json!({ "resolved": true }))
+            }
+            "grant.issue" => {
+                let caller = params.required_str("caller")?;
+                if caller.trim().is_empty() {
+                    return Err(ApiError::invalid_params("caller must not be empty"));
+                }
+                let agent = params.optional_str("agent")?.map(ToOwned::to_owned);
+                let allow = params
+                    .required_string_array("allow")?
+                    .into_iter()
+                    .map(ToOwned::to_owned)
+                    .collect();
+                let label = params.optional_str("label")?.map(ToOwned::to_owned);
+                let expires_in = params.optional_u64("expires_in")?;
+                if expires_in == Some(0) {
+                    return Err(ApiError::invalid_params(
+                        "expires_in must be at least one second",
+                    ));
+                }
+                let inject = params.optional_bool("inject")?.unwrap_or(false);
+                let grant = self
+                    .grants
+                    .issue(caller.to_owned(), agent, allow, label, expires_in, inject)
+                    .map_err(ApiError::invalid_params)?;
+                self.apply_launch_environment(controller);
+                Ok(json!({ "grant": grant.summary(), "token": grant.token }))
+            }
+            "grant.list" => Ok(json!({ "grants": self.grants.summaries() })),
+            "grant.revoke" => {
+                let id = params.required_str("grant")?;
+                let grant = self.grants.revoke(id).map_err(|message| {
+                    if message.contains("does not exist") {
+                        ApiError::not_found(message)
+                    } else {
+                        ApiError::store(message)
+                    }
+                })?;
+                self.apply_launch_environment(controller);
+                self.revoke_peer_grants(&grant.id);
+                Ok(json!({ "grant": grant.summary() }))
+            }
+            _ => Err(ApiError::method_not_found()),
+        }
+    }
+
+    fn flush_all(&mut self) {
+        for peer in &mut self.peers {
+            if peer.closed {
+                continue;
+            }
+            write_buffer(peer, false);
+            if !peer.closed {
+                write_buffer(peer, true);
+            }
+            let _ = peer.stream.flush();
+        }
+        self.peers.retain(|peer| !peer.closed);
+    }
+}
+
+fn write_buffer(peer: &mut Peer, events: bool) {
+    let mut written = 0;
+    while written
+        < if events {
+            peer.events.len()
+        } else {
+            peer.write.len()
+        }
+    {
+        let remaining = if events {
+            &peer.events[written..]
+        } else {
+            &peer.write[written..]
+        };
+        match peer.stream.write(remaining) {
+            Ok(0) => {
+                peer.closed = true;
+                break;
+            }
+            Ok(count) => written += count,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == ErrorKind::TimedOut => break,
+            Err(_) => {
+                peer.closed = true;
+                break;
+            }
+        }
+    }
+    if written > 0 {
+        if events {
+            peer.events.drain(..written);
+        } else {
+            peer.write.drain(..written);
+        }
+    }
+}
+
+impl Drop for ApiServer {
+    fn drop(&mut self) {
+        let ours = std::fs::read(self.profile.lock_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<HostLock>(&bytes).ok())
+            .is_some_and(|lock| lock.instance == self.instance);
+        if ours {
+            cleanup_owned(&self.profile, &self.lock, true);
+        } else {
+            let _ = std::fs::remove_file(self.profile.socket_path());
+        }
+    }
+}
+
+fn acquire_lock(profile: &Profile) -> Result<File, HostStartError> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).mode(0o600);
+    let file = options
+        .open(profile.lock_path())
+        .map_err(|error| HostStartError::Io(format!("could not open the host lock: {error}")))?;
+    // SAFETY: flock operates on the open file descriptor and does not access
+    // process memory. LOCK_NB keeps a competing starter from waiting.
+    let acquired = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if acquired == 0 {
+        return Ok(file);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == ErrorKind::WouldBlock {
+        let endpoint =
+            read_lock_endpoint(profile).unwrap_or_else(|| profile.endpoint().to_string());
+        return Err(HostStartError::AlreadyRunning { endpoint });
+    }
+    Err(HostStartError::Io(format!(
+        "could not lock the host profile: {error}"
+    )))
+}
+
+fn write_lock(file: &mut File, value: &[u8]) -> std::io::Result<()> {
+    file.set_len(0)?;
+    file.write_all(value)?;
+    file.sync_all()
+}
+
+fn read_lock_endpoint(profile: &Profile) -> Option<String> {
+    let bytes = std::fs::read(profile.lock_path()).ok()?;
+    let lock = serde_json::from_slice::<HostLock>(&bytes).ok()?;
+    Some(lock.endpoint)
+}
+
+/// Removes resources while the caller still holds the profile lock.
+fn cleanup_owned(profile: &Profile, _lock: &File, remove_token: bool) {
+    let _ = std::fs::remove_file(profile.socket_path());
+    if remove_token {
+        let _ = std::fs::remove_file(profile.owner_token_path());
+    }
+    let _ = std::fs::remove_file(profile.lock_path());
+}
+
+fn bind_listener(profile: &Profile) -> Result<UnixListener, HostStartError> {
+    let socket = profile.socket_path();
+    match UnixListener::bind(&socket) {
+        Ok(listener) => listener
+            .set_nonblocking(true)
+            .map(|()| listener)
+            .map_err(|error| {
+                HostStartError::Io(format!("could not configure the host socket: {error}"))
+            }),
+        Err(error) if error.kind() == ErrorKind::AddrInUse => {
+            if endpoint_reachable(&socket) {
+                return Err(HostStartError::AlreadyRunning {
+                    endpoint: profile.endpoint(),
+                });
+            }
+            let _ = std::fs::remove_file(&socket);
+            let listener = UnixListener::bind(&socket).map_err(|error| {
+                HostStartError::Io(format!("could not bind {}: {error}", socket.display()))
+            })?;
+            listener.set_nonblocking(true).map_err(|error| {
+                HostStartError::Io(format!("could not configure the host socket: {error}"))
+            })?;
+            Ok(listener)
+        }
+        Err(error) => Err(HostStartError::Io(format!(
+            "could not bind {}: {error}",
+            socket.display()
+        ))),
+    }
+}
+
+fn endpoint_reachable(path: &std::path::Path) -> bool {
+    UnixStream::connect(path).is_ok()
+}
+
+fn set_private(path: &std::path::Path) {
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+fn validate_scope(scope: &str) -> Result<(), ApiError> {
+    if matches!(
+        scope,
+        "all"
+            | "app"
+            | "threads"
+            | "selection"
+            | "agents"
+            | "preferences"
+            | "import"
+            | "permissions"
+            | "session"
+            | "diff"
+    ) {
+        return Ok(());
+    }
+    if let Some(id) = scope.strip_prefix("thread:")
+        && id.parse::<u64>().is_ok_and(|id| id > 0)
+    {
+        return Ok(());
+    }
+    Err(ApiError::invalid_params(format!(
+        "unknown event scope {scope}"
+    )))
+}
+
+fn matches_scopes(subscriptions: &BTreeSet<String>, scopes: &[String]) -> bool {
+    if subscriptions.is_empty() {
+        return false;
+    }
+    subscriptions.iter().any(|subscription| {
+        subscription == "all"
+            || subscription == "app"
+            || scopes.iter().any(|scope| scope == subscription)
+            || (subscription == "threads"
+                && scopes.iter().any(|scope| scope.starts_with("thread:")))
+            || (subscription == "session"
+                && scopes.iter().any(|scope| scope.starts_with("thread:")))
+    })
+}
+
+struct Params {
+    value: Value,
+}
+
+impl Params {
+    fn new(value: Value) -> Result<Self, ApiError> {
+        if value.is_null() {
+            return Ok(Self { value: json!({}) });
+        }
+        if !value.is_object() {
+            return Err(ApiError::invalid_params("params must be an object"));
+        }
+        Ok(Self { value })
+    }
+
+    fn get(&self, key: &str) -> Option<&Value> {
+        self.value.get(key)
+    }
+
+    /// Rejects parameters that the operation does not declare, matching the
+    /// catalog's closed `additionalProperties: false` schemas.
+    fn validate(&self, spec: &OperationSpec) -> Result<(), ApiError> {
+        let Some(properties) = spec.params.get("properties").and_then(Value::as_object) else {
+            return Ok(());
+        };
+        if let Value::Object(values) = &self.value {
+            for key in values.keys() {
+                if !properties.contains_key(key) {
+                    return Err(ApiError::invalid_params(format!("unknown parameter {key}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn required_str(&self, key: &str) -> Result<&str, ApiError> {
+        self.get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::invalid_params(format!("missing or invalid {key}")))
+    }
+
+    fn optional_str(&self, key: &str) -> Result<Option<&str>, ApiError> {
+        match self.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value)),
+            Some(_) => Err(ApiError::invalid_params(format!("{key} must be a string"))),
+        }
+    }
+
+    fn required_u64(&self, key: &str) -> Result<u64, ApiError> {
+        self.get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ApiError::invalid_params(format!("missing or invalid {key}")))
+    }
+
+    fn optional_u64(&self, key: &str) -> Result<Option<u64>, ApiError> {
+        match self.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(number)) => number.as_u64().map(Some).ok_or_else(|| {
+                ApiError::invalid_params(format!("{key} must be a positive integer"))
+            }),
+            Some(_) => Err(ApiError::invalid_params(format!(
+                "{key} must be an integer"
+            ))),
+        }
+    }
+
+    fn optional_bool(&self, key: &str) -> Result<Option<bool>, ApiError> {
+        match self.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(value)) => Ok(Some(*value)),
+            Some(_) => Err(ApiError::invalid_params(format!("{key} must be a boolean"))),
+        }
+    }
+
+    fn required_string_array(&self, key: &str) -> Result<Vec<&str>, ApiError> {
+        let values = self
+            .get(key)
+            .and_then(Value::as_array)
+            .ok_or_else(|| ApiError::invalid_params(format!("{key} must be an array")))?;
+        values
+            .iter()
+            .map(|value| {
+                value.as_str().ok_or_else(|| {
+                    ApiError::invalid_params(format!("{key} entries must be strings"))
+                })
+            })
+            .collect()
+    }
+
+    fn optional_string_array(&self, key: &str) -> Result<Option<Vec<String>>, ApiError> {
+        match self.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Array(values)) => values
+                .iter()
+                .map(|value| {
+                    value.as_str().map(ToOwned::to_owned).ok_or_else(|| {
+                        ApiError::invalid_params(format!("{key} entries must be strings"))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
+            Some(_) => Err(ApiError::invalid_params(format!("{key} must be an array"))),
+        }
+    }
+}
+
+fn parse_agent(value: &str) -> Result<AgentId, ApiError> {
+    AgentId::parse(value).ok_or_else(|| ApiError::invalid_params(format!("unknown agent {value}")))
+}
+
+fn check_json(agent: AgentId, command: &str, args: &str, env: &str, timeout: Duration) -> Value {
+    match agents::check_fields(command, args, env, timeout) {
+        Ok(check) => json!({
+            "agent": agent.as_str(),
+            "available": true,
+            "protocol_version": check.protocol_version,
+            "agent_info": check.agent_info,
+            "capabilities": check.capabilities,
+            "auth_methods": check.auth_methods.iter().map(crate::acp::AuthMethod::name).collect::<Vec<_>>(),
+            "error": null
+        }),
+        Err(error) => json!({
+            "agent": agent.as_str(),
+            "available": false,
+            "protocol_version": null,
+            "agent_info": null,
+            "capabilities": null,
+            "auth_methods": [],
+            "error": error.to_string()
+        }),
+    }
+}
+
+fn absolute_workspace(value: &str) -> Result<PathBuf, ApiError> {
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return Err(ApiError::invalid_params(
+            "workspace must be an absolute path",
+        ));
+    }
+    Ok(path)
+}
+
+fn thread_id(params: &Params) -> Result<ThreadId, ApiError> {
+    Ok(ThreadId::new(params.required_u64("thread")?))
+}
+
+fn expect_thread(controller: &Controller, id: ThreadId) -> Result<&Thread, ApiError> {
+    controller
+        .thread(id)
+        .ok_or_else(|| ApiError::not_found("thread does not exist"))
+}
+
+fn thread_summary(controller: &Controller, thread: &Thread) -> Value {
+    json!({
+        "id": thread.id.get(),
+        "title": thread.title,
+        "workspace": thread.workspace,
+        "agent": thread.agent.as_str(),
+        "state": controller.thread_state(thread.id),
+        "status": thread.status,
+        "queue": thread.queue,
+        "queued": thread.queue.len(),
+        "messages": thread.messages.len(),
+        "active_turn": thread.active_turn().map(|turn| turn.id.get()),
+        "active_segment": thread.active_segment.map(|id| id.get()),
+        "session_id": thread.current_segment().and_then(|segment| segment.session_id.clone()),
+        "branch": thread.branch,
+        "handoff": thread.handoff,
+        "cli_change_pending": controller.cli_change_pending(thread.id),
+        "cli_change_error": controller.cli_change_error(thread.id)
+    })
+}
+
+fn thread_read(controller: &Controller, id: ThreadId) -> Result<Value, ApiError> {
+    let thread = expect_thread(controller, id)?;
+    let anchors = controller.fork_anchors(id);
+    let can_compact = controller.can_compact(id);
+    Ok(json!({
+        "thread": thread,
+        "state": controller.thread_state(id),
+        "queue": thread.queue,
+        "anchors": anchors.iter().map(|anchor| json!({
+            "id": anchor.id.get(),
+            "label": anchor.label
+        })).collect::<Vec<_>>(),
+        "permission": controller.permission_for(id).map(permission_json),
+        "config": config_state_json(&controller.session_config(id), can_compact),
+        "diff": controller.diff_snapshot(id).and_then(|diff| serde_json::to_value(diff).ok()),
+        "capabilities": {
+            "send": true,
+            "stop": thread.active_turn().is_some(),
+            "compact": can_compact,
+            "fork": !anchors.is_empty(),
+            "switch_cli": !controller.cli_change_pending(id),
+            "reconnect": thread.current_segment().and_then(|segment| segment.session_id.as_ref()).is_some()
+        }
+    }))
+}
+
+fn permission_json(permission: PermissionView) -> Value {
+    json!({
+        "thread": permission.thread.get(),
+        "id": permission.id.get(),
+        "title": permission.title,
+        "options": permission.options
+    })
+}
+
+fn config_state_json(state: &crate::app::SessionConfigState, can_compact: bool) -> Value {
+    let options = state
+        .options
+        .iter()
+        .map(|option| {
+            let control = match &option.control {
+                ConfigControl::Select { current, choices } => json!({
+                    "kind": "select",
+                    "current": current,
+                    "choices": choices.iter().map(|choice| json!({
+                        "value": choice.value,
+                        "label": choice.label,
+                        "group": choice.group
+                    })).collect::<Vec<_>>()
+                }),
+                ConfigControl::Boolean { current } => json!({
+                    "kind": "boolean",
+                    "current": current
+                }),
+            };
+            json!({
+                "id": option.id,
+                "label": option.label,
+                "description": option.description,
+                "category": option.category,
+                "legacy_mode": option.legacy_mode,
+                "legacy_model": option.legacy_model,
+                "control": control
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "options": options,
+        "usage": state.usage.map(|usage| json!({
+            "used": usage.used,
+            "size": usage.size
+        })),
+        "can_compact": can_compact
+    })
+}
+
+fn import_json(state: &crate::app::ImportState) -> Value {
+    json!({
+        "status": state.status(),
+        "agent": state.agent.map(AgentId::as_str),
+        "sessions": state.sessions.iter().map(|session| json!({
+            "agent": session.agent.as_str(),
+            "session_id": session.session_id,
+            "workspace": session.workspace,
+            "title": session.title,
+            "updated_at": session.updated_at,
+            "display_title": session.display_title()
+        })).collect::<Vec<_>>(),
+        "next_cursor": state.next_cursor,
+        "loading": state.loading,
+        "unsupported": state.unsupported,
+        "error": state.error
+    })
+}
+
+fn sessions_json(controller: &Controller, started: bool) -> Value {
+    let state = controller.import_state();
+    let mut value = import_json(state);
+    value["started"] = json!(started);
+    value
+}
+
+fn agent_rows(controller: &Controller) -> Vec<Value> {
+    agents::SPECS
+        .iter()
+        .map(|spec| {
+            let setting = controller
+                .agent_settings()
+                .agents
+                .iter()
+                .find(|setting| setting.id == spec.id.as_str());
+            let command = setting.map_or(spec.command, |setting| setting.command.as_str());
+            let args = setting.map_or(spec.args, |setting| setting.args.as_str());
+            let env = setting.map_or("", |setting| setting.env.as_str());
+            let enabled = setting.map_or_else(
+                || agents::resolve(spec.cli).is_some(),
+                |setting| setting.enabled,
+            );
+            let command_path = agents::resolve(command);
+            let cli_path = agents::resolve(spec.cli);
+            let (status, detail) = if command_path.is_some() {
+                ("ready", "Adapter found on PATH.")
+            } else if cli_path.is_some() {
+                (
+                    "no-adapter",
+                    "The agent CLI is installed but its ACP adapter was not found.",
+                )
+            } else {
+                (
+                    "missing",
+                    "Neither the agent nor its adapter was found on PATH.",
+                )
+            };
+            json!({
+                "id": spec.id.as_str(),
+                "name": spec.id.display_name(),
+                "cli": spec.cli,
+                "command": command,
+                "args": args,
+                "env": env,
+                "enabled": enabled,
+                "available": command_path.is_some(),
+                "status": status,
+                "detail": detail,
+                "cli_path": cli_path.map(|path| path.display().to_string()),
+                "command_path": command_path.map(|path| path.display().to_string())
+            })
+        })
+        .collect()
+}
+
+fn capabilities() -> Value {
+    json!({
+        "async_operations": true,
+        "events": true,
+        "event_replay": true,
+        "event_resync": true,
+        "scoped_grants": true,
+        "owner_authorization": true,
+        "headless_host": true,
+        "plugin_operations": false,
+        "terminal_policy_ui": false
+    })
+}
+
+fn host_status(
+    endpoint: &str,
+    profile: &Profile,
+    pid: u32,
+    instance: &str,
+    started_at: u64,
+) -> Value {
+    json!({
+        "endpoint": endpoint,
+        "profile": profile.dir().display().to_string(),
+        "pid": pid,
+        "instance": instance,
+        "started_at": started_at
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_responses_survive_event_queue_overflow() {
+        let (stream, _client) = UnixStream::pair().expect("socket pair");
+        let mut peer = Peer::new(1, stream);
+        peer.queue_result(json!(7), json!({ "resolved": true }));
+        let payload = "x".repeat(4096);
+        while peer.events.len() <= MAX_EVENT_QUEUE_BYTES && !peer.closed {
+            peer.queue_notification("event", json!({ "payload": payload }));
+        }
+        assert!(!peer.closed);
+        assert!(peer.overflow_event_queue());
+        assert!(peer.events.is_empty());
+        assert!(peer.resync_pending);
+        let control = String::from_utf8_lossy(&peer.write);
+        assert!(
+            control.contains("\"id\":7") && control.contains("resolved"),
+            "the pending response must stay in the reliable queue: {control}"
+        );
+    }
+}

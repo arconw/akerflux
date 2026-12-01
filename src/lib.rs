@@ -2,7 +2,9 @@
 
 pub mod acp;
 pub mod agents;
+pub mod api;
 pub mod app;
+pub mod cli;
 pub mod domain;
 pub mod git_diff;
 pub mod store;

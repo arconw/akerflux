@@ -26,6 +26,7 @@ use crate::domain::{
 use crate::store::{AgentSetting, AgentSettings, PersistedState, Store, UiSettings};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -181,7 +182,7 @@ impl ImportState {
 }
 
 /// The latest workspace diff and whether a newer request is in flight.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct DiffSnapshot {
     pub branch: String,
     pub files: Vec<crate::git_diff::DiffFile>,
@@ -379,6 +380,13 @@ enum RuntimeState {
     Disconnected,
 }
 
+/// Whether a reconnect request reopened a session or found it already live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconnectOutcome {
+    AlreadyConnected,
+    Reopening,
+}
+
 struct WorkerHandle {
     worker: u64,
     tx: Sender<WorkerCommand>,
@@ -404,6 +412,7 @@ pub struct Controller {
     agents: AgentSettings,
     launch: LaunchProvider,
     launch_settings: Option<Arc<Mutex<AgentSettings>>>,
+    launch_env: HashMap<AgentId, Vec<(OsString, OsString)>>,
     workers: HashMap<SegmentId, WorkerHandle>,
     events_tx: Sender<WorkerEvent>,
     events_rx: Receiver<WorkerEvent>,
@@ -490,6 +499,7 @@ impl Controller {
             agents,
             launch,
             launch_settings: None,
+            launch_env: HashMap::new(),
             workers: HashMap::new(),
             events_tx,
             events_rx,
@@ -1102,10 +1112,87 @@ impl Controller {
         }
     }
 
+    /// Reopens the thread's bound ACP session without sending a prompt. The
+    /// worker setup is asynchronous; a live worker is reported as already
+    /// connected and left untouched.
+    pub fn reconnect(&mut self, id: ThreadId) -> Result<ReconnectOutcome, String> {
+        let (agent, workspace, segment, session_id, transcript_known, active) = {
+            let thread = self
+                .chat
+                .thread(id)
+                .ok_or_else(|| "thread no longer exists".to_owned())?;
+            if self.pending_cli.contains_key(&id) {
+                return Err("A CLI change is in progress.".into());
+            }
+            if thread.status != ThreadStatus::Idle || thread.active_turn().is_some() {
+                return Err("Stop the active turn before reconnecting.".into());
+            }
+            let segment = thread
+                .active_segment
+                .ok_or_else(|| "This chat has no session to reconnect.".to_owned())?;
+            let segment_state = thread
+                .segment(segment)
+                .ok_or_else(|| "This chat has no session to reconnect.".to_owned())?;
+            let session_id = segment_state
+                .session_id
+                .clone()
+                .ok_or_else(|| "This chat has no session to reconnect.".to_owned())?;
+            (
+                segment_state.agent,
+                thread.workspace.clone(),
+                segment,
+                session_id,
+                segment_state.history_known,
+                self.workers
+                    .get(&segment)
+                    .is_some_and(|worker| worker.state == RuntimeState::Alive),
+            )
+        };
+        if active {
+            return Ok(ReconnectOutcome::AlreadyConnected);
+        }
+        if !workspace.is_absolute() {
+            return Err("workspace must be an absolute path".into());
+        }
+        let generation = self
+            .chat
+            .thread(id)
+            .and_then(|thread| thread.segment(segment))
+            .map_or(1, |segment| segment.generation);
+        self.launch_worker(
+            segment,
+            agent,
+            workspace,
+            generation,
+            None,
+            Some(ExistingSession {
+                session_id,
+                transcript_known,
+            }),
+        )?;
+        self.touch();
+        Ok(ReconnectOutcome::Reopening)
+    }
+
     /// Overrides where private handoff files are written. Tests and disposable
     /// runs point this at their scratch directory.
     pub fn set_handoff_directory(&mut self, directory: impl Into<PathBuf>) {
         self.handoff_dir = Some(directory.into());
+    }
+
+    /// Adds environment values for adapter launches of one stable agent ID.
+    /// The local API host uses this to attach revocable terminal grants.
+    pub fn set_agent_launch_env(&mut self, agent: AgentId, env: Vec<(String, String)>) {
+        self.launch_env.insert(
+            agent,
+            env.into_iter()
+                .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+                .collect(),
+        );
+    }
+
+    pub fn clear_agent_launch_env(&mut self, agent: AgentId) {
+        self.launch_env.remove(&agent);
     }
 
     /// Finished turns that can anchor a fork, oldest first.
@@ -1715,6 +1802,7 @@ impl Controller {
             generation,
             initial,
             existing,
+            extra_env: self.launch_env.get(&agent).cloned().unwrap_or_default(),
             stop: Arc::clone(&stop),
         };
         let join = thread::Builder::new()
@@ -3799,6 +3887,7 @@ struct WorkerSetup {
     generation: u64,
     initial: Option<(TurnTicket, String, Option<HandoffPrompt>)>,
     existing: Option<ExistingSession>,
+    extra_env: Vec<(OsString, OsString)>,
     stop: Arc<AtomicBool>,
 }
 
@@ -3832,6 +3921,7 @@ fn worker_main(
         generation,
         initial,
         existing,
+        extra_env,
         stop,
     } = setup;
     let outcome = match setup_connection(
@@ -3839,6 +3929,7 @@ fn worker_main(
         &workspace,
         existing.as_ref(),
         &launch,
+        &extra_env,
         &stop,
         &commands,
     ) {
@@ -4103,6 +4194,7 @@ fn setup_connection(
     workspace: &Path,
     existing: Option<&ExistingSession>,
     launch: &LaunchProvider,
+    extra_env: &[(OsString, OsString)],
     stop: &AtomicBool,
     commands: &Receiver<WorkerCommand>,
 ) -> Result<SetupOutcome, String> {
@@ -4111,7 +4203,9 @@ fn setup_connection(
             pending: Vec::new(),
         });
     }
-    let launch = launch(agent).map_err(|error| error.to_string())?;
+    let launch = launch(agent)
+        .map_err(|error| error.to_string())?
+        .envs(extra_env.iter().cloned());
     let connection =
         Connection::spawn(launch.current_dir(workspace)).map_err(|error| error.to_string())?;
     let mut pending = Vec::new();

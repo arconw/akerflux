@@ -202,7 +202,11 @@ fn main() {
                     continue;
                 }
                 let result = match mode.as_str() {
-                    "list-pages" | "list-load" | "list-load-resume" | "list-load-tools"
+                    "list-pages"
+                    | "list-load"
+                    | "list-load-resume"
+                    | "list-load-resume-exit-after-turn"
+                    | "list-load-tools"
                     | "list-load-compact"
                         if cursor.is_empty() =>
                     {
@@ -377,6 +381,18 @@ fn main() {
                     std::thread::sleep(Duration::from_millis(200));
                     return;
                 }
+                if mode == "list-load-resume-exit-after-turn" {
+                    send_update_for(
+                        &mut writer,
+                        &active_session,
+                        &format!("{mode}-reply:{prompt}"),
+                    );
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    if prompt_count >= 2 {
+                        return;
+                    }
+                    continue;
+                }
                 if matches!(
                     mode.as_str(),
                     "load"
@@ -407,6 +423,20 @@ fn main() {
                             "launch:{}:{}",
                             marker_arg.as_deref().unwrap_or("no-arg"),
                             marker_env.as_deref().unwrap_or("no-env")
+                        ),
+                    );
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
+                if mode == "launch-auth" {
+                    let caller = std::env::var("AKERFLUX_CALLER").unwrap_or_default();
+                    let grant = std::env::var_os("AKERFLUX_GRANT").is_some();
+                    let endpoint = std::env::var_os("AKERFLUX_ENDPOINT").is_some();
+                    let profile = std::env::var_os("AKERFLUX_PROFILE").is_some();
+                    send_update(
+                        &mut writer,
+                        &format!(
+                            "launch-auth:caller={caller}:grant={grant}:endpoint={endpoint}:profile={profile}"
                         ),
                     );
                     respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
@@ -1674,7 +1704,7 @@ fn initialize(
                 "resume" => (false, false, true),
                 "no-reconnect" => (false, false, false),
                 "list-load" | "list-load-tools" | "list-load-compact" => (true, true, false),
-                "list-load-resume" => (true, true, true),
+                "list-load-resume" | "list-load-resume-exit-after-turn" => (true, true, true),
                 "list-pages" | "list-empty" | "list-error" => (false, true, false),
                 "list-unsupported" => (false, false, false),
                 _ => (false, false, true),

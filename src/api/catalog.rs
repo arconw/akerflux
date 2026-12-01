@@ -1,0 +1,825 @@
+//! The stable application operation catalog shared by the CLI, local IPC and
+//! later extension surfaces.
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+/// The application operation surface version. It only changes when an existing
+/// command's meaning or shape changes incompatibly.
+pub const API_VERSION: u32 = 1;
+pub const PROTOCOL: &str = "jsonrpc-2.0";
+
+/// One discoverable command. Schemas are JSON Schema fragments so a client can
+/// validate and document calls without a copy of this crate.
+#[derive(Clone, Debug, Serialize)]
+pub struct OperationSpec {
+    pub id: &'static str,
+    pub group: &'static str,
+    pub summary: &'static str,
+    pub params: Value,
+    pub result: Value,
+    #[serde(rename = "async")]
+    pub asynchronous: bool,
+    pub owner_only: bool,
+}
+
+fn empty_params() -> Value {
+    json!({ "type": "object", "properties": {}, "additionalProperties": false })
+}
+
+fn params(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false
+    })
+}
+
+fn result(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": true
+    })
+}
+
+fn spec(
+    id: &'static str,
+    group: &'static str,
+    summary: &'static str,
+    params: Value,
+    result: Value,
+    asynchronous: bool,
+    owner_only: bool,
+) -> OperationSpec {
+    OperationSpec {
+        id,
+        group,
+        summary,
+        params,
+        result,
+        asynchronous,
+        owner_only,
+    }
+}
+
+fn int() -> Value {
+    json!({ "type": "integer", "minimum": 1 })
+}
+
+fn string() -> Value {
+    json!({ "type": "string" })
+}
+
+fn boolean() -> Value {
+    json!({ "type": "boolean" })
+}
+
+fn object() -> Value {
+    json!({ "type": "object" })
+}
+
+/// Every operation accepted by the local dispatcher, in stable group order.
+#[must_use]
+pub fn operations() -> Vec<OperationSpec> {
+    vec![
+        spec(
+            "system.version",
+            "system",
+            "Report the application, API and event versions plus supported capabilities.",
+            empty_params(),
+            result(
+                json!({
+                    "app_version": string(),
+                    "api_version": int(),
+                    "protocol": string(),
+                    "instance": string(),
+                    "endpoint": string(),
+                    "profile": string(),
+                    "caller": object(),
+                    "capabilities": object()
+                }),
+                &[
+                    "app_version",
+                    "api_version",
+                    "protocol",
+                    "instance",
+                    "endpoint",
+                    "profile",
+                    "caller",
+                    "capabilities",
+                ],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "catalog.list",
+            "system",
+            "List stable command IDs, groups, schemas and capability flags.",
+            params(json!({ "group": string() }), &[]),
+            result(
+                json!({
+                    "version": int(),
+                    "protocol": string(),
+                    "operations": json!({ "type": "array" }),
+                    "groups": json!({ "type": "array" }),
+                    "errors": json!({ "type": "array" }),
+                    "events": object(),
+                    "capabilities": object()
+                }),
+                &[
+                    "version",
+                    "protocol",
+                    "operations",
+                    "groups",
+                    "errors",
+                    "events",
+                    "capabilities",
+                ],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "host.status",
+            "system",
+            "Report the running host endpoint, profile and process identity.",
+            empty_params(),
+            result(
+                json!({
+                    "endpoint": string(),
+                    "profile": string(),
+                    "pid": int(),
+                    "instance": string(),
+                    "started_at": int()
+                }),
+                &["endpoint", "profile", "pid", "instance"],
+            ),
+            false,
+            true,
+        ),
+        spec(
+            "host.stop",
+            "system",
+            "Ask the owning host to save and exit.",
+            empty_params(),
+            result(json!({ "stopping": boolean() }), &["stopping"]),
+            false,
+            true,
+        ),
+        spec(
+            "threads.list",
+            "threads",
+            "List locally known threads and the current selection.",
+            empty_params(),
+            result(
+                json!({
+                    "threads": json!({ "type": "array" }),
+                    "selection": json!({ "type": ["integer", "null"] })
+                }),
+                &["threads", "selection"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "threads.create",
+            "threads",
+            "Create and select a thread with an explicit agent and workspace.",
+            params(
+                json!({ "agent": string(), "workspace": string() }),
+                &["agent", "workspace"],
+            ),
+            result(json!({ "thread": object() }), &["thread"]),
+            false,
+            false,
+        ),
+        spec(
+            "threads.select",
+            "threads",
+            "Select an existing thread.",
+            params(json!({ "thread": int() }), &["thread"]),
+            result(json!({ "selection": int() }), &["selection"]),
+            false,
+            false,
+        ),
+        spec(
+            "threads.read",
+            "threads",
+            "Read one thread, its transcript, queue, session options, diff and pending approval.",
+            params(json!({ "thread": int() }), &["thread"]),
+            result(
+                json!({
+                    "thread": object(),
+                    "state": string(),
+                    "queue": json!({ "type": "array" }),
+                    "anchors": json!({ "type": "array" }),
+                    "permission": json!({ "type": ["object", "null"] }),
+                    "config": object(),
+                    "diff": json!({ "type": ["object", "null"] }),
+                    "capabilities": object()
+                }),
+                &[
+                    "thread",
+                    "state",
+                    "queue",
+                    "anchors",
+                    "config",
+                    "capabilities",
+                ],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "threads.rename",
+            "threads",
+            "Rename a thread locally.",
+            params(
+                json!({ "thread": int(), "title": string() }),
+                &["thread", "title"],
+            ),
+            result(json!({ "thread": object() }), &["thread"]),
+            false,
+            false,
+        ),
+        spec(
+            "threads.edit",
+            "threads",
+            "Apply a title and optionally prepare a different agent binding.",
+            params(
+                json!({
+                    "thread": int(),
+                    "title": string(),
+                    "agent": string(),
+                    "carry_context": boolean()
+                }),
+                &["thread", "title"],
+            ),
+            result(
+                json!({
+                    "thread": object(),
+                    "cli_change_pending": boolean(),
+                    "error": json!({ "type": ["string", "null"] })
+                }),
+                &["thread", "cli_change_pending"],
+            ),
+            true,
+            false,
+        ),
+        spec(
+            "threads.switch",
+            "threads",
+            "Prepare a new agent binding for an idle thread.",
+            params(
+                json!({
+                    "thread": int(),
+                    "agent": string(),
+                    "carry_context": boolean()
+                }),
+                &["thread", "agent"],
+            ),
+            result(
+                json!({
+                    "thread": object(),
+                    "cli_change_pending": boolean(),
+                    "error": json!({ "type": ["string", "null"] })
+                }),
+                &["thread", "cli_change_pending"],
+            ),
+            true,
+            false,
+        ),
+        spec(
+            "threads.fork",
+            "threads",
+            "Create an independent thread anchored at a completed turn.",
+            params(
+                json!({
+                    "thread": int(),
+                    "title": string(),
+                    "agent": string(),
+                    "anchor": int()
+                }),
+                &["thread", "anchor"],
+            ),
+            result(json!({ "thread": object() }), &["thread"]),
+            false,
+            false,
+        ),
+        spec(
+            "threads.delete",
+            "threads",
+            "Delete a thread and stop its adapters.",
+            params(json!({ "thread": int() }), &["thread"]),
+            result(
+                json!({
+                    "deleted": boolean(),
+                    "selection": json!({ "type": ["integer", "null"] })
+                }),
+                &["deleted"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "threads.send",
+            "threads",
+            "Start a prompt or append it to the thread queue.",
+            params(
+                json!({ "thread": int(), "text": string() }),
+                &["thread", "text"],
+            ),
+            result(
+                json!({
+                    "status": string(),
+                    "queue_entry": json!({ "type": ["integer", "null"] }),
+                    "thread": object()
+                }),
+                &["status", "thread"],
+            ),
+            true,
+            false,
+        ),
+        spec(
+            "threads.stop",
+            "threads",
+            "Stop the active turn and pause automatic queue dispatch.",
+            params(json!({ "thread": int() }), &["thread"]),
+            result(json!({ "status": string() }), &["status"]),
+            true,
+            false,
+        ),
+        spec(
+            "threads.compact",
+            "threads",
+            "Run the adapter-advertised compact command when available.",
+            params(json!({ "thread": int() }), &["thread"]),
+            result(json!({ "status": string() }), &["status"]),
+            true,
+            false,
+        ),
+        spec(
+            "queue.list",
+            "queue",
+            "List queued prompts for a thread.",
+            params(json!({ "thread": int() }), &["thread"]),
+            result(json!({ "queue": json!({ "type": "array" }) }), &["queue"]),
+            false,
+            false,
+        ),
+        spec(
+            "queue.edit",
+            "queue",
+            "Replace the text of one queued prompt.",
+            params(
+                json!({ "thread": int(), "entry": int(), "text": string() }),
+                &["thread", "entry", "text"],
+            ),
+            result(json!({ "queue": json!({ "type": "array" }) }), &["queue"]),
+            false,
+            false,
+        ),
+        spec(
+            "queue.remove",
+            "queue",
+            "Remove one queued prompt.",
+            params(
+                json!({ "thread": int(), "entry": int() }),
+                &["thread", "entry"],
+            ),
+            result(
+                json!({
+                    "removed": boolean(),
+                    "queue": json!({ "type": "array" })
+                }),
+                &["removed", "queue"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "queue.send_now",
+            "queue",
+            "Promote a queued prompt and start it after the active turn.",
+            params(
+                json!({ "thread": int(), "entry": int() }),
+                &["thread", "entry"],
+            ),
+            result(
+                json!({
+                    "status": string(),
+                    "queue": json!({ "type": "array" })
+                }),
+                &["status", "queue"],
+            ),
+            true,
+            false,
+        ),
+        spec(
+            "workspace.set",
+            "workspace",
+            "Set an absolute workspace before the first prompt.",
+            params(
+                json!({ "thread": int(), "workspace": string() }),
+                &["thread", "workspace"],
+            ),
+            result(
+                json!({
+                    "thread": object(),
+                    "diff": json!({ "type": ["object", "null"] })
+                }),
+                &["thread"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "diff.get",
+            "workspace",
+            "Return the latest workspace diff snapshot.",
+            params(json!({ "thread": int() }), &["thread"]),
+            result(
+                json!({ "diff": json!({ "type": ["object", "null"] }) }),
+                &["diff"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "diff.refresh",
+            "workspace",
+            "Start a read-only workspace diff refresh.",
+            params(json!({ "thread": int() }), &["thread"]),
+            result(
+                json!({
+                    "diff": json!({ "type": ["object", "null"] }),
+                    "loading": boolean()
+                }),
+                &["loading"],
+            ),
+            true,
+            false,
+        ),
+        spec(
+            "sessions.list",
+            "sessions",
+            "List adapter sessions for import, or request the next page.",
+            params(json!({ "agent": string(), "more": boolean() }), &["agent"]),
+            result(
+                json!({
+                    "started": boolean(),
+                    "status": string(),
+                    "agent": json!({ "type": ["string", "null"] }),
+                    "sessions": json!({ "type": "array" }),
+                    "next_cursor": json!({ "type": ["string", "null"] }),
+                    "loading": boolean(),
+                    "unsupported": boolean(),
+                    "error": json!({ "type": ["string", "null"] })
+                }),
+                &["started", "status", "sessions", "loading", "unsupported"],
+            ),
+            true,
+            false,
+        ),
+        spec(
+            "sessions.state",
+            "sessions",
+            "Read the latest import listing state without starting another listing.",
+            empty_params(),
+            result(
+                json!({
+                    "status": string(),
+                    "agent": json!({ "type": ["string", "null"] }),
+                    "sessions": json!({ "type": "array" }),
+                    "next_cursor": json!({ "type": ["string", "null"] }),
+                    "loading": boolean(),
+                    "unsupported": boolean(),
+                    "error": json!({ "type": ["string", "null"] })
+                }),
+                &["status", "sessions", "loading", "unsupported"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "sessions.import",
+            "sessions",
+            "Materialize or select one listed adapter session.",
+            params(
+                json!({ "index": json!({ "type": "integer", "minimum": 0 }) }),
+                &["index"],
+            ),
+            result(
+                json!({ "thread": object(), "import": object() }),
+                &["thread"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "sessions.reconnect",
+            "sessions",
+            "Reopen a bound ACP session for an idle thread.",
+            params(json!({ "thread": int() }), &["thread"]),
+            result(
+                json!({ "thread": object(), "status": string() }),
+                &["thread", "status"],
+            ),
+            true,
+            false,
+        ),
+        spec(
+            "agents.list",
+            "agents",
+            "List configured adapters, availability and launch fields.",
+            empty_params(),
+            result(json!({ "agents": json!({ "type": "array" }) }), &["agents"]),
+            false,
+            false,
+        ),
+        spec(
+            "agents.config",
+            "agents",
+            "Update one adapter's enabled state and launch fields.",
+            params(
+                json!({
+                    "agent": string(),
+                    "enabled": boolean(),
+                    "command": string(),
+                    "args": string(),
+                    "env": string()
+                }),
+                &["agent"],
+            ),
+            result(json!({ "agent": object() }), &["agent"]),
+            false,
+            true,
+        ),
+        spec(
+            "agents.check",
+            "agents",
+            "Run a bounded ACP initialize handshake for an adapter on a worker.",
+            params(
+                json!({
+                    "agent": string(),
+                    "timeout_ms": json!({ "type": "integer", "minimum": 1 })
+                }),
+                &["agent"],
+            ),
+            result(
+                json!({
+                    "agent": string(),
+                    "available": boolean(),
+                    "protocol_version": json!({ "type": ["integer", "null"] }),
+                    "agent_info": json!({ "type": ["object", "null"] }),
+                    "capabilities": json!({ "type": ["object", "null"] }),
+                    "auth_methods": json!({ "type": "array" }),
+                    "error": json!({ "type": ["string", "null"] })
+                }),
+                &["agent", "available"],
+            ),
+            true,
+            false,
+        ),
+        spec(
+            "session.options",
+            "session",
+            "Report live adapter options, usage and compact availability.",
+            params(json!({ "thread": int() }), &["thread"]),
+            result(
+                json!({
+                    "options": json!({ "type": "array" }),
+                    "usage": json!({ "type": ["object", "null"] }),
+                    "can_compact": boolean()
+                }),
+                &["options", "can_compact"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "session.configure",
+            "session",
+            "Submit a live adapter option change by stable option ID.",
+            params(
+                json!({
+                    "thread": int(),
+                    "option": string(),
+                    "value": json!({ "type": ["string", "boolean"] })
+                }),
+                &["thread", "option", "value"],
+            ),
+            result(
+                json!({ "options": json!({ "type": "array" }) }),
+                &["options"],
+            ),
+            true,
+            false,
+        ),
+        spec(
+            "preferences.get",
+            "preferences",
+            "Read persisted application preferences.",
+            empty_params(),
+            result(json!({ "preferences": object() }), &["preferences"]),
+            false,
+            false,
+        ),
+        spec(
+            "preferences.set",
+            "preferences",
+            "Replace one or more validated application preferences.",
+            params(json!({ "preferences": object() }), &["preferences"]),
+            result(json!({ "preferences": object() }), &["preferences"]),
+            false,
+            true,
+        ),
+        spec(
+            "events.subscribe",
+            "events",
+            "Subscribe to ordered scoped change events, with replay or resync.",
+            params(
+                json!({
+                    "scopes": json!({ "type": "array", "items": string() }),
+                    "last_seq": json!({ "type": "integer", "minimum": 0 }),
+                    "instance": string()
+                }),
+                &[],
+            ),
+            result(
+                json!({
+                    "subscribed": boolean(),
+                    "seq": json!({ "type": "integer", "minimum": 0 }),
+                    "instance": string(),
+                    "resync": boolean(),
+                    "replay": json!({ "type": "array" }),
+                    "state": json!({ "type": ["object", "null"] })
+                }),
+                &["subscribed", "seq", "instance", "resync", "replay"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "events.unsubscribe",
+            "events",
+            "Stop event delivery for this connection.",
+            empty_params(),
+            result(json!({ "subscribed": boolean() }), &["subscribed"]),
+            false,
+            false,
+        ),
+        spec(
+            "permissions.list",
+            "permissions",
+            "List pending adapter approvals without deciding them.",
+            params(json!({ "thread": int() }), &[]),
+            result(
+                json!({ "permissions": json!({ "type": "array" }) }),
+                &["permissions"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "permissions.resolve",
+            "permissions",
+            "Resolve or cancel one pending approval as the authorized owner.",
+            params(
+                json!({
+                    "thread": int(),
+                    "permission": int(),
+                    "choice": json!({ "type": "integer", "minimum": 0 }),
+                    "cancel": boolean()
+                }),
+                &["thread", "permission"],
+            ),
+            result(json!({ "resolved": boolean() }), &["resolved"]),
+            false,
+            true,
+        ),
+        spec(
+            "grant.issue",
+            "grants",
+            "Issue a revocable scoped terminal grant to an agent caller.",
+            params(
+                json!({
+                    "caller": string(),
+                    "agent": string(),
+                    "allow": json!({ "type": "array", "items": string() }),
+                    "label": string(),
+                    "expires_in": json!({ "type": "integer", "minimum": 1 }),
+                    "inject": boolean()
+                }),
+                &["caller", "allow"],
+            ),
+            result(
+                json!({ "grant": object(), "token": string() }),
+                &["grant", "token"],
+            ),
+            false,
+            true,
+        ),
+        spec(
+            "grant.list",
+            "grants",
+            "List persisted terminal grants without their tokens.",
+            empty_params(),
+            result(json!({ "grants": json!({ "type": "array" }) }), &["grants"]),
+            false,
+            true,
+        ),
+        spec(
+            "grant.revoke",
+            "grants",
+            "Revoke a terminal grant immediately.",
+            params(json!({ "grant": string() }), &["grant"]),
+            result(json!({ "grant": object() }), &["grant"]),
+            false,
+            true,
+        ),
+    ]
+}
+
+/// Look up one operation by its stable ID.
+#[must_use]
+pub fn operation(id: &str) -> Option<OperationSpec> {
+    operations()
+        .into_iter()
+        .find(|operation| operation.id == id)
+}
+
+/// Stable group names in catalog order.
+#[must_use]
+pub fn groups() -> Vec<&'static str> {
+    let mut groups = Vec::new();
+    for operation in operations() {
+        if !groups.contains(&operation.group) {
+            groups.push(operation.group);
+        }
+    }
+    groups
+}
+
+/// The catalog response used by `catalog.list` and the CLI catalog command.
+#[must_use]
+pub fn catalog_json(group: Option<&str>) -> Value {
+    let operations = operations()
+        .into_iter()
+        .filter(|operation| group.is_none_or(|group| operation.group == group))
+        .collect::<Vec<_>>();
+    json!({
+        "version": API_VERSION,
+        "protocol": PROTOCOL,
+        "operations": operations,
+        "groups": groups(),
+        "errors": error_codes(),
+        "events": {
+            "method": "event",
+            "framing": "jsonrpc-notification",
+            "scopes": ["app", "threads", "selection", "session", "agents", "preferences", "import", "permissions", "diff", "thread:<id>"],
+            "kinds": ["changed", "resync_required", "grant_revoked"],
+            "non_replayable_kinds": ["grant_revoked"],
+            "replay": true,
+            "resync": true,
+            "sequence": "monotonic per host instance",
+            "queue_bound_bytes": 524288
+        },
+        "capabilities": {
+            "async_operations": true,
+            "events": true,
+            "event_replay": true,
+            "event_resync": true,
+            "scoped_grants": true,
+            "owner_authorization": true,
+            "headless_host": true,
+            "error_codes": true,
+            "plugin_operations": false,
+            "terminal_policy_ui": false
+        }
+    })
+}
+
+/// Stable machine-readable failures exposed through the catalog.
+#[must_use]
+pub fn error_codes() -> Vec<Value> {
+    use crate::api::error::codes;
+    vec![
+        json!({ "code": codes::PARSE_ERROR, "machine": "parse_error", "summary": "The JSON-RPC frame is not valid JSON." }),
+        json!({ "code": codes::INVALID_REQUEST, "machine": "invalid_request", "summary": "The JSON-RPC envelope is invalid." }),
+        json!({ "code": codes::METHOD_NOT_FOUND, "machine": "method_not_found", "summary": "The operation ID is unknown." }),
+        json!({ "code": codes::INVALID_PARAMS, "machine": "invalid_argument", "summary": "An argument, path, agent or value is invalid." }),
+        json!({ "code": codes::INTERNAL_ERROR, "machine": "internal_error", "summary": "The operation failed unexpectedly." }),
+        json!({ "code": codes::PERMISSION_DENIED, "machine": "permission_denied", "summary": "The caller is not authorized for this operation." }),
+        json!({ "code": codes::NOT_FOUND, "machine": "not_found", "summary": "The requested thread, entry, grant or approval does not exist." }),
+        json!({ "code": codes::CONFLICT, "machine": "conflict", "summary": "The operation raced another state change." }),
+        json!({ "code": codes::UNSUPPORTED, "machine": "unsupported", "summary": "The adapter does not support the requested capability." }),
+        json!({ "code": codes::INVALID_STATE, "machine": "invalid_state", "summary": "The application state does not allow the operation." }),
+        json!({ "code": codes::RESYNC_REQUIRED, "machine": "resync_required", "summary": "The event stream fell behind and needs a full snapshot." }),
+        json!({ "code": codes::STORE_ERROR, "machine": "store_error", "summary": "Persisted state could not be read or written." }),
+    ]
+}
