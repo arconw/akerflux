@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-agent-client-protocol-schema = { version = "1.22", default-features = false }
+agent-client-protocol-schema = { version = "1.22", default-features = false, features = ["unstable_session_set_title"] }
 base64 = "0.22"
 flate2 = "1"
 pulldown-cmark = { version = "0.13.6", default-features = false }

@@ -305,6 +305,18 @@ fn main() {
                     .to_owned();
                 respond(&mut writer, id, json!({}));
             }
+            "session/set_title" => {
+                let title = message
+                    .pointer("/params/title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                mark(marker, &format!("set_title:{title}"));
+                if mode == "titles" {
+                    respond(&mut writer, id, json!({ "title": title }));
+                } else {
+                    respond_error(&mut writer, id, -32601, "Method not found");
+                }
+            }
             "session/prompt" => {
                 let prompt = prompt_text(&message);
                 mark(marker, &format!("prompt:{prompt}"));
@@ -527,6 +539,9 @@ fn main() {
                 } else if mode != "permission" && mode != "inbound-unknown" {
                     send_update(&mut writer, "Hel");
                     send_update(&mut writer, "lo");
+                }
+                if mode == "titles" {
+                    send_session_info(&mut writer, &active_session, "Generated title");
                 }
                 if mode == "cancel" && prompt.contains("cancel") {
                     pending_prompt = id;
@@ -1505,6 +1520,23 @@ fn send_usage(writer: &mut impl Write) {
     send_usage_value(writer, 1234);
 }
 
+fn send_session_info(writer: &mut impl Write, session_id: &str, title: &str) {
+    send_value(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "session_info_update",
+                    "title": title
+                }
+            }
+        }),
+    );
+}
+
 fn send_usage_value(writer: &mut impl Write, used: u64) {
     send_value(
         writer,
@@ -1744,6 +1776,9 @@ fn initialize(
             }
             if resume {
                 session_capabilities.insert("resume".into(), json!({}));
+            }
+            if mode == "titles" {
+                session_capabilities.insert("title".into(), json!({}));
             }
             json!({
                 "protocolVersion": 1,

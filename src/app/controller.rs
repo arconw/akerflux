@@ -376,6 +376,9 @@ enum WorkerCommand {
         option_id: String,
         model_id: String,
     },
+    SetTitle {
+        title: String,
+    },
     Shutdown,
 }
 
@@ -1567,12 +1570,38 @@ impl Controller {
         let Some(thread) = self.chat.thread_mut(id) else {
             return false;
         };
-        if thread.title == title {
-            return false;
+        let changed_title = thread.title != title;
+        let changed_flag = !thread.title_edited;
+        thread.title_edited = true;
+        if changed_title {
+            thread.title = title.clone();
         }
-        thread.title = title;
-        self.touch();
-        true
+        if changed_title {
+            self.sync_title_to_worker(id, &title);
+        }
+        let changed = changed_title || changed_flag;
+        if changed {
+            self.touch();
+        }
+        changed
+    }
+
+    fn sync_title_to_worker(&mut self, id: ThreadId, title: &str) {
+        let segment = self
+            .chat
+            .thread(id)
+            .and_then(|thread| thread.active_segment);
+        let Some(segment) = segment else {
+            return;
+        };
+        let Some(worker) = self.workers.get(&segment) else {
+            return;
+        };
+        if worker.state == RuntimeState::Alive {
+            let _ = worker.tx.send(WorkerCommand::SetTitle {
+                title: title.to_owned(),
+            });
+        }
     }
 
     /// Applies a local title and, when the destination CLI differs, starts a
@@ -1729,7 +1758,10 @@ impl Controller {
             {
                 return Ok(());
             }
-            if has_turn(segment)
+            let imported = thread
+                .segment(segment)
+                .is_some_and(|segment| !segment.history_known);
+            if (has_turn(segment) || imported)
                 && thread
                     .segment(segment)
                     .is_some_and(|segment| segment.session_id.is_some())
@@ -2152,11 +2184,10 @@ impl Controller {
     /// success. UI actions call this once so the controller is not borrowed
     /// again while the first borrow is still alive.
     pub fn select_import(&mut self, index: usize) -> Result<ThreadId, String> {
-        let result = self.import_session(index);
-        if result.is_ok() {
-            self.close_import();
-        }
-        result
+        let id = self.import_session(index)?;
+        self.connect(id)?;
+        self.close_import();
+        Ok(id)
     }
 
     fn materialize_import(&mut self, session: ImportSession) -> Result<ThreadId, String> {
@@ -2756,6 +2787,16 @@ impl Controller {
                         self.cli_errors.remove(&thread_id);
                     }
                 }
+                let title = self
+                    .chat
+                    .thread(thread_id)
+                    .filter(|thread| thread.title_edited)
+                    .map(|thread| thread.title.clone());
+                if let Some(title) = title
+                    && let Some(worker) = self.workers.get(&event.segment)
+                {
+                    let _ = worker.tx.send(WorkerCommand::SetTitle { title });
+                }
                 true
             }
             WorkerEventKind::PromptStarted { ticket } => {
@@ -2792,6 +2833,9 @@ impl Controller {
                     SessionUpdate::AvailableCommandsUpdate(update) => {
                         self.apply_available_commands(thread_id, event.segment, &update)
                     }
+                    SessionUpdate::SessionInfoUpdate(info) => {
+                        self.apply_session_info(thread_id, &info)
+                    }
                     SessionUpdate::CompactionUpdate(update) => ticket.is_some_and(|ticket| {
                         self.apply_compaction_update(thread_id, ticket, &update)
                     }),
@@ -2825,10 +2869,17 @@ impl Controller {
                     return false;
                 }
                 let mut commands_changed = false;
+                let mut titles_changed = false;
                 for notification in &updates {
-                    if let SessionUpdate::AvailableCommandsUpdate(update) = &notification.update {
-                        commands_changed |=
-                            self.apply_available_commands(thread_id, event.segment, update);
+                    match &notification.update {
+                        SessionUpdate::AvailableCommandsUpdate(update) => {
+                            commands_changed |=
+                                self.apply_available_commands(thread_id, event.segment, update);
+                        }
+                        SessionUpdate::SessionInfoUpdate(info) => {
+                            titles_changed |= self.apply_session_info(thread_id, info);
+                        }
+                        _ => {}
                     }
                 }
                 let entries = history_entries(updates);
@@ -2837,7 +2888,7 @@ impl Controller {
                     return false;
                 };
                 let history_changed = thread.insert_history(ids, entries);
-                commands_changed || history_changed
+                commands_changed || titles_changed || history_changed
             }
             WorkerEventKind::Permission {
                 session,
@@ -3293,6 +3344,19 @@ impl Controller {
         if let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) {
             thread.push_notice(ids, kind, text);
         }
+    }
+
+    fn apply_session_info(
+        &mut self,
+        thread_id: ThreadId,
+        info: &acp::wire::SessionInfoUpdate,
+    ) -> bool {
+        let Some(title) = info.title.value() else {
+            return false;
+        };
+        self.chat
+            .thread_mut(thread_id)
+            .is_some_and(|thread| thread.apply_adapter_title(title))
     }
 
     fn apply_available_commands(
@@ -4402,6 +4466,7 @@ struct Worker {
     session: SessionId,
     connection: Connection,
     embedded_context: bool,
+    title_supported: bool,
     current: Option<(TurnTicket, RequestId)>,
     permissions: HashMap<u64, ClientRequest>,
     pending_configs: HashMap<RequestId, PendingConfigRequest>,
@@ -4554,6 +4619,13 @@ impl Worker {
         });
     }
 
+    fn set_title(&mut self, title: String) {
+        if !self.title_supported || title.trim().is_empty() {
+            return;
+        }
+        let _ = self.connection.set_session_title(&self.session, &title);
+    }
+
     fn set_config(&mut self, seq: u64, option_id: String, value: SessionConfigOptionValue) {
         let request = acp::wire::SetSessionConfigOptionRequest::new(
             self.session.clone(),
@@ -4678,6 +4750,7 @@ enum SetupOutcome {
         modes: Option<Box<SessionModeState>>,
         models: Option<Box<LegacySessionModelState>>,
         embedded_context: bool,
+        title_supported: bool,
         replay: Vec<SessionNotification>,
         pending: Vec<WorkerCommand>,
     },
@@ -4729,47 +4802,58 @@ fn worker_main(
             return;
         }
     };
-    let (connection, session, config_options, modes, models, embedded_context, replay, mut pending) =
-        match outcome {
-            SetupOutcome::Ready {
-                connection,
-                session,
-                config_options,
-                modes,
-                models,
-                embedded_context,
-                replay,
-                pending,
-            } => (
-                connection,
-                session,
-                config_options,
-                modes,
-                models,
-                embedded_context,
-                replay,
-                pending,
-            ),
-            SetupOutcome::Stopped { pending } => {
-                if let Some((ticket, _, _)) = initial.as_ref()
-                    && pending
-                        .iter()
-                        .any(|command| matches!(command, WorkerCommand::Cancel))
-                {
-                    let _ = send_worker_event(
-                        &events,
-                        worker,
-                        segment,
-                        generation,
-                        WorkerEventKind::PromptFinished {
-                            ticket: *ticket,
-                            result: Ok(StopReason::Cancelled),
-                        },
-                    );
-                }
-                return;
+    let (
+        connection,
+        session,
+        config_options,
+        modes,
+        models,
+        embedded_context,
+        title_supported,
+        replay,
+        mut pending,
+    ) = match outcome {
+        SetupOutcome::Ready {
+            connection,
+            session,
+            config_options,
+            modes,
+            models,
+            embedded_context,
+            title_supported,
+            replay,
+            pending,
+        } => (
+            connection,
+            session,
+            config_options,
+            modes,
+            models,
+            embedded_context,
+            title_supported,
+            replay,
+            pending,
+        ),
+        SetupOutcome::Stopped { pending } => {
+            if let Some((ticket, _, _)) = initial.as_ref()
+                && pending
+                    .iter()
+                    .any(|command| matches!(command, WorkerCommand::Cancel))
+            {
+                let _ = send_worker_event(
+                    &events,
+                    worker,
+                    segment,
+                    generation,
+                    WorkerEventKind::PromptFinished {
+                        ticket: *ticket,
+                        result: Ok(StopReason::Cancelled),
+                    },
+                );
             }
-        };
+            return;
+        }
+    };
     if !replay.is_empty()
         && !send_worker_event(
             &events,
@@ -4792,6 +4876,7 @@ fn worker_main(
         session: session.clone(),
         connection,
         embedded_context,
+        title_supported,
         current: None,
         permissions: HashMap::new(),
         pending_configs: HashMap::new(),
@@ -4866,6 +4951,7 @@ fn worker_main(
                 option_id,
                 model_id,
             } => worker.set_model(seq, option_id, model_id),
+            WorkerCommand::SetTitle { title } => worker.set_title(title),
         }
     }
     if stopped || stop.load(Ordering::SeqCst) {
@@ -4920,6 +5006,7 @@ fn worker_main(
                     option_id,
                     model_id,
                 }) => worker.set_model(seq, option_id, model_id),
+                Ok(WorkerCommand::SetTitle { title }) => worker.set_title(title),
                 Ok(WorkerCommand::Shutdown) => {
                     worker.dismiss_permissions();
                     let _ = worker.connection.shutdown();
@@ -5024,6 +5111,11 @@ fn setup_connection(
         .agent_capabilities
         .prompt_capabilities
         .embedded_context;
+    let title_supported = initialized
+        .agent_capabilities
+        .session_capabilities
+        .title
+        .is_some();
     if let Some(existing) = existing {
         let session_id = SessionId::new(existing.session_id.as_str());
         let resume = initialized
@@ -5041,6 +5133,7 @@ fn setup_connection(
                 &launch_command,
                 &initialized.auth_methods,
                 embedded_context,
+                title_supported,
                 mcp_servers,
                 stop,
                 commands,
@@ -5054,6 +5147,7 @@ fn setup_connection(
                 &session_id,
                 workspace,
                 embedded_context,
+                title_supported,
                 mcp_servers,
                 stop,
                 commands,
@@ -5069,6 +5163,7 @@ fn setup_connection(
                 &launch_command,
                 &initialized.auth_methods,
                 embedded_context,
+                title_supported,
                 mcp_servers,
                 stop,
                 commands,
@@ -5107,6 +5202,7 @@ fn setup_connection(
         modes: response.modes.map(Box::new),
         models: response.models.map(Box::new),
         embedded_context,
+        title_supported,
         replay: Vec::new(),
         pending,
     })
@@ -5121,6 +5217,7 @@ fn resume_existing(
     command: &Path,
     auth_methods: &[acp::AuthMethod],
     embedded_context: bool,
+    title_supported: bool,
     mcp_servers: &[crate::acp::wire::McpServer],
     stop: &AtomicBool,
     commands: &Receiver<WorkerCommand>,
@@ -5154,6 +5251,7 @@ fn resume_existing(
         modes: response.modes.map(Box::new),
         models: None,
         embedded_context,
+        title_supported,
         replay: Vec::new(),
         pending,
     })
@@ -5166,6 +5264,7 @@ fn load_existing(
     session_id: &SessionId,
     workspace: &Path,
     embedded_context: bool,
+    title_supported: bool,
     mcp_servers: &[crate::acp::wire::McpServer],
     stop: &AtomicBool,
     commands: &Receiver<WorkerCommand>,
@@ -5220,6 +5319,7 @@ fn load_existing(
                             modes: response.modes.map(Box::new),
                             models: None,
                             embedded_context,
+                            title_supported,
                             replay,
                             pending,
                         });

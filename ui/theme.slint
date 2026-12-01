@@ -44,6 +44,8 @@ export struct Thread {
     agent: string,
     time: string,
     running: bool,
+    // False once the chat owns an ACP session; the workspace is fixed then.
+    workspace-editable: bool,
     // "idle" | "running" | "cancelling" | "failed" | "disconnected"
     state: string,
 }

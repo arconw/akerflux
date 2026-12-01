@@ -49,6 +49,8 @@ export component AppWindow inherits Window {
     in-out property <int> new-thread-agent-index;
     in property <int> new-thread-default-index: -1;
     in-out property <string> new-thread-default-agent;
+    in-out property <string> new-thread-workspace;
+    in property <string> new-thread-error;
     in property <[ChatItem]> items;
     in property <[Queued]> queue;
     in property <[DiffFile]> diff-files;
@@ -375,6 +377,8 @@ export component AppWindow inherits Window {
         agents: root.agents;
         agent-index <=> root.new-thread-agent-index;
         default-index: root.new-thread-default-index;
+        workspace <=> root.new-thread-workspace;
+        error: root.new-thread-error;
         close => { root.new-thread-close(); }
         submit => { root.new-thread-submit(); }
         set-default => { root.new-thread-set-default(); }

@@ -1302,6 +1302,22 @@ impl Connection {
     }
 
     /// Sets one advertised session configuration option by its stable ID.
+    /// Sets a session title through the unstable `session/set_title` method.
+    /// Only call this after the agent advertised `sessionCapabilities.title`.
+    pub fn set_session_title(
+        &self,
+        session_id: &crate::acp::wire::SessionId,
+        title: &str,
+    ) -> Result<RequestId> {
+        let request =
+            crate::acp::wire::SetSessionTitleRequest::new(session_id.clone(), title.to_owned());
+        let method = crate::acp::wire::AGENT_METHOD_NAMES.session_set_title;
+        let params = serde_json::to_value(request).map_err(|error| Error::InvalidArgument {
+            message: format!("could not encode {method} params: {error}"),
+        })?;
+        self.start_request(method, &params)
+    }
+
     pub fn set_session_config_option(
         &self,
         session_id: &crate::acp::wire::SessionId,

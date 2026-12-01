@@ -1547,6 +1547,43 @@ fn import_reports_empty_error_and_unsupported_states() {
 }
 
 #[test]
+fn imported_session_loads_history_without_a_prompt() {
+    let dir = temp_dir();
+    let list_cwd = workspace(&dir, "load-without-prompt");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_list_cwd("list-load", list_cwd),
+    );
+    assert!(controller.start_import(AgentId::OpenCode));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.import_state().status() == "ready"
+            && !controller.import_state().sessions.is_empty()
+    });
+    let thread = controller
+        .select_import(0)
+        .expect("select imported session");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("history answer")
+    });
+    assert!(
+        joined(&controller, thread, MessageKind::Agent).contains("history answer"),
+        "the imported history must arrive without sending a prompt"
+    );
+    assert_eq!(
+        texts(&controller, thread, MessageKind::User),
+        ["history question"]
+    );
+    assert!(
+        controller
+            .thread(thread)
+            .expect("thread")
+            .completed_turns
+            .is_empty()
+    );
+    controller.shutdown();
+}
+
+#[test]
 fn imported_session_loads_history_before_the_live_turn() {
     let dir = temp_dir();
     let list_cwd = workspace(&dir, "load-history");
@@ -2095,6 +2132,51 @@ fn rename_is_local_and_never_contacts_the_adapter() {
         !controller.rename(thread, "Another"),
         "unchanged titles are ignored"
     );
+    controller.shutdown();
+}
+
+#[test]
+fn adapter_title_updates_an_untouched_chat() {
+    let dir = temp_dir();
+    let mut controller = Controller::load(None, fixture("titles"));
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "title"));
+    assert!(controller.send(thread, "hello"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller
+                .thread(thread)
+                .is_some_and(|thread| thread.title == "Generated title")
+    });
+    let thread = controller.thread(thread).expect("thread");
+    assert!(!thread.title_edited);
+    controller.shutdown();
+}
+
+#[test]
+fn local_rename_syncs_to_the_adapter_and_sticks() {
+    let dir = temp_dir();
+    let marker = dir.path().join("title-marker");
+    let mut controller = Controller::load(None, fixture_with_marker("titles", marker.clone()));
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "rename-title"));
+    assert!(controller.send(thread, "hello"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller
+                .thread(thread)
+                .is_some_and(|thread| thread.title == "Generated title")
+    });
+    assert!(controller.rename(thread, "My title"));
+    wait_for_marker(&marker, "set_title:My title", TIMEOUT);
+    assert!(controller.send(thread, "again"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller
+                .thread(thread)
+                .is_some_and(|thread| thread.completed_turns.len() == 2)
+    });
+    let thread = controller.thread(thread).expect("thread");
+    assert_eq!(thread.title, "My title");
+    assert!(thread.title_edited);
     controller.shutdown();
 }
 

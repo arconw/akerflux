@@ -216,12 +216,31 @@ fn new_chat_picker_filters_agents_and_remembers_default() {
         bridge.controller.borrow().ui_settings().default_agent,
         Some(AgentId::Codex)
     );
+    let workspace = ui.get_new_thread_workspace().to_string();
+    assert!(Path::new(&workspace).is_absolute());
+    ui.set_new_thread_workspace("relative/path".into());
+    ui.invoke_new_thread_submit();
+    assert!(ui.get_new_thread_open());
+    assert!(!ui.get_new_thread_error().is_empty());
+    assert_eq!(bridge.controller.borrow().threads().len(), 0);
+    ui.set_new_thread_workspace(workspace.clone().into());
     ui.invoke_new_thread_submit();
     assert!(!ui.get_new_thread_open());
     assert_eq!(bridge.controller.borrow().threads().len(), 1);
     assert_eq!(
         bridge.controller.borrow().threads()[0].agent,
         AgentId::Codex
+    );
+    assert_eq!(
+        bridge.controller.borrow().threads()[0].workspace,
+        PathBuf::from(workspace)
+    );
+    assert!(
+        !ui.get_threads()
+            .row_data(0)
+            .expect("created thread row")
+            .workspace_editable,
+        "a bound chat must not expose an editable workspace"
     );
 
     assert!(bridge.save().expect("save default agent"));
@@ -398,8 +417,9 @@ fn composer_layout() {
         "token usage sits at the top right of the chat"
     );
     let send_position = send.absolute_position();
-    assert!(send_position.y >= input_position.y);
-    assert!(send_position.y + send.size().height <= input_position.y + input_size.height);
+    let send_size = send.size();
+    assert!(send_position.y + send_size.height >= input_position.y);
+    assert!(send_position.y <= input_position.y + input_size.height);
     assert!(
         send_position.x >= input_right,
         "text must not run under Send"
@@ -416,6 +436,26 @@ fn composer_layout() {
         "session option dropdowns stay visible"
     );
     assert!(dropdown.absolute_position().y >= input_bottom);
+
+    input.mock_single_click(PointerEventButton::Left);
+    let draft: SharedString = "ф".repeat(1200).into();
+    key_event(&ui, draft.clone(), true);
+    key_event(&ui, draft, false);
+    let viewport = ElementHandle::find_by_element_id(&ui, "ChatPane::composer-viewport")
+        .next()
+        .expect("composer viewport");
+    let scrollbar = ElementHandle::find_by_element_id(&ui, "ChatPane::composer-scrollbar")
+        .next()
+        .expect("composer scrollbar");
+    let thumb = ElementHandle::find_by_element_id(&ui, "ChatPane::composer-scrollbar-thumb")
+        .next()
+        .expect("composer scrollbar thumb");
+    assert!(
+        input.size().height > viewport.size().height,
+        "long drafts scroll inside the editor"
+    );
+    assert!(scrollbar.size().height > 0.0);
+    assert!(thumb.size().height < viewport.size().height);
 }
 
 fn right_panel_fills_the_window() {

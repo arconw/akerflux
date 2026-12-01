@@ -89,12 +89,14 @@ export component NewThreadDialog inherits DialogFrame {
     in property <[string]> agents;
     in-out property <int> agent-index;
     in property <int> default-index: -1;
+    in-out property <string> workspace;
+    in property <string> error;
     callback submit;
     callback set-default;
 
     heading: "New chat";
-    description: "Choose an enabled CLI for this chat.";
-    dialog-height: 280px;
+    description: "Choose an enabled CLI and the workspace for this chat.";
+    dialog-height: 360px;
 
     Text {
         text: "CLI";
@@ -118,6 +120,23 @@ export component NewThreadDialog inherits DialogFrame {
             : "Set a default to preselect it next time.";
         font-size: 11px;
         color: Theme.muted;
+        wrap: word-wrap;
+    }
+
+    Text {
+        text: "Workspace";
+        font-size: 11px;
+        font-weight: 600;
+        color: Theme.faint;
+    }
+    Field {
+        text <=> root.workspace;
+        placeholder: "/absolute/path/to/project";
+    }
+    if root.error != "": Text {
+        text: root.error;
+        font-size: 11px;
+        color: Theme.danger;
         wrap: word-wrap;
     }
 

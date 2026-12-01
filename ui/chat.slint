@@ -659,7 +659,7 @@ export component ChatPane inherits Rectangle {
                     border-radius: 6px;
                     background: workspace-input.has-focus ? Theme.bg : transparent;
                     border-width: 1px;
-                    border-color: workspace-input.has-focus ? Theme.accent.with-alpha(60%) : Theme.border;
+                    border-color: workspace-input.has-focus && root.thread.workspace-editable ? Theme.accent.with-alpha(60%) : Theme.border;
                     HorizontalLayout {
                         padding-left: 7px;
                         padding-right: 7px;
@@ -678,7 +678,12 @@ export component ChatPane inherits Rectangle {
                             color: Theme.muted;
                             vertical-alignment: center;
                             single-line: true;
-                            accepted => { root.workspace-updated(self.text); }
+                            read-only: !root.thread.workspace-editable;
+                            accepted => {
+                                if root.thread.workspace-editable {
+                                    root.workspace-updated(self.text);
+                                }
+                            }
                         }
                     }
                 }
@@ -948,8 +953,8 @@ export component ChatPane inherits Rectangle {
                     padding-bottom: 8px;
                     spacing: 10px;
 
-                    Rectangle {
-                        height: max(Settings.input-font * 2.8, min(input.preferred-height, Settings.input-font * 12));
+                    composer-viewport := Rectangle {
+                        height: max(Settings.input-font * 2.8, min(input.preferred-height, Settings.input-font * 18));
                         clip: true;
 
                         HorizontalLayout {
@@ -958,58 +963,80 @@ export component ChatPane inherits Rectangle {
                             input-area := Rectangle {
                                 horizontal-stretch: 1;
                                 clip: true;
-                                input := TextInput {
+                                input-scroll := Flickable {
                                     width: 100%;
-                                    font-size: Settings.input-font;
-                                    color: Theme.text;
-                                    selection-background-color: Theme.selection-bg;
-                                    selection-foreground-color: Theme.selection-fg;
-                                    wrap: word-wrap;
-                                    single-line: false;
-                                    accessible-label: "Message input";
-                                    key-pressed(event) => {
-                                        if event.text == Key.Return && !event.modifiers.shift {
-                                            root.submit();
-                                            return accept;
-                                        }
-                                        if event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
-                                            if !event.modifiers.shift {
-                                                if event.text == "a" || event.text == "A" {
-                                                    self.select-all();
-                                                    return accept;
-                                                }
-                                                if event.text == "c" || event.text == "C" {
-                                                    self.copy();
-                                                    return accept;
-                                                }
-                                                if event.text == "x" || event.text == "X" {
-                                                    self.cut();
-                                                    return accept;
-                                                }
-                                                if event.text == "v" || event.text == "V" {
-                                                    self.paste();
-                                                    return accept;
-                                                }
-                                                if event.text == "z" || event.text == "Z" {
-                                                    self.undo();
-                                                    return accept;
-                                                }
-                                                if event.text == "y" || event.text == "Y" {
+                                    height: 100%;
+                                    mouse-drag-pan-enabled: false;
+                                    input := TextInput {
+                                        x: 0;
+                                        y: 0;
+                                        width: max(40px, input-area.width - 6px);
+                                        height: self.preferred-height;
+                                        font-size: Settings.input-font;
+                                        color: Theme.text;
+                                        selection-background-color: Theme.selection-bg;
+                                        selection-foreground-color: Theme.selection-fg;
+                                        wrap: word-wrap;
+                                        single-line: false;
+                                        accessible-label: "Message input";
+                                        key-pressed(event) => {
+                                            if event.text == Key.Return && !event.modifiers.shift {
+                                                root.submit();
+                                                return accept;
+                                            }
+                                            if event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+                                                if !event.modifiers.shift {
+                                                    if event.text == "a" || event.text == "A" {
+                                                        self.select-all();
+                                                        return accept;
+                                                    }
+                                                    if event.text == "c" || event.text == "C" {
+                                                        self.copy();
+                                                        return accept;
+                                                    }
+                                                    if event.text == "x" || event.text == "X" {
+                                                        self.cut();
+                                                        return accept;
+                                                    }
+                                                    if event.text == "v" || event.text == "V" {
+                                                        self.paste();
+                                                        return accept;
+                                                    }
+                                                    if event.text == "z" || event.text == "Z" {
+                                                        self.undo();
+                                                        return accept;
+                                                    }
+                                                    if event.text == "y" || event.text == "Y" {
+                                                        self.redo();
+                                                        return accept;
+                                                    }
+                                                } else if event.text == "z" || event.text == "Z" {
                                                     self.redo();
                                                     return accept;
                                                 }
-                                            } else if event.text == "z" || event.text == "Z" {
-                                                self.redo();
-                                                return accept;
                                             }
+                                            return reject;
                                         }
-                                        return reject;
+
+                                    }
+                                }
+                                if input.preferred-height > input-area.height: composer-scrollbar := Rectangle {
+                                    x: parent.width - 4px;
+                                    width: 4px;
+                                    height: parent.height;
+                                    background: transparent;
+                                    composer-scrollbar-thumb := Rectangle {
+                                        width: 4px;
+                                        height: max(14px, parent.height * parent.height / input.preferred-height);
+                                        border-radius: 2px;
+                                        background: Theme.border-strong;
+                                        y: (parent.height - self.height) * clamp(-input-scroll.content-y / max(1px, input.preferred-height - input-area.height), 0, 1);
                                     }
                                 }
                                 if input.text == "": Text {
                                     x: 0;
                                     y: 0;
-                                    width: 100%;
+                                    width: max(40px, input-area.width - 6px);
                                     text: root.thread.state == "disconnected"
                                         ? "Disconnected — create a new thread to continue"
                                         : root.thread.running ? "Agent is working — your message will be queued"

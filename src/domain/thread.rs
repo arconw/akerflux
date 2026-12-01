@@ -222,6 +222,9 @@ pub enum FinishOutcome {
 pub struct Thread {
     pub id: ThreadId,
     pub title: String,
+    /// A title the user chose locally. Adapter-generated titles do not replace it.
+    #[serde(default)]
+    pub title_edited: bool,
     pub workspace: PathBuf,
     pub agent: AgentId,
     #[serde(default)]
@@ -258,6 +261,7 @@ impl Thread {
         Self {
             id,
             title: title.into(),
+            title_edited: false,
             workspace: workspace.into(),
             agent,
             segments: Vec::new(),
@@ -272,6 +276,17 @@ impl Thread {
             pending_send_now: None,
             dispatch_paused: false,
         }
+    }
+
+    /// Applies a title reported by the adapter unless the user renamed the
+    /// chat locally. Returns whether the visible title changed.
+    pub fn apply_adapter_title(&mut self, title: &str) -> bool {
+        let title = title.trim();
+        if title.is_empty() || self.title_edited || self.title == title {
+            return false;
+        }
+        self.title = title.to_owned();
+        true
     }
 
     /// Updates the workspace a new session will use. The path is explicit and

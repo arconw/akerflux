@@ -164,6 +164,7 @@ fn thread_row(thread: &crate::domain::Thread, state: &str) -> Thread {
         agent: thread.agent.display_name().into(),
         time: "".into(),
         running: matches!(state, "running" | "cancelling"),
+        workspace_editable: thread.active_segment.is_none(),
         state: state.into(),
     }
 }
@@ -1860,11 +1861,12 @@ impl AppBridge {
                 (ui.as_weak(), controller.clone(), agent_configs.clone());
             ui.on_new_thread(move || {
                 let Some(ui) = weak.upgrade() else { return };
-                let (agent, default_agent) = {
+                let (agent, default_agent, workspace) = {
                     let controller = controller.borrow();
                     (
                         new_thread_agent(&controller, &cfgs),
                         controller.ui_settings().default_agent,
+                        new_thread_workspace(&controller),
                     )
                 };
                 let Some(agent) = agent else {
@@ -1896,6 +1898,8 @@ impl AppBridge {
                         .unwrap_or("")
                         .into(),
                 );
+                ui.set_new_thread_workspace(workspace.display().to_string().into());
+                ui.set_new_thread_error("".into());
                 ui.set_startup_notice("".into());
                 ui.set_new_thread_open(true);
             });
@@ -1928,14 +1932,23 @@ impl AppBridge {
                     );
                     return;
                 };
-                let workspace = {
-                    let controller = controller.borrow();
-                    new_thread_workspace(&controller)
-                };
+                let workspace = ui.get_new_thread_workspace().trim().to_owned();
+                if workspace.is_empty() {
+                    ui.set_new_thread_error("Enter an absolute workspace path.".into());
+                    return;
+                }
+                let path = std::path::Path::new(&workspace);
+                if !path.is_absolute() || !path.is_dir() {
+                    ui.set_new_thread_error(
+                        "Workspace must be an existing absolute directory.".into(),
+                    );
+                    return;
+                }
                 ui.set_new_thread_open(false);
+                ui.set_new_thread_error("".into());
                 let connected = {
                     let mut controller = controller.borrow_mut();
-                    let id = controller.create_thread(agent, workspace);
+                    let id = controller.create_thread(agent, path.to_path_buf());
                     controller.connect(id)
                 };
                 if let Err(error) = connected {
@@ -2905,6 +2918,7 @@ mod tests {
             agent: "OpenCode".into(),
             time: "".into(),
             running: false,
+            workspace_editable: false,
             state: "idle".into(),
         };
         let model = VecModel::default();
