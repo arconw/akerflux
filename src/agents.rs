@@ -68,6 +68,17 @@ impl AgentId {
         }
     }
 
+    /// A concrete next step for an adapter that reported an authentication
+    /// error.
+    #[must_use]
+    pub const fn login_hint(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Run `claude` and sign in, then test the agent again.",
+            Self::Codex => "Run `codex login`, then test the agent again.",
+            Self::OpenCode => "Run `opencode auth login`, then test the agent again.",
+        }
+    }
+
     /// Resolves the stable ID used by the store, IPC and CLI.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
@@ -195,7 +206,13 @@ pub fn check_fields(
     env: &str,
     timeout: Duration,
 ) -> Result<AgentCheck, CheckError> {
-    probe(launch_from_fields(command, args, env)?, timeout)
+    check_launch(launch_from_fields(command, args, env)?, timeout)
+}
+
+/// Runs the same bounded initialize handshake against an already prepared
+/// launch, including non-persisted environment overrides.
+pub fn check_launch(launch: Launch, timeout: Duration) -> Result<AgentCheck, CheckError> {
+    probe(launch, timeout)
 }
 
 fn probe(launch: Launch, timeout: Duration) -> Result<AgentCheck, CheckError> {

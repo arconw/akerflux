@@ -7,6 +7,7 @@ use crate::app::{
     login_hint,
 };
 use crate::domain::{Message, MessageKind, ThreadId, ToolStatus, TurnId};
+use crate::managed::{self, ManagedStatus};
 use crate::store::{AgentSetting, Store, UiSettings};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::{
@@ -1188,9 +1189,51 @@ fn agent_defaults(controller: &Controller) -> Vec<AgentConfig> {
             if saved.is_none() {
                 config.enabled = !config.cli_path.is_empty();
             }
+            apply_managed_status(&mut config, &controller.managed_status(spec.id));
             config
         })
         .collect()
+}
+
+fn apply_managed_status(config: &mut AgentConfig, status: &ManagedStatus) {
+    config.managed = status.installed;
+    config.managed_version = status.version.clone().unwrap_or_default().into();
+    config.install_status = status.state.clone().into();
+    config.install_progress = status.progress;
+    config.install_detail = status.detail.clone().into();
+    config.install_can_cancel = matches!(
+        status.state.as_str(),
+        "downloading" | "verifying" | "installing" | "checking"
+    );
+}
+
+fn sync_managed_configs(cfgs: &VecModel<AgentConfig>, controller: &Controller) {
+    for index in 0..cfgs.row_count() {
+        let Some(mut config) = cfgs.row_data(index) else {
+            continue;
+        };
+        let Some(agent) = agent_from_config(&config) else {
+            continue;
+        };
+        if let Some(setting) = controller
+            .agent_settings()
+            .agents
+            .iter()
+            .find(|setting| setting.id == agent.as_str())
+            && (config.command.as_str() != setting.command.as_str()
+                || config.args.as_str() != setting.args.as_str()
+                || config.env.as_str() != setting.env.as_str()
+                || config.enabled != setting.enabled)
+        {
+            config.command = setting.command.clone().into();
+            config.args = setting.args.clone().into();
+            config.env = setting.env.clone().into();
+            config.enabled = setting.enabled;
+            detect_agent(&mut config);
+        }
+        apply_managed_status(&mut config, &controller.managed_status(agent));
+        cfgs.set_row_data(index, config);
+    }
 }
 
 /// Resolves the CLI and ACP command paths and derives actionable status text.
@@ -1233,7 +1276,10 @@ fn login_status(config: &AgentConfig, message: &str) -> (String, String) {
     }
     let hint = agent_from_config(config).map_or_else(
         || "Sign in with the adapter's own login flow, then test again.".to_owned(),
-        |agent| login_hint(agent).to_owned(),
+        |agent| {
+            managed::login_hint_for_command(agent, config.command.as_str())
+                .unwrap_or_else(|| login_hint(agent).to_owned())
+        },
     );
     ("login-required".into(), format!("{message} {hint}"))
 }
@@ -1351,6 +1397,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
 pub struct AppBridge {
     pub controller: Shared<Controller>,
     pub view: Shared<ViewState>,
+    agent_configs: Rc<VecModel<AgentConfig>>,
     api: Shared<Option<ApiServer>>,
     _check_timer: Timer,
     _plugin_timer: Timer,
@@ -2142,6 +2189,42 @@ impl AppBridge {
 
         {
             let cfgs = agent_configs.clone();
+            let controller = controller.clone();
+            ui.on_agent_install(move |i| {
+                let i = i as usize;
+                let Some(mut config) = cfgs.row_data(i) else {
+                    return;
+                };
+                let Some(agent) = agent_from_config(&config) else {
+                    config.install_status = "failed".into();
+                    config.install_detail = "This agent has no managed package.".into();
+                    cfgs.set_row_data(i, config);
+                    return;
+                };
+                let result = {
+                    let mut controller = controller.borrow_mut();
+                    if matches!(
+                        config.install_status.as_str(),
+                        "downloading" | "verifying" | "installing" | "checking"
+                    ) {
+                        controller.cancel_managed_install(agent)
+                    } else {
+                        controller.start_managed_install(agent)
+                    }
+                };
+                match result {
+                    Ok(status) => apply_managed_status(&mut config, &status),
+                    Err(error) => {
+                        config.install_status = "failed".into();
+                        config.install_detail = error.into();
+                    }
+                }
+                cfgs.set_row_data(i, config);
+            });
+        }
+
+        {
+            let cfgs = agent_configs.clone();
             ui.on_agents_rescan(move || {
                 for i in 0..cfgs.row_count() {
                     if let Some(mut a) = cfgs.row_data(i) {
@@ -2436,6 +2519,7 @@ impl AppBridge {
         {
             let (weak, controller, view, api) =
                 (ui.as_weak(), controller.clone(), view.clone(), api.clone());
+            let cfgs = agent_configs.clone();
             poll_timer.start(TimerMode::Repeated, Duration::from_millis(40), move || {
                 let mut changed = controller.borrow_mut().poll();
                 changed |= run_pending_plugin_action(&controller, &view);
@@ -2444,6 +2528,9 @@ impl AppBridge {
                 if stopped {
                     let _ = slint::quit_event_loop();
                     return;
+                }
+                if changed {
+                    sync_managed_configs(&cfgs, &controller.borrow());
                 }
                 if let Some(ui) = weak.upgrade() {
                     let controller = controller.borrow();
@@ -2469,6 +2556,7 @@ impl AppBridge {
         Self {
             controller,
             view,
+            agent_configs,
             api,
             _check_timer: check_timer,
             _plugin_timer: plugin_timer,
@@ -2487,6 +2575,9 @@ impl AppBridge {
             let _ = slint::quit_event_loop();
         }
         let controller = self.controller.borrow();
+        if changed {
+            sync_managed_configs(&self.agent_configs, &controller);
+        }
         let mut view = self.view.borrow_mut();
         if changed {
             refresh(ui, &controller, &mut view);

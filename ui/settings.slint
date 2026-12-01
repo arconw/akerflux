@@ -322,6 +322,7 @@ component AgentCard inherits Rectangle {
     // field: "enabled" | "command" | "args" | "env"
     callback edited(string, string);
     callback test;
+    callback install;
 
     property <bool> open;
     property <color> status-color: agent.status == "connected" || agent.status == "ready" ? Theme.success
@@ -333,6 +334,11 @@ component AgentCard inherits Rectangle {
         : agent.status == "checking" ? "Checking..."
         : agent.status == "login-required" ? "Sign-in required"
         : agent.status == "failed" ? "Connection failed" : "Not installed";
+    property <bool> installing: agent.install-status == "downloading"
+        || agent.install-status == "verifying" || agent.install-status == "installing"
+        || agent.install-status == "checking";
+    property <string> install-button: root.installing ? "Cancel"
+        : agent.managed ? "Reinstall" : "Download & Install";
 
     border-radius: 10px;
     background: Theme.bg;
@@ -378,7 +384,14 @@ component AgentCard inherits Rectangle {
                 y: (parent.height - self.height) / 2;
                 subtle: true;
                 text: "Test";
+                enabled: !root.installing;
                 clicked => { root.test(); }
+            }
+            Button {
+                y: (parent.height - self.height) / 2;
+                subtle: !root.installing;
+                text: root.install-button;
+                clicked => { root.install(); }
             }
             IconButton {
                 y: (parent.height - self.height) / 2;
@@ -406,6 +419,26 @@ component AgentCard inherits Rectangle {
                 text: root.agent.detail;
                 font-size: 11px;
                 color: root.status-color;
+                wrap: word-wrap;
+            }
+            if root.installing: Rectangle {
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.border;
+                Rectangle {
+                    width: root.agent.install-progress < 0 ? parent.width * 0.35
+                        : parent.width * max(root.agent.install-progress, 0) / 100;
+                    height: parent.height;
+                    border-radius: 2px;
+                    background: Theme.warning;
+                }
+            }
+            if root.agent.install-detail != "": Text {
+                text: root.agent.install-detail;
+                font-size: 11px;
+                color: root.agent.install-status == "failed" ? Theme.danger
+                    : root.agent.install-status == "installed" ? Theme.success
+                    : Theme.muted;
                 wrap: word-wrap;
             }
         }
@@ -441,6 +474,7 @@ component AgentsPage inherits VerticalLayout {
     in property <[AgentConfig]> agents;
     callback edited(int, string, string);
     callback test(int);
+    callback install(int);
     callback rescan;
 
     spacing: 10px;
@@ -468,6 +502,7 @@ component AgentsPage inherits VerticalLayout {
         agent: a;
         edited(field, v) => { root.edited(i, field, v); }
         test => { root.test(i); }
+        install => { root.install(i); }
     }
 }
 
@@ -815,6 +850,7 @@ export component SettingsDialog inherits Rectangle {
     callback close;
     callback agent-edited(int, string, string);
     callback agent-test(int);
+    callback agent-install(int);
     callback agents-rescan;
     callback terminal-group-toggled(string, bool);
     callback terminal-action-toggled(string, bool);
@@ -954,6 +990,7 @@ export component SettingsDialog inherits Rectangle {
                             agents: root.agents;
                             edited(i, f, v) => { root.agent-edited(i, f, v); }
                             test(i) => { root.agent-test(i); }
+                            install(i) => { root.agent-install(i); }
                             rescan => { root.agents-rescan(); }
                         }
                         if root.page == 2: PluginsPage {

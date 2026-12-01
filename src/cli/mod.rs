@@ -587,7 +587,7 @@ fn command_sessions(globals: &Globals, args: &[String]) -> Result<i32, CliError>
 fn command_agents(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     let Some(action) = args.first().map(String::as_str) else {
         return Err(CliError::Usage(
-            "agents requires list, config or check".into(),
+            "agents requires list, config, check, catalog, install, status or cancel".into(),
         ));
     };
     let mut rest = args[1..].to_vec();
@@ -595,6 +595,51 @@ fn command_agents(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
         "list" => {
             let value = call(globals, "agents.list", json!({}))?;
             print_value(globals, "agents.list", &value);
+        }
+        "catalog" => {
+            ensure_positional(&rest, 0, "agents catalog takes no arguments")?;
+            let value = call(globals, "agents.catalog", json!({}))?;
+            print_value(globals, "agents.catalog", &value);
+        }
+        "install" => {
+            let wait = take_switch(&mut rest, "--wait");
+            let timeout = take_value(&mut rest, "--timeout-ms")?;
+            let agent = take_positional(&mut rest, "agent")?;
+            ensure_positional(&rest, 0, "agents install accepts one agent")?;
+            let mut value = call(globals, "agents.install", json!({ "agent": agent }))?;
+            if wait {
+                let timeout = match timeout {
+                    Some(value) => parse_u64(&value, "timeout")?,
+                    None => 600_000,
+                };
+                let deadline = Instant::now() + Duration::from_millis(timeout);
+                while is_managed_running(&value) {
+                    if Instant::now() >= deadline {
+                        return Err(CliError::Usage(
+                            "timed out waiting for the managed installation".into(),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    value = call(
+                        globals,
+                        "agents.install.status",
+                        json!({ "agent": value["install"]["agent"].clone() }),
+                    )?;
+                }
+            }
+            print_value(globals, "agents.install", &value);
+        }
+        "status" => {
+            let agent = take_positional(&mut rest, "agent")?;
+            ensure_positional(&rest, 0, "agents status accepts one agent")?;
+            let value = call(globals, "agents.install.status", json!({ "agent": agent }))?;
+            print_value(globals, "agents.install", &value);
+        }
+        "cancel" => {
+            let agent = take_positional(&mut rest, "agent")?;
+            ensure_positional(&rest, 0, "agents cancel accepts one agent")?;
+            let value = call(globals, "agents.install.cancel", json!({ "agent": agent }))?;
+            print_value(globals, "agents.install", &value);
         }
         "config" => {
             let enabled = take_value(&mut rest, "--enabled")?;
@@ -637,6 +682,13 @@ fn command_agents(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
         other => return Err(CliError::Usage(format!("unknown agents action {other}"))),
     }
     Ok(0)
+}
+
+fn is_managed_running(value: &Value) -> bool {
+    matches!(
+        value["install"]["state"].as_str(),
+        Some("downloading" | "verifying" | "installing" | "checking")
+    )
 }
 
 fn command_session(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
@@ -1283,6 +1335,8 @@ fn print_value(globals: &Globals, command: &str, value: &Value) {
         "threads.read" => print_thread(value),
         "queue.list" | "queue.edit" | "queue.remove" | "queue.send_now" => print_queue(value),
         "agents.list" => print_agents(value),
+        "agents.catalog" => print_agents_catalog(value),
+        "agents.install" => print_managed_install(value),
         "plugins.list" => print_plugins(value),
         "preferences.get" | "preferences.set" => print_preferences(value),
         "terminal.policy" => print_terminal_policy(value),
@@ -1422,6 +1476,56 @@ fn print_agents(value: &Value) {
                 .unwrap_or(false)
         );
     }
+}
+
+fn print_agents_catalog(value: &Value) {
+    let target = value.get("target").and_then(Value::as_str).unwrap_or("");
+    println!("target: {target}");
+    for agent in value
+        .get("agents")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let supported = agent
+            .get("supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        println!(
+            "{}\t{}\t{}\t{}",
+            agent.get("agent").and_then(Value::as_str).unwrap_or(""),
+            agent.get("version").and_then(Value::as_str).unwrap_or(""),
+            if supported {
+                "supported"
+            } else {
+                "unsupported"
+            },
+            agent
+                .get("supported_targets")
+                .and_then(Value::as_array)
+                .map_or_else(String::new, |targets| {
+                    targets
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+        );
+    }
+}
+
+fn print_managed_install(value: &Value) {
+    let Some(install) = value.get("install") else {
+        return;
+    };
+    println!(
+        "{}\t{}\t{}%\t{}\t{}",
+        install.get("agent").and_then(Value::as_str).unwrap_or(""),
+        install.get("state").and_then(Value::as_str).unwrap_or(""),
+        install.get("progress").and_then(Value::as_i64).unwrap_or(0),
+        install.get("version").and_then(Value::as_str).unwrap_or(""),
+        install.get("detail").and_then(Value::as_str).unwrap_or("")
+    );
 }
 
 fn print_plugins(value: &Value) {
@@ -1588,6 +1692,9 @@ Commands:
   sessions list|state|import|reconnect
                                     Adapter session import and reconnect
   agents list|config|check          Adapter discovery, launch config and checks
+  agents catalog                    Pinned managed packages for this platform
+  agents install <agent> [--wait]   Download, verify and install a managed agent
+  agents status|cancel <agent>      Managed installation progress and cancellation
   session options|configure         Live adapter session options
   preferences get|set               Persisted application preferences
   events watch                      Stream scoped change events as JSON

@@ -9,6 +9,7 @@ pub mod cli;
 pub mod domain;
 pub mod extensions;
 pub mod git_diff;
+pub mod managed;
 pub mod mcp;
 pub mod store;
 pub mod ui;

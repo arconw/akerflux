@@ -586,6 +586,45 @@ pub fn operations() -> Vec<OperationSpec> {
             false,
         ),
         spec(
+            "agents.catalog",
+            "agents",
+            "Report the pinned managed packages supported by this OS and architecture.",
+            empty_params(),
+            result(
+                json!({ "target": string(), "agents": json!({ "type": "array" }) }),
+                &["target", "agents"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "agents.install",
+            "agents",
+            "Start a verified managed installation and ACP check on a worker.",
+            params(json!({ "agent": string() }), &["agent"]),
+            result(json!({ "install": object() }), &["install"]),
+            true,
+            false,
+        ),
+        spec(
+            "agents.install.status",
+            "agents",
+            "Report managed installation progress, selection and the last check.",
+            params(json!({ "agent": string() }), &["agent"]),
+            result(json!({ "install": object() }), &["install"]),
+            false,
+            false,
+        ),
+        spec(
+            "agents.install.cancel",
+            "agents",
+            "Cancel a running managed installation without changing the selected launch.",
+            params(json!({ "agent": string() }), &["agent"]),
+            result(json!({ "install": object() }), &["install"]),
+            false,
+            false,
+        ),
+        spec(
             "session.options",
             "session",
             "Report live adapter options, usage and compact availability.",
@@ -1055,7 +1094,8 @@ pub fn catalog_json(group: Option<&str>) -> Value {
             "mcp_bridge": true,
             "embedded_webview": false,
             "terminal_policy": true,
-            "terminal_policy_ui": true
+            "terminal_policy_ui": true,
+            "managed_agents": true
         }
     })
 }

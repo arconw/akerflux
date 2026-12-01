@@ -14,7 +14,7 @@ Threads list (left) · Agent chat (center) · Agent and File Diff tabs (right).
 - **Queue:** input sent while the agent is running is queued (like CLIs). Each item: send now, edit, cancel.
 - **Composer controls:** permission mode (manual, accept, plan, bypass), fast mode, reasoning, model.
 - **Settings:** theme, interface scale, font sizes, and expansion defaults for thinking and tool calls.
-- **Agents (settings):** like Zed's agent servers: each agent is a local ACP server over stdio (`command`, `args`, `env`), detected from PATH (CLI + ACP adapter), can be enabled and tested. Fixed set: Claude Code, Codex, OpenCode.
+- **Agents (settings):** like Zed's agent servers: each agent is a local ACP server over stdio (`command`, `args`, `env`), detected from PATH (CLI + ACP adapter), can be enabled and tested. Fixed set: Claude Code, Codex, OpenCode. **Download & Install** stages a pinned official package under the Akerflux profile, verifies its published digest, selects the app-owned launcher and runs the bounded ACP check. Progress, cancellation, sign-in guidance and rollback keep the previous working connection on failure.
 - **Plugins (settings):** install, inspect, configure, enable, disable, update and uninstall local plugin packages, with live status, capabilities, contributed commands, panel views and external URL surfaces.
 - **Agent terminal permissions:** the collapsed “Akerflux Terminal Command Permissions” section in Settings lists catalog groups and actions with all/none/mixed checkboxes. The persisted policy is enforced server-side on every agent call and applies immediately to running callers.
 - **Agent Skill:** the portable `akerflux` skill teaches agents to discover the live catalog, use explicit IDs and JSON output, handle permission failures and poll async work safely.
@@ -60,7 +60,16 @@ headlessly in `tests/ui_actions.rs`.
 ## Connecting agents
 
 Agents are local ACP servers over stdio. Configure `command`, `args` and `env`
-in Settings, or keep the PATH defaults:
+in Settings, or keep the PATH defaults. The Settings agent cards also offer
+**Download & Install** for the current OS and architecture. The managed catalog
+pins OpenCode 1.19.6, Codex ACP 2.12.1 with its Codex CLI 0.172.0 and Node.js
+24.11.1 runtime, and the standalone Claude ACP 0.113.0 archive with its paired
+CLI. Packages are staged and verified under `<profile>/managed/agents`; PATH,
+user-owned installations and CLI login data are left intact. Codex on musl Linux
+is reported as unsupported because no official portable Node build exists.
+The same operations are available as `akerflux agents catalog`,
+`akerflux agents install <agent> --wait`, `akerflux agents status <agent>` and
+`akerflux agents cancel <agent>`.
 
 - **OpenCode:** `opencode` / `acp`. Verified with 1.19.6 for initialize,
   streaming, cancel, session configuration, import/restart, handoff and fork.

@@ -236,7 +236,11 @@ impl Fingerprints {
         Self {
             threads,
             selection: controller.selection().map(ThreadId::get),
-            agents: serde_json::to_string(controller.agent_settings()).unwrap_or_default(),
+            agents: format!(
+                "{}|{}",
+                serde_json::to_string(controller.agent_settings()).unwrap_or_default(),
+                serde_json::to_string(&controller.managed_statuses()).unwrap_or_default()
+            ),
             preferences: serde_json::to_string(controller.ui_settings()).unwrap_or_default(),
             import: import_json(controller.import_state()).to_string(),
             permissions,
@@ -1445,6 +1449,29 @@ impl ApiServer {
                     "status": status
                 }))
             }
+            "agents.catalog" => Ok(crate::managed::catalog::current_catalog_json()),
+            "agents.install" => {
+                let agent = parse_agent(params.required_str("agent")?)?;
+                let status = controller.start_managed_install(agent).map_err(|error| {
+                    if error.to_ascii_lowercase().contains("already running") {
+                        ApiError::conflict(error)
+                    } else {
+                        ApiError::from_controller(error)
+                    }
+                })?;
+                Ok(json!({ "install": status }))
+            }
+            "agents.install.status" => {
+                let agent = parse_agent(params.required_str("agent")?)?;
+                Ok(json!({ "install": controller.managed_status(agent) }))
+            }
+            "agents.install.cancel" => {
+                let agent = parse_agent(params.required_str("agent")?)?;
+                let status = controller
+                    .cancel_managed_install(agent)
+                    .map_err(ApiError::invalid_state)?;
+                Ok(json!({ "install": status }))
+            }
             "agents.list" => Ok(json!({ "agents": agent_rows(controller) })),
             "agents.config" => {
                 let agent = parse_agent(params.required_str("agent")?)?;
@@ -2359,7 +2386,8 @@ fn agent_rows(controller: &Controller) -> Vec<Value> {
                 "status": status,
                 "detail": detail,
                 "cli_path": cli_path.map(|path| path.display().to_string()),
-                "command_path": command_path.map(|path| path.display().to_string())
+                "command_path": command_path.map(|path| path.display().to_string()),
+                "managed": controller.managed_status(spec.id)
             })
         })
         .collect()

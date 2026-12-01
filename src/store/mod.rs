@@ -10,6 +10,7 @@ mod settings;
 pub use settings::{AgentSetting, AgentSettings, MAX_SCALE_PERCENT, MIN_SCALE_PERCENT, UiSettings};
 
 use crate::domain::{ChatState, IdGenerator, Thread, ThreadId};
+use crate::managed::ManagedSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -32,6 +33,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub agents: AgentSettings,
     #[serde(default)]
+    pub managed: ManagedSettings,
+    #[serde(default)]
     pub ui: UiSettings,
 }
 
@@ -44,18 +47,30 @@ impl PersistedState {
             selection: None,
             ids: IdGenerator::new(),
             agents: AgentSettings::default(),
+            managed: ManagedSettings::default(),
             ui,
         }
     }
 
     #[must_use]
     pub fn from_chat(chat: &ChatState, agents: AgentSettings, ui: UiSettings) -> Self {
+        Self::from_chat_with_managed(chat, agents, ManagedSettings::default(), ui)
+    }
+
+    #[must_use]
+    pub fn from_chat_with_managed(
+        chat: &ChatState,
+        agents: AgentSettings,
+        managed: ManagedSettings,
+        ui: UiSettings,
+    ) -> Self {
         Self {
             version: CURRENT_VERSION,
             threads: chat.threads.clone(),
             selection: chat.selection,
             ids: chat.ids.clone(),
             agents,
+            managed,
             ui,
         }
     }
@@ -74,6 +89,7 @@ impl PersistedState {
         }
         ChatState::validate_threads(&self.threads, self.selection)?;
         self.agents.validate()?;
+        self.managed.validate()?;
         self.ui.validate()
     }
 }
@@ -220,6 +236,7 @@ impl Store {
             selection,
             ids,
             agents,
+            managed,
             ui,
             ..
         } = state;
@@ -231,6 +248,7 @@ impl Store {
             selection: chat.selection,
             ids: chat.ids,
             agents,
+            managed,
             ui,
         })
     }

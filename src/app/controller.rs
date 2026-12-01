@@ -17,7 +17,7 @@ use crate::acp::{
     PermissionOption, RequestId, ResumeSessionResponse, RpcError, SessionId, SessionInfo,
     SessionNotification, SessionUpdate, StopReason,
 };
-use crate::agents::{AgentId, LaunchError};
+use crate::agents::{self, AgentId, LaunchError};
 use crate::domain::{
     ChatState, ContextHandoff, FinishOutcome, HistoryEntry, IdGenerator, MessageKind, QueueEntryId,
     SegmentId, SendNowOutcome, SendOutcome, StopOutcome, Thread, ThreadId, ThreadStatus,
@@ -26,6 +26,10 @@ use crate::domain::{
 use crate::extensions::{
     ContributionKind, ExtensionHost, HookOutcome, PackageInspection, PluginSummary, PluginView,
     SurfaceSummary,
+};
+use crate::managed::{
+    self, InstallError, ManagedCheckStatus, ManagedInstall, ManagedSettings, ManagedStatus, Phase,
+    Plan,
 };
 use crate::store::{AgentSetting, AgentSettings, PersistedState, Store, UiSettings};
 use serde::Serialize;
@@ -317,6 +321,35 @@ struct ImportHandle {
     tx: Sender<ImportCommand>,
 }
 
+struct ManagedJob {
+    job: u64,
+    cancel: Arc<AtomicBool>,
+    status: ManagedStatus,
+    join: Option<JoinHandle<()>>,
+}
+
+struct ManagedOutcome {
+    install: ManagedInstall,
+    check: ManagedCheckStatus,
+}
+
+enum ManagedEventKind {
+    Progress {
+        state: String,
+        progress: i32,
+        detail: String,
+    },
+    Finished {
+        result: Box<Result<ManagedOutcome, InstallError>>,
+    },
+}
+
+struct ManagedEvent {
+    agent: AgentId,
+    job: u64,
+    kind: ManagedEventKind,
+}
+
 enum WorkerCommand {
     Prompt {
         ticket: TurnTicket,
@@ -454,6 +487,12 @@ pub struct Controller {
     import: ImportState,
     import_worker: Option<ImportHandle>,
     next_import: u64,
+    managed: ManagedSettings,
+    managed_root: Option<PathBuf>,
+    managed_jobs: HashMap<AgentId, ManagedJob>,
+    managed_tx: Sender<ManagedEvent>,
+    managed_rx: Receiver<ManagedEvent>,
+    next_managed: u64,
     permissions: Vec<PendingPermission>,
     pending_cli: HashMap<ThreadId, PendingCliChange>,
     cli_errors: HashMap<ThreadId, String>,
@@ -508,8 +547,14 @@ impl Controller {
         let (events_tx, events_rx) = mpsc::channel();
         let (imports_tx, imports_rx) = mpsc::channel();
         let (diff_tx, diff_rx) = mpsc::channel();
+        let (managed_tx, managed_rx) = mpsc::channel();
         let ui = state.ui.clone();
         let agents = state.agents.clone();
+        let managed = state.managed.clone();
+        let managed_root = store
+            .as_ref()
+            .and_then(|store| store.path().parent())
+            .map(|directory| directory.join("managed"));
         for thread in &mut state.threads {
             let Some(handoff) = thread.handoff.as_mut() else {
                 continue;
@@ -543,6 +588,12 @@ impl Controller {
             import: ImportState::default(),
             import_worker: None,
             next_import: 1,
+            managed,
+            managed_root,
+            managed_jobs: HashMap::new(),
+            managed_tx,
+            managed_rx,
+            next_managed: 1,
             permissions: Vec::new(),
             pending_cli: HashMap::new(),
             cli_errors: HashMap::new(),
@@ -1135,6 +1186,327 @@ impl Controller {
         }
         self.sync_launch_settings();
         self.touch();
+    }
+
+    #[must_use]
+    pub fn managed_settings(&self) -> &ManagedSettings {
+        &self.managed
+    }
+
+    /// Overrides the app-owned managed installation root. Production derives it
+    /// from the selected profile; tests use a disposable directory.
+    pub fn set_managed_root(&mut self, root: impl Into<PathBuf>) {
+        self.managed_root = Some(root.into());
+    }
+
+    #[must_use]
+    pub fn managed_status(&self, agent: AgentId) -> ManagedStatus {
+        let record = self.managed.get(agent.as_str());
+        let selected = record.is_some_and(|record| {
+            self.agents.agents.iter().any(|setting| {
+                setting.id == agent.as_str()
+                    && setting.enabled
+                    && setting.command == record.command
+                    && setting.args == record.args
+            })
+        });
+        if let Some(job) = self.managed_jobs.get(&agent) {
+            let mut status = job.status.clone();
+            status.selected = selected;
+            status.installed = record.is_some() || status.installed;
+            if status.version.is_none() {
+                status.version = record.map(|record| record.version.clone());
+            }
+            return status;
+        }
+        match record {
+            Some(record) => ManagedStatus {
+                agent: agent.as_str().to_owned(),
+                state: "installed".into(),
+                progress: 100,
+                detail: if selected {
+                    format!(
+                        "{} {} is installed by Akerflux. Use Test to check the connection.",
+                        agent.display_name(),
+                        record.version
+                    )
+                } else {
+                    format!(
+                        "{} {} is installed by Akerflux. The previous launch configuration is still selected.",
+                        agent.display_name(),
+                        record.version
+                    )
+                },
+                version: Some(record.version.clone()),
+                installed: true,
+                selected,
+                check: None,
+            },
+            None => ManagedStatus::idle(agent),
+        }
+    }
+
+    #[must_use]
+    pub fn managed_statuses(&self) -> Vec<ManagedStatus> {
+        crate::agents::SPECS
+            .iter()
+            .map(|spec| self.managed_status(spec.id))
+            .collect()
+    }
+
+    /// Starts the catalog installation for one built-in agent on a worker.
+    pub fn start_managed_install(&mut self, agent: AgentId) -> Result<ManagedStatus, String> {
+        let root = self
+            .managed_root
+            .as_ref()
+            .ok_or_else(|| "managed installation needs an Akerflux profile".to_owned())?
+            .join("agents")
+            .join(agent.as_str())
+            .join(managed::catalog::entry(agent).version);
+        let target = crate::managed::Target::current().ok_or_else(|| {
+            format!(
+                "{} has no managed package for this host ({}).",
+                agent.display_name(),
+                managed::catalog::host_label()
+            )
+        })?;
+        let plan = Plan::new(agent, target, root).ok_or_else(|| {
+            format!(
+                "{} has no managed package for {}.",
+                agent.display_name(),
+                target
+            )
+        })?;
+        self.start_managed_plan(plan)
+    }
+
+    /// Starts an explicit plan. Catalog installations use this internally;
+    /// disposable tests provide local artifact sources with the same digests.
+    #[doc(hidden)]
+    pub fn start_managed_plan(&mut self, plan: Plan) -> Result<ManagedStatus, String> {
+        if let Some(job) = self.managed_jobs.get(&plan.agent)
+            && is_managed_running(&job.status.state)
+        {
+            return Err(format!(
+                "a managed installation for {} is already running",
+                plan.agent.display_name()
+            ));
+        }
+        let job = self.next_managed;
+        self.next_managed = self.next_managed.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let existing = self.managed.get(plan.agent.as_str()).cloned();
+        let extra_env = self
+            .launch_env
+            .get(&plan.agent)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let status = ManagedStatus {
+            agent: plan.agent.as_str().to_owned(),
+            state: "downloading".into(),
+            progress: 0,
+            detail: format!("Preparing {} {}.", plan.agent.display_name(), plan.version),
+            version: Some(plan.version.clone()),
+            installed: existing.is_some(),
+            selected: false,
+            check: None,
+        };
+        let tx = self.managed_tx.clone();
+        let cancel_for_worker = Arc::clone(&cancel);
+        let agent = plan.agent;
+        let join = match thread::Builder::new()
+            .name(format!("akerflux-managed-{}", agent.as_str()))
+            .spawn(move || {
+                let progress_tx = tx.clone();
+                let result = managed::install::install(
+                    &plan,
+                    existing.as_ref(),
+                    &cancel_for_worker,
+                    |phase, progress, detail| {
+                        let _ = progress_tx.send(ManagedEvent {
+                            agent,
+                            job,
+                            kind: ManagedEventKind::Progress {
+                                state: phase.as_str().to_owned(),
+                                progress,
+                                detail,
+                            },
+                        });
+                    },
+                );
+                let result = result.map(|install| {
+                    let login_hint = managed::login_hint(agent, &install);
+                    let launch =
+                        agents::launch_from_fields(&install.command, &install.args, &install.env)
+                            .map_err(agents::CheckError::Launch);
+                    let check = match launch {
+                        Ok(mut launch) => {
+                            for (key, value) in &extra_env {
+                                launch.env.push((key.into(), value.into()));
+                            }
+                            managed::check_status_with_login(
+                                agents::check_launch(launch, Duration::from_secs(8)),
+                                &login_hint,
+                            )
+                        }
+                        Err(error) => managed::check_status_with_login(Err(error), &login_hint),
+                    };
+                    let _ = tx.send(ManagedEvent {
+                        agent,
+                        job,
+                        kind: ManagedEventKind::Progress {
+                            state: Phase::Checking.as_str().to_owned(),
+                            progress: 100,
+                            detail: "Running the ACP initialize check.".into(),
+                        },
+                    });
+                    ManagedOutcome { install, check }
+                });
+                let _ = tx.send(ManagedEvent {
+                    agent,
+                    job,
+                    kind: ManagedEventKind::Finished {
+                        result: Box::new(result),
+                    },
+                });
+            }) {
+            Ok(join) => join,
+            Err(error) => {
+                return Err(format!("could not start the managed installer: {error}"));
+            }
+        };
+        self.managed_jobs.insert(
+            agent,
+            ManagedJob {
+                job,
+                cancel,
+                status: status.clone(),
+                join: Some(join),
+            },
+        );
+        self.touch();
+        Ok(status)
+    }
+
+    /// Requests cancellation of one running managed installation.
+    pub fn cancel_managed_install(&mut self, agent: AgentId) -> Result<ManagedStatus, String> {
+        let Some(job) = self.managed_jobs.get_mut(&agent) else {
+            return Err(format!(
+                "no managed installation for {} is running",
+                agent.display_name()
+            ));
+        };
+        if !is_managed_running(&job.status.state) {
+            return Err(format!(
+                "the managed installation for {} already finished",
+                agent.display_name()
+            ));
+        }
+        job.cancel.store(true, Ordering::SeqCst);
+        job.status.detail = "Cancelling the managed installation.".into();
+        let status = job.status.clone();
+        self.touch();
+        Ok(status)
+    }
+
+    fn apply_managed(&mut self, event: ManagedEvent) -> bool {
+        let Some(mut job) = self.managed_jobs.remove(&event.agent) else {
+            return false;
+        };
+        if job.job != event.job {
+            self.managed_jobs.insert(event.agent, job);
+            return false;
+        }
+        match event.kind {
+            ManagedEventKind::Progress {
+                state,
+                progress,
+                detail,
+            } => {
+                if is_managed_running(&job.status.state) {
+                    job.status.state = state;
+                    job.status.progress = progress;
+                    job.status.detail = detail;
+                }
+            }
+            ManagedEventKind::Finished { result } => {
+                let cancelled = job.cancel.load(Ordering::SeqCst);
+                match *result {
+                    Err(error) => {
+                        let cancelled = cancelled || matches!(error, InstallError::Cancelled);
+                        let persisted = self.managed.get(event.agent.as_str());
+                        job.status.state = if cancelled {
+                            "cancelled".into()
+                        } else {
+                            "failed".into()
+                        };
+                        job.status.progress = 0;
+                        job.status.installed = persisted.is_some();
+                        job.status.version = persisted.map(|record| record.version.clone());
+                        job.status.detail = if cancelled {
+                            "Installation cancelled. The previous connection and settings were kept."
+                                .into()
+                        } else {
+                            format!(
+                                "Installation failed: {error}. The previous connection and settings were kept."
+                            )
+                        };
+                    }
+                    Ok(outcome) => {
+                        let record = outcome.install;
+                        job.status.installed = true;
+                        job.status.version = Some(record.version.clone());
+                        if cancelled {
+                            self.managed.upsert(record);
+                            job.status.state = "cancelled".into();
+                            job.status.progress = 0;
+                            job.status.detail = "Installation completed after cancellation; the previous connection and settings were kept.".into();
+                        } else if outcome.check.outcome == "available" {
+                            self.managed.upsert(record.clone());
+                            self.upsert_agent_setting(AgentSetting {
+                                id: record.agent.clone(),
+                                enabled: true,
+                                command: record.command.clone(),
+                                args: record.args.clone(),
+                                env: record.env.clone(),
+                            });
+                            job.status.state = "installed".into();
+                            job.status.progress = 100;
+                            job.status.detail = format!(
+                                "Installed {} {}. {}",
+                                event.agent.display_name(),
+                                record.version,
+                                outcome.check.detail
+                            );
+                            job.status.selected = true;
+                        } else {
+                            self.managed.upsert(record);
+                            job.status.state = outcome.check.outcome.clone();
+                            job.status.progress = 100;
+                            job.status.detail = format!(
+                                "Installed, but the ACP check did not pass. {}",
+                                outcome.check.detail
+                            );
+                        }
+                        job.status.check = Some(outcome.check);
+                    }
+                }
+                if let Some(join) = job.join.take() {
+                    let _ = join.join();
+                }
+            }
+        }
+        self.managed_jobs.insert(event.agent, job);
+        self.touch();
+        true
     }
 
     /// A display state that combines the turn status with the live connection.
@@ -1819,6 +2191,9 @@ impl Controller {
         while let Ok(event) = self.diff_rx.try_recv() {
             changed |= self.apply_diff(event);
         }
+        while let Ok(event) = self.managed_rx.try_recv() {
+            changed |= self.apply_managed(event);
+        }
         if changed {
             self.touch();
         }
@@ -1847,7 +2222,12 @@ impl Controller {
     /// their target session is ready, so they never leak into the saved state.
     #[must_use]
     pub fn persisted(&self) -> PersistedState {
-        let mut state = PersistedState::from_chat(&self.chat, self.agents.clone(), self.ui.clone());
+        let mut state = PersistedState::from_chat_with_managed(
+            &self.chat,
+            self.agents.clone(),
+            self.managed.clone(),
+            self.ui.clone(),
+        );
         for thread in &mut state.threads {
             let Some(pending) = self.pending_cli.get(&thread.id) else {
                 continue;
@@ -1868,6 +2248,12 @@ impl Controller {
             host.shutdown();
         }
         self.close_import();
+        for (_, job) in self.managed_jobs.drain() {
+            job.cancel.store(true, Ordering::SeqCst);
+            if let Some(join) = job.join {
+                let _ = join.join();
+            }
+        }
         for (_, mut worker) in self.workers.drain() {
             worker.stop.store(true, Ordering::SeqCst);
             let _ = worker.tx.send(WorkerCommand::Shutdown);
@@ -3566,6 +3952,7 @@ fn session_setup_error(
     agent: AgentId,
     error: &acp::Error,
     auth_methods: &[acp::AuthMethod],
+    command: Option<&Path>,
 ) -> String {
     let rpc = match error {
         acp::Error::Rpc { method, error } => Some((method.as_str(), error.as_ref())),
@@ -3584,10 +3971,14 @@ fn session_setup_error(
         } else {
             format!(" Advertised sign-in methods: {methods}.")
         };
+        let hint = command
+            .and_then(|command| command.to_str())
+            .and_then(|command| managed::login_hint_for_command(agent, command))
+            .unwrap_or_else(|| agent.login_hint().to_owned());
         return format!(
             "{} requires sign-in. {}{methods}",
             agent.display_name(),
-            login_hint(agent)
+            hint
         );
     }
     if let Some((method, _)) = rpc
@@ -3611,11 +4002,14 @@ fn rpc_code(error: &acp::Error) -> Option<i32> {
 /// A concrete next step for an adapter that reported an authentication error.
 #[must_use]
 pub fn login_hint(agent: AgentId) -> &'static str {
-    match agent {
-        AgentId::ClaudeCode => "Run `claude` and sign in, then test the agent again.",
-        AgentId::Codex => "Run `codex login`, then test the agent again.",
-        AgentId::OpenCode => "Run `opencode auth login`, then test the agent again.",
-    }
+    agent.login_hint()
+}
+
+fn is_managed_running(state: &str) -> bool {
+    matches!(
+        state,
+        "downloading" | "verifying" | "installing" | "checking"
+    )
 }
 
 fn stop_reason(reason: &StopReason) -> &'static str {
@@ -3745,6 +4139,7 @@ fn import_main(
             message: error.to_string(),
             unsupported: false,
         })?;
+        let launch_command = launch.command.clone();
         let connection = Connection::spawn(launch).map_err(|error| ImportProblem {
             message: error.to_string(),
             unsupported: false,
@@ -3776,7 +4171,7 @@ fn import_main(
         }
         let mut cursor: Option<String> = None;
         loop {
-            match import_page(&connection, agent, cursor.as_deref()) {
+            match import_page(&connection, agent, &launch_command, cursor.as_deref()) {
                 Ok((sessions, next_cursor)) => {
                     cursor = next_cursor.clone();
                     if events
@@ -3827,6 +4222,7 @@ fn import_main(
 fn import_page(
     connection: &Connection,
     agent: AgentId,
+    command: &Path,
     cursor: Option<&str>,
 ) -> Result<(Vec<ImportSession>, Option<String>), ImportProblem> {
     let response = connection
@@ -3839,7 +4235,7 @@ fn import_page(
                     agent.display_name()
                 )
             } else {
-                session_setup_error(agent, &error, &[])
+                session_setup_error(agent, &error, &[], Some(command))
             };
             ImportProblem {
                 message,
@@ -4476,6 +4872,7 @@ fn setup_connection(
     let launch = launch(agent)
         .map_err(|error| error.to_string())?
         .envs(extra_env.iter().cloned());
+    let launch_command = launch.command.clone();
     let connection =
         Connection::spawn(launch.current_dir(workspace)).map_err(|error| error.to_string())?;
     let mut pending = Vec::new();
@@ -4512,6 +4909,7 @@ fn setup_connection(
                 agent,
                 &session_id,
                 workspace,
+                &launch_command,
                 &initialized.auth_methods,
                 embedded_context,
                 mcp_servers,
@@ -4539,6 +4937,7 @@ fn setup_connection(
                 agent,
                 &session_id,
                 workspace,
+                &launch_command,
                 &initialized.auth_methods,
                 embedded_context,
                 mcp_servers,
@@ -4564,6 +4963,7 @@ fn setup_connection(
                 agent,
                 &error,
                 &initialized.auth_methods,
+                Some(&launch_command),
             ));
         }
     };
@@ -4589,6 +4989,7 @@ fn resume_existing(
     agent: AgentId,
     session_id: &SessionId,
     workspace: &Path,
+    command: &Path,
     auth_methods: &[acp::AuthMethod],
     embedded_context: bool,
     mcp_servers: &[crate::acp::wire::McpServer],
@@ -4605,7 +5006,12 @@ fn resume_existing(
         Ok(response) => response,
         Err(error) => {
             let _ = connection.shutdown();
-            return Err(session_setup_error(agent, &error, auth_methods));
+            return Err(session_setup_error(
+                agent,
+                &error,
+                auth_methods,
+                Some(command),
+            ));
         }
     };
     if !setup_allows_continue(stop, commands, &mut pending) {
@@ -4750,5 +5156,71 @@ fn setup_allows_continue(
             Err(TryRecvError::Empty) => return true,
             Err(TryRecvError::Disconnected) => return false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_sign_in_errors_use_the_selected_absolute_command() {
+        let error = acp::Error::Rpc {
+            method: "session/new".into(),
+            error: Box::new(RpcError::new(-32000, "authentication required")),
+        };
+        let managed = session_setup_error(
+            AgentId::Codex,
+            &error,
+            &[],
+            Some(Path::new(
+                "/profile/managed/agents/codex/2.12.1/runtime/bin/node",
+            )),
+        );
+        assert!(
+            managed.contains(
+                "/profile/managed/agents/codex/2.12.1/node_modules/@openai/codex/bin/codex.js login"
+            ),
+            "{managed}"
+        );
+        let custom =
+            session_setup_error(AgentId::OpenCode, &error, &[], Some(Path::new("opencode")));
+        assert!(custom.contains("opencode auth login"), "{custom}");
+    }
+
+    #[test]
+    fn shutdown_joins_managed_workers() {
+        let launch: LaunchProvider = Arc::new(|_| Err(LaunchError::MissingCommand));
+        let mut controller = Controller::load(None, launch);
+        let (release_tx, release_rx) = mpsc::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_for_worker = Arc::clone(&finished);
+        let join = thread::spawn(move || {
+            let _ = release_rx.recv();
+            finished_for_worker.store(true, Ordering::SeqCst);
+        });
+        controller.managed_jobs.insert(
+            AgentId::Codex,
+            ManagedJob {
+                job: 1,
+                cancel: Arc::new(AtomicBool::new(false)),
+                status: ManagedStatus::idle(AgentId::Codex),
+                join: Some(join),
+            },
+        );
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            let _ = release_tx.send(());
+        });
+        let started = Instant::now();
+        controller.shutdown();
+        let elapsed = started.elapsed();
+        releaser.join().expect("release thread");
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "shutdown returned before the managed worker stopped"
+        );
+        assert!(finished.load(Ordering::SeqCst));
+        assert!(controller.managed_jobs.is_empty());
     }
 }

@@ -140,6 +140,16 @@ export struct AgentConfig {
     status: string,
     // Actionable explanation for the current status; never contains env values.
     detail: string,
+    // Managed installation state, separate from the connection check above.
+    managed: bool,
+    managed-version: string,
+    // "idle" | "downloading" | "verifying" | "installing" | "checking" |
+    // "installed" | "sign_in_required" | "failed" | "cancelled"
+    install-status: string,
+    // -1 when the size is unknown, otherwise 0..100.
+    install-progress: int,
+    install-detail: string,
+    install-can-cancel: bool,
 }
 
 export global Theme {

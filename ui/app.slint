@@ -143,6 +143,7 @@ export component AppWindow inherits Window {
     pure callback diff-reference(int, int, int) -> string;
     callback agent-edited(int, string, string);
     callback agent-test(int);
+    callback agent-install(int);
     callback agents-rescan;
     callback terminal-group-toggled(string, bool);
     callback terminal-action-toggled(string, bool);
@@ -308,6 +309,7 @@ export component AppWindow inherits Window {
         close => { root.settings-open = false; }
         agent-edited(i, f, v) => { root.agent-edited(i, f, v); }
         agent-test(i) => { root.agent-test(i); }
+        agent-install(i) => { root.agent-install(i); }
         agents-rescan => { root.agents-rescan(); }
         terminal-group-toggled(id, on) => { root.terminal-group-toggled(id, on); }
         terminal-action-toggled(id, on) => { root.terminal-action-toggled(id, on); }
