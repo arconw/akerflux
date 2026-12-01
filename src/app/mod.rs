@@ -5,6 +5,6 @@ pub mod handoff;
 
 pub use controller::{
     ConfigChoice, ConfigControl, ConfigOption, ConfigSelection, ContextUsage, Controller,
-    ForkAnchor, ImportSession, ImportState, LaunchProvider, PermissionId, PermissionView,
-    SessionConfigState, login_hint,
+    DiffSnapshot, ForkAnchor, ImportSession, ImportState, LaunchProvider, PermissionId,
+    PermissionView, SessionConfigState, login_hint,
 };

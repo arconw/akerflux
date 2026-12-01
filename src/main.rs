@@ -1,9 +1,9 @@
-mod mock;
 mod ui_scale;
 
 use akerflux::agents::{self, AgentId};
 use akerflux::app::{
-    ConfigControl, ConfigSelection, Controller, PermissionId, SessionConfigState, login_hint,
+    ConfigControl, ConfigSelection, Controller, DiffSnapshot, PermissionId, SessionConfigState,
+    login_hint,
 };
 use akerflux::domain::{Message, MessageKind, ThreadId, ToolStatus, TurnId};
 use akerflux::store::{AgentSetting, Store, UiSettings};
@@ -36,6 +36,8 @@ struct ViewState {
     edit_desired_agent: Option<AgentId>,
     fork_parent: Option<ThreadId>,
     fork_anchor_ids: Vec<TurnId>,
+    diff_key: Option<(ThreadId, u64)>,
+    diff_files: Rc<RefCell<Vec<DiffFile>>>,
     threads: Rc<VecModel<Thread>>,
     items: Rc<VecModel<ChatItem>>,
     queue: Rc<VecModel<Queued>>,
@@ -60,6 +62,8 @@ impl ViewState {
             edit_desired_agent: None,
             fork_parent: None,
             fork_anchor_ids: Vec::new(),
+            diff_key: None,
+            diff_files: Rc::new(RefCell::new(Vec::new())),
             threads: Rc::new(VecModel::default()),
             items: Rc::new(VecModel::default()),
             queue: Rc::new(VecModel::default()),
@@ -106,6 +110,7 @@ fn chat_item(message: &Message) -> ChatItem {
             });
             (ItemKind::Tool, title, status)
         }
+        MessageKind::Compacted => (ItemKind::Compacted, "", ""),
         MessageKind::Error => (ItemKind::Error, "Error", ""),
         MessageKind::Notice => (ItemKind::Notice, "", ""),
     };
@@ -115,6 +120,64 @@ fn chat_item(message: &Message) -> ChatItem {
         title: title.into(),
         status: status.into(),
         meta: "".into(),
+    }
+}
+
+fn workspace_file(file: &akerflux::git_diff::DiffFile) -> DiffFile {
+    let lines = file
+        .lines
+        .iter()
+        .map(|line| DiffLine {
+            kind: match line.kind {
+                akerflux::git_diff::LineKind::Context => 0,
+                akerflux::git_diff::LineKind::Added => 1,
+                akerflux::git_diff::LineKind::Removed => 2,
+                akerflux::git_diff::LineKind::Hunk => 3,
+            },
+            old_no: line
+                .old_no
+                .map(|number| number.to_string())
+                .unwrap_or_default()
+                .into(),
+            new_no: line
+                .new_no
+                .map(|number| number.to_string())
+                .unwrap_or_default()
+                .into(),
+            text: line.text.clone().into(),
+        })
+        .collect::<Vec<_>>();
+    DiffFile {
+        path: file.path.clone().into(),
+        added: file.added as i32,
+        removed: file.removed as i32,
+        body: file.body.clone().into(),
+        lines: ModelRc::new(VecModel::from(lines)),
+    }
+}
+
+fn diff_status(snapshot: Option<&DiffSnapshot>) -> String {
+    let Some(snapshot) = snapshot else {
+        return "Select a thread to see changes".to_owned();
+    };
+    if let Some(error) = &snapshot.error {
+        return error.clone();
+    }
+    if snapshot.loading && snapshot.revision == 0 {
+        return "Loading changes…".to_owned();
+    }
+    if snapshot.files.is_empty() {
+        return if snapshot.truncated {
+            "Changes truncated"
+        } else {
+            "Working tree clean"
+        }
+        .to_owned();
+    }
+    if snapshot.truncated {
+        "Changes truncated".to_owned()
+    } else {
+        String::new()
     }
 }
 
@@ -301,6 +364,14 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
         ui.set_config_options(ModelRc::new(VecModel::<ConfigOption>::default()));
         ui.set_context_usage("".into());
         ui.set_workspace("".into());
+        ui.set_branch("".into());
+        ui.set_diff_status("Select a thread to see changes".into());
+        ui.set_can_compact(false);
+        if view.diff_key.is_some() {
+            view.diff_key = None;
+            view.diff_files.borrow_mut().clear();
+            ui.set_diff_files(ModelRc::new(VecModel::<DiffFile>::default()));
+        }
         if view.shown_permission.take().is_some() || !view.permission_options.is_empty() {
             view.permission_options.clear();
             ui.set_permission_options(ModelRc::new(VecModel::<SharedString>::default()));
@@ -343,6 +414,23 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
         view.workspace = Some((id, thread.workspace.clone()));
         ui.set_workspace(thread.workspace.display().to_string().into());
     }
+    let diff = controller.diff_snapshot(id);
+    let diff_key = (id, diff.map_or(0, |snapshot| snapshot.revision));
+    if view.diff_key != Some(diff_key) {
+        let files: Vec<DiffFile> = diff
+            .map(|snapshot| snapshot.files.iter().map(workspace_file).collect())
+            .unwrap_or_default();
+        *view.diff_files.borrow_mut() = files.clone();
+        ui.set_diff_files(ModelRc::new(VecModel::from(files)));
+        view.diff_key = Some(diff_key);
+    }
+    ui.set_branch(
+        diff.map(|snapshot| snapshot.branch.clone())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_diff_status(diff_status(diff).into());
+    ui.set_can_compact(controller.can_compact(id));
     let config = controller.session_config(id);
     if view.config_thread != Some(id) || view.config != config {
         view.config_thread = Some(id);
@@ -776,6 +864,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let controller: Shared<Controller> =
         Rc::new(RefCell::new(Controller::production(Store::open_default())));
+    controller.borrow_mut().refresh_selected_diff();
     let initial_ui = controller.borrow().ui_settings().clone();
     apply_ui_settings(&ui, &initial_ui);
     ui_scale::init(&ui, initial_ui.scale_percent);
@@ -852,17 +941,16 @@ fn main() -> Result<(), slint::PlatformError> {
         );
     }
 
-    ui.set_branch(mock::branch().into());
-    let diff_files = mock::diff();
-    ui.set_diff_files(ModelRc::new(VecModel::from(diff_files.clone())));
-    ui.on_diff_reference(move |file, from, to| diff_reference(&diff_files, file, from, to).into());
-
     let view: Shared<ViewState> = Rc::new(RefCell::new(ViewState::new()));
     {
         ui.set_threads(ModelRc::from(view.borrow().threads.clone()));
         ui.set_items(ModelRc::from(view.borrow().items.clone()));
         ui.set_queue(ModelRc::from(view.borrow().queue.clone()));
         ui.set_import_sessions(ModelRc::from(view.borrow().import_rows.clone()));
+        let diff_files = view.borrow().diff_files.clone();
+        ui.on_diff_reference(move |file, from, to| {
+            diff_reference(&diff_files.borrow(), file, from, to).into()
+        });
         let controller = controller.borrow();
         let mut view = view.borrow_mut();
         refresh(&ui, &controller, &mut view);
@@ -1051,7 +1139,6 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Import and fork are composed here; compaction follows in a later task.
     {
         let (weak, controller, view, cfgs) = (
             ui.as_weak(),
@@ -1226,7 +1313,22 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    ui.on_compact(|| {});
+    {
+        let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+        ui.on_compact(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(id) = current_thread(&ui, &view.borrow()) else {
+                return;
+            };
+            let result = controller.borrow_mut().compact(id);
+            if let Err(error) = result {
+                ui.set_startup_notice(error.into());
+            } else {
+                ui.set_startup_notice("".into());
+            }
+            refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+        });
+    }
 
     {
         let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
@@ -1378,7 +1480,17 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    ui.on_refresh_diff(|| println!("[git] refresh diff"));
+    {
+        let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+        ui.on_refresh_diff(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(id) = current_thread(&ui, &view.borrow()) else {
+                return;
+            };
+            controller.borrow_mut().refresh_diff(id);
+            refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+        });
+    }
 
     {
         let (weak, controller) = (ui.as_weak(), controller.clone());
@@ -1737,6 +1849,99 @@ mod tests {
             Some(AgentId::Codex)
         );
         assert_eq!(controller.selection(), Some(selected));
+    }
+
+    #[test]
+    fn diff_references_follow_the_displayed_snapshot() {
+        let lines = vec![
+            DiffLine {
+                kind: 3,
+                old_no: "".into(),
+                new_no: "".into(),
+                text: "@@ -10,3 +10,4 @@".into(),
+            },
+            DiffLine {
+                kind: 0,
+                old_no: "10".into(),
+                new_no: "10".into(),
+                text: "context".into(),
+            },
+            DiffLine {
+                kind: 2,
+                old_no: "11".into(),
+                new_no: "".into(),
+                text: "removed".into(),
+            },
+            DiffLine {
+                kind: 1,
+                old_no: "".into(),
+                new_no: "11".into(),
+                text: "added".into(),
+            },
+            DiffLine {
+                kind: 1,
+                old_no: "".into(),
+                new_no: "12".into(),
+                text: "added too".into(),
+            },
+        ];
+        let body = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let files = vec![DiffFile {
+            path: "src/snapshot.rs".into(),
+            added: 2,
+            removed: 1,
+            body: body.clone().into(),
+            lines: ModelRc::new(VecModel::from(lines)),
+        }];
+        assert_eq!(
+            diff_reference(&files, 0, 0, 0),
+            "src/snapshot.rs:10-12",
+            "whole-file references cover the displayed snapshot"
+        );
+        let start = body.find("added").expect("first added line");
+        let end = body.find("added too").expect("second added line") + "added too".len();
+        assert_eq!(
+            diff_reference(&files, 0, start as i32, end as i32),
+            "src/snapshot.rs:11-12"
+        );
+        assert_eq!(diff_reference(&files, 1, 0, 0), "");
+    }
+
+    #[test]
+    fn truncated_diffs_are_visible_with_files_and_without_them() {
+        let file = akerflux::git_diff::DiffFile {
+            path: "src/truncated.rs".into(),
+            added: 0,
+            removed: 0,
+            lines: Vec::new(),
+            body: String::new(),
+            binary: false,
+            truncated: false,
+        };
+        let snapshot = DiffSnapshot {
+            branch: "main".into(),
+            files: vec![file],
+            error: None,
+            truncated: true,
+            loading: false,
+            revision: 1,
+        };
+        assert_eq!(diff_status(Some(&snapshot)), "Changes truncated");
+        let snapshot = DiffSnapshot {
+            truncated: false,
+            ..snapshot
+        };
+        assert_eq!(diff_status(Some(&snapshot)), "");
+        let snapshot = DiffSnapshot {
+            files: Vec::new(),
+            truncated: true,
+            ..snapshot
+        };
+        assert_eq!(diff_status(Some(&snapshot)), "Changes truncated");
     }
 
     #[test]

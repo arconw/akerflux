@@ -61,8 +61,11 @@ pub fn client_info() -> Implementation {
 /// Optional client capabilities that this client actually implements.
 ///
 /// File system, terminal and elicitation capabilities stay off until a concrete
-/// client-side implementation exists.
+/// client-side implementation exists. Session compaction updates are enabled
+/// because the transcript presents confirmed compaction status; agents still
+/// decide whether to advertise a compact command.
 #[must_use]
 pub fn client_capabilities() -> ClientCapabilities {
     ClientCapabilities::new()
+        .session(ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()))
 }

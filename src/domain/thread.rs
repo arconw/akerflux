@@ -639,6 +639,45 @@ impl Thread {
         }
     }
 
+    /// Starts an adapter command as a turn without adding a user message. The
+    /// controller only calls this for an explicitly advertised command, so the
+    /// transcript and every existing branch anchor stay unchanged. A reserved
+    /// notice keeps the active turn saveable until its outcome is known.
+    pub fn start_compaction(
+        &mut self,
+        ids: &mut IdGenerator,
+        text: impl Into<String>,
+    ) -> Option<TurnEffect> {
+        if self.status != ThreadStatus::Idle || self.active_turn.is_some() {
+            return None;
+        }
+        let segment = self.active_segment?;
+        self.segment(segment)?.session_id.as_ref()?;
+        let generation = self.segment(segment)?.generation;
+        let id = ids.turn();
+        let prompt = ids.message();
+        self.messages.push(Message::new(
+            prompt,
+            Some(id),
+            MessageKind::Notice,
+            "Compacting context…".to_owned(),
+        ));
+        let active = ActiveTurn {
+            id,
+            segment,
+            generation,
+            prompt,
+            cancel_requested: false,
+        };
+        let ticket = active.ticket(self.id);
+        self.active_turn = Some(active);
+        self.status = ThreadStatus::Running;
+        Some(TurnEffect::Start {
+            ticket,
+            text: text.into(),
+        })
+    }
+
     /// Stops the active prompt and pauses automatic queue dispatch. A second
     /// stop is a no-op; the controller must not send a duplicate cancel.
     pub fn stop(&mut self) -> StopOutcome {
@@ -875,6 +914,25 @@ impl Thread {
         self.messages
             .push(Message::new(id, turn, kind, text.into()));
         id
+    }
+
+    /// Settles the entry reserved for the active compaction turn. Reusing the
+    /// prompt identity keeps the finished turn a stable branch anchor and
+    /// leaves the existing transcript untouched.
+    pub fn settle_compaction(
+        &mut self,
+        kind: MessageKind,
+        text: impl Into<String>,
+    ) -> Option<MessageId> {
+        let active = self.active_turn.as_ref()?;
+        let id = active.prompt;
+        let message = self
+            .messages
+            .iter_mut()
+            .find(|message| message.id == id && message.turn == Some(active.id))?;
+        message.kind = kind;
+        message.text = text.into();
+        Some(id)
     }
 
     /// Converts in-flight work into an interrupted anchor, pauses dispatch and

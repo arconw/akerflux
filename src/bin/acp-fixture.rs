@@ -74,6 +74,7 @@ fn main() {
     let mut active_session = "fixture-session".to_owned();
     let mut prompt_count = 0u64;
     let mut loaded = false;
+    let mut client_compaction = false;
 
     loop {
         let Some(message) = read_message(&mut reader) else {
@@ -84,6 +85,12 @@ fn main() {
         match method {
             "" => {}
             "initialize" => {
+                client_compaction = message
+                    .pointer("/params/clientCapabilities/session/compaction")
+                    .is_some_and(|value| !value.is_null());
+                if client_compaction {
+                    mark(marker, "client-compaction");
+                }
                 if mode == "slow-init" {
                     mark(marker, "initialize");
                     std::thread::sleep(Duration::from_millis(500));
@@ -151,6 +158,9 @@ fn main() {
                     result["modes"] = config_modes();
                 }
                 respond(&mut writer, id, result);
+                if mode.starts_with("compact") {
+                    send_available_commands(&mut writer, "fixture-session");
+                }
                 if matches!(
                     mode.as_str(),
                     "config"
@@ -193,6 +203,7 @@ fn main() {
                 }
                 let result = match mode.as_str() {
                     "list-pages" | "list-load" | "list-load-resume" | "list-load-tools"
+                    | "list-load-compact"
                         if cursor.is_empty() =>
                     {
                         json!({
@@ -245,6 +256,9 @@ fn main() {
                     "load-interleaved" => send_interleaved_replay(&mut writer, &active_session),
                     _ => send_load_replay(&mut writer, &active_session),
                 }
+                if mode == "list-load-compact" {
+                    send_available_commands(&mut writer, &active_session);
+                }
                 loaded = true;
                 if mode == "load-slow" {
                     std::thread::sleep(Duration::from_millis(300));
@@ -265,6 +279,26 @@ fn main() {
                 mark(marker, &format!("prompt:{prompt}"));
                 mark_prompt_blocks(&message, marker);
                 prompt_count = prompt_count.saturating_add(1);
+                if mode.starts_with("compact") && prompt.starts_with("/compact") {
+                    if matches!(mode.as_str(), "compact-cancel" | "compact-cancel-error") {
+                        pending_prompt = id;
+                        continue;
+                    }
+                    if mode == "compact-fail" {
+                        respond_error(&mut writer, id, -32000, "fixture compaction failure");
+                        continue;
+                    }
+                    if client_compaction {
+                        let final_status = match mode.as_str() {
+                            "compact-report-fail" => "failed",
+                            "compact-report-cancel" => "cancelled",
+                            _ => "completed",
+                        };
+                        send_compaction_updates(&mut writer, final_status);
+                    }
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
                 if mode == "load-middle" {
                     if !loaded && prompt_count == 1 {
                         send_update_with_id(&mut writer, &active_session, "middle-a", "part-a");
@@ -352,6 +386,7 @@ fn main() {
                         | "list-load"
                         | "list-load-resume"
                         | "list-load-tools"
+                        | "list-load-compact"
                 ) {
                     send_update_for(
                         &mut writer,
@@ -727,11 +762,20 @@ fn main() {
             }
             "session/cancel" => {
                 if let Some(prompt_id) = pending_prompt.take() {
-                    respond(
-                        &mut writer,
-                        Some(prompt_id),
-                        json!({ "stopReason": "cancelled" }),
-                    );
+                    if mode == "compact-cancel-error" {
+                        respond_error(
+                            &mut writer,
+                            Some(prompt_id),
+                            -32000,
+                            "fixture compaction cancel failure",
+                        );
+                    } else {
+                        respond(
+                            &mut writer,
+                            Some(prompt_id),
+                            json!({ "stopReason": "cancelled" }),
+                        );
+                    }
                 }
             }
             "test/correlate" => {
@@ -982,6 +1026,74 @@ fn update_with_id(message_id: &str, text: &str) -> Value {
             }
         }
     })
+}
+
+fn send_available_commands(writer: &mut impl Write, session_id: &str) {
+    send_value(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        { "name": "compact", "description": "Compact the session" },
+                        { "name": "review", "description": "Review the current changes" }
+                    ]
+                }
+            }
+        }),
+    );
+}
+
+fn send_compaction_updates(writer: &mut impl Write, final_status: &str) {
+    for update in [
+        json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "fixture-compaction",
+            "status": "in_progress"
+        }),
+        json!({
+            "sessionUpdate": "compaction_summary_chunk",
+            "compactionId": "fixture-compaction",
+            "content": { "type": "text", "text": "fixture summary" }
+        }),
+        if final_status == "failed" {
+            json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "fixture-compaction",
+                "status": "failed",
+                "error": "fixture compaction failed"
+            })
+        } else if final_status == "cancelled" {
+            json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "fixture-compaction",
+                "status": "cancelled"
+            })
+        } else {
+            json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "fixture-compaction",
+                "status": "completed",
+                "summary": [{ "type": "text", "text": "fixture summary" }]
+            })
+        },
+    ] {
+        write_value(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "fixture-session",
+                    "update": update
+                }
+            }),
+        );
+    }
 }
 
 fn config_modes() -> Value {
@@ -1561,7 +1673,7 @@ fn initialize(
                 "load" | "load-slow" | "load-middle" | "load-interleaved" => (true, false, false),
                 "resume" => (false, false, true),
                 "no-reconnect" => (false, false, false),
-                "list-load" | "list-load-tools" => (true, true, false),
+                "list-load" | "list-load-tools" | "list-load-compact" => (true, true, false),
                 "list-load-resume" => (true, true, true),
                 "list-pages" | "list-empty" | "list-error" => (false, true, false),
                 "list-unsupported" => (false, false, false),

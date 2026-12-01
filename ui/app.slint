@@ -48,6 +48,8 @@ export component AppWindow inherits Window {
     in property <[Queued]> queue;
     in property <[DiffFile]> diff-files;
     in property <string> branch;
+    in property <string> diff-status;
+    in property <bool> can-compact;
     // Names of enabled agents.
     in property <[string]> agents;
     in property <[AgentConfig]> agent-configs;
@@ -188,6 +190,7 @@ export component AppWindow inherits Window {
             permission-title: root.permission-title;
             permission-options: root.permission-options;
             startup-notice: root.startup-notice;
+            can-compact: root.can-compact;
             editing-queue <=> root.editing-queue;
             send(t) => { return root.send(t); }
             stop => { root.stop(); }
@@ -238,6 +241,7 @@ export component AppWindow inherits Window {
                         height: parent.height;
                         files: root.diff-files;
                         branch: root.branch;
+                        status: root.diff-status;
                         refresh => { root.refresh-diff(); }
                         ask(file, from, to) => { chat.append-draft(root.diff-reference(file, from, to)); }
                     }

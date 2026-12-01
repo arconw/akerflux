@@ -3067,3 +3067,583 @@ fn failed_bootstrap_prompt_keeps_retry_metadata_and_is_not_an_anchor() {
     );
     controller.shutdown();
 }
+
+fn fixture_profile(mode: &'static str, profile: &'static str, marker: PathBuf) -> LaunchProvider {
+    Arc::new(move |_agent| {
+        Ok(Launch::new(FIXTURE).args([
+            OsString::from("--mode"),
+            OsString::from(mode),
+            OsString::from("--profile"),
+            OsString::from(profile),
+            OsString::from("--marker-file"),
+            marker.clone().into_os_string(),
+        ]))
+    })
+}
+
+fn wait_for_compaction_ready(controller: &mut Controller, thread: akerflux::domain::ThreadId) {
+    pump_until(controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle" && controller.can_compact(thread)
+    });
+}
+
+#[test]
+fn advertised_compact_command_preserves_transcript_and_anchors() {
+    let dir = temp_dir();
+    let marker = dir.path().join("compact-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_profile("compact", "basic", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "compact"));
+    assert!(controller.send(thread, "hello"));
+    wait_for_compaction_ready(&mut controller, thread);
+    let before = controller.thread(thread).expect("thread").messages.clone();
+    assert!(!before.is_empty());
+
+    controller.compact(thread).expect("advertised compact");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller
+                .thread(thread)
+                .is_some_and(|thread| thread.completed_turns.len() == 2)
+    });
+    let thread_state = controller.thread(thread).expect("thread");
+    assert_eq!(&thread_state.messages[..before.len()], before.as_slice());
+    let marker_message = thread_state
+        .messages
+        .iter()
+        .find(|message| message.kind == MessageKind::Compacted)
+        .expect("compaction marker");
+    assert!(marker_message.text.contains("Context compacted"));
+    assert!(
+        thread_state
+            .completed_turns
+            .iter()
+            .all(|turn| turn.outcome == TurnOutcome::Completed)
+    );
+    assert_eq!(controller.fork_anchors(thread).len(), 2);
+    let marker_text = std::fs::read_to_string(&marker).expect("marker file");
+    assert!(marker_text.contains("client-compaction"), "{marker_text}");
+    assert!(marker_text.contains("prompt:/compact"), "{marker_text}");
+    controller.shutdown();
+}
+
+#[test]
+fn compact_failure_is_reported_without_a_marker() {
+    let dir = temp_dir();
+    let store = Store::new(dir.path().join("state.json"));
+    let mut controller = Controller::load(Some(store.clone()), fixture("compact-fail"));
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "compact-fail"));
+    assert!(controller.send(thread, "hello"));
+    wait_for_compaction_ready(&mut controller, thread);
+    controller.compact(thread).expect("advertised compact");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller
+            .thread(thread)
+            .is_some_and(|thread| thread.completed_turns.len() == 2)
+    });
+    let thread_state = controller.thread(thread).expect("thread");
+    assert!(
+        thread_state
+            .messages
+            .iter()
+            .all(|message| message.kind != MessageKind::Compacted)
+    );
+    assert!(joined(&controller, thread, MessageKind::Error).contains("fixture compaction failure"));
+    assert_eq!(
+        thread_state.completed_turns.last().map(|turn| turn.outcome),
+        Some(TurnOutcome::Failed)
+    );
+    assert!(
+        controller.save().expect("save failed compaction"),
+        "the failed compaction state must save"
+    );
+    controller.shutdown();
+    drop(controller);
+
+    let mut restored = Controller::load(Some(store), fixture("compact-fail"));
+    let thread_state = restored.thread(thread).expect("restored thread");
+    assert_eq!(
+        thread_state.completed_turns.last().map(|turn| turn.outcome),
+        Some(TurnOutcome::Failed)
+    );
+    assert_eq!(thread_state.status, akerflux::domain::ThreadStatus::Idle);
+    assert!(joined(&restored, thread, MessageKind::Error).contains("fixture compaction failure"));
+    restored.shutdown();
+}
+
+#[test]
+fn compact_update_failure_is_not_reported_as_success() {
+    let dir = temp_dir();
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture("compact-report-fail"),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "compact-report"));
+    assert!(controller.send(thread, "hello"));
+    wait_for_compaction_ready(&mut controller, thread);
+    controller.compact(thread).expect("advertised compact");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller
+            .thread(thread)
+            .is_some_and(|thread| thread.completed_turns.len() == 2)
+    });
+    let thread_state = controller.thread(thread).expect("thread");
+    assert!(
+        thread_state
+            .messages
+            .iter()
+            .all(|message| message.kind != MessageKind::Compacted)
+    );
+    assert!(joined(&controller, thread, MessageKind::Error).contains("fixture compaction failed"));
+    assert_eq!(
+        thread_state.completed_turns.last().map(|turn| turn.outcome),
+        Some(TurnOutcome::Failed)
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn compact_cancellation_settles_with_a_notice() {
+    let dir = temp_dir();
+    let store = Store::new(dir.path().join("state.json"));
+    let mut controller = Controller::load(Some(store.clone()), fixture("compact-cancel"));
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "compact-cancel"));
+    assert!(controller.send(thread, "hello"));
+    wait_for_compaction_ready(&mut controller, thread);
+    controller.compact(thread).expect("advertised compact");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "running"
+    });
+    assert!(
+        controller.save().expect("save in-flight compaction"),
+        "an in-flight compaction state must save"
+    );
+    assert!(controller.stop(thread));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller
+                .thread(thread)
+                .is_some_and(|thread| thread.completed_turns.len() == 2)
+    });
+    let thread_state = controller.thread(thread).expect("thread");
+    assert!(
+        thread_state
+            .messages
+            .iter()
+            .all(|message| message.kind != MessageKind::Compacted)
+    );
+    assert!(joined(&controller, thread, MessageKind::Notice).contains("Compaction cancelled"));
+    assert_eq!(
+        thread_state.completed_turns.last().map(|turn| turn.outcome),
+        Some(TurnOutcome::Cancelled)
+    );
+    assert!(
+        controller.save().expect("save cancelled compaction"),
+        "the cancelled compaction state must save"
+    );
+    controller.shutdown();
+    drop(controller);
+
+    let mut restored = Controller::load(Some(store), fixture("compact-cancel"));
+    let thread_state = restored.thread(thread).expect("restored thread");
+    assert_eq!(
+        thread_state.completed_turns.last().map(|turn| turn.outcome),
+        Some(TurnOutcome::Cancelled)
+    );
+    assert_eq!(thread_state.status, akerflux::domain::ThreadStatus::Idle);
+    assert!(joined(&restored, thread, MessageKind::Notice).contains("Compaction cancelled"));
+    restored.shutdown();
+}
+
+#[test]
+fn compact_is_unavailable_without_an_advertised_command() {
+    let dir = temp_dir();
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture("basic"),
+    );
+    let thread =
+        controller.create_thread(AgentId::OpenCode, workspace(&dir, "compact-unsupported"));
+    assert!(controller.send(thread, "hello"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+    });
+    assert!(!controller.can_compact(thread));
+    let error = controller
+        .compact(thread)
+        .expect_err("unsupported compaction must be rejected");
+    assert!(error.contains("does not advertise"), "{error}");
+    assert!(
+        controller
+            .thread(thread)
+            .is_some_and(|thread| thread.completed_turns.len() == 1)
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn cli_switch_drops_the_previous_compaction_advertisement() {
+    let dir = temp_dir();
+    let marker = dir.path().join("switch-compact-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_agents("compact", "basic", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "switch-compact"));
+    assert!(controller.send(thread, "hello"));
+    wait_for_compaction_ready(&mut controller, thread);
+
+    controller
+        .change_cli(thread, AgentId::Codex, false)
+        .expect("start CLI change");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.cli_change_pending(thread)
+    });
+    assert_eq!(controller.cli_change_error(thread), None);
+    assert!(
+        !controller.can_compact(thread),
+        "the new CLI did not advertise compaction"
+    );
+    let error = controller
+        .compact(thread)
+        .expect_err("a stale advertisement must not enable compaction");
+    assert!(error.contains("does not advertise"), "{error}");
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert_eq!(
+        log.matches("prompt:/compact").count(),
+        0,
+        "no compact command may be sent after the CLI switch: {log}"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn claude_fixture_uses_the_same_advertised_compact_command() {
+    let dir = temp_dir();
+    let marker = dir.path().join("claude-compact-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_profile("compact", "claude", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::ClaudeCode, workspace(&dir, "claude-compact"));
+    assert!(controller.send(thread, "hello"));
+    wait_for_compaction_ready(&mut controller, thread);
+    controller.compact(thread).expect("advertised compact");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller.thread(thread).is_some_and(|thread| {
+                thread
+                    .messages
+                    .iter()
+                    .any(|message| message.kind == MessageKind::Compacted)
+            })
+    });
+    let marker_text = std::fs::read_to_string(&marker).expect("marker file");
+    assert!(marker_text.contains("prompt:/compact"), "{marker_text}");
+    controller.shutdown();
+}
+
+#[test]
+fn compaction_advertised_during_session_load_becomes_available() {
+    let dir = temp_dir();
+    let list_cwd = workspace(&dir, "load-compact");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_list_cwd("list-load-compact", list_cwd.clone()),
+    );
+    assert!(controller.start_import(AgentId::OpenCode));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.import_state().status() == "ready"
+            && !controller.import_state().sessions.is_empty()
+    });
+    let thread = controller.import_session(0).expect("import session");
+    assert!(controller.send(thread, "continue"));
+    wait_for_compaction_ready(&mut controller, thread);
+    assert!(
+        joined(&controller, thread, MessageKind::Agent)
+            .contains("list-load-compact-reply:continue")
+    );
+
+    controller
+        .compact(thread)
+        .expect("compact after session/load");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller
+                .thread(thread)
+                .is_some_and(|thread| thread.completed_turns.len() == 2)
+    });
+    assert_eq!(
+        controller
+            .thread(thread)
+            .expect("thread")
+            .completed_turns
+            .last()
+            .map(|turn| turn.outcome),
+        Some(TurnOutcome::Completed)
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn protocol_compaction_cancellation_is_not_a_failure() {
+    let dir = temp_dir();
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture("compact-report-cancel"),
+    );
+    let thread =
+        controller.create_thread(AgentId::OpenCode, workspace(&dir, "compact-report-cancel"));
+    assert!(controller.send(thread, "hello"));
+    wait_for_compaction_ready(&mut controller, thread);
+    controller.compact(thread).expect("advertised compact");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller
+                .thread(thread)
+                .is_some_and(|thread| thread.completed_turns.len() == 2)
+    });
+    let thread_state = controller.thread(thread).expect("thread");
+    assert!(
+        thread_state
+            .messages
+            .iter()
+            .all(|message| message.kind != MessageKind::Compacted)
+    );
+    assert!(
+        joined(&controller, thread, MessageKind::Error).is_empty(),
+        "protocol cancellation must not be rendered as failure"
+    );
+    assert!(joined(&controller, thread, MessageKind::Notice).contains("Compaction cancelled"));
+    assert_eq!(
+        thread_state.completed_turns.last().map(|turn| turn.outcome),
+        Some(TurnOutcome::Cancelled)
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn user_cancelled_compaction_error_settles_as_cancelled() {
+    let dir = temp_dir();
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture("compact-cancel-error"),
+    );
+    let thread =
+        controller.create_thread(AgentId::OpenCode, workspace(&dir, "compact-cancel-error"));
+    assert!(controller.send(thread, "hello"));
+    wait_for_compaction_ready(&mut controller, thread);
+    controller.compact(thread).expect("advertised compact");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "running"
+    });
+    assert!(controller.stop(thread));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller
+                .thread(thread)
+                .is_some_and(|thread| thread.completed_turns.len() == 2)
+    });
+    let thread_state = controller.thread(thread).expect("thread");
+    assert!(
+        joined(&controller, thread, MessageKind::Error).is_empty(),
+        "an error response to a user cancel must settle as cancellation"
+    );
+    assert!(joined(&controller, thread, MessageKind::Notice).contains("Compaction cancelled"));
+    assert_eq!(
+        thread_state.completed_turns.last().map(|turn| turn.outcome),
+        Some(TurnOutcome::Cancelled)
+    );
+    controller.shutdown();
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn git_repo(parent: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
+    let path = workspace(parent, name);
+    git(&path, &["init", "-q"]);
+    git(&path, &["config", "user.email", "fixture@example.com"]);
+    git(&path, &["config", "user.name", "Fixture"]);
+    std::fs::write(path.join("tracked.txt"), "base\n").expect("tracked file");
+    git(&path, &["add", "-A"]);
+    git(&path, &["commit", "-q", "-m", "initial"]);
+    path
+}
+
+fn diff_ready(controller: &Controller, thread: akerflux::domain::ThreadId) -> bool {
+    controller
+        .diff_snapshot(thread)
+        .is_some_and(|snapshot| snapshot.revision > 0 && !snapshot.loading)
+}
+
+#[test]
+fn workspace_diffs_are_isolated_by_selection() {
+    let dir = temp_dir();
+    let first = git_repo(&dir, "diff-first");
+    let second = git_repo(&dir, "diff-second");
+    std::fs::write(first.join("only-first.txt"), "first\n").expect("first change");
+    std::fs::write(second.join("only-second.txt"), "second\n").expect("second change");
+
+    let mut controller = Controller::load(None, fixture("basic"));
+    let first_thread = controller.create_thread(AgentId::OpenCode, first.clone());
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        diff_ready(controller, first_thread)
+    });
+    let second_thread = controller.create_thread(AgentId::OpenCode, second.clone());
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        diff_ready(controller, second_thread)
+    });
+
+    controller.refresh_diff(first_thread);
+    controller.select(second_thread);
+    controller.refresh_diff(second_thread);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        diff_ready(controller, first_thread) && diff_ready(controller, second_thread)
+    });
+    let first_snapshot = controller
+        .diff_snapshot(first_thread)
+        .expect("first snapshot");
+    assert!(first_snapshot.error.is_none(), "{:?}", first_snapshot.error);
+    assert!(
+        first_snapshot
+            .files
+            .iter()
+            .any(|file| file.path == "only-first.txt")
+    );
+    assert!(
+        first_snapshot
+            .files
+            .iter()
+            .all(|file| file.path != "only-second.txt")
+    );
+    let second_snapshot = controller
+        .diff_snapshot(second_thread)
+        .expect("second snapshot");
+    assert!(
+        second_snapshot
+            .files
+            .iter()
+            .any(|file| file.path == "only-second.txt")
+    );
+    assert!(
+        second_snapshot
+            .files
+            .iter()
+            .all(|file| file.path != "only-first.txt")
+    );
+    assert_eq!(controller.selection(), Some(second_thread));
+    controller.shutdown();
+}
+
+#[test]
+fn completed_agent_work_refreshes_the_selected_diff() {
+    let dir = temp_dir();
+    let repo = git_repo(&dir, "diff-refresh");
+    let mut controller = Controller::load(None, fixture("paced"));
+    let thread = controller.create_thread(AgentId::OpenCode, repo.clone());
+    assert!(controller.send(thread, "hello"));
+    std::fs::write(repo.join("during-turn.txt"), "created during the turn\n")
+        .expect("change during turn");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller.diff_snapshot(thread).is_some_and(|snapshot| {
+                snapshot
+                    .files
+                    .iter()
+                    .any(|file| file.path == "during-turn.txt")
+            })
+    });
+    controller.shutdown();
+}
+
+#[test]
+fn importing_a_session_starts_and_refreshes_its_workspace_diff() {
+    let dir = temp_dir();
+    let repo = git_repo(&dir, "import-diff");
+    std::fs::write(repo.join("before-import.txt"), "before\n").expect("before import");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_list_cwd("list-pages", repo.clone()),
+    );
+    assert!(controller.start_import(AgentId::OpenCode));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.import_state().status() == "ready"
+            && !controller.import_state().sessions.is_empty()
+    });
+    let thread = controller.import_session(0).expect("import session");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        diff_ready(controller, thread)
+            && controller.diff_snapshot(thread).is_some_and(|snapshot| {
+                snapshot
+                    .files
+                    .iter()
+                    .any(|file| file.path == "before-import.txt")
+            })
+    });
+
+    std::fs::write(repo.join("after-reimport.txt"), "after\n").expect("after reimport");
+    let revision = controller.diff_snapshot(thread).expect("snapshot").revision;
+    assert_eq!(
+        controller.import_session(0).expect("repeated import"),
+        thread
+    );
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.diff_snapshot(thread).is_some_and(|snapshot| {
+            snapshot.revision > revision
+                && !snapshot.loading
+                && snapshot
+                    .files
+                    .iter()
+                    .any(|file| file.path == "after-reimport.txt")
+        })
+    });
+    controller.shutdown();
+}
+
+#[test]
+fn changing_the_workspace_replaces_the_diff_snapshot() {
+    let dir = temp_dir();
+    let first = git_repo(&dir, "diff-old-workspace");
+    let second = git_repo(&dir, "diff-new-workspace");
+    std::fs::write(first.join("old-only.txt"), "old\n").expect("old change");
+    std::fs::write(second.join("new-only.txt"), "new\n").expect("new change");
+    let mut controller = Controller::load(None, fixture("basic"));
+    let thread = controller.create_thread(AgentId::OpenCode, first);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        diff_ready(controller, thread)
+    });
+    controller
+        .set_workspace(thread, second)
+        .expect("change workspace before the first message");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.diff_snapshot(thread).is_some_and(|snapshot| {
+            !snapshot.loading
+                && snapshot
+                    .files
+                    .iter()
+                    .any(|file| file.path == "new-only.txt")
+        })
+    });
+    let snapshot = controller.diff_snapshot(thread).expect("snapshot");
+    assert!(
+        snapshot
+            .files
+            .iter()
+            .all(|file| file.path != "old-only.txt")
+    );
+    controller.shutdown();
+}

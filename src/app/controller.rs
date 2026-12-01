@@ -7,9 +7,10 @@
 
 use super::handoff::{self, HandoffPrompt};
 use crate::acp::wire::{
-    ConfigOptionUpdate, CurrentModeUpdate, LegacySessionModelState, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOptions, SessionModeState, UsageUpdate,
+    AvailableCommandsUpdate, CompactionStatus, CompactionUpdate, ConfigOptionUpdate,
+    CurrentModeUpdate, LegacySessionModelState, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions,
+    SessionModeState, UsageUpdate,
 };
 use crate::acp::{
     self, ClientRequest, CloseReason, Connection, Event, Launch, LoadSessionResponse,
@@ -177,6 +178,44 @@ impl ImportState {
     pub fn can_load_more(&self) -> bool {
         !self.loading && self.next_cursor.is_some()
     }
+}
+
+/// The latest workspace diff and whether a newer request is in flight.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiffSnapshot {
+    pub branch: String,
+    pub files: Vec<crate::git_diff::DiffFile>,
+    pub error: Option<String>,
+    pub truncated: bool,
+    pub loading: bool,
+    /// Increments only when a new snapshot is applied, so a view can keep its
+    /// expansion state while an explicit refresh is loading.
+    pub revision: u64,
+}
+
+/// Adapter commands relevant to the chat controls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionCommands {
+    compact: Option<String>,
+}
+
+struct CompactRun {
+    ticket: TurnTicket,
+    confirmed: bool,
+    cancelled: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffRequest {
+    generation: u64,
+    workspace: PathBuf,
+}
+
+struct DiffEvent {
+    thread: ThreadId,
+    request: DiffRequest,
+    result: crate::git_diff::WorkspaceDiff,
 }
 
 /// A user choice submitted through [`Controller::configure`].
@@ -381,6 +420,13 @@ pub struct Controller {
     config_seq: HashMap<ThreadId, u64>,
     config_tracking: HashMap<ThreadId, HashMap<String, ConfigOptionTracking>>,
     pending_config: HashMap<(ThreadId, u64), PendingConfigEdit>,
+    commands: HashMap<(ThreadId, SegmentId), SessionCommands>,
+    compactions: HashMap<ThreadId, CompactRun>,
+    diffs: HashMap<ThreadId, DiffSnapshot>,
+    diff_requests: HashMap<ThreadId, DiffRequest>,
+    diff_tx: Sender<DiffEvent>,
+    diff_rx: Receiver<DiffEvent>,
+    next_diff: u64,
     next_permission: u64,
     next_worker: u64,
     revision: u64,
@@ -418,6 +464,7 @@ impl Controller {
     ) -> Self {
         let (events_tx, events_rx) = mpsc::channel();
         let (imports_tx, imports_rx) = mpsc::channel();
+        let (diff_tx, diff_rx) = mpsc::channel();
         let ui = state.ui.clone();
         let agents = state.agents.clone();
         for thread in &mut state.threads {
@@ -459,6 +506,13 @@ impl Controller {
             config_seq: HashMap::new(),
             config_tracking: HashMap::new(),
             pending_config: HashMap::new(),
+            commands: HashMap::new(),
+            compactions: HashMap::new(),
+            diffs: HashMap::new(),
+            diff_requests: HashMap::new(),
+            diff_tx,
+            diff_rx,
+            next_diff: 1,
             next_permission: 1,
             next_worker: 1,
             revision: 1,
@@ -557,6 +611,148 @@ impl Controller {
         self.configs.get(&id).cloned().unwrap_or_default()
     }
 
+    /// Whether the current session advertised a compact command and can accept
+    /// one without interrupting another turn.
+    #[must_use]
+    pub fn can_compact(&self, id: ThreadId) -> bool {
+        self.compact_error(id).is_none()
+    }
+
+    /// Runs the explicitly advertised compact command through the ACP prompt
+    /// boundary. No slash command is assumed when the adapter did not list one.
+    pub fn compact(&mut self, id: ThreadId) -> Result<(), String> {
+        if let Some(error) = self.compact_error(id) {
+            return Err(error);
+        }
+        let segment = self
+            .chat
+            .thread(id)
+            .and_then(|thread| thread.active_segment)
+            .ok_or_else(|| "Send a message before compacting this chat.".to_owned())?;
+        let command = self
+            .commands
+            .get(&(id, segment))
+            .and_then(|commands| commands.compact.clone())
+            .ok_or_else(|| "This agent does not advertise a compact command.".to_owned())?;
+        let text = if command.starts_with('/') {
+            command
+        } else {
+            format!("/{command}")
+        };
+        let ChatState { threads, ids, .. } = &mut self.chat;
+        let thread = threads
+            .iter_mut()
+            .find(|thread| thread.id == id)
+            .ok_or_else(|| "thread no longer exists".to_owned())?;
+        let effect = thread
+            .start_compaction(ids, text)
+            .ok_or_else(|| "The chat is not ready to compact.".to_owned())?;
+        let ticket = effect.ticket();
+        self.compactions.insert(
+            id,
+            CompactRun {
+                ticket,
+                confirmed: false,
+                cancelled: false,
+                error: None,
+            },
+        );
+        self.dispatch(effect);
+        self.touch();
+        Ok(())
+    }
+
+    fn compact_error(&self, id: ThreadId) -> Option<String> {
+        let Some(thread) = self.chat.thread(id) else {
+            return Some("thread no longer exists".to_owned());
+        };
+        if self.pending_cli.contains_key(&id) {
+            return Some("A CLI change is in progress.".to_owned());
+        }
+        if thread.status != ThreadStatus::Idle || thread.active_turn().is_some() {
+            return Some("Stop the active turn before compacting.".to_owned());
+        }
+        if thread
+            .handoff
+            .as_ref()
+            .is_some_and(|handoff| handoff.pending)
+        {
+            return Some("Send a message to deliver the pending context first.".to_owned());
+        }
+        let Some(segment) = thread.active_segment else {
+            return Some("Send a message before compacting this chat.".to_owned());
+        };
+        if thread
+            .segment(segment)
+            .is_none_or(|segment| segment.session_id.is_none())
+        {
+            return Some("Send a message before compacting this chat.".to_owned());
+        }
+        if !self
+            .workers
+            .get(&segment)
+            .is_some_and(|worker| worker.state == RuntimeState::Alive)
+        {
+            return Some("The agent is not connected.".to_owned());
+        }
+        if !self
+            .commands
+            .get(&(id, segment))
+            .is_some_and(|commands| commands.compact.is_some())
+        {
+            return Some("This agent does not advertise a compact command.".to_owned());
+        }
+        None
+    }
+
+    /// Starts a background read of the selected thread's workspace.
+    pub fn refresh_diff(&mut self, id: ThreadId) -> bool {
+        let Some(workspace) = self.chat.thread(id).map(|thread| thread.workspace.clone()) else {
+            return false;
+        };
+        let request = DiffRequest {
+            generation: self.next_diff,
+            workspace: workspace.clone(),
+        };
+        self.next_diff = self.next_diff.wrapping_add(1);
+        self.diff_requests.insert(id, request.clone());
+        let snapshot = self.diffs.entry(id).or_default();
+        snapshot.loading = true;
+        let tx = self.diff_tx.clone();
+        let spawn = thread::Builder::new()
+            .name(format!("akerflux-diff-{}", id.get()))
+            .spawn(move || {
+                let result = crate::git_diff::read(&workspace);
+                let _ = tx.send(DiffEvent {
+                    thread: id,
+                    request,
+                    result,
+                });
+            });
+        if let Err(error) = spawn {
+            let snapshot = self.diffs.entry(id).or_default();
+            snapshot.loading = false;
+            snapshot.error = Some(format!("Could not start the diff job: {error}"));
+            return false;
+        }
+        true
+    }
+
+    /// Refreshes the selected thread after startup or an external selection
+    /// change.
+    pub fn refresh_selected_diff(&mut self) -> bool {
+        let Some(id) = self.chat.selection else {
+            return false;
+        };
+        self.refresh_diff(id)
+    }
+
+    /// The latest diff for a thread, including whether it is loading.
+    #[must_use]
+    pub fn diff_snapshot(&self, id: ThreadId) -> Option<&DiffSnapshot> {
+        self.diffs.get(&id)
+    }
+
     /// Updates a chat's absolute workspace. Relative paths are rejected because
     /// ACP session creation resolves files against this directory.
     pub fn set_workspace(
@@ -578,6 +774,9 @@ impl Controller {
             return Err("workspace can only change before the first message".into());
         }
         thread.set_workspace(workspace)?;
+        self.diffs.remove(&id);
+        self.diff_requests.remove(&id);
+        self.refresh_diff(id);
         self.touch();
         Ok(())
     }
@@ -751,12 +950,14 @@ impl Controller {
     pub fn create_thread(&mut self, agent: AgentId, workspace: impl Into<PathBuf>) -> ThreadId {
         let id = self.chat.create_thread("New thread", workspace, agent);
         self.chat.select(id);
+        self.refresh_diff(id);
         self.touch();
         id
     }
 
     pub fn select(&mut self, id: ThreadId) -> bool {
         if self.chat.select(id) {
+            self.refresh_diff(id);
             self.touch();
             true
         } else {
@@ -970,6 +1171,7 @@ impl Controller {
             .ok_or_else(|| "the selected turn is not available for forking".to_owned())?;
         threads.insert(0, thread);
         self.chat.selection = Some(id);
+        self.refresh_diff(id);
         self.touch();
         Ok(id)
     }
@@ -995,6 +1197,13 @@ impl Controller {
         self.config_seq.remove(&id);
         self.config_tracking.remove(&id);
         self.pending_config.retain(|(thread, _), _| *thread != id);
+        self.commands.retain(|(thread, _), _| *thread != id);
+        self.compactions.remove(&id);
+        self.diffs.remove(&id);
+        self.diff_requests.remove(&id);
+        if let Some(selected) = self.chat.selection {
+            self.refresh_diff(selected);
+        }
         self.touch();
         true
     }
@@ -1174,6 +1383,7 @@ impl Controller {
         }) {
             let id = existing.id;
             self.chat.select(id);
+            self.refresh_diff(id);
             self.touch();
             return Ok(id);
         }
@@ -1189,6 +1399,7 @@ impl Controller {
         thread.bind_imported_session(segment, session.session_id);
         threads.insert(0, thread);
         self.chat.selection = Some(id);
+        self.refresh_diff(id);
         self.touch();
         Ok(id)
     }
@@ -1256,6 +1467,9 @@ impl Controller {
         }
         while let Ok(event) = self.imports_rx.try_recv() {
             changed |= self.apply_import(event);
+        }
+        while let Ok(event) = self.diff_rx.try_recv() {
+            changed |= self.apply_diff(event);
         }
         if changed {
             self.touch();
@@ -1394,6 +1608,9 @@ impl Controller {
             session_id,
             transcript_known,
         });
+        if existing.is_none() {
+            self.commands.remove(&(thread_id, ticket.segment));
+        }
         let worker_ticket = if existing.is_some() {
             self.chat
                 .thread_mut(thread_id)
@@ -1575,6 +1792,31 @@ impl Controller {
         }
     }
 
+    fn apply_diff(&mut self, event: DiffEvent) -> bool {
+        if self
+            .diff_requests
+            .get(&event.thread)
+            .is_none_or(|request| request != &event.request)
+        {
+            return false;
+        }
+        let workspace_matches = self
+            .chat
+            .thread(event.thread)
+            .is_some_and(|thread| thread.workspace == event.request.workspace);
+        if !workspace_matches {
+            return false;
+        }
+        let snapshot = self.diffs.entry(event.thread).or_default();
+        snapshot.branch = event.result.branch;
+        snapshot.files = event.result.files;
+        snapshot.error = event.result.error;
+        snapshot.truncated = event.result.truncated;
+        snapshot.loading = false;
+        snapshot.revision = snapshot.revision.wrapping_add(1);
+        true
+    }
+
     fn apply(&mut self, event: WorkerEvent) -> bool {
         if self
             .workers
@@ -1719,6 +1961,13 @@ impl Controller {
                     SessionUpdate::CurrentModeUpdate(mode) => {
                         self.apply_current_mode(thread_id, &mode)
                     }
+                    SessionUpdate::AvailableCommandsUpdate(update) => {
+                        self.apply_available_commands(thread_id, event.segment, &update)
+                    }
+                    SessionUpdate::CompactionUpdate(update) => ticket.is_some_and(|ticket| {
+                        self.apply_compaction_update(thread_id, ticket, &update)
+                    }),
+                    SessionUpdate::CompactionSummaryChunk(_) => false,
                     update => {
                         let Some(ticket) = ticket else {
                             return false;
@@ -1747,12 +1996,20 @@ impl Controller {
                 if !session_ok {
                     return false;
                 }
+                let mut commands_changed = false;
+                for notification in &updates {
+                    if let SessionUpdate::AvailableCommandsUpdate(update) = &notification.update {
+                        commands_changed |=
+                            self.apply_available_commands(thread_id, event.segment, update);
+                    }
+                }
                 let entries = history_entries(updates);
                 let ChatState { threads, ids, .. } = &mut self.chat;
                 let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) else {
                     return false;
                 };
-                thread.insert_history(ids, entries)
+                let history_changed = thread.insert_history(ids, entries);
+                commands_changed || history_changed
             }
             WorkerEventKind::Permission {
                 session,
@@ -1900,6 +2157,17 @@ impl Controller {
         if !thread.is_current(ticket) {
             return false;
         }
+        if self
+            .compactions
+            .get(&thread_id)
+            .is_some_and(|run| run.ticket == ticket)
+        {
+            let run = self
+                .compactions
+                .remove(&thread_id)
+                .expect("the compaction was checked above");
+            return self.finish_compaction(thread_id, ticket, result, run);
+        }
         let cancel_requested = thread
             .active_turn()
             .is_some_and(|active| active.cancel_requested);
@@ -1976,6 +2244,87 @@ impl Controller {
                 if let Some(effect) = finished.next {
                     self.dispatch(effect);
                 }
+                if self.chat.selection == Some(thread_id) {
+                    self.refresh_diff(thread_id);
+                }
+                true
+            }
+            Some(FinishOutcome::Stale) | None => false,
+        }
+    }
+
+    fn finish_compaction(
+        &mut self,
+        thread_id: ThreadId,
+        ticket: TurnTicket,
+        result: Result<StopReason, String>,
+        run: CompactRun,
+    ) -> bool {
+        self.permissions
+            .retain(|pending| pending.segment != ticket.segment);
+        let cancel_requested = self
+            .chat
+            .thread(thread_id)
+            .and_then(Thread::active_turn)
+            .is_some_and(|active| active.cancel_requested);
+        let (outcome, kind, text) = if let Some(error) = run.error {
+            (
+                TurnOutcome::Failed,
+                MessageKind::Error,
+                format!("Compaction failed: {error}"),
+            )
+        } else if run.cancelled
+            || matches!(result, Ok(StopReason::Cancelled))
+            || (result.is_err() && cancel_requested)
+        {
+            (
+                TurnOutcome::Cancelled,
+                MessageKind::Notice,
+                "Compaction cancelled.".to_owned(),
+            )
+        } else {
+            match &result {
+                Ok(_) if run.confirmed => (
+                    TurnOutcome::Completed,
+                    MessageKind::Compacted,
+                    "Context compacted.".to_owned(),
+                ),
+                Ok(StopReason::EndTurn) => (
+                    TurnOutcome::Completed,
+                    MessageKind::Compacted,
+                    "Context compacted.".to_owned(),
+                ),
+                Ok(stop) => (
+                    TurnOutcome::Failed,
+                    MessageKind::Error,
+                    format!(
+                        "Compaction failed: the agent stopped with {}.",
+                        stop_reason(stop)
+                    ),
+                ),
+                Err(message) => (
+                    TurnOutcome::Failed,
+                    MessageKind::Error,
+                    format!("Compaction failed: {message}"),
+                ),
+            }
+        };
+        let settled = self
+            .chat
+            .thread_mut(thread_id)
+            .and_then(|thread| thread.settle_compaction(kind, text.clone()))
+            .is_some();
+        if !settled {
+            self.push_notice(thread_id, kind, text);
+        }
+        match self.chat.finish_turn(thread_id, ticket, outcome) {
+            Some(FinishOutcome::Applied(finished)) => {
+                if let Some(effect) = finished.next {
+                    self.dispatch(effect);
+                }
+                if self.chat.selection == Some(thread_id) {
+                    self.refresh_diff(thread_id);
+                }
                 true
             }
             Some(FinishOutcome::Stale) | None => false,
@@ -1983,6 +2332,10 @@ impl Controller {
     }
 
     fn fail_turn(&mut self, thread_id: ThreadId, ticket: TurnTicket, message: String) -> bool {
+        let compaction = self
+            .compactions
+            .remove(&thread_id)
+            .is_some_and(|run| run.ticket == ticket);
         if let Some(file) = self
             .chat
             .thread_mut(thread_id)
@@ -1990,7 +2343,15 @@ impl Controller {
         {
             handoff::remove(&file);
         }
-        self.push_notice(thread_id, MessageKind::Error, message);
+        let settled = compaction
+            && self
+                .chat
+                .thread_mut(thread_id)
+                .and_then(|thread| thread.settle_compaction(MessageKind::Error, message.clone()))
+                .is_some();
+        if !settled {
+            self.push_notice(thread_id, MessageKind::Error, message);
+        }
         match self
             .chat
             .finish_turn(thread_id, ticket, TurnOutcome::Failed)
@@ -1998,6 +2359,9 @@ impl Controller {
             Some(FinishOutcome::Applied(finished)) => {
                 if let Some(effect) = finished.next {
                     self.dispatch(effect);
+                }
+                if self.chat.selection == Some(thread_id) {
+                    self.refresh_diff(thread_id);
                 }
                 true
             }
@@ -2045,6 +2409,13 @@ impl Controller {
         }
         self.permissions
             .retain(|pending| pending.segment != segment);
+        let compaction = self
+            .compactions
+            .get(&thread_id)
+            .filter(|run| run.ticket.segment == segment)
+            .map(|run| run.ticket);
+        self.compactions
+            .retain(|_, run| run.ticket.segment != segment);
         if was_alive {
             self.push_notice(
                 thread_id,
@@ -2060,6 +2431,11 @@ impl Controller {
         let Some(ticket) = ticket else {
             return was_alive;
         };
+        if compaction == Some(ticket) {
+            self.chat.thread_mut(thread_id).and_then(|thread| {
+                thread.settle_compaction(MessageKind::Notice, "Compaction interrupted.")
+            });
+        }
         if let Some(file) = self.chat.thread_mut(thread_id).and_then(|thread| {
             thread.settle_handoff(
                 ticket,
@@ -2083,6 +2459,74 @@ impl Controller {
         let ChatState { threads, ids, .. } = &mut self.chat;
         if let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) {
             thread.push_notice(ids, kind, text);
+        }
+    }
+
+    fn apply_available_commands(
+        &mut self,
+        thread_id: ThreadId,
+        segment: SegmentId,
+        update: &AvailableCommandsUpdate,
+    ) -> bool {
+        let compact = update.available_commands.iter().find_map(|command| {
+            let name = command.name.trim();
+            let name = name.strip_prefix('/').unwrap_or(name);
+            name.eq_ignore_ascii_case("compact")
+                .then(|| name.to_owned())
+        });
+        let commands = SessionCommands { compact };
+        let key = (thread_id, segment);
+        let changed = self.commands.get(&key) != Some(&commands);
+        if commands.compact.is_some() {
+            self.commands.insert(key, commands);
+        } else {
+            self.commands.remove(&key);
+        }
+        changed
+    }
+
+    fn apply_compaction_update(
+        &mut self,
+        thread_id: ThreadId,
+        ticket: TurnTicket,
+        update: &CompactionUpdate,
+    ) -> bool {
+        let Some(run) = self.compactions.get_mut(&thread_id) else {
+            return false;
+        };
+        if run.ticket != ticket {
+            return false;
+        }
+        match update.status {
+            CompactionStatus::Completed => {
+                let changed = !run.confirmed || run.cancelled || run.error.is_some();
+                run.confirmed = true;
+                run.cancelled = false;
+                run.error = None;
+                changed
+            }
+            CompactionStatus::Failed => {
+                let message = update
+                    .error
+                    .clone()
+                    .take()
+                    .filter(|error| !error.trim().is_empty())
+                    .unwrap_or_else(|| "The agent reported a compaction failure.".to_owned());
+                let changed = run.error.as_deref() != Some(message.as_str());
+                run.confirmed = false;
+                run.cancelled = false;
+                run.error = Some(message);
+                changed
+            }
+            CompactionStatus::Cancelled => {
+                let changed = !run.cancelled || run.confirmed || run.error.is_some();
+                run.confirmed = false;
+                run.cancelled = true;
+                run.error = None;
+                changed
+            }
+            CompactionStatus::InProgress | CompactionStatus::Other(_) => false,
+            _ => false,
         }
     }
 
@@ -2818,6 +3262,17 @@ pub fn login_hint(agent: AgentId) -> &'static str {
         AgentId::ClaudeCode => "Run `claude` and sign in, then test the agent again.",
         AgentId::Codex => "Run `codex login`, then test the agent again.",
         AgentId::OpenCode => "Run `opencode auth login`, then test the agent again.",
+    }
+}
+
+fn stop_reason(reason: &StopReason) -> &'static str {
+    match reason {
+        StopReason::EndTurn => "end_turn",
+        StopReason::MaxTokens => "max_tokens",
+        StopReason::MaxTurnRequests => "max_turn_requests",
+        StopReason::Refusal => "refusal",
+        StopReason::Cancelled => "cancelled",
+        _ => "unknown",
     }
 }
 

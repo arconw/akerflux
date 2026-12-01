@@ -13,6 +13,7 @@ pub enum MessageKind {
     Thinking,
     Plan,
     Tool,
+    Compacted,
     Error,
     Notice,
 }

@@ -44,6 +44,8 @@ stateDiagram-v2
 
 ## Status
 
-Chat turns, streaming transcript, queue, permissions, persisted UI settings and
-adapter-supplied session configuration run over ACP. The Git diff, import, fork
-and compaction flows remain placeholders for later tasks.
+Chat turns, streaming transcript, queue, permissions, persisted UI settings,
+adapter-supplied session configuration, import, fork and adapter-advertised
+compaction run over ACP. The File Diff panel reads the selected workspace's
+branch and working-tree changes with read-only Git plumbing. Remaining work is
+covered by the later integration, automation and plugin tasks.

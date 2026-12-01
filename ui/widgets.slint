@@ -44,6 +44,7 @@ export component Button inherits Rectangle {
     in property <bool> has-icon;
     in property <bool> primary;
     in property <bool> subtle;
+    in property <bool> enabled: true;
     in property <length> font-size: 12px;
     callback clicked;
 
@@ -51,6 +52,7 @@ export component Button inherits Rectangle {
     min-width: hl.min-width;
     preferred-width: hl.preferred-width;
     border-radius: 6px;
+    opacity: root.enabled ? 1 : 0.45;
     background: primary
         ? (ta.has-hover ? Theme.accent.brighter(8%) : Theme.accent)
         : (ta.has-hover ? Theme.hover : subtle ? transparent : Theme.surface);
@@ -79,7 +81,8 @@ export component Button inherits Rectangle {
     }
 
     ta := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
     }
 }

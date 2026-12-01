@@ -531,3 +531,71 @@ fn scratch_edit(name: &str) -> PathBuf {
     std::fs::create_dir_all(&directory).expect("create edit/fork scratch directory");
     directory
 }
+
+#[test]
+#[ignore = "set AKERFLUX_LIVE_ACP=opencode (or all) and run with --ignored"]
+fn opencode_compacts_a_session_with_the_advertised_command() {
+    assert!(
+        live_enabled("opencode"),
+        "{LIVE_ENV} must list `opencode` or `all` when this ignored check is run"
+    );
+    let workspace = scratch_compaction("opencode-compact");
+    let mut controller = Controller::load(None, Arc::new(agents::launch_for));
+    let thread = controller.create_thread(AgentId::OpenCode, workspace);
+    assert!(controller.send(
+        thread,
+        "Reply with exactly: akerflux-compact-ready. Do not use tools."
+    ));
+    wait_for_completion(&mut controller, thread);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !controller.can_compact(thread) && Instant::now() < deadline {
+        controller.poll();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !controller.can_compact(thread) {
+        eprintln!("OpenCode 1.19.6 did not advertise a compact command; the button stays disabled");
+        controller.shutdown();
+        return;
+    }
+    let before = controller.thread(thread).expect("thread").messages.clone();
+    controller.compact(thread).expect("advertised compact");
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        controller.poll();
+        if controller.thread_state(thread) == "idle"
+            && controller
+                .thread(thread)
+                .is_some_and(|thread| thread.completed_turns.len() == 2)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for OpenCode compaction"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let thread_state = controller.thread(thread).expect("thread");
+    assert_eq!(&thread_state.messages[..before.len()], before.as_slice());
+    assert!(
+        thread_state
+            .messages
+            .iter()
+            .any(|message| message.kind == MessageKind::Compacted),
+        "successful compaction must be confirmed, not fabricated: {:?}",
+        thread_state.messages
+    );
+    assert_eq!(
+        thread_state.completed_turns.last().map(|turn| turn.outcome),
+        Some(TurnOutcome::Completed)
+    );
+    controller.shutdown();
+}
+
+fn scratch_compaction(name: &str) -> PathBuf {
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(".tmp/akerflux-acp/07-compaction-diff")
+        .join(name);
+    std::fs::create_dir_all(&directory).expect("create scratch directory");
+    directory
+}

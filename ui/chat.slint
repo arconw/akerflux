@@ -414,6 +414,7 @@ export component ChatPane inherits Rectangle {
     in property <[ChatItem]> items;
     in property <[Queued]> queue;
     in property <bool> right-visible;
+    in property <bool> can-compact;
     in property <string> workspace;
     in property <string> workspace-error;
 
@@ -569,6 +570,7 @@ export component ChatPane inherits Rectangle {
                     y: (parent.height - self.height) / 2;
                     subtle: true;
                     has-icon: true;
+                    enabled: root.can-compact;
                     icon: @image-url("icons/compact.svg");
                     text: "Compact";
                     clicked => { root.compact(); }
