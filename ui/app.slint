@@ -1,7 +1,7 @@
 import "fonts/AdwaitaSans-Regular.ttf";
 import "fonts/AdwaitaMono-Regular.ttf";
 import { Palette } from "std-widgets.slint";
-import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, ImportRow, PluginRow, PluginViewRow, PluginCommandRow } from "theme.slint";
+import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
 import { AgentPane } from "agent.slint";
 import { Sidebar } from "sidebar.slint";
 import { ChatPane } from "chat.slint";
@@ -12,7 +12,7 @@ import { ThreadDialog, ForkDialog } from "edit.slint";
 import { PluginViewDialog } from "plugin_view.slint";
 import { Divider, Segmented } from "widgets.slint";
 
-export { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, ImportRow, PluginRow, PluginViewRow, PluginCommandRow }
+export { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow }
 
 // Draggable vertical divider; reports horizontal drag deltas.
 component Splitter inherits Rectangle {
@@ -63,6 +63,8 @@ export component AppWindow inherits Window {
     in property <bool> plugin-confirm-open;
     in property <string> plugin-confirm-title;
     in property <string> plugin-confirm-detail;
+    in property <[TerminalGroupRow]> terminal-groups;
+    in property <string> terminal-policy-error;
     in-out property <bool> plugin-view-open;
     in property <string> plugin-view-title;
     in property <string> plugin-view-kind;
@@ -142,6 +144,9 @@ export component AppWindow inherits Window {
     callback agent-edited(int, string, string);
     callback agent-test(int);
     callback agents-rescan;
+    callback terminal-group-toggled(string, bool);
+    callback terminal-action-toggled(string, bool);
+    callback terminal-group-expanded(string, bool);
     callback plugin-install(string);
     callback plugin-inspect-source(string);
     callback plugin-refresh;
@@ -298,10 +303,15 @@ export component AppWindow inherits Window {
         plugin-confirm-open: root.plugin-confirm-open;
         plugin-confirm-title: root.plugin-confirm-title;
         plugin-confirm-detail: root.plugin-confirm-detail;
+        terminal-groups: root.terminal-groups;
+        terminal-error: root.terminal-policy-error;
         close => { root.settings-open = false; }
         agent-edited(i, f, v) => { root.agent-edited(i, f, v); }
         agent-test(i) => { root.agent-test(i); }
         agents-rescan => { root.agents-rescan(); }
+        terminal-group-toggled(id, on) => { root.terminal-group-toggled(id, on); }
+        terminal-action-toggled(id, on) => { root.terminal-action-toggled(id, on); }
+        terminal-group-expanded(id, open) => { root.terminal-group-expanded(id, open); }
         plugin-install(source) => { root.plugin-install(source); }
         plugin-inspect-source(source) => { root.plugin-inspect-source(source); }
         plugin-refresh => { root.plugin-refresh(); }

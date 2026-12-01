@@ -2,7 +2,7 @@
 
 use super::Profile;
 use crate::app::Controller;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fmt;
 
 #[derive(Debug)]
@@ -94,6 +94,47 @@ impl ApiServer {
     }
 
     pub fn apply_launch_environment(&self, _controller: &mut Controller) {}
+
+    #[must_use]
+    pub fn terminal_policy_json(&self) -> Value {
+        json!({ "allow": [], "groups": [] })
+    }
+
+    #[must_use]
+    pub fn terminal_policy_revision(&self) -> u64 {
+        0
+    }
+
+    #[must_use]
+    pub fn terminal_policy_allow(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub fn set_terminal_policy(
+        &mut self,
+        _controller: &Controller,
+        _allow: Vec<String>,
+    ) -> Result<(), String> {
+        Err("the local application API requires Unix-domain sockets".into())
+    }
+
+    pub fn set_terminal_group(
+        &mut self,
+        _controller: &Controller,
+        _group: &str,
+        _enabled: bool,
+    ) -> Result<(), String> {
+        Err("the local application API requires Unix-domain sockets".into())
+    }
+
+    pub fn set_terminal_action(
+        &mut self,
+        _controller: &Controller,
+        _action: &str,
+        _enabled: bool,
+    ) -> Result<(), String> {
+        Err("the local application API requires Unix-domain sockets".into())
+    }
 
     pub fn poll(&mut self, _controller: &mut Controller) -> bool {
         false

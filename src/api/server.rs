@@ -350,6 +350,7 @@ pub struct ApiServer {
     event_log: VecDeque<EventRecord>,
     fingerprints: Fingerprints,
     published_revision: u64,
+    terminal_revision: u64,
     check_tx: Sender<CompletedCheck>,
     check_rx: Receiver<CompletedCheck>,
     shutdown: bool,
@@ -433,6 +434,7 @@ impl ApiServer {
                 plugins: "[]".to_owned(),
             },
             published_revision: 0,
+            terminal_revision: 0,
             check_tx,
             check_rx,
             shutdown: false,
@@ -483,6 +485,67 @@ impl ApiServer {
             }
             controller.set_agent_launch_env(spec.id, env);
         }
+    }
+
+    /// The persisted terminal policy and a catalog-shaped view for the
+    /// Settings tree. The UI rebuilds only when this revision changes.
+    #[must_use]
+    pub fn terminal_policy_json(&self) -> Value {
+        terminal_policy_json(&self.grants.policy_allow())
+    }
+
+    #[must_use]
+    pub fn terminal_policy_revision(&self) -> u64 {
+        self.terminal_revision
+    }
+
+    #[must_use]
+    pub fn terminal_policy_allow(&self) -> Vec<String> {
+        self.grants.policy_allow()
+    }
+
+    pub fn set_terminal_policy(
+        &mut self,
+        controller: &Controller,
+        allow: Vec<String>,
+    ) -> Result<(), String> {
+        self.grants.set_policy(allow)?;
+        self.terminal_revision = self.terminal_revision.saturating_add(1);
+        self.publish_terminal_change(controller);
+        Ok(())
+    }
+
+    pub fn set_terminal_group(
+        &mut self,
+        controller: &Controller,
+        group: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.grants.set_policy_group(group, enabled)?;
+        self.terminal_revision = self.terminal_revision.saturating_add(1);
+        self.publish_terminal_change(controller);
+        Ok(())
+    }
+
+    pub fn set_terminal_action(
+        &mut self,
+        controller: &Controller,
+        action: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.grants.set_policy_action(action, enabled)?;
+        self.terminal_revision = self.terminal_revision.saturating_add(1);
+        self.publish_terminal_change(controller);
+        Ok(())
+    }
+
+    fn publish_terminal_change(&mut self, controller: &Controller) {
+        self.emit(
+            controller,
+            vec!["terminal".to_owned()],
+            "changed",
+            json!({ "policy": "terminal", "scopes": ["terminal"] }),
+        );
     }
 
     /// Accepts connections and applies complete request frames.
@@ -1018,6 +1081,9 @@ impl ApiServer {
                 return Err(ApiError::permission_denied());
             };
             if !grant.allows(spec.id, spec.group, spec.owner_only, unix_now()) {
+                return Err(ApiError::permission_denied());
+            }
+            if !self.grants.policy_allows(spec.id) {
                 return Err(ApiError::permission_denied());
             }
         }
@@ -1695,6 +1761,23 @@ impl ApiServer {
                 self.revoke_peer_grants(&grant.id);
                 Ok(json!({ "grant": grant.summary() }))
             }
+            "terminal.policy" => Ok(self.terminal_policy_json()),
+            "terminal.set" => {
+                let allow = params
+                    .required_string_array("allow")?
+                    .into_iter()
+                    .map(ToOwned::to_owned)
+                    .collect();
+                self.set_terminal_policy(controller, allow)
+                    .map_err(|message| {
+                        if message.contains("could not") {
+                            ApiError::store(message)
+                        } else {
+                            ApiError::invalid_params(message)
+                        }
+                    })?;
+                Ok(self.terminal_policy_json())
+            }
             _ => Err(ApiError::method_not_found()),
         }
     }
@@ -1862,6 +1945,7 @@ fn validate_scope(scope: &str) -> Result<(), ApiError> {
             | "session"
             | "diff"
             | "plugins"
+            | "terminal"
     ) {
         return Ok(());
     }
@@ -2281,6 +2365,44 @@ fn agent_rows(controller: &Controller) -> Vec<Value> {
         .collect()
 }
 
+fn terminal_policy_json(allow: &[String]) -> Value {
+    let allowed = allow.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    let groups = catalog::grantable_groups()
+        .into_iter()
+        .map(|group| {
+            let operations = catalog::grantable_group_operations(group);
+            let actions = operations
+                .iter()
+                .map(|operation| {
+                    json!({
+                        "id": operation.id,
+                        "summary": operation.summary,
+                        "checked": allowed.contains(operation.id)
+                    })
+                })
+                .collect::<Vec<_>>();
+            let checked = operations
+                .iter()
+                .filter(|operation| allowed.contains(operation.id))
+                .count();
+            let total = operations.len();
+            json!({
+                "id": group,
+                "label": catalog::group_label(group),
+                "checked": checked == total,
+                "mixed": checked > 0 && checked < total,
+                "allowed": checked,
+                "total": total,
+                "actions": actions
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "allow": allow,
+        "groups": groups
+    })
+}
+
 fn capabilities() -> Value {
     json!({
         "async_operations": true,
@@ -2294,7 +2416,8 @@ fn capabilities() -> Value {
         "plugin_views": true,
         "mcp_bridge": true,
         "embedded_webview": false,
-        "terminal_policy_ui": false
+        "terminal_policy": true,
+        "terminal_policy_ui": true
     })
 }
 

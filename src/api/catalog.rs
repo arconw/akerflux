@@ -636,7 +636,7 @@ pub fn operations() -> Vec<OperationSpec> {
             params(json!({ "preferences": object() }), &["preferences"]),
             result(json!({ "preferences": object() }), &["preferences"]),
             false,
-            true,
+            false,
         ),
         spec(
             "events.subscribe",
@@ -901,6 +901,41 @@ pub fn operations() -> Vec<OperationSpec> {
             false,
             true,
         ),
+        spec(
+            "terminal.policy",
+            "terminal",
+            "Report the persisted agent terminal command policy, groups and action states.",
+            empty_params(),
+            result(
+                json!({
+                    "allow": json!({ "type": "array", "items": string() }),
+                    "groups": json!({ "type": "array" })
+                }),
+                &["allow", "groups"],
+            ),
+            false,
+            true,
+        ),
+        spec(
+            "terminal.set",
+            "terminal",
+            "Replace the agent terminal command policy with exact actions or expanded groups.",
+            params(
+                json!({
+                    "allow": json!({ "type": "array", "items": string() })
+                }),
+                &["allow"],
+            ),
+            result(
+                json!({
+                    "allow": json!({ "type": "array", "items": string() }),
+                    "groups": json!({ "type": "array" })
+                }),
+                &["allow", "groups"],
+            ),
+            false,
+            true,
+        ),
     ]
 }
 
@@ -924,6 +959,64 @@ pub fn groups() -> Vec<&'static str> {
     groups
 }
 
+/// Non-owner operations that an owner may include in an agent terminal
+/// policy. Owner-only lifecycle, approval and grant operations never appear
+/// here, so a policy cannot promote its own authority.
+#[must_use]
+pub fn grantable_operations() -> Vec<OperationSpec> {
+    operations()
+        .into_iter()
+        .filter(|operation| !operation.owner_only)
+        .collect()
+}
+
+/// Catalog order groups that contain at least one grantable operation.
+#[must_use]
+pub fn grantable_groups() -> Vec<&'static str> {
+    let mut groups = Vec::new();
+    for operation in grantable_operations() {
+        if !groups.contains(&operation.group) {
+            groups.push(operation.group);
+        }
+    }
+    groups
+}
+
+/// Grantable operations in one group, in catalog order.
+#[must_use]
+pub fn grantable_group_operations(group: &str) -> Vec<OperationSpec> {
+    grantable_operations()
+        .into_iter()
+        .filter(|operation| operation.group == group)
+        .collect()
+}
+
+#[must_use]
+pub fn grantable_operation(id: &str) -> Option<OperationSpec> {
+    grantable_operations()
+        .into_iter()
+        .find(|operation| operation.id == id)
+}
+
+/// Human-facing labels for the Settings policy tree.
+#[must_use]
+pub fn group_label(group: &str) -> &'static str {
+    match group {
+        "system" => "System",
+        "threads" => "Chats and sessions",
+        "queue" => "Queue and turns",
+        "workspace" => "Workspace and diff",
+        "sessions" => "Session import",
+        "agents" => "Agents",
+        "session" => "Live session options",
+        "preferences" => "App preferences",
+        "events" => "Events",
+        "permissions" => "Approvals",
+        "plugins" => "Plugins",
+        _ => "Other",
+    }
+}
+
 /// The catalog response used by `catalog.list` and the CLI catalog command.
 #[must_use]
 pub fn catalog_json(group: Option<&str>) -> Value {
@@ -940,7 +1033,7 @@ pub fn catalog_json(group: Option<&str>) -> Value {
         "events": {
             "method": "event",
             "framing": "jsonrpc-notification",
-            "scopes": ["app", "threads", "selection", "session", "agents", "preferences", "import", "permissions", "diff", "plugins", "thread:<id>"],
+            "scopes": ["app", "threads", "selection", "session", "agents", "preferences", "import", "permissions", "diff", "plugins", "terminal", "thread:<id>"],
             "kinds": ["changed", "resync_required", "grant_revoked"],
             "non_replayable_kinds": ["grant_revoked"],
             "replay": true,
@@ -961,7 +1054,8 @@ pub fn catalog_json(group: Option<&str>) -> Value {
             "plugin_views": true,
             "mcp_bridge": true,
             "embedded_webview": false,
-            "terminal_policy_ui": false
+            "terminal_policy": true,
+            "terminal_policy_ui": true
         }
     })
 }

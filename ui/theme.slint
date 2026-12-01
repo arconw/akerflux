@@ -105,6 +105,25 @@ export struct PluginCommandRow {
     title: string,
 }
 
+// One grantable operation in the agent terminal command policy.
+export struct TerminalActionRow {
+    id: string,
+    summary: string,
+    checked: bool,
+}
+
+// One catalog group with its all/none/mixed state.
+export struct TerminalGroupRow {
+    id: string,
+    label: string,
+    checked: bool,
+    mixed: bool,
+    allowed: int,
+    total: int,
+    expanded: bool,
+    actions: [TerminalActionRow],
+}
+
 // An ACP agent server: `command args` speaks ACP over stdio; `cli` is the agent itself.
 export struct AgentConfig {
     // Stable provider id: "claude-code" | "codex" | "opencode".

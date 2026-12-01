@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Settings, AgentConfig, Logic, PluginRow, PluginViewRow, PluginCommandRow } from "theme.slint";
-import { Icon, IconButton, Button, Badge, Segmented, Stepper, Switch, Field, Divider } from "widgets.slint";
+import { Theme, Settings, AgentConfig, Logic, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
+import { Icon, IconButton, Button, Badge, Segmented, Stepper, Switch, Field, Divider, Check } from "widgets.slint";
 import { AgentColors } from "sidebar.slint";
 
 component Row inherits HorizontalLayout {
@@ -35,7 +35,97 @@ component Px inherits Stepper {
     changed value => { size = self.value * 1px; }
 }
 
+component TerminalGroup inherits Rectangle {
+    in property <TerminalGroupRow> group;
+    callback group-toggled(string, bool);
+    callback action-toggled(string, bool);
+    callback group-expanded(string, bool);
+
+    property <bool> open: root.group.expanded;
+
+    border-radius: 8px;
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        HorizontalLayout {
+            height: 38px;
+            padding-left: 10px;
+            padding-right: 6px;
+            spacing: 8px;
+            Check {
+                y: (parent.height - self.height) / 2;
+                checked: root.group.checked;
+                mixed: root.group.mixed;
+                toggled(on) => { root.group-toggled(root.group.id, on); }
+            }
+            Text {
+                text: root.group.label;
+                font-size: 12px;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            Text {
+                text: root.group.mixed ? "Mixed · " + root.group.allowed + "/" + root.group.total
+                    : root.group.allowed + "/" + root.group.total;
+                font-size: 10px;
+                color: Theme.faint;
+                vertical-alignment: center;
+            }
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                icon: root.open ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                icon-size: 13px;
+                clicked => { root.group-expanded(root.group.id, !root.open); }
+            }
+        }
+        if root.open: VerticalLayout {
+            padding-left: 34px;
+            padding-right: 10px;
+            padding-bottom: 8px;
+            spacing: 2px;
+            for a in root.group.actions: HorizontalLayout {
+                height: 30px;
+                spacing: 8px;
+                Check {
+                    y: (parent.height - self.height) / 2;
+                    checked: a.checked;
+                    toggled(on) => { root.action-toggled(a.id, on); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: a.id;
+                        font-family: "Adwaita Mono";
+                        font-size: 11px;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: a.summary;
+                        font-size: 10px;
+                        color: Theme.faint;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}
+
 component GeneralPage inherits VerticalLayout {
+    in property <[TerminalGroupRow]> terminal-groups;
+    in property <string> terminal-error;
+    callback terminal-group-toggled(string, bool);
+    callback terminal-action-toggled(string, bool);
+    callback terminal-group-expanded(string, bool);
+
+    property <bool> terminal-open: false;
     Section { text: "APPEARANCE"; }
     Row {
         label: "Theme";
@@ -111,6 +201,65 @@ component GeneralPage inherits VerticalLayout {
             y: (parent.height - self.height) / 2;
             value <=> Settings.tool-lines;
             maximum: 20;
+        }
+    }
+
+    Section { text: "AGENT TERMINAL"; }
+    Rectangle {
+        height: 38px;
+        border-radius: 8px;
+        background: terminal-ta.has-hover ? Theme.hover : Theme.bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 8px;
+            Text {
+                text: "Akerflux Terminal Command Permissions";
+                font-size: 12px;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Icon {
+                y: (parent.height - self.height) / 2;
+                source: root.terminal-open ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                size: 14px;
+                colorize: Theme.muted;
+            }
+        }
+        terminal-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.terminal-open = !root.terminal-open; }
+        }
+    }
+    if root.terminal-open: Text {
+        text: "Controls Akerflux CLI actions available to agent callers. Each caller's grant still scopes it; owner-only grants, approvals and plugin lifecycle stay with the owner.";
+        font-size: 11px;
+        color: Theme.faint;
+        wrap: word-wrap;
+    }
+    if root.terminal-open && root.terminal-error != "": Text {
+        text: root.terminal-error;
+        font-size: 11px;
+        color: Theme.danger;
+        wrap: word-wrap;
+    }
+    if root.terminal-open && root.terminal-groups.length == 0: Text {
+        text: "The local host is not running, so the terminal policy cannot be loaded.";
+        font-size: 11px;
+        color: Theme.faint;
+        wrap: word-wrap;
+    }
+    if root.terminal-open: VerticalLayout {
+        spacing: 6px;
+        for g in root.terminal-groups: TerminalGroup {
+            group: g;
+            group-toggled(id, on) => { root.terminal-group-toggled(id, on); }
+            action-toggled(id, on) => { root.terminal-action-toggled(id, on); }
+            group-expanded(id, open) => { root.terminal-group-expanded(id, open); }
         }
     }
 }
@@ -660,11 +809,16 @@ export component SettingsDialog inherits Rectangle {
     in property <bool> plugin-confirm-open;
     in property <string> plugin-confirm-title;
     in property <string> plugin-confirm-detail;
+    in property <[TerminalGroupRow]> terminal-groups;
+    in property <string> terminal-error;
     in-out property <int> page: 0;
     callback close;
     callback agent-edited(int, string, string);
     callback agent-test(int);
     callback agents-rescan;
+    callback terminal-group-toggled(string, bool);
+    callback terminal-action-toggled(string, bool);
+    callback terminal-group-expanded(string, bool);
     callback plugin-install(string);
     callback plugin-inspect-source(string);
     callback plugin-refresh;
@@ -789,7 +943,13 @@ export component SettingsDialog inherits Rectangle {
                         padding-left: 22px;
                         padding-right: 22px;
                         padding-bottom: 20px;
-                        if root.page == 0: GeneralPage { }
+                        if root.page == 0: GeneralPage {
+                            terminal-groups: root.terminal-groups;
+                            terminal-error: root.terminal-error;
+                            terminal-group-toggled(id, on) => { root.terminal-group-toggled(id, on); }
+                            terminal-action-toggled(id, on) => { root.terminal-action-toggled(id, on); }
+                            terminal-group-expanded(id, open) => { root.terminal-group-expanded(id, open); }
+                        }
                         if root.page == 1: AgentsPage {
                             agents: root.agents;
                             edited(i, f, v) => { root.agent-edited(i, f, v); }

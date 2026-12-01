@@ -15,6 +15,37 @@ struct GrantFile {
     version: u32,
     #[serde(default)]
     grants: Vec<Grant>,
+    #[serde(default)]
+    policy: TerminalPolicy,
+}
+
+/// The profile-wide ceiling applied to every agent caller. A missing value
+/// means the legacy unrestricted default; any explicit list is an exact
+/// allowlist of grantable operation IDs. Per-caller grants still apply, so the
+/// effective access is the intersection of both.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TerminalPolicy {
+    #[serde(default)]
+    allow: Option<Vec<String>>,
+}
+
+impl TerminalPolicy {
+    #[must_use]
+    pub fn allows(&self, operation: &str) -> bool {
+        self.allow
+            .as_ref()
+            .is_none_or(|allow| allow.iter().any(|id| id == operation))
+    }
+
+    #[must_use]
+    pub fn effective_allow(&self) -> Vec<String> {
+        self.allow.clone().unwrap_or_else(|| {
+            crate::api::catalog::grantable_operations()
+                .into_iter()
+                .map(|operation| operation.id.to_owned())
+                .collect()
+        })
+    }
 }
 
 /// One revocable caller grant. The token is persisted only in the private
@@ -82,6 +113,7 @@ impl Grant {
 pub struct GrantStore {
     path: PathBuf,
     grants: Vec<Grant>,
+    policy: TerminalPolicy,
 }
 
 impl GrantStore {
@@ -93,6 +125,7 @@ impl GrantStore {
                 return Ok(Self {
                     path,
                     grants: Vec::new(),
+                    policy: TerminalPolicy::default(),
                 });
             }
             Err(error) => {
@@ -127,6 +160,7 @@ impl GrantStore {
         Ok(Self {
             path,
             grants: file.grants,
+            policy: file.policy,
         })
     }
 
@@ -146,6 +180,7 @@ impl GrantStore {
         let file = GrantFile {
             version: GRANTS_VERSION,
             grants: self.grants.clone(),
+            policy: self.policy.clone(),
         };
         serde_json::to_writer_pretty(&mut temporary, &file)
             .map_err(|error| format!("could not encode grants: {error}"))?;
@@ -230,6 +265,74 @@ impl GrantStore {
     }
 
     #[must_use]
+    pub fn policy_allows(&self, operation: &str) -> bool {
+        self.policy.allows(operation)
+    }
+
+    #[must_use]
+    pub fn policy_allow(&self) -> Vec<String> {
+        self.policy.effective_allow()
+    }
+
+    /// Replaces the profile terminal policy. Group names and `group.*` expand
+    /// to their grantable actions so later child overrides are unambiguous.
+    pub fn set_policy(&mut self, allow: Vec<String>) -> Result<(), String> {
+        let allow = normalize_policy_allow(allow)?;
+        let previous = self.policy.clone();
+        self.policy.allow = Some(allow);
+        if let Err(error) = self.save() {
+            self.policy = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Enables or disables every grantable action in one group while preserving
+    /// unrelated explicit overrides.
+    pub fn set_policy_group(&mut self, group: &str, enabled: bool) -> Result<(), String> {
+        let operations = crate::api::catalog::grantable_group_operations(group);
+        if operations.is_empty() {
+            return Err(format!(
+                "group {group} does not exist or has no grantable operations"
+            ));
+        }
+        let mut allow = self
+            .policy
+            .effective_allow()
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        for operation in operations {
+            if enabled {
+                allow.insert(operation.id.to_owned());
+            } else {
+                allow.remove(operation.id);
+            }
+        }
+        self.set_policy(allow.into_iter().collect())
+    }
+
+    /// Enables or disables one grantable action while preserving the rest of
+    /// the group. This is how the mixed state is expressed.
+    pub fn set_policy_action(&mut self, action: &str, enabled: bool) -> Result<(), String> {
+        let Some(operation) = crate::api::catalog::grantable_operation(action) else {
+            return Err(format!(
+                "operation {action} does not exist or requires owner authority"
+            ));
+        };
+        let mut allow = self
+            .policy
+            .effective_allow()
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        if enabled {
+            allow.insert(operation.id.to_owned());
+        } else {
+            allow.remove(operation.id);
+        }
+        self.set_policy(allow.into_iter().collect())
+    }
+
+    #[must_use]
     pub fn active_injected_for_agent(&self, agent: &str) -> Option<&Grant> {
         let now = unix_now();
         self.grants.iter().rev().find(|grant| {
@@ -265,6 +368,62 @@ fn normalize_allow(allow: Vec<String>) -> Result<Vec<String>, String> {
         }
     }
     Ok(normalized)
+}
+
+fn normalize_policy_allow(allow: Vec<String>) -> Result<Vec<String>, String> {
+    let all = crate::api::catalog::grantable_operations();
+    let mut selected = BTreeSet::new();
+    for pattern in allow {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            return Err("allowed operation must not be empty".into());
+        }
+        if pattern == "*" || pattern == "all" {
+            selected.extend(all.iter().map(|operation| operation.id.to_owned()));
+            continue;
+        }
+        if let Some(group) = pattern.strip_suffix(".*") {
+            if !crate::api::catalog::groups().contains(&group) {
+                return Err(format!("unknown operation group {group}"));
+            }
+            let operations = crate::api::catalog::grantable_group_operations(group);
+            if operations.is_empty() {
+                return Err(format!("group {group} has no grantable operations"));
+            }
+            selected.extend(
+                operations
+                    .into_iter()
+                    .map(|operation| operation.id.to_owned()),
+            );
+            continue;
+        }
+        if let Some(operation) = crate::api::catalog::operation(pattern) {
+            if operation.owner_only {
+                return Err(format!(
+                    "operation {pattern} requires owner authority and cannot be granted"
+                ));
+            }
+            selected.insert(operation.id.to_owned());
+            continue;
+        }
+        let operations = crate::api::catalog::grantable_group_operations(pattern);
+        if operations.is_empty() {
+            if crate::api::catalog::groups().contains(&pattern) {
+                return Err(format!("group {pattern} has no grantable operations"));
+            }
+            return Err(format!("unknown operation or group {pattern}"));
+        }
+        selected.extend(
+            operations
+                .into_iter()
+                .map(|operation| operation.id.to_owned()),
+        );
+    }
+    Ok(all
+        .into_iter()
+        .filter(|operation| selected.contains(operation.id))
+        .map(|operation| operation.id.to_owned())
+        .collect())
 }
 
 fn set_private(path: &Path) {

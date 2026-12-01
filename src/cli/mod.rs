@@ -8,7 +8,7 @@ use crate::store::Store;
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
@@ -179,7 +179,9 @@ fn execute(globals: &Globals, rest: &[String]) -> Result<i32, CliError> {
         "permissions" => command_permissions(globals, &rest[1..]),
         "plugins" => command_plugins(globals, &rest[1..]),
         "grant" => command_grant(globals, &rest[1..]),
+        "terminal" => command_terminal(globals, &rest[1..]),
         "mcp" => command_mcp(globals, &rest[1..]),
+        "skill" => command_skill(globals, &rest[1..]),
         command => Err(CliError::Usage(format!("unknown command {command}"))),
     }
 }
@@ -1080,6 +1082,132 @@ fn command_grant(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     Ok(0)
 }
 
+fn command_terminal(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err(CliError::Usage("terminal requires policy or set".into()));
+    };
+    let mut rest = args[1..].to_vec();
+    match action {
+        "policy" => {
+            ensure_positional(&rest, 0, "terminal policy takes no arguments")?;
+            let value = call(globals, "terminal.policy", json!({}))?;
+            print_value(globals, "terminal.policy", &value);
+        }
+        "set" => {
+            let all = take_switch(&mut rest, "--all");
+            if all && !rest.is_empty() {
+                return Err(CliError::Usage(
+                    "terminal set accepts --all or explicit groups/actions, not both".into(),
+                ));
+            }
+            let allow = if all {
+                vec!["*".to_owned()]
+            } else {
+                rest.clone()
+            };
+            let value = call(globals, "terminal.set", json!({ "allow": allow }))?;
+            print_value(globals, "terminal.policy", &value);
+        }
+        other => return Err(CliError::Usage(format!("unknown terminal action {other}"))),
+    }
+    Ok(0)
+}
+
+fn command_skill(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err(CliError::Usage("skill requires install or show".into()));
+    };
+    let mut rest = args[1..].to_vec();
+    match action {
+        "install" => {
+            let force = take_switch(&mut rest, "--force");
+            let project = rest.first().cloned().unwrap_or_else(current_directory);
+            ensure_positional(&rest, 1, "skill install accepts one project directory")?;
+            let project = PathBuf::from(project);
+            if !project.is_absolute() {
+                let project = current_directory_path().join(project);
+                return install_skill(globals, &project, force);
+            }
+            install_skill(globals, &project, force)
+        }
+        "show" => {
+            ensure_positional(&rest, 0, "skill show takes no arguments")?;
+            if globals.json {
+                print_value(globals, "skill.show", &json!({ "content": SKILL }));
+            } else {
+                print!("{SKILL}");
+                let _ = std::io::stdout().flush();
+            }
+            Ok(0)
+        }
+        other => Err(CliError::Usage(format!("unknown skill action {other}"))),
+    }
+}
+
+fn install_skill(globals: &Globals, project: &Path, force: bool) -> Result<i32, CliError> {
+    if !project.is_dir() {
+        return Err(CliError::Usage(format!(
+            "project directory {} does not exist",
+            project.display()
+        )));
+    }
+    let target = project.join(".agents/skills/akerflux/SKILL.md");
+    if let Ok(metadata) = std::fs::symlink_metadata(&target) {
+        if metadata.file_type().is_symlink() {
+            return Err(CliError::Usage(format!(
+                "refusing to replace the symlink {}",
+                target.display()
+            )));
+        }
+        if !force {
+            return Err(CliError::Usage(format!(
+                "{} already exists; pass --force to replace it",
+                target.display()
+            )));
+        }
+    }
+    let Some(parent) = target.parent() else {
+        return Err(CliError::Usage("skill target has no parent".into()));
+    };
+    std::fs::create_dir_all(parent).map_err(|error| {
+        CliError::Usage(format!("could not create {}: {error}", parent.display()))
+    })?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+        CliError::Usage(format!(
+            "could not create a temporary skill file in {}: {error}",
+            parent.display()
+        ))
+    })?;
+    temporary.write_all(SKILL.as_bytes()).map_err(|error| {
+        CliError::Usage(format!("could not write {}: {error}", target.display()))
+    })?;
+    temporary.as_file().sync_all().map_err(|error| {
+        CliError::Usage(format!("could not sync {}: {error}", target.display()))
+    })?;
+    temporary.persist(&target).map_err(|error| {
+        CliError::Usage(format!(
+            "could not replace {}: {}",
+            target.display(),
+            error.error
+        ))
+    })?;
+    if globals.json {
+        print_value(
+            globals,
+            "skill.install",
+            &json!({ "installed": true, "path": target.display().to_string() }),
+        );
+    } else {
+        println!("{}", target.display());
+        let _ = std::io::stdout().flush();
+    }
+    Ok(0)
+}
+
+fn current_directory_path() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
 fn call(globals: &Globals, method: &str, params: Value) -> Result<Value, CliError> {
     let mut client = open_client(globals)?;
     client.call(method, params).map_err(CliError::from_rpc)
@@ -1157,6 +1285,7 @@ fn print_value(globals: &Globals, command: &str, value: &Value) {
         "agents.list" => print_agents(value),
         "plugins.list" => print_plugins(value),
         "preferences.get" | "preferences.set" => print_preferences(value),
+        "terminal.policy" => print_terminal_policy(value),
         "mcp.policy" => {
             if let Some(path) = value.get("path").and_then(Value::as_str) {
                 println!("{path}");
@@ -1326,6 +1455,45 @@ fn print_preferences(value: &Value) {
     }
 }
 
+fn print_terminal_policy(value: &Value) {
+    let Some(groups) = value.get("groups").and_then(Value::as_array) else {
+        return;
+    };
+    for group in groups {
+        let checked = group
+            .get("checked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mixed = group.get("mixed").and_then(Value::as_bool).unwrap_or(false);
+        let state = if mixed {
+            "~"
+        } else if checked {
+            "x"
+        } else {
+            " "
+        };
+        println!(
+            "[{state}] {:<22} {}/{}",
+            group.get("label").and_then(Value::as_str).unwrap_or(""),
+            group.get("allowed").and_then(Value::as_u64).unwrap_or(0),
+            group.get("total").and_then(Value::as_u64).unwrap_or(0)
+        );
+        if let Some(actions) = group.get("actions").and_then(Value::as_array) {
+            for action in actions {
+                let checked = action
+                    .get("checked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                println!(
+                    "    [{}] {}",
+                    if checked { "x" } else { " " },
+                    action.get("id").and_then(Value::as_str).unwrap_or("")
+                );
+            }
+        }
+    }
+}
+
 fn json_scalar(value: &Value) -> String {
     match value {
         Value::String(value) => value.clone(),
@@ -1387,6 +1555,8 @@ fn current_directory() -> String {
         .unwrap_or_else(|_| ".".into())
 }
 
+const SKILL: &str = include_str!("../../.agents/skills/akerflux/SKILL.md");
+
 const HELP: &str = "\
 Akerflux local application API and terminal
 
@@ -1423,6 +1593,11 @@ Commands:
   events watch                      Stream scoped change events as JSON
   permissions list|resolve          List or explicitly resolve approvals
   grant issue|list|revoke           Manage scoped terminal grants
+  terminal policy                   Show the agent terminal command policy
+  terminal set [--all] [group|action ...]
+                                    Replace the agent terminal command policy
+  skill install [PROJECT] [--force] Install the agent skill in PROJECT/.agents/skills
+  skill show                        Print the bundled agent skill
   mcp serve                         Run the scoped MCP stdio bridge for this profile
   mcp policy                        Show the MCP tool/resource policy and its path
   plugins list                      List installed plugins and runtime state
@@ -1443,15 +1618,20 @@ Examples:
   akerflux --owner --json events watch --scope threads --last-seq 0
   akerflux --owner --json grant issue --caller my-agent --agent opencode \\
       --allow threads.list --allow threads.read
+  akerflux --owner --json terminal set threads queue workspace
+  akerflux --owner --json terminal set --all
+  akerflux skill install /path/to/project
   akerflux --owner --json plugins install /path/to/package --digest <sha256>
   akerflux --owner --json plugins enable dev.example.notes
   akerflux --owner --json mcp policy
   akerflux mcp serve --profile ~/.config/akerflux
-  akerflux --owner --json plugins update dev.example.notes /path/to/next \
+  akerflux --owner --json plugins update dev.example.notes /path/to/next \\
       --accept-capabilities
 
 Agent callers use the inherited AKERFLUX_GRANT value. ACP-launched agents are
-marked as agent callers and cannot opt into owner authority.
+marked as agent callers and cannot opt into owner authority. The terminal policy
+applies to agent callers on top of their individual grants.
+
 
 Exit statuses:
   0 success, 2 usage or argument error, 3 host unavailable,

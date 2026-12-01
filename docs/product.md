@@ -16,6 +16,8 @@ Threads list (left) · Agent chat (center) · Agent and File Diff tabs (right).
 - **Settings:** theme, interface scale, font sizes, and expansion defaults for thinking and tool calls.
 - **Agents (settings):** like Zed's agent servers: each agent is a local ACP server over stdio (`command`, `args`, `env`), detected from PATH (CLI + ACP adapter), can be enabled and tested. Fixed set: Claude Code, Codex, OpenCode.
 - **Plugins (settings):** install, inspect, configure, enable, disable, update and uninstall local plugin packages, with live status, capabilities, contributed commands, panel views and external URL surfaces.
+- **Agent terminal permissions:** the collapsed “Akerflux Terminal Command Permissions” section in Settings lists catalog groups and actions with all/none/mixed checkboxes. The persisted policy is enforced server-side on every agent call and applies immediately to running callers.
+- **Agent Skill:** the portable `akerflux` skill teaches agents to discover the live catalog, use explicit IDs and JSON output, handle permission failures and poll async work safely.
 - **MCP:** `akerflux mcp serve` exposes a policy-scoped stdio MCP tool and resource set to ACP agents without inheriting terminal grants.
 - **Layout:** the threads list and right panel are resizable. The right panel can be hidden.
 - **Persistence:** the app remembers UI state between runs: panel sizes and visibility, all settings, agent configs.
@@ -67,6 +69,38 @@ in Settings, or keep the PATH defaults:
   initialize, prompts, import/restart, OpenCode-to-Codex handoff and compaction.
 - **Claude Code:** never launched in this environment; only the ACP fixture
   contract is covered.
+
+## Agent terminal permissions and skill
+
+Agent terminal access is the intersection of the caller's scoped grant and the
+profile terminal policy. The policy is a ceiling edited in Settings; it never
+promotes an owner-only operation. The same operations are available to scripts
+and operators:
+
+```sh
+akerflux --owner --json terminal policy
+akerflux --owner --json terminal set threads queue workspace
+akerflux --owner --json terminal set threads.list
+akerflux --owner --json terminal set --all
+akerflux --owner --json terminal set
+```
+
+`terminal set` replaces the policy with the listed groups or exact actions.
+Groups expand to explicit actions, so a child can be removed or restored without
+changing unrelated groups. Owner-only grants, approvals and plugin lifecycle
+remain unavailable to agents. Changes are saved in the profile and take effect
+for already-running callers.
+
+Install the skill into a project so OpenCode or Codex can discover it:
+
+```sh
+akerflux skill install /path/to/project
+```
+
+The tested path is `/path/to/project/.agents/skills/akerflux/SKILL.md`. Both
+OpenCode and Codex scan project `.agents/skills` directories. Re-run with
+`--force` to refresh an existing copy; `akerflux skill show` prints the bundled
+content.
 
 Live smoke tests are opt-in and must select one flow, because each test asserts
 that its own agent is enabled. For example:

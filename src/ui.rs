@@ -11,7 +11,7 @@ use crate::store::{AgentSetting, Store, UiSettings};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
@@ -60,6 +60,10 @@ pub struct ViewState {
     plugin_view_schema: String,
     plugin_view_error: String,
     plugin_view_event_seq: u64,
+    terminal_revision: u64,
+    terminal_synced: bool,
+    terminal_expanded: HashSet<String>,
+    terminal_error: String,
 }
 
 enum PluginAction {
@@ -136,6 +140,10 @@ impl ViewState {
             plugin_view_schema: String::new(),
             plugin_view_error: String::new(),
             plugin_view_event_seq: 0,
+            terminal_revision: 0,
+            terminal_synced: false,
+            terminal_expanded: HashSet::new(),
+            terminal_error: String::new(),
         }
     }
 }
@@ -499,6 +507,63 @@ fn refresh_plugins(ui: &AppWindow, controller: &Controller, view: &mut ViewState
     ui.set_plugin_view_busy(view.plugin_busy);
     ui.set_plugin_view_error(view.plugin_view_error.clone().into());
     ui.set_plugin_view_can_message(view.plugin_view_kind != "url" && view.plugin_view_id.is_some());
+}
+
+fn terminal_group_rows(server: &ApiServer, expanded: &HashSet<String>) -> Vec<TerminalGroupRow> {
+    let allow = server.terminal_policy_allow();
+    crate::api::catalog::grantable_groups()
+        .into_iter()
+        .map(|group| {
+            let operations = crate::api::catalog::grantable_group_operations(group);
+            let total = operations.len();
+            let mut allowed = 0;
+            let actions = operations
+                .into_iter()
+                .map(|operation| {
+                    let checked = allow.iter().any(|id| id == operation.id);
+                    if checked {
+                        allowed += 1;
+                    }
+                    TerminalActionRow {
+                        id: operation.id.into(),
+                        summary: operation.summary.into(),
+                        checked,
+                    }
+                })
+                .collect::<Vec<_>>();
+            TerminalGroupRow {
+                id: group.into(),
+                label: crate::api::catalog::group_label(group).into(),
+                checked: allowed == total,
+                mixed: allowed > 0 && allowed < total,
+                allowed: allowed as i32,
+                total: total as i32,
+                expanded: expanded.contains(group),
+                actions: ModelRc::new(VecModel::from(actions)),
+            }
+        })
+        .collect()
+}
+
+fn rebuild_terminal_policy(ui: &AppWindow, api: Option<&ApiServer>, view: &mut ViewState) {
+    let rows = api.map_or_else(Vec::new, |server| {
+        terminal_group_rows(server, &view.terminal_expanded)
+    });
+    ui.set_terminal_groups(ModelRc::new(VecModel::from(rows)));
+    view.terminal_revision = api.map_or(0, ApiServer::terminal_policy_revision);
+    view.terminal_synced = true;
+}
+
+fn sync_terminal_policy(ui: &AppWindow, api: Option<&ApiServer>, view: &mut ViewState) {
+    let error = view.terminal_error.clone();
+    if ui.get_terminal_policy_error().as_str() != error {
+        ui.set_terminal_policy_error(error.into());
+    }
+    let revision = api.map_or(0, ApiServer::terminal_policy_revision);
+    if view.terminal_synced && view.terminal_revision == revision {
+        return;
+    }
+    rebuild_terminal_policy(ui, api, view);
 }
 
 fn execute_plugin_action(
@@ -1427,6 +1492,7 @@ impl AppBridge {
             let controller = controller.borrow();
             let mut view = view.borrow_mut();
             refresh(ui, &controller, &mut view);
+            sync_terminal_policy(ui, api.borrow().as_ref(), &mut view);
             if let Some(error) = controller.startup_error() {
                 eprintln!("[store] {error}");
                 ui.set_startup_notice(error.into());
@@ -2087,6 +2153,75 @@ impl AppBridge {
         }
 
         {
+            let (weak, controller, view, api) = (
+                ui.as_weak(),
+                controller.clone(),
+                view.clone(),
+                Rc::downgrade(&api),
+            );
+            ui.on_terminal_group_toggled(move |group, enabled| {
+                let Some(api) = api.upgrade() else { return };
+                let result = {
+                    let controller = controller.borrow();
+                    let mut api = api.borrow_mut();
+                    api.as_mut().map_or_else(
+                        || Err("The local host is not running.".to_owned()),
+                        |server| server.set_terminal_group(&controller, group.as_str(), enabled),
+                    )
+                };
+                let Some(ui) = weak.upgrade() else { return };
+                let mut view = view.borrow_mut();
+                match result {
+                    Ok(()) => view.terminal_error.clear(),
+                    Err(error) => view.terminal_error = error,
+                }
+                sync_terminal_policy(&ui, api.borrow().as_ref(), &mut view);
+            });
+        }
+
+        {
+            let (weak, controller, view, api) = (
+                ui.as_weak(),
+                controller.clone(),
+                view.clone(),
+                Rc::downgrade(&api),
+            );
+            ui.on_terminal_action_toggled(move |action, enabled| {
+                let Some(api) = api.upgrade() else { return };
+                let result = {
+                    let controller = controller.borrow();
+                    let mut api = api.borrow_mut();
+                    api.as_mut().map_or_else(
+                        || Err("The local host is not running.".to_owned()),
+                        |server| server.set_terminal_action(&controller, action.as_str(), enabled),
+                    )
+                };
+                let Some(ui) = weak.upgrade() else { return };
+                let mut view = view.borrow_mut();
+                match result {
+                    Ok(()) => view.terminal_error.clear(),
+                    Err(error) => view.terminal_error = error,
+                }
+                sync_terminal_policy(&ui, api.borrow().as_ref(), &mut view);
+            });
+        }
+
+        {
+            let (weak, view, api) = (ui.as_weak(), view.clone(), Rc::downgrade(&api));
+            ui.on_terminal_group_expanded(move |group, expanded| {
+                let Some(ui) = weak.upgrade() else { return };
+                let Some(api) = api.upgrade() else { return };
+                let mut view = view.borrow_mut();
+                if expanded {
+                    view.terminal_expanded.insert(group.to_string());
+                } else {
+                    view.terminal_expanded.remove(group.as_str());
+                }
+                rebuild_terminal_policy(&ui, api.borrow().as_ref(), &mut view);
+            });
+        }
+
+        {
             let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
             ui.on_plugin_install(move |source| {
                 let Some(ui) = weak.upgrade() else { return };
@@ -2310,11 +2445,13 @@ impl AppBridge {
                     let _ = slint::quit_event_loop();
                     return;
                 }
-                if !changed {
-                    return;
-                }
                 if let Some(ui) = weak.upgrade() {
-                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                    let controller = controller.borrow();
+                    let mut view = view.borrow_mut();
+                    if changed {
+                        refresh(&ui, &controller, &mut view);
+                    }
+                    sync_terminal_policy(&ui, api.borrow().as_ref(), &mut view);
                 }
             });
         }
@@ -2349,15 +2486,21 @@ impl AppBridge {
         if stopped {
             let _ = slint::quit_event_loop();
         }
+        let controller = self.controller.borrow();
+        let mut view = self.view.borrow_mut();
         if changed {
-            refresh(ui, &self.controller.borrow(), &mut self.view.borrow_mut());
+            refresh(ui, &controller, &mut view);
         }
+        sync_terminal_policy(ui, self.api.borrow().as_ref(), &mut view);
         changed
     }
 
     /// Refreshes the window models from the current controller state.
     pub fn refresh(&self, ui: &AppWindow) {
-        refresh(ui, &self.controller.borrow(), &mut self.view.borrow_mut());
+        let controller = self.controller.borrow();
+        let mut view = self.view.borrow_mut();
+        refresh(ui, &controller, &mut view);
+        sync_terminal_policy(ui, self.api.borrow().as_ref(), &mut view);
     }
 
     /// Saves controller changes when there are any.
