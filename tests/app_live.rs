@@ -385,3 +385,149 @@ fn scratch_import(name: &str) -> PathBuf {
     std::fs::create_dir_all(&directory).expect("create import scratch directory");
     directory
 }
+
+#[test]
+#[ignore = "set AKERFLUX_LIVE_ACP=opencode (or all) and run with --ignored"]
+fn opencode_forks_at_a_completed_turn_with_context_handoff() {
+    assert!(
+        live_enabled("opencode"),
+        "{LIVE_ENV} must list `opencode` or `all` when this ignored check is run"
+    );
+    let workspace = scratch_edit("opencode-fork");
+    let handoffs = workspace.join("handoffs");
+    let store = Store::new(workspace.join("state.json"));
+    let mut controller = Controller::load(Some(store.clone()), Arc::new(agents::launch_for));
+    controller.set_handoff_directory(&handoffs);
+    let parent = controller.create_thread(AgentId::OpenCode, workspace.clone());
+    assert!(controller.send(
+        parent,
+        "Reply with exactly: akerflux-fork-first. Do not use tools or modify files."
+    ));
+    wait_for_completion(&mut controller, parent);
+    let anchor = controller
+        .fork_anchors(parent)
+        .last()
+        .map(|anchor| anchor.id)
+        .expect("completed turn anchor");
+    let child = controller
+        .fork(parent, "OpenCode fork", AgentId::OpenCode, anchor)
+        .expect("fork");
+    assert_eq!(controller.selection(), Some(child));
+    assert!(controller.send(
+        child,
+        "Read the attached historical transcript, then reply with exactly: akerflux-fork-second. Do not use tools or modify files."
+    ));
+    wait_for_completion(&mut controller, child);
+
+    let child_state = controller.thread(child).expect("child");
+    assert_eq!(child_state.branch.parent, Some(parent));
+    assert_eq!(child_state.branch.anchor, Some(anchor));
+    assert!(child_state.handoff.is_none(), "delivery is verified");
+    let text = child_state
+        .messages
+        .iter()
+        .filter(|message| message.kind == MessageKind::Agent)
+        .map(|message| message.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.to_lowercase().contains("akerflux-fork-first"),
+        "the fork keeps the local prefix: {text:?}"
+    );
+    assert!(
+        text.to_lowercase().contains("akerflux-fork-second"),
+        "the forked session accepts a live turn: {text:?}"
+    );
+    assert!(
+        std::fs::read_dir(&handoffs)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "the private handoff file is removed"
+    );
+    let parent_state = controller.thread(parent).expect("parent");
+    assert_eq!(parent_state.queue.len(), 0);
+    assert!(
+        !parent_state
+            .messages
+            .iter()
+            .any(|message| message.kind == MessageKind::User
+                && message.text.contains("akerflux-fork-second"))
+    );
+    assert!(controller.save().expect("save live fork"));
+    controller.shutdown();
+}
+
+#[test]
+#[ignore = "set AKERFLUX_LIVE_ACP=opencode,codex (or all) and run with --ignored"]
+fn opencode_switches_to_codex_with_handoff_when_its_adapter_is_available() {
+    assert!(
+        live_enabled("opencode") && live_enabled("codex"),
+        "{LIVE_ENV} must list `opencode` and `codex` (or `all`) for this check"
+    );
+    if agents::resolve(AgentId::Codex.adapter()).is_none() {
+        eprintln!("codex-acp is not installed; no supported Codex adapter to exercise");
+        return;
+    }
+    let workspace = scratch_edit("opencode-to-codex");
+    let handoffs = workspace.join("handoffs");
+    let mut controller = Controller::load(None, Arc::new(agents::launch_for));
+    controller.set_handoff_directory(&handoffs);
+    let thread = controller.create_thread(AgentId::OpenCode, workspace.clone());
+    assert!(controller.send(
+        thread,
+        "Reply with exactly: akerflux-switch-first. Do not use tools or modify files."
+    ));
+    wait_for_completion(&mut controller, thread);
+    controller
+        .change_cli(thread, AgentId::Codex, true)
+        .expect("prepare Codex binding");
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        controller.poll();
+        if !controller.cli_change_pending(thread) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out preparing Codex");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Some(error) = controller.cli_change_error(thread) {
+        eprintln!("Codex CLI switch could not be prepared: {error}");
+        controller.shutdown();
+        return;
+    }
+    assert!(controller.send(
+        thread,
+        "Read the attached historical transcript, then reply with exactly: akerflux-switch-second. Do not use tools or modify files."
+    ));
+    wait_for_completion(&mut controller, thread);
+    let text = controller
+        .thread(thread)
+        .expect("thread")
+        .messages
+        .iter()
+        .filter(|message| message.kind == MessageKind::Agent)
+        .map(|message| message.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.to_lowercase().contains("akerflux-switch-first"),
+        "the old transcript stays local: {text:?}"
+    );
+    assert!(
+        text.to_lowercase().contains("akerflux-switch-second"),
+        "the Codex turn completes: {text:?}"
+    );
+    let thread_state = controller.thread(thread).expect("thread");
+    assert_eq!(thread_state.agent, AgentId::Codex);
+    assert_eq!(thread_state.segments.len(), 2);
+    assert!(thread_state.handoff.is_none());
+    controller.shutdown();
+}
+
+fn scratch_edit(name: &str) -> PathBuf {
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(".tmp/akerflux-acp/06-edit-fork-handoff/live")
+        .join(name);
+    std::fs::create_dir_all(&directory).expect("create edit/fork scratch directory");
+    directory
+}

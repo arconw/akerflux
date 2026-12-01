@@ -362,11 +362,7 @@ fn store_round_trips_threads_selection_settings_and_queue() {
             parent: Some(second),
             anchor: Some(active.turn),
         };
-        thread.handoff = Some(ContextHandoff {
-            source: second,
-            anchor: Some(active.turn),
-            pending: true,
-        });
+        thread.handoff = Some(ContextHandoff::pending(second, Some(active.turn)));
     }
 
     let agents = AgentSettings {

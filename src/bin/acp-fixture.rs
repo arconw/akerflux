@@ -99,6 +99,10 @@ fn main() {
             "session/new" => {
                 mark(marker, "session/new");
                 active_session = "fixture-session".to_owned();
+                if mode == "new-fail" {
+                    respond_error(&mut writer, id, -32000, "fixture session setup failure");
+                    continue;
+                }
                 if mode == "slow-new" {
                     std::thread::sleep(Duration::from_millis(500));
                 }
@@ -259,6 +263,7 @@ fn main() {
             "session/prompt" => {
                 let prompt = prompt_text(&message);
                 mark(marker, &format!("prompt:{prompt}"));
+                mark_prompt_blocks(&message, marker);
                 prompt_count = prompt_count.saturating_add(1);
                 if mode == "load-middle" {
                     if !loaded && prompt_count == 1 {
@@ -372,7 +377,7 @@ fn main() {
                     respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
                     continue;
                 }
-                if mode == "paced" {
+                if matches!(mode.as_str(), "paced" | "no-embedded") {
                     send_update(&mut writer, &format!("reply:{prompt}:1"));
                     std::thread::sleep(Duration::from_millis(40));
                     send_update(&mut writer, &format!("reply:{prompt}:2"));
@@ -776,13 +781,80 @@ fn mark(path: Option<&str>, line: &str) {
 }
 
 fn prompt_text(message: &Value) -> String {
-    message
-        .pointer("/params/prompt/0/text")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .chars()
-        .take(80)
-        .collect()
+    let blocks = message
+        .pointer("/params/prompt")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let text = blocks
+        .iter()
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .find(|text| {
+            !text.contains("historical transcript from an earlier conversation")
+                && !text.starts_with("Historical transcript:")
+        })
+        .or_else(|| {
+            message
+                .pointer("/params/prompt/0/text")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+    text.chars().take(80).collect()
+}
+
+fn mark_prompt_blocks(message: &Value, marker: Option<&str>) {
+    let Some(blocks) = message.pointer("/params/prompt").and_then(Value::as_array) else {
+        return;
+    };
+    let mut kinds = Vec::with_capacity(blocks.len());
+    let mut handoff = false;
+    let mut embedded = false;
+    for block in blocks {
+        let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+        kinds.push(kind.to_owned());
+        match kind {
+            "text" => {
+                let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.contains("historical transcript from an earlier conversation") {
+                    handoff = true;
+                } else if text.starts_with("Historical transcript:") {
+                    mark(
+                        marker,
+                        &format!(
+                            "prompt-fallback-text:{}",
+                            serde_json::to_string(text).unwrap_or_default()
+                        ),
+                    );
+                }
+            }
+            "resource" => {
+                embedded = true;
+                let text = block
+                    .pointer("/resource/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                mark(
+                    marker,
+                    &format!(
+                        "prompt-resource:{}",
+                        serde_json::to_string(text).unwrap_or_default()
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+    mark(marker, &format!("prompt-blocks:{}", kinds.join(",")));
+    if handoff {
+        mark(
+            marker,
+            if embedded {
+                "prompt-handoff:embedded"
+            } else {
+                "prompt-handoff:fallback"
+            },
+        );
+    }
 }
 
 fn chat_turn(writer: &mut impl Write, id: Option<Value>, prompt: &str) {
@@ -1484,6 +1556,7 @@ fn initialize(
             "agentInfo": { "name": "fixture-env", "version": marker_env.unwrap_or("missing") }
         }),
         _ => {
+            let embedded = mode != "no-embedded";
             let (load_session, list, resume) = match mode {
                 "load" | "load-slow" | "load-middle" | "load-interleaved" => (true, false, false),
                 "resume" => (false, false, true),
@@ -1505,7 +1578,7 @@ fn initialize(
                 "protocolVersion": 1,
                 "agentCapabilities": {
                     "loadSession": load_session,
-                    "promptCapabilities": { "image": true, "embeddedContext": true },
+                    "promptCapabilities": { "image": true, "embeddedContext": embedded },
                     "sessionCapabilities": Value::Object(session_capabilities)
                 },
                 "authMethods": [

@@ -11,29 +11,9 @@ export global AgentColors {
 component ThreadRow inherits Rectangle {
     in property <Thread> thread;
     in property <bool> selected;
-    // Owned by the sidebar so a model refresh cannot drop an in-progress rename.
-    in property <bool> editing;
     callback select;
-    callback edit-start;
-    callback edit-cancel;
-    callback rename(string);
+    callback edit;
     callback remove;
-
-    // Restore the editor when a refresh recreates the delegate.
-    init => {
-        if root.editing {
-            input.text = root.thread.title;
-            input.focus();
-            input.select-all();
-        }
-    }
-    changed editing => {
-        if root.editing {
-            input.text = root.thread.title;
-            input.focus();
-            input.select-all();
-        }
-    }
 
     height: 52px;
     border-radius: 7px;
@@ -44,7 +24,7 @@ component ThreadRow inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.select(); }
-        double-clicked => { root.edit-start(); }
+        double-clicked => { root.edit(); }
 
         HorizontalLayout {
             padding-left: 10px;
@@ -81,19 +61,12 @@ component ThreadRow inherits Rectangle {
                 spacing: 3px;
                 horizontal-stretch: 1;
 
-                if !root.editing: Text {
+                Text {
                     text: root.thread.title;
                     font-size: 13px;
                     font-weight: root.selected ? 600 : 500;
                     color: Theme.text;
                     overflow: elide;
-                }
-                if root.editing: Rectangle {
-                    height: 20px;
-                    border-radius: 4px;
-                    background: Theme.bg;
-                    border-width: 1px;
-                    border-color: Theme.accent;
                 }
                 HorizontalLayout {
                     spacing: 6px;
@@ -112,14 +85,14 @@ component ThreadRow inherits Rectangle {
                 }
             }
 
-            if ta.has-hover && !root.editing: HorizontalLayout {
+            if ta.has-hover: HorizontalLayout {
                 alignment: center;
                 spacing: 0;
                 IconButton {
                     size: 24px;
                     icon-size: 13px;
                     icon: @image-url("icons/pencil.svg");
-                    clicked => { root.edit-start(); }
+                    clicked => { root.edit(); }
                 }
                 IconButton {
                     size: 24px;
@@ -129,43 +102,15 @@ component ThreadRow inherits Rectangle {
                 }
             }
         }
-
-        // Inline rename field, overlays the title line.
-        input := TextInput {
-            x: 46px;
-            y: 9px;
-            width: root.width - 56px;
-            height: 20px;
-            visible: root.editing;
-            enabled: root.editing;
-            font-size: 13px;
-            color: Theme.text;
-            selection-background-color: Theme.accent-soft;
-            vertical-alignment: center;
-            single-line: true;
-            accepted => {
-                if self.text != "" { root.rename(self.text); }
-                else { root.edit-cancel(); }
-            }
-            key-pressed(event) => {
-                if event.text == Key.Escape {
-                    root.edit-cancel();
-                    return accept;
-                }
-                return reject;
-            }
-        }
     }
 }
 
 export component Sidebar inherits Rectangle {
     in property <[Thread]> threads;
     in-out property <int> current;
-    // Stable ThreadId being renamed, or "".
-    in-out property <string> editing-thread;
     in property <[string]> import-sources;
     callback select(int);
-    callback rename(int, string);
+    callback edit(int);
     callback remove(int);
     callback new-thread;
     callback import-from(int);
@@ -258,22 +203,12 @@ export component Sidebar inherits Rectangle {
                     if Logic.matches(t.title + " " + t.agent, root.query): ThreadRow {
                         thread: t;
                         selected: i == root.current;
-                        editing: root.editing-thread == t.id;
                         select => {
-                            root.editing-thread = "";
                             root.current = i;
                             root.select(i);
                         }
-                        edit-start => { root.editing-thread = t.id; }
-                        edit-cancel => { root.editing-thread = ""; }
-                        rename(title) => {
-                            root.rename(i, title);
-                            root.editing-thread = "";
-                        }
-                        remove => {
-                            root.remove(i);
-                            if root.editing-thread == t.id { root.editing-thread = ""; }
-                        }
+                        edit => { root.edit(i); }
+                        remove => { root.remove(i); }
                     }
                 }
             }

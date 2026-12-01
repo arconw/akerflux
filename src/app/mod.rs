@@ -1,9 +1,10 @@
 //! The application controller: chat state, ACP segment workers and persistence.
 
 mod controller;
+pub mod handoff;
 
 pub use controller::{
     ConfigChoice, ConfigControl, ConfigOption, ConfigSelection, ContextUsage, Controller,
-    ImportSession, ImportState, LaunchProvider, PermissionId, PermissionView, SessionConfigState,
-    login_hint,
+    ForkAnchor, ImportSession, ImportState, LaunchProvider, PermissionId, PermissionView,
+    SessionConfigState, login_hint,
 };

@@ -1,0 +1,270 @@
+import { Theme } from "theme.slint";
+import { Button, Divider, Dropdown, Field, IconButton, Switch } from "widgets.slint";
+
+component DialogFrame inherits Rectangle {
+    in property <string> heading;
+    in property <string> description;
+    in property <bool> busy;
+    callback close;
+
+    background: Theme.scrim;
+
+    TouchArea {
+        clicked => { if !root.busy { root.close(); } }
+    }
+
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if !root.busy { root.close(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle {
+        width: min(root.width - 80px, 460px);
+        height: min(root.height - 80px, 520px);
+        border-radius: 14px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: #00000080;
+        clip: true;
+
+        TouchArea { }
+
+        VerticalLayout {
+            HorizontalLayout {
+                height: 54px;
+                padding-left: 22px;
+                padding-right: 12px;
+                spacing: 10px;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.accent;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: root.heading;
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.description;
+                        font-size: 11px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    icon: @image-url("icons/close.svg");
+                    clicked => { if !root.busy { root.close(); } }
+                }
+            }
+            Divider { }
+            VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                @children
+            }
+        }
+    }
+}
+
+export component ThreadDialog inherits DialogFrame {
+    in-out property <string> thread-title;
+    in property <[string]> agents;
+    in-out property <int> agent-index;
+    in property <bool> carry-available;
+    in-out property <bool> carry-context;
+    in property <string> error;
+    in property <string> hint;
+    callback submit;
+
+    heading: "Edit chat";
+    description: "Rename locally, or prepare another CLI before switching.";
+
+    Text {
+        text: "Title";
+        font-size: 11px;
+        font-weight: 600;
+        color: Theme.faint;
+    }
+    Field {
+        text <=> root.thread-title;
+        placeholder: "Thread title";
+    }
+
+    Text {
+        text: "CLI";
+        font-size: 11px;
+        font-weight: 600;
+        color: Theme.faint;
+    }
+    HorizontalLayout {
+        height: 30px;
+        Dropdown {
+            label: "";
+            options: root.agents;
+            index <=> root.agent-index;
+            selected(i) => { root.agent-index = i; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    if root.carry-available: Rectangle {
+        height: 42px;
+        border-radius: 8px;
+        background: Theme.bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: "Carry conversation context";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+                Text {
+                    text: "Send the selected history to the new CLI before the first prompt.";
+                    font-size: 10px;
+                    color: Theme.muted;
+                }
+            }
+            Switch {
+                y: (parent.height - self.height) / 2;
+                checked: root.carry-context;
+                toggled(on) => { root.carry-context = on; }
+            }
+        }
+    }
+
+    if root.hint != "": Text {
+        text: root.hint;
+        font-size: 11px;
+        color: Theme.muted;
+        wrap: word-wrap;
+    }
+    if root.error != "": Text {
+        text: root.error;
+        font-size: 11px;
+        color: Theme.danger;
+        wrap: word-wrap;
+    }
+
+    Rectangle { vertical-stretch: 1; }
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle { horizontal-stretch: 1; }
+        Button {
+            text: "Cancel";
+            subtle: true;
+            clicked => { if !root.busy { root.close(); } }
+        }
+        Button {
+            text: root.busy ? "Preparing…" : "Save";
+            primary: true;
+            clicked => { if !root.busy { root.submit(); } }
+        }
+    }
+}
+
+export component ForkDialog inherits DialogFrame {
+    in-out property <string> fork-title;
+    in property <[string]> agents;
+    in-out property <int> agent-index;
+    in property <[string]> anchors;
+    in-out property <int> anchor-index;
+    in property <string> error;
+    callback submit;
+
+    heading: "Fork chat";
+    description: "Create an independent thread at a completed turn.";
+
+    Text {
+        text: "Title";
+        font-size: 11px;
+        font-weight: 600;
+        color: Theme.faint;
+    }
+    Field {
+        text <=> root.fork-title;
+        placeholder: "Fork title";
+    }
+
+    Text {
+        text: "CLI";
+        font-size: 11px;
+        font-weight: 600;
+        color: Theme.faint;
+    }
+    HorizontalLayout {
+        height: 30px;
+        Dropdown {
+            label: "";
+            options: root.agents;
+            index <=> root.agent-index;
+            selected(i) => { root.agent-index = i; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    Text {
+        text: "Branch from";
+        font-size: 11px;
+        font-weight: 600;
+        color: Theme.faint;
+    }
+    HorizontalLayout {
+        height: 30px;
+        Dropdown {
+            label: "";
+            options: root.anchors;
+            index <=> root.anchor-index;
+            selected(i) => { root.anchor-index = i; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    if root.error != "": Text {
+        text: root.error;
+        font-size: 11px;
+        color: Theme.danger;
+        wrap: word-wrap;
+    }
+
+    Rectangle { vertical-stretch: 1; }
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle { horizontal-stretch: 1; }
+        Button {
+            text: "Cancel";
+            subtle: true;
+            clicked => { if !root.busy { root.close(); } }
+        }
+        Button {
+            text: "Fork";
+            primary: true;
+            clicked => { if !root.busy { root.submit(); } }
+        }
+    }
+}

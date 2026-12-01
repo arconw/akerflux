@@ -484,6 +484,54 @@ fn claude_code_uses_the_fixture_client_contract() {
 }
 
 #[test]
+fn claude_code_fork_uses_the_fixture_handoff_contract() {
+    let dir = temp_dir();
+    let marker = dir.path().join("claude-fork-marker");
+    let handoff_dir = dir.path().join("handoffs");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_agents("paced", "paced", marker.clone()),
+    );
+    controller.set_handoff_directory(&handoff_dir);
+    let parent = controller.create_thread(AgentId::OpenCode, workspace(&dir, "claude-fork-parent"));
+    assert!(controller.send(parent, "claude parent"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, parent, MessageKind::Agent).contains("reply:claude parent:2")
+            && controller.thread_state(parent) == "idle"
+    });
+    let anchor = controller.fork_anchors(parent)[0].id;
+    let child = controller
+        .fork(parent, "Claude child", AgentId::ClaudeCode, anchor)
+        .expect("fork to Claude Code");
+    assert_eq!(
+        controller.thread(child).expect("child").agent,
+        AgentId::ClaudeCode
+    );
+    assert!(controller.send(child, "claude child"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, child, MessageKind::Agent).contains("reply:claude child:2")
+            && controller.thread_state(child) == "idle"
+    });
+    assert!(controller.thread(child).expect("child").handoff.is_none());
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(log.contains("prompt-handoff:embedded"), "{log}");
+    assert!(
+        !log.to_lowercase().contains("claude-agent-acp"),
+        "the real Claude Code adapter must not start: {log}"
+    );
+    let resources = marker_json(&log, "prompt-resource:");
+    assert_eq!(resources.len(), 1, "{log}");
+    assert!(resources[0].contains("claude parent"), "{}", resources[0]);
+    assert!(
+        std::fs::read_dir(&handoff_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "the Claude Code fork handoff is removed after delivery"
+    );
+    controller.shutdown();
+}
+
+#[test]
 fn new_select_and_delete_keep_stable_identities() {
     let dir = temp_dir();
     let mut controller = controller(&dir, "chat");
@@ -1987,5 +2035,1035 @@ fn load_reconciliation_preserves_anchors_and_queued_work() {
     let agent = joined(&controller, thread, MessageKind::Agent);
     assert!(agent.contains("history answer"), "{agent}");
     assert!(agent.contains("load-reply:second"), "{agent}");
+    controller.shutdown();
+}
+
+fn fixture_agents(open_code: &'static str, codex: &'static str, marker: PathBuf) -> LaunchProvider {
+    Arc::new(move |agent| {
+        let mode = match agent {
+            AgentId::Codex => codex,
+            _ => open_code,
+        };
+        Ok(Launch::new(FIXTURE).args([
+            OsString::from("--mode"),
+            OsString::from(mode),
+            OsString::from("--marker-file"),
+            marker.clone().into_os_string(),
+        ]))
+    })
+}
+
+fn marker_json(log: &str, prefix: &str) -> Vec<String> {
+    log.lines()
+        .filter_map(|line| line.strip_prefix(prefix))
+        .filter_map(|value| serde_json::from_str::<String>(value).ok())
+        .collect()
+}
+
+fn active_segment_id(
+    controller: &Controller,
+    thread: akerflux::domain::ThreadId,
+) -> akerflux::domain::SegmentId {
+    controller
+        .thread(thread)
+        .and_then(|thread| thread.active_segment)
+        .expect("active segment")
+}
+
+#[test]
+fn rename_is_local_and_never_contacts_the_adapter() {
+    let dir = temp_dir();
+    let marker = dir.path().join("rename-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("chat", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "rename"));
+    assert!(controller.rename(thread, "Local title"));
+    assert_eq!(
+        controller.thread(thread).expect("thread").title,
+        "Local title"
+    );
+    assert!(!marker.exists(), "rename must not start an adapter");
+    assert!(controller.rename(thread, "Another"));
+    assert!(
+        !controller.rename(thread, "Another"),
+        "unchanged titles are ignored"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn cli_change_without_history_prepares_then_commits() {
+    let dir = temp_dir();
+    let marker = dir.path().join("switch-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_agents("chat", "chat", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "switch"));
+    assert!(
+        controller
+            .thread(thread)
+            .expect("thread")
+            .active_segment
+            .is_none(),
+        "a new chat has no binding yet"
+    );
+    controller
+        .change_cli(thread, AgentId::Codex, false)
+        .expect("start CLI change");
+    assert!(controller.cli_change_pending(thread));
+    {
+        let thread = controller.thread(thread).expect("thread");
+        assert_eq!(thread.agent, AgentId::OpenCode, "old binding stays active");
+        assert_eq!(thread.segments.len(), 1, "only the prepared segment exists");
+        assert_eq!(thread.active_segment, None);
+        assert!(thread.messages.is_empty());
+        assert!(thread.handoff.is_none());
+    }
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.cli_change_pending(thread)
+    });
+    assert_eq!(controller.cli_change_error(thread), None);
+    let new_segment = active_segment_id(&controller, thread);
+    {
+        let thread = controller.thread(thread).expect("thread");
+        assert_eq!(thread.agent, AgentId::Codex);
+        assert_eq!(thread.segments.len(), 1);
+        assert!(
+            thread
+                .segment(new_segment)
+                .expect("new segment")
+                .session_id
+                .is_some()
+        );
+        assert!(thread.handoff.is_none());
+    }
+    let log = std::fs::read_to_string(&marker).unwrap_or_default();
+    assert!(log.contains("session/new"), "{log}");
+    assert!(
+        !log.contains("prompt:"),
+        "preparing must not send a prompt: {log}"
+    );
+
+    assert!(controller.send(thread, "after"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent).contains("Done: after")
+    });
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(!log.contains("prompt-handoff"), "{log}");
+    assert_eq!(controller.thread(thread).expect("thread").segments.len(), 1);
+    controller.shutdown();
+}
+
+#[test]
+fn cli_change_with_context_delivers_embedded_history() {
+    let dir = temp_dir();
+    let marker = dir.path().join("switch-context-marker");
+    let handoff_dir = dir.path().join("handoffs");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_agents("paced", "paced", marker.clone()),
+    );
+    controller.set_handoff_directory(&handoff_dir);
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "switch-context"));
+    assert!(controller.send(thread, "first"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("reply:first:2")
+            && controller.thread_state(thread) == "idle"
+    });
+
+    controller
+        .change_cli(thread, AgentId::Codex, true)
+        .expect("start CLI change");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.cli_change_pending(thread)
+    });
+    let handoff = controller
+        .thread(thread)
+        .and_then(|thread| thread.handoff.clone())
+        .expect("pending carry-context handoff");
+    assert!(handoff.pending);
+    assert_eq!(handoff.source, thread);
+    assert_eq!(
+        handoff.anchor,
+        controller
+            .thread(thread)
+            .expect("thread")
+            .completed_turns
+            .last()
+            .map(|turn| turn.id)
+    );
+
+    assert!(controller.send(thread, "second"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("reply:second:2")
+            && controller.thread_state(thread) == "idle"
+    });
+    assert!(
+        controller.thread(thread).expect("thread").handoff.is_none(),
+        "delivery is verified at the transport boundary"
+    );
+    assert!(
+        std::fs::read_dir(&handoff_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "the private handoff file is removed after delivery"
+    );
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(log.contains("prompt-handoff:embedded"), "{log}");
+    let resources = marker_json(&log, "prompt-resource:");
+    assert_eq!(resources.len(), 1, "{log}");
+    assert!(resources[0].contains("first"), "{}", resources[0]);
+    assert!(resources[0].contains("reply:first:2"), "{}", resources[0]);
+    assert!(!resources[0].contains("second"), "{}", resources[0]);
+
+    assert!(controller.send(thread, "third"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("reply:third:2")
+    });
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert_eq!(
+        log.matches("prompt-handoff:embedded").count(),
+        1,
+        "the handoff applies only to the first target prompt"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn cli_change_uses_prompt_fallback_without_embedded_capability() {
+    let dir = temp_dir();
+    let marker = dir.path().join("switch-fallback-marker");
+    let handoff_dir = dir.path().join("handoffs");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_agents("paced", "no-embedded", marker.clone()),
+    );
+    controller.set_handoff_directory(&handoff_dir);
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "switch-fallback"));
+    assert!(controller.send(thread, "source question"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("reply:source question:2")
+            && controller.thread_state(thread) == "idle"
+    });
+    controller
+        .change_cli(thread, AgentId::Codex, true)
+        .expect("start CLI change");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.cli_change_pending(thread)
+    });
+    assert!(controller.send(thread, "target question"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("reply:target question:2")
+            && controller.thread_state(thread) == "idle"
+    });
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(log.contains("prompt-handoff:fallback"), "{log}");
+    assert!(!log.contains("prompt-resource:"), "{log}");
+    let texts = marker_json(&log, "prompt-fallback-text:");
+    assert_eq!(texts.len(), 1, "{log}");
+    assert!(texts[0].contains("source question"), "{}", texts[0]);
+    assert!(texts[0].contains("reply:source question:2"), "{}", texts[0]);
+    assert!(!texts[0].contains("target question"), "{}", texts[0]);
+    assert!(
+        std::fs::read_dir(&handoff_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "the fallback handoff file is removed after delivery"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn cli_change_failure_keeps_old_binding_and_cleans_partial_state() {
+    let dir = temp_dir();
+    let marker = dir.path().join("switch-fail-marker");
+    let handoff_dir = dir.path().join("handoffs");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_agents("chat", "new-fail", marker.clone()),
+    );
+    controller.set_handoff_directory(&handoff_dir);
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "switch-fail"));
+    assert!(controller.send(thread, "kept"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("Done: kept")
+            && controller.thread_state(thread) == "idle"
+    });
+    let old_segment = active_segment_id(&controller, thread);
+
+    controller
+        .change_cli(thread, AgentId::Codex, true)
+        .expect("start failing CLI change");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.cli_change_pending(thread) && controller.cli_change_error(thread).is_some()
+    });
+    let thread_state = controller.thread(thread).expect("thread");
+    assert_eq!(thread_state.agent, AgentId::OpenCode);
+    assert_eq!(thread_state.active_segment, Some(old_segment));
+    assert_eq!(
+        thread_state.segments.len(),
+        1,
+        "the prepared segment is discarded"
+    );
+    assert!(thread_state.handoff.is_none());
+    assert!(
+        thread_state.messages.iter().any(
+            |message| message.kind == MessageKind::Agent && message.text.contains("Done: kept")
+        )
+    );
+    let error = controller
+        .cli_change_error(thread)
+        .expect("recoverable error");
+    assert!(error.contains("previous CLI stays active"), "{error}");
+    assert!(
+        std::fs::read_dir(&handoff_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "failed setup leaves no handoff file"
+    );
+    assert!(controller.send(thread, "still old"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("Done: still old")
+    });
+    assert_eq!(active_segment_id(&controller, thread), old_segment);
+    controller.shutdown();
+}
+
+#[test]
+fn cli_change_rejects_active_and_queued_work() {
+    let dir = temp_dir();
+    let mut controller = controller(&dir, "cancel");
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "switch-busy"));
+    assert!(controller.send(thread, "cancel me"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "running"
+    });
+    let error = controller
+        .change_cli(thread, AgentId::Codex, false)
+        .expect_err("active turns block a CLI change");
+    assert!(error.contains("active turn"), "{error}");
+    assert!(controller.send(thread, "queued"));
+    assert!(controller.stop(thread));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+    });
+    let error = controller
+        .change_cli(thread, AgentId::Codex, false)
+        .expect_err("queued work blocks a CLI change");
+    assert!(error.contains("queued"), "{error}");
+    {
+        let thread = controller.thread(thread).expect("thread");
+        assert_eq!(thread.agent, AgentId::OpenCode);
+        assert_eq!(thread.segments.len(), 1);
+        assert_eq!(thread.queue.len(), 1);
+    }
+    controller.shutdown();
+}
+
+#[test]
+fn fork_at_a_middle_turn_copies_only_the_prefix_and_isolates_the_parent() {
+    let dir = temp_dir();
+    let marker = dir.path().join("fork-marker");
+    let handoff_dir = dir.path().join("handoffs");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_agents("paced", "paced", marker.clone()),
+    );
+    controller.set_handoff_directory(&handoff_dir);
+    let parent = controller.create_thread(AgentId::OpenCode, workspace(&dir, "fork-parent"));
+    assert!(controller.send(parent, "one"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, parent, MessageKind::Agent).contains("reply:one:2")
+            && controller.thread_state(parent) == "idle"
+    });
+    assert!(controller.send(parent, "two"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, parent, MessageKind::Agent).contains("reply:two:2")
+            && controller.thread_state(parent) == "idle"
+    });
+
+    let anchors = controller.fork_anchors(parent);
+    assert_eq!(anchors.len(), 2);
+    let anchor = anchors[0].id;
+    let parent_before = controller.thread(parent).expect("parent").clone();
+    let child = controller
+        .fork(parent, "Child", AgentId::Codex, anchor)
+        .expect("fork at the first turn");
+    assert_eq!(controller.selection(), Some(child));
+    {
+        let child_state = controller.thread(child).expect("child");
+        assert_eq!(child_state.branch.parent, Some(parent));
+        assert_eq!(child_state.branch.anchor, Some(anchor));
+        assert_eq!(child_state.agent, AgentId::Codex);
+        assert!(child_state.queue.is_empty());
+        assert_eq!(child_state.completed_turns.len(), 1);
+        assert_eq!(child_state.completed_turns[0].id, anchor);
+        let text = child_state
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("one"), "{text}");
+        assert!(text.contains("reply:one:2"), "{text}");
+        assert!(
+            !text.contains("two"),
+            "later turns stay out of the fork: {text}"
+        );
+    }
+    let parent_after = controller.thread(parent).expect("parent");
+    assert_eq!(parent_after.messages, parent_before.messages);
+    assert_eq!(parent_after.queue, parent_before.queue);
+    assert!(parent_after.handoff.is_none());
+
+    assert!(controller.send(child, "child prompt"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, child, MessageKind::Agent).contains("reply:child prompt:2")
+            && controller.thread_state(child) == "idle"
+    });
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    let resources = marker_json(&log, "prompt-resource:");
+    assert_eq!(resources.len(), 1, "{log}");
+    assert!(resources[0].contains("reply:one:2"), "{}", resources[0]);
+    assert!(!resources[0].contains("two"), "{}", resources[0]);
+    assert!(
+        std::fs::read_dir(&handoff_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "the fork handoff file is removed after delivery"
+    );
+
+    assert!(controller.send(parent, "parent continues"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, parent, MessageKind::Agent).contains("reply:parent continues:2")
+    });
+    assert_eq!(
+        controller.thread(parent).expect("parent").messages.len(),
+        parent_before.messages.len() + 2
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn fork_prompt_failure_keeps_context_pending_for_a_restart_retry() {
+    let dir = temp_dir();
+    let marker = dir.path().join("fork-retry-marker");
+    let handoff_dir = dir.path().join("handoffs");
+    let store = Store::new(dir.path().join("state.json"));
+    let mut first = Controller::load(
+        Some(store.clone()),
+        fixture_agents("paced", "new-fail", marker.clone()),
+    );
+    first.set_handoff_directory(&handoff_dir);
+    let parent = first.create_thread(AgentId::OpenCode, workspace(&dir, "fork-retry"));
+    assert!(first.send(parent, "origin"));
+    pump_until(&mut first, TIMEOUT, |controller| {
+        joined(controller, parent, MessageKind::Agent).contains("reply:origin:2")
+            && controller.thread_state(parent) == "idle"
+    });
+    let anchor = first.fork_anchors(parent)[0].id;
+    let child = first
+        .fork(parent, "Retry child", AgentId::Codex, anchor)
+        .expect("fork");
+    assert!(first.send(child, "must fail"));
+    pump_until(&mut first, TIMEOUT, |controller| {
+        controller.thread_state(child) == "failed"
+    });
+    {
+        let child_state = first.thread(child).expect("child");
+        let handoff = child_state.handoff.as_ref().expect("retained handoff");
+        assert!(handoff.pending, "failed delivery stays retryable");
+        assert!(handoff.attempted);
+        assert!(handoff.error.is_some());
+        assert!(handoff.file.is_none(), "failed attempts clean their file");
+    }
+    assert!(
+        std::fs::read_dir(&handoff_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "failed attempt removes the private file"
+    );
+    assert!(first.save().expect("save retry state"));
+    first.shutdown();
+    drop(first);
+
+    let mut retry = Controller::load(
+        Some(store),
+        fixture_agents("paced", "paced", marker.clone()),
+    );
+    retry.set_handoff_directory(&handoff_dir);
+    assert!(retry.send(child, "retry now"));
+    pump_until(&mut retry, TIMEOUT, |controller| {
+        joined(controller, child, MessageKind::Agent).contains("reply:retry now:2")
+            && controller.thread_state(child) == "idle"
+    });
+    assert!(retry.thread(child).expect("child").handoff.is_none());
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    let resources = marker_json(&log, "prompt-resource:");
+    assert_eq!(resources.len(), 1, "{log}");
+    assert!(resources[0].contains("reply:origin:2"), "{}", resources[0]);
+    assert!(!resources[0].contains("must fail"), "{}", resources[0]);
+    assert!(
+        std::fs::read_dir(&handoff_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "the retried handoff file is removed after delivery"
+    );
+    retry.shutdown();
+}
+
+#[test]
+fn prepared_cli_binding_is_not_persisted_until_commit() {
+    let dir = temp_dir();
+    let marker = dir.path().join("prepared-save-marker");
+    let store = Store::new(dir.path().join("state.json"));
+    let mut controller = Controller::load(
+        Some(store.clone()),
+        fixture_agents("chat", "slow-new", marker),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "prepared-save"));
+    assert!(controller.save().expect("save initial thread"));
+    assert_eq!(
+        store
+            .load()
+            .expect("load initial")
+            .threads
+            .iter()
+            .find(|candidate| candidate.id == thread)
+            .expect("thread")
+            .segments
+            .len(),
+        0
+    );
+
+    controller
+        .change_cli(thread, AgentId::Codex, false)
+        .expect("prepare CLI change");
+    assert!(controller.save().expect("save during preparation"));
+    let loaded = store.load().expect("load during preparation");
+    let thread_state = loaded
+        .threads
+        .iter()
+        .find(|candidate| candidate.id == thread)
+        .expect("thread");
+    assert_eq!(thread_state.agent, AgentId::OpenCode);
+    assert_eq!(
+        thread_state.segments.len(),
+        0,
+        "a prepared binding is not durable before commit"
+    );
+    assert!(thread_state.active_segment.is_none());
+
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.cli_change_pending(thread)
+    });
+    assert!(controller.save().expect("save committed binding"));
+    let loaded = store.load().expect("load committed");
+    let thread_state = loaded
+        .threads
+        .iter()
+        .find(|candidate| candidate.id == thread)
+        .expect("thread");
+    assert_eq!(thread_state.agent, AgentId::Codex);
+    assert_eq!(thread_state.segments.len(), 1);
+    assert!(thread_state.active_segment.is_some());
+    controller.shutdown();
+}
+
+#[test]
+fn fork_ancestry_and_prefix_survive_a_restart() {
+    let dir = temp_dir();
+    let store = Store::new(dir.path().join("state.json"));
+    let mut controller = Controller::load(
+        Some(store.clone()),
+        fixture_agents("paced", "paced", dir.path().join("fork-store-marker")),
+    );
+    let parent = controller.create_thread(AgentId::OpenCode, workspace(&dir, "fork-store"));
+    assert!(controller.send(parent, "prefix"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, parent, MessageKind::Agent).contains("reply:prefix:2")
+            && controller.thread_state(parent) == "idle"
+    });
+    assert!(controller.send(parent, "later"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, parent, MessageKind::Agent).contains("reply:later:2")
+            && controller.thread_state(parent) == "idle"
+    });
+    let anchor = controller.fork_anchors(parent)[0].id;
+    let child = controller
+        .fork(parent, "Stored child", AgentId::Codex, anchor)
+        .expect("fork");
+    assert!(controller.save().expect("save fork"));
+    controller.shutdown();
+    drop(controller);
+
+    let restored = Controller::load(
+        Some(store),
+        fixture_agents("paced", "paced", dir.path().join("fork-store-marker-2")),
+    );
+    let child_state = restored.thread(child).expect("restored child");
+    assert_eq!(child_state.branch.parent, Some(parent));
+    assert_eq!(child_state.branch.anchor, Some(anchor));
+    assert_eq!(child_state.agent, AgentId::Codex);
+    assert_eq!(child_state.completed_turns.len(), 1);
+    let text = child_state
+        .messages
+        .iter()
+        .map(|message| message.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("reply:prefix:2"), "{text}");
+    assert!(!text.contains("reply:later:2"), "{text}");
+    assert!(
+        child_state
+            .handoff
+            .as_ref()
+            .is_some_and(|handoff| handoff.pending)
+    );
+    drop(restored);
+}
+
+#[test]
+fn cli_change_with_history_without_carry_keeps_the_transcript_only() {
+    let dir = temp_dir();
+    let marker = dir.path().join("switch-no-carry-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_agents("paced", "paced", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "switch-no-carry"));
+    assert!(controller.send(thread, "kept question"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("reply:kept question:2")
+            && controller.thread_state(thread) == "idle"
+    });
+    let old_segment = active_segment_id(&controller, thread);
+    controller
+        .change_cli(thread, AgentId::Codex, false)
+        .expect("start CLI change");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.cli_change_pending(thread)
+    });
+    {
+        let thread_state = controller.thread(thread).expect("thread");
+        assert_eq!(thread_state.agent, AgentId::Codex);
+        assert_eq!(
+            thread_state.segments.len(),
+            2,
+            "the old segment is retained"
+        );
+        assert!(thread_state.segment(old_segment).is_some());
+        assert!(thread_state.handoff.is_none(), "carry context was declined");
+        assert!(
+            thread_state
+                .messages
+                .iter()
+                .any(|message| message.text == "kept question")
+        );
+    }
+    assert!(controller.send(thread, "fresh question"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("reply:fresh question:2")
+    });
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(!log.contains("prompt-handoff"), "{log}");
+    assert!(log.contains("prompt:fresh question"), "{log}");
+    controller.shutdown();
+}
+
+#[test]
+fn ambiguous_handoff_delivery_keeps_retry_metadata_and_cleans_the_file() {
+    let dir = temp_dir();
+    let marker = dir.path().join("handoff-permission-marker");
+    let handoff_dir = dir.path().join("handoffs");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_agents("paced", "permission-exit", marker),
+    );
+    controller.set_handoff_directory(&handoff_dir);
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "handoff-permission"));
+    assert!(controller.send(thread, "first"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("reply:first:2")
+            && controller.thread_state(thread) == "idle"
+    });
+    controller
+        .change_cli(thread, AgentId::Codex, true)
+        .expect("prepare Codex");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.cli_change_pending(thread)
+    });
+    assert!(controller.send(thread, "second"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "disconnected"
+    });
+    {
+        let thread = controller.thread(thread).expect("thread");
+        let handoff = thread
+            .handoff
+            .as_ref()
+            .expect("an ambiguous delivery stays retryable");
+        assert!(handoff.pending);
+        assert!(handoff.attempted);
+        assert!(handoff.error.is_some());
+        assert!(
+            handoff.file.is_none(),
+            "the attempt cleans its private file"
+        );
+    }
+    assert!(
+        std::fs::read_dir(&handoff_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "the private file is removed after the permission failure"
+    );
+    assert_eq!(
+        controller
+            .thread(thread)
+            .expect("thread")
+            .completed_turns
+            .last()
+            .map(|turn| turn.outcome),
+        Some(TurnOutcome::Interrupted)
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn edit_cli_change_defers_title_until_the_target_session_commits() {
+    let dir = temp_dir();
+    let marker = dir.path().join("edit-title-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_agents("chat", "slow-new", marker),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "edit-title"));
+    assert!(controller.rename(thread, "Original title"));
+    controller
+        .edit_thread(thread, "Deferred title", AgentId::Codex, false)
+        .expect("start CLI edit");
+    assert!(
+        controller.cli_change_pending(thread),
+        "the target session is not ready yet"
+    );
+    assert_eq!(
+        controller.thread(thread).expect("thread").title,
+        "Original title",
+        "the title waits for the prepared binding"
+    );
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.cli_change_pending(thread)
+    });
+    let thread_state = controller.thread(thread).expect("thread");
+    assert_eq!(thread_state.title, "Deferred title");
+    assert_eq!(thread_state.agent, AgentId::Codex);
+    controller.shutdown();
+}
+
+#[test]
+fn failed_cli_edit_keeps_the_original_title_and_binding() {
+    let dir = temp_dir();
+    let marker = dir.path().join("edit-fail-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_agents("chat", "new-fail", marker),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "edit-fail"));
+    assert!(controller.rename(thread, "Original title"));
+    controller
+        .edit_thread(thread, "Rejected title", AgentId::Codex, true)
+        .expect("start failing CLI edit");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.cli_change_pending(thread) && controller.cli_change_error(thread).is_some()
+    });
+    let thread_state = controller.thread(thread).expect("thread");
+    assert_eq!(thread_state.title, "Original title");
+    assert_eq!(thread_state.agent, AgentId::OpenCode);
+    let error = controller
+        .cli_change_error(thread)
+        .expect("recoverable error");
+    assert!(error.contains("previous CLI stays active"), "{error}");
+    controller.shutdown();
+}
+
+#[test]
+fn edit_thread_rejects_active_work_without_renaming() {
+    let dir = temp_dir();
+    let mut controller = controller(&dir, "paced");
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "edit-active"));
+    assert!(controller.rename(thread, "Original title"));
+    assert!(controller.send(thread, "cancel me"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "running"
+    });
+    let error = controller
+        .edit_thread(thread, "Changed title", AgentId::Codex, false)
+        .expect_err("active turns block a CLI edit");
+    assert!(error.contains("active turn"), "{error}");
+    let thread_state = controller.thread(thread).expect("thread");
+    assert_eq!(thread_state.title, "Original title");
+    assert_eq!(thread_state.agent, AgentId::OpenCode);
+    controller.shutdown();
+}
+
+#[test]
+fn fork_anchors_require_completed_turns() {
+    let dir = temp_dir();
+    let marker = dir.path().join("fork-anchor-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_agents("cancel", "cancel", marker),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "fork-anchors"));
+    assert!(controller.send(thread, "completed turn"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller
+                .thread(thread)
+                .is_some_and(|thread| thread.completed_turns.len() == 1)
+    });
+    let completed_anchor = controller.thread(thread).expect("thread").completed_turns[0].id;
+
+    assert!(controller.send(thread, "cancel this turn"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "running"
+    });
+    assert!(controller.stop(thread));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller
+                .thread(thread)
+                .is_some_and(|thread| thread.completed_turns.len() == 2)
+    });
+    let thread_state = controller.thread(thread).expect("thread");
+    let cancelled_anchor = thread_state.completed_turns[1].id;
+    assert_eq!(
+        thread_state.completed_turns[1].outcome,
+        TurnOutcome::Cancelled
+    );
+    let anchors = controller.fork_anchors(thread);
+    assert_eq!(anchors.len(), 1, "only completed turns are offered");
+    assert_eq!(anchors[0].id, completed_anchor);
+
+    let error = controller
+        .fork(thread, "Cancelled fork", AgentId::Codex, cancelled_anchor)
+        .expect_err("a cancelled turn cannot anchor a fork");
+    assert!(error.contains("not available"), "{error}");
+    let child = controller
+        .fork(thread, "Completed fork", AgentId::Codex, completed_anchor)
+        .expect("a completed turn can anchor a fork");
+    assert_eq!(
+        controller.thread(child).expect("child").branch.anchor,
+        Some(completed_anchor)
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn ambiguous_handoff_delivery_retries_after_restart() {
+    let dir = temp_dir();
+    let first_marker = dir.path().join("ambiguous-first-marker");
+    let retry_marker = dir.path().join("ambiguous-retry-marker");
+    let handoff_dir = dir.path().join("handoffs");
+    let store = Store::new(dir.path().join("state.json"));
+    let mut first = Controller::load(
+        Some(store.clone()),
+        fixture_agents("paced", "hang", first_marker),
+    );
+    first.set_handoff_directory(&handoff_dir);
+    let parent = first.create_thread(AgentId::OpenCode, workspace(&dir, "ambiguous"));
+    assert!(first.send(parent, "origin"));
+    pump_until(&mut first, TIMEOUT, |controller| {
+        joined(controller, parent, MessageKind::Agent).contains("reply:origin:2")
+            && controller.thread_state(parent) == "idle"
+    });
+    let anchor = first.fork_anchors(parent)[0].id;
+    let child = first
+        .fork(parent, "Ambiguous child", AgentId::Codex, anchor)
+        .expect("fork");
+    assert!(first.send(child, "in flight"));
+    pump_until(&mut first, TIMEOUT, |controller| {
+        controller.thread_state(child) == "running"
+            && controller
+                .thread(child)
+                .and_then(|thread| thread.handoff.as_ref())
+                .is_some_and(|handoff| !handoff.pending && handoff.file.is_some())
+    });
+    assert!(
+        std::fs::read_dir(&handoff_dir)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false),
+        "the bootstrap attempt materializes a private file"
+    );
+    assert!(first.save().expect("save in-flight state"));
+    first.shutdown();
+    drop(first);
+    assert!(
+        std::fs::read_dir(&handoff_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "shutdown removes the private file"
+    );
+
+    let mut retry = Controller::load(
+        Some(store),
+        fixture_agents("paced", "paced", retry_marker.clone()),
+    );
+    retry.set_handoff_directory(&handoff_dir);
+    let interrupted = {
+        let child_state = retry.thread(child).expect("restored child");
+        let handoff = child_state.handoff.as_ref().expect("retained handoff");
+        assert!(handoff.pending, "an unresolved delivery is retried");
+        assert!(handoff.attempted);
+        assert!(handoff.error.is_some());
+        assert!(handoff.file.is_none());
+        let interrupted = child_state
+            .completed_turns
+            .last()
+            .expect("restored interrupted turn");
+        assert_eq!(interrupted.outcome, TurnOutcome::Interrupted);
+        interrupted.id
+    };
+    assert!(
+        retry
+            .fork_anchors(child)
+            .iter()
+            .all(|anchor| anchor.id != interrupted),
+        "an interrupted turn is not a fork anchor"
+    );
+    assert!(retry.send(child, "retry now"));
+    pump_until(&mut retry, TIMEOUT, |controller| {
+        joined(controller, child, MessageKind::Agent).contains("reply:retry now:2")
+            && controller.thread_state(child) == "idle"
+    });
+    assert!(retry.thread(child).expect("child").handoff.is_none());
+    let log = std::fs::read_to_string(&retry_marker).expect("retry marker");
+    let resources = marker_json(&log, "prompt-resource:");
+    assert_eq!(resources.len(), 1, "{log}");
+    assert!(resources[0].contains("reply:origin:2"), "{}", resources[0]);
+    assert!(
+        std::fs::read_dir(&handoff_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "the retried handoff file is removed after delivery"
+    );
+    retry.shutdown();
+}
+
+#[test]
+fn cancelled_bootstrap_prompt_keeps_retry_metadata() {
+    let dir = temp_dir();
+    let marker = dir.path().join("handoff-cancel-marker");
+    let handoff_dir = dir.path().join("handoffs");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_agents("paced", "cancel", marker),
+    );
+    controller.set_handoff_directory(&handoff_dir);
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "handoff-cancel"));
+    assert!(controller.send(thread, "first"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("reply:first:2")
+            && controller.thread_state(thread) == "idle"
+    });
+    controller
+        .change_cli(thread, AgentId::Codex, true)
+        .expect("prepare Codex");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.cli_change_pending(thread)
+    });
+    assert!(controller.send(thread, "cancel this"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "running"
+            && controller
+                .thread(thread)
+                .and_then(|thread| thread.handoff.as_ref())
+                .is_some_and(|handoff| !handoff.pending)
+    });
+    assert!(controller.stop(thread));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller
+                .thread(thread)
+                .is_some_and(|thread| thread.completed_turns.len() == 2)
+    });
+    {
+        let thread = controller.thread(thread).expect("thread");
+        let handoff = thread.handoff.as_ref().expect("retained handoff");
+        assert!(handoff.pending);
+        assert!(handoff.attempted);
+        assert!(handoff.error.is_some());
+        assert!(handoff.file.is_none());
+        assert_eq!(
+            thread.completed_turns.last().map(|turn| turn.outcome),
+            Some(TurnOutcome::Cancelled)
+        );
+    }
+    assert!(
+        std::fs::read_dir(&handoff_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "cancellation removes the private file"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn failed_bootstrap_prompt_keeps_retry_metadata_and_is_not_an_anchor() {
+    let dir = temp_dir();
+    let marker = dir.path().join("handoff-fail-marker");
+    let handoff_dir = dir.path().join("handoffs");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_agents("paced", "fail", marker),
+    );
+    controller.set_handoff_directory(&handoff_dir);
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "handoff-fail"));
+    assert!(controller.send(thread, "first"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("reply:first:2")
+            && controller.thread_state(thread) == "idle"
+    });
+    controller
+        .change_cli(thread, AgentId::Codex, true)
+        .expect("prepare Codex");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.cli_change_pending(thread)
+    });
+    assert!(controller.send(thread, "second"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "failed"
+    });
+    let failed = {
+        let thread = controller.thread(thread).expect("thread");
+        let handoff = thread.handoff.as_ref().expect("retained handoff");
+        assert!(handoff.pending);
+        assert!(handoff.attempted);
+        assert!(handoff.error.is_some());
+        assert!(handoff.file.is_none());
+        let failed = thread
+            .completed_turns
+            .last()
+            .expect("failed bootstrap turn");
+        assert_eq!(failed.outcome, TurnOutcome::Failed);
+        failed.id
+    };
+    assert!(
+        controller
+            .fork_anchors(thread)
+            .iter()
+            .all(|anchor| anchor.id != failed),
+        "a failed turn is not a fork anchor"
+    );
+    assert!(
+        std::fs::read_dir(&handoff_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "the failure removes the private file"
+    );
     controller.shutdown();
 }

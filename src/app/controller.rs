@@ -5,6 +5,7 @@
 //! thread by [`Controller::poll`], so a Slint bridge can refresh its models in
 //! one place. Stale workers, stale tickets and mismatched sessions are dropped.
 
+use super::handoff::{self, HandoffPrompt};
 use crate::acp::wire::{
     ConfigOptionUpdate, CurrentModeUpdate, LegacySessionModelState, SessionConfigKind,
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
@@ -17,9 +18,9 @@ use crate::acp::{
 };
 use crate::agents::{AgentId, LaunchError};
 use crate::domain::{
-    ChatState, FinishOutcome, HistoryEntry, IdGenerator, MessageKind, QueueEntryId, SegmentId,
-    SendNowOutcome, SendOutcome, StopOutcome, Thread, ThreadId, ThreadStatus, ToolStatus,
-    TurnEffect, TurnOutcome, TurnTicket,
+    ChatState, ContextHandoff, FinishOutcome, HistoryEntry, IdGenerator, MessageKind, QueueEntryId,
+    SegmentId, SendNowOutcome, SendOutcome, StopOutcome, Thread, ThreadId, ThreadStatus,
+    ToolStatus, TurnEffect, TurnOutcome, TurnTicket,
 };
 use crate::store::{AgentSetting, AgentSettings, PersistedState, Store, UiSettings};
 use serde::Serialize;
@@ -108,6 +109,13 @@ pub struct SessionConfigState {
     pub usage: Option<ContextUsage>,
 }
 
+/// One finished turn offered as a fork anchor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkAnchor {
+    pub id: crate::domain::TurnId,
+    pub label: String,
+}
+
 /// One session reported by an adapter for the sidebar import flow.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportSession {
@@ -186,6 +194,13 @@ struct PendingConfigEdit {
     notification_epoch: u64,
 }
 
+struct PendingCliChange {
+    segment: SegmentId,
+    agent: AgentId,
+    carry_context: bool,
+    title: Option<String>,
+}
+
 /// Per-option reconciliation state. `latest_requested` orders submissions,
 /// `latest_applied` orders authoritative responses, `notification_epoch` marks
 /// sequence-less notifications that answer a pending request, and
@@ -234,6 +249,7 @@ enum WorkerCommand {
     Prompt {
         ticket: TurnTicket,
         text: String,
+        handoff: Option<HandoffPrompt>,
     },
     Cancel,
     Permission {
@@ -265,7 +281,9 @@ enum WorkerEventKind {
         modes: Option<SessionModeState>,
         models: Option<LegacySessionModelState>,
     },
-    PromptStarted,
+    PromptStarted {
+        ticket: TurnTicket,
+    },
     Update {
         session: SessionId,
         ticket: Option<TurnTicket>,
@@ -303,7 +321,7 @@ enum WorkerEventKind {
         result: Result<Option<Vec<SessionConfigOption>>, String>,
     },
     SetupFailed {
-        ticket: TurnTicket,
+        ticket: Option<TurnTicket>,
         message: String,
     },
 }
@@ -356,6 +374,9 @@ pub struct Controller {
     import_worker: Option<ImportHandle>,
     next_import: u64,
     permissions: Vec<PendingPermission>,
+    pending_cli: HashMap<ThreadId, PendingCliChange>,
+    cli_errors: HashMap<ThreadId, String>,
+    handoff_dir: Option<PathBuf>,
     configs: HashMap<ThreadId, SessionConfigState>,
     config_seq: HashMap<ThreadId, u64>,
     config_tracking: HashMap<ThreadId, HashMap<String, ConfigOptionTracking>>,
@@ -391,7 +412,7 @@ impl Controller {
     #[must_use]
     pub fn new(
         store: Option<Store>,
-        state: PersistedState,
+        mut state: PersistedState,
         startup_error: Option<String>,
         launch: LaunchProvider,
     ) -> Self {
@@ -399,6 +420,22 @@ impl Controller {
         let (imports_tx, imports_rx) = mpsc::channel();
         let ui = state.ui.clone();
         let agents = state.agents.clone();
+        for thread in &mut state.threads {
+            let Some(handoff) = thread.handoff.as_mut() else {
+                continue;
+            };
+            if let Some(file) = handoff.file.take() {
+                handoff::remove(&file);
+            }
+            if !handoff.pending {
+                handoff.pending = true;
+                handoff.attempted = true;
+                handoff.error.get_or_insert_with(|| {
+                    "The previous context delivery outcome is unknown; it will be retried."
+                        .to_owned()
+                });
+            }
+        }
         Self {
             chat: state.into_chat(),
             store,
@@ -415,6 +452,9 @@ impl Controller {
             import_worker: None,
             next_import: 1,
             permissions: Vec::new(),
+            pending_cli: HashMap::new(),
+            cli_errors: HashMap::new(),
+            handoff_dir: None,
             configs: HashMap::new(),
             config_seq: HashMap::new(),
             config_tracking: HashMap::new(),
@@ -740,6 +780,200 @@ impl Controller {
         true
     }
 
+    /// Applies a local title and, when the destination CLI differs, starts a
+    /// prepared binding. A same-CLI rename applies immediately; a CLI change
+    /// applies the title with the new binding so setup failures leave the
+    /// thread exactly as it was.
+    pub fn edit_thread(
+        &mut self,
+        id: ThreadId,
+        title: impl Into<String>,
+        agent: AgentId,
+        carry_context: bool,
+    ) -> Result<(), String> {
+        let title = title.into();
+        let Some(thread) = self.chat.thread(id) else {
+            return Err("thread no longer exists".into());
+        };
+        if self.pending_cli.contains_key(&id) {
+            return Err("A CLI change is already in progress.".into());
+        }
+        if thread.agent == agent {
+            if !title.trim().is_empty() {
+                self.rename(id, title);
+            }
+            self.cli_errors.remove(&id);
+            return Ok(());
+        }
+        self.change_cli_with_title(id, agent, carry_context, Some(title))
+    }
+
+    /// Prepares a new segment for another CLI without moving any work to it.
+    /// Active turns and queued prompts are rejected explicitly.
+    pub fn change_cli(
+        &mut self,
+        id: ThreadId,
+        agent: AgentId,
+        carry_context: bool,
+    ) -> Result<(), String> {
+        self.change_cli_with_title(id, agent, carry_context, None)
+    }
+
+    fn change_cli_with_title(
+        &mut self,
+        id: ThreadId,
+        agent: AgentId,
+        carry_context: bool,
+        title: Option<String>,
+    ) -> Result<(), String> {
+        let Some(thread) = self.chat.thread(id) else {
+            return Err("thread no longer exists".into());
+        };
+        if self.pending_cli.contains_key(&id) {
+            return Err("A CLI change is already in progress.".into());
+        }
+        if thread.agent == agent {
+            self.cli_errors.remove(&id);
+            return Ok(());
+        }
+        if thread.status != ThreadStatus::Idle || thread.active_turn().is_some() {
+            return Err("Stop the active turn before changing the CLI.".into());
+        }
+        if !thread.queue.is_empty() {
+            return Err("Send or remove queued prompts before changing the CLI.".into());
+        }
+        let workspace = thread.workspace.clone();
+        if !workspace.is_absolute() {
+            return Err("workspace must be an absolute path".into());
+        }
+        let segment = {
+            let ChatState { threads, ids, .. } = &mut self.chat;
+            let thread = threads
+                .iter_mut()
+                .find(|thread| thread.id == id)
+                .expect("the thread was checked above");
+            thread.prepare_segment(ids, agent)
+        };
+        let generation = self
+            .chat
+            .thread(id)
+            .and_then(|thread| thread.segment(segment))
+            .map_or(1, |segment| segment.generation);
+        self.cli_errors.remove(&id);
+        self.pending_cli.insert(
+            id,
+            PendingCliChange {
+                segment,
+                agent,
+                carry_context,
+                title,
+            },
+        );
+        if let Err(error) = self.launch_worker(segment, agent, workspace, generation, None, None) {
+            if let Some(thread) = self.chat.thread_mut(id) {
+                thread.discard_segment(segment);
+            }
+            self.stop_worker(segment);
+            self.pending_cli.remove(&id);
+            self.cli_errors.insert(id, error.clone());
+            self.touch();
+            return Err(error);
+        }
+        self.touch();
+        Ok(())
+    }
+
+    /// True while a prepared CLI binding is waiting for its target session.
+    #[must_use]
+    pub fn cli_change_pending(&self, id: ThreadId) -> bool {
+        self.pending_cli.contains_key(&id)
+    }
+
+    /// The recoverable error from the latest prepared CLI binding.
+    #[must_use]
+    pub fn cli_change_error(&self, id: ThreadId) -> Option<&str> {
+        self.cli_errors.get(&id).map(String::as_str)
+    }
+
+    pub fn clear_cli_change_error(&mut self, id: ThreadId) {
+        if self.cli_errors.remove(&id).is_some() {
+            self.touch();
+        }
+    }
+
+    /// Overrides where private handoff files are written. Tests and disposable
+    /// runs point this at their scratch directory.
+    pub fn set_handoff_directory(&mut self, directory: impl Into<PathBuf>) {
+        self.handoff_dir = Some(directory.into());
+    }
+
+    /// Finished turns that can anchor a fork, oldest first.
+    #[must_use]
+    pub fn fork_anchors(&self, id: ThreadId) -> Vec<ForkAnchor> {
+        let Some(thread) = self.chat.thread(id) else {
+            return Vec::new();
+        };
+        thread
+            .completed_turns
+            .iter()
+            .filter(|turn| turn.outcome == TurnOutcome::Completed)
+            .enumerate()
+            .map(|(index, turn)| {
+                let prompt = thread
+                    .messages
+                    .iter()
+                    .find(|message| message.id == turn.prompt)
+                    .map(|message| message.text.trim())
+                    .unwrap_or("");
+                let first_line = prompt.lines().next().unwrap_or("").trim();
+                let excerpt = if first_line.chars().count() > 64 {
+                    format!("{}…", first_line.chars().take(64).collect::<String>())
+                } else {
+                    first_line.to_owned()
+                };
+                ForkAnchor {
+                    id: turn.id,
+                    label: if excerpt.is_empty() {
+                        format!("Turn {}", index + 1)
+                    } else {
+                        format!("Turn {} · {excerpt}", index + 1)
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Creates an independent local thread at a finished turn. Native
+    /// `session/fork` is not used because this ACP build exposes no cursor that
+    /// can honor an arbitrary completed turn; the selected prefix travels
+    /// through the bounded handoff instead.
+    pub fn fork(
+        &mut self,
+        parent: ThreadId,
+        title: impl Into<String>,
+        agent: AgentId,
+        anchor: crate::domain::TurnId,
+    ) -> Result<ThreadId, String> {
+        let title = title.into();
+        let title = if title.trim().is_empty() {
+            "Forked thread".to_owned()
+        } else {
+            title
+        };
+        let ChatState { threads, ids, .. } = &mut self.chat;
+        let source = threads
+            .iter()
+            .find(|thread| thread.id == parent)
+            .ok_or_else(|| "the source thread no longer exists".to_owned())?;
+        let id = ids.thread();
+        let thread = Thread::fork_from(ids, id, title, source, anchor, agent)
+            .ok_or_else(|| "the selected turn is not available for forking".to_owned())?;
+        threads.insert(0, thread);
+        self.chat.selection = Some(id);
+        self.touch();
+        Ok(id)
+    }
+
     /// Deletes a thread locally, stops its workers and drops its permissions.
     pub fn delete(&mut self, id: ThreadId) -> bool {
         let Some(removed) = self.chat.remove_thread(id) else {
@@ -752,6 +986,11 @@ impl Controller {
             }
         }
         self.permissions.retain(|pending| pending.view.thread != id);
+        self.pending_cli.remove(&id);
+        self.cli_errors.remove(&id);
+        if let Some(file) = removed.handoff.and_then(|handoff| handoff.file) {
+            handoff::remove(&file);
+        }
         self.configs.remove(&id);
         self.config_seq.remove(&id);
         self.config_tracking.remove(&id);
@@ -762,7 +1001,7 @@ impl Controller {
 
     pub fn send(&mut self, id: ThreadId, text: impl Into<String>) -> bool {
         let text = text.into();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || self.pending_cli.contains_key(&id) {
             return false;
         }
         let Some(outcome) = self.chat.send(id, text) else {
@@ -1042,9 +1281,23 @@ impl Controller {
         Ok(true)
     }
 
+    /// A snapshot for the store. Prepared CLI segments stay in memory until
+    /// their target session is ready, so they never leak into the saved state.
     #[must_use]
     pub fn persisted(&self) -> PersistedState {
-        PersistedState::from_chat(&self.chat, self.agents.clone(), self.ui.clone())
+        let mut state = PersistedState::from_chat(&self.chat, self.agents.clone(), self.ui.clone());
+        for thread in &mut state.threads {
+            let Some(pending) = self.pending_cli.get(&thread.id) else {
+                continue;
+            };
+            thread
+                .segments
+                .retain(|segment| segment.id != pending.segment);
+            if thread.active_segment == Some(pending.segment) {
+                thread.active_segment = None;
+            }
+        }
+        state
     }
 
     /// Stops every worker and drops outstanding permissions.
@@ -1057,7 +1310,17 @@ impl Controller {
                 let _ = join.join();
             }
         }
+        for thread in &self.chat.threads {
+            if let Some(file) = thread
+                .handoff
+                .as_ref()
+                .and_then(|handoff| handoff.file.as_ref())
+            {
+                handoff::remove(file);
+            }
+        }
         self.permissions.clear();
+        self.pending_cli.clear();
     }
 
     fn touch(&mut self) {
@@ -1105,6 +1368,14 @@ impl Controller {
             return;
         };
 
+        let handoff = match self.handoff_prompt(thread_id, ticket) {
+            Ok(handoff) => handoff,
+            Err(error) => {
+                self.fail_turn(thread_id, ticket, error);
+                return;
+            }
+        };
+
         if let Some(worker) = self.workers.get(&ticket.segment)
             && worker.state == RuntimeState::Alive
             && worker
@@ -1112,15 +1383,11 @@ impl Controller {
                 .send(WorkerCommand::Prompt {
                     ticket,
                     text: text.clone(),
+                    handoff: handoff.clone(),
                 })
                 .is_ok()
         {
             return;
-        }
-
-        if let Some(previous) = self.workers.remove(&ticket.segment) {
-            previous.stop.store(true, Ordering::SeqCst);
-            let _ = previous.tx.send(WorkerCommand::Shutdown);
         }
 
         let existing = session_id.map(|session_id| ExistingSession {
@@ -1136,20 +1403,100 @@ impl Controller {
             ticket
         };
 
+        if let Err(error) = self.launch_worker(
+            ticket.segment,
+            agent,
+            workspace,
+            worker_ticket.generation,
+            Some((worker_ticket, text, handoff)),
+            existing,
+        ) {
+            self.fail_turn(thread_id, worker_ticket, error);
+        }
+    }
+
+    /// Materializes the pending handoff for the first target prompt. The source
+    /// transcript is rebuilt from local state so a restart can retry.
+    fn handoff_prompt(
+        &mut self,
+        thread_id: ThreadId,
+        ticket: TurnTicket,
+    ) -> Result<Option<HandoffPrompt>, String> {
+        let Some((source_id, anchor)) = self
+            .chat
+            .thread(thread_id)
+            .and_then(|thread| thread.handoff.as_ref())
+            .filter(|handoff| handoff.pending)
+            .map(|handoff| (handoff.source, handoff.anchor))
+        else {
+            return Ok(None);
+        };
+        if self
+            .chat
+            .thread(thread_id)
+            .and_then(|thread| thread.active_segment)
+            != Some(ticket.segment)
+        {
+            return Ok(None);
+        }
+        let messages = self
+            .chat
+            .thread(source_id)
+            .or_else(|| self.chat.thread(thread_id))
+            .map(|thread| thread.transcript_through(anchor).to_vec())
+            .unwrap_or_default();
+        let messages = messages
+            .into_iter()
+            .filter(|message| source_id != thread_id || message.turn != Some(ticket.turn))
+            .collect::<Vec<_>>();
+        let Some(text) = handoff::context_text(&messages) else {
+            if let Some(file) = self
+                .chat
+                .thread_mut(thread_id)
+                .and_then(Thread::clear_handoff)
+            {
+                handoff::remove(&file);
+            }
+            return Ok(None);
+        };
+        let prompt = handoff::write_private(self.handoff_dir.as_deref(), &text)
+            .map_err(|error| format!("Could not write the context handoff: {error}"))?;
+        if let Some(previous) = self
+            .chat
+            .thread_mut(thread_id)
+            .and_then(|thread| thread.materialize_handoff(prompt.path.clone()))
+        {
+            handoff::remove(&previous);
+        }
+        Ok(Some(prompt))
+    }
+
+    fn launch_worker(
+        &mut self,
+        segment: SegmentId,
+        agent: AgentId,
+        workspace: PathBuf,
+        generation: u64,
+        initial: Option<(TurnTicket, String, Option<HandoffPrompt>)>,
+        existing: Option<ExistingSession>,
+    ) -> Result<(), String> {
+        if let Some(previous) = self.workers.remove(&segment) {
+            previous.stop.store(true, Ordering::SeqCst);
+            let _ = previous.tx.send(WorkerCommand::Shutdown);
+        }
         let worker_id = self.next_worker;
         self.next_worker = self.next_worker.wrapping_add(1);
         let (tx, rx) = mpsc::channel();
         let events = self.events_tx.clone();
         let launch = self.launch.clone();
-        let segment = ticket.segment;
         let stop = Arc::new(AtomicBool::new(false));
         let setup = WorkerSetup {
             worker: worker_id,
             segment,
             agent,
             workspace,
-            ticket: worker_ticket,
-            text,
+            generation,
+            initial,
             existing,
             stop: Arc::clone(&stop),
         };
@@ -1168,6 +1515,7 @@ impl Controller {
                         join: Some(join),
                     },
                 );
+                Ok(())
             }
             Err(error) => {
                 self.workers.insert(
@@ -1180,11 +1528,7 @@ impl Controller {
                         join: None,
                     },
                 );
-                self.fail_turn(
-                    thread_id,
-                    worker_ticket,
-                    format!("Could not start a worker: {error}"),
-                );
+                Err(format!("Could not start a worker: {error}"))
             }
         }
     }
@@ -1290,9 +1634,68 @@ impl Controller {
                 self.config_tracking.insert(thread_id, tracking);
                 self.pending_config
                     .retain(|(thread, _), _| *thread != thread_id);
+                let pending = self
+                    .pending_cli
+                    .get(&thread_id)
+                    .filter(|pending| pending.segment == event.segment)
+                    .map(|pending| (pending.agent, pending.carry_context, pending.title.clone()));
+                if let Some((agent, carry_context, title)) = pending {
+                    let committed = self.chat.thread_mut(thread_id).is_some_and(|thread| {
+                        if !thread.activate_segment(event.segment) {
+                            return false;
+                        }
+                        thread.agent = agent;
+                        thread.handoff = carry_context
+                            .then(|| {
+                                thread
+                                    .messages
+                                    .iter()
+                                    .any(|message| {
+                                        matches!(
+                                            message.kind,
+                                            MessageKind::User | MessageKind::Agent
+                                        ) && !message.text.trim().is_empty()
+                                    })
+                                    .then(|| {
+                                        ContextHandoff::pending(thread_id, thread.latest_anchor())
+                                    })
+                            })
+                            .flatten();
+                        true
+                    });
+                    if committed {
+                        if let Some(title) = title {
+                            self.rename(thread_id, title);
+                        }
+                        let stale = self
+                            .chat
+                            .thread(thread_id)
+                            .map(|thread| {
+                                thread
+                                    .segments
+                                    .iter()
+                                    .filter(|segment| segment.id != event.segment)
+                                    .map(|segment| segment.id)
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        for segment in stale {
+                            self.stop_worker(segment);
+                        }
+                        self.pending_cli.remove(&thread_id);
+                        self.cli_errors.remove(&thread_id);
+                    }
+                }
                 true
             }
-            WorkerEventKind::PromptStarted => false,
+            WorkerEventKind::PromptStarted { ticket } => {
+                let Some(thread_id) = self.thread_for_segment(event.segment) else {
+                    return false;
+                };
+                self.chat
+                    .thread_mut(thread_id)
+                    .is_some_and(|thread| thread.mark_handoff_delivered(ticket))
+            }
             WorkerEventKind::Update {
                 session,
                 ticket,
@@ -1432,6 +1835,34 @@ impl Controller {
                 if let Some(worker) = self.workers.get_mut(&event.segment) {
                     worker.state = RuntimeState::Failed;
                 }
+                let pending = self
+                    .pending_cli
+                    .get(&thread_id)
+                    .filter(|pending| pending.segment == event.segment)
+                    .map(|pending| pending.agent);
+                if let Some(agent) = pending {
+                    self.pending_cli.remove(&thread_id);
+                    if let Some(thread) = self.chat.thread_mut(thread_id) {
+                        thread.discard_segment(event.segment);
+                    }
+                    self.stop_worker(event.segment);
+                    self.cli_errors.insert(
+                        thread_id,
+                        format!(
+                            "Could not prepare {}; the previous CLI stays active: {message}",
+                            agent.display_name()
+                        ),
+                    );
+                    return true;
+                }
+                let Some(ticket) = ticket else {
+                    self.push_notice(
+                        thread_id,
+                        MessageKind::Error,
+                        format!("Could not start the agent: {message}"),
+                    );
+                    return true;
+                };
                 let active = self
                     .chat
                     .thread(thread_id)
@@ -1507,6 +1938,24 @@ impl Controller {
 
         self.permissions
             .retain(|pending| pending.segment != segment);
+        let handoff_error = match &result {
+            Err(error) => error.clone(),
+            Ok(_) => notice
+                .unwrap_or("The bootstrap prompt was cancelled before using the context.")
+                .to_owned(),
+        };
+        let settled = if outcome == TurnOutcome::Completed {
+            self.chat
+                .thread_mut(thread_id)
+                .and_then(|thread| thread.complete_handoff(ticket))
+        } else {
+            self.chat
+                .thread_mut(thread_id)
+                .and_then(|thread| thread.settle_handoff(ticket, handoff_error))
+        };
+        if let Some(file) = settled {
+            handoff::remove(&file);
+        }
         if let Err(message) = result {
             self.push_notice(
                 thread_id,
@@ -1534,6 +1983,13 @@ impl Controller {
     }
 
     fn fail_turn(&mut self, thread_id: ThreadId, ticket: TurnTicket, message: String) -> bool {
+        if let Some(file) = self
+            .chat
+            .thread_mut(thread_id)
+            .and_then(|thread| thread.settle_handoff(ticket, message.clone()))
+        {
+            handoff::remove(&file);
+        }
         self.push_notice(thread_id, MessageKind::Error, message);
         match self
             .chat
@@ -1557,6 +2013,27 @@ impl Controller {
         let Some(thread_id) = self.thread_for_segment(segment) else {
             return false;
         };
+        let pending_agent = self
+            .pending_cli
+            .get(&thread_id)
+            .filter(|pending| pending.segment == segment)
+            .map(|pending| pending.agent);
+        if let Some(agent) = pending_agent {
+            self.pending_cli.remove(&thread_id);
+            if let Some(thread) = self.chat.thread_mut(thread_id) {
+                thread.discard_segment(segment);
+            }
+            self.stop_worker(segment);
+            self.cli_errors.insert(
+                thread_id,
+                format!(
+                    "Could not prepare {}; the previous CLI stays active: {}",
+                    agent.display_name(),
+                    close_reason(&reason)
+                ),
+            );
+            return true;
+        }
         let agent = self
             .chat
             .thread(thread_id)
@@ -1583,6 +2060,14 @@ impl Controller {
         let Some(ticket) = ticket else {
             return was_alive;
         };
+        if let Some(file) = self.chat.thread_mut(thread_id).and_then(|thread| {
+            thread.settle_handoff(
+                ticket,
+                "The connection closed before the context was delivered.",
+            )
+        }) {
+            handoff::remove(&file);
+        }
         match self.chat.disconnect(thread_id, ticket) {
             Some(FinishOutcome::Applied(finished)) => {
                 if let Some(effect) = finished.next {
@@ -2595,6 +3080,7 @@ struct Worker {
     generation: u64,
     session: SessionId,
     connection: Connection,
+    embedded_context: bool,
     current: Option<(TurnTicket, RequestId)>,
     permissions: HashMap<u64, ClientRequest>,
     pending_configs: HashMap<RequestId, PendingConfigRequest>,
@@ -2613,7 +3099,7 @@ impl Worker {
         )
     }
 
-    fn prompt(&mut self, ticket: TurnTicket, text: String) {
+    fn prompt(&mut self, ticket: TurnTicket, text: String, handoff: Option<HandoffPrompt>) {
         if self.current.is_some() {
             self.send(WorkerEventKind::PromptFinished {
                 ticket,
@@ -2621,10 +3107,14 @@ impl Worker {
             });
             return;
         }
-        match self.connection.start_prompt_text(&self.session, text) {
+        let blocks = match &handoff {
+            Some(handoff) => handoff::prompt_blocks(&text, handoff, self.embedded_context),
+            None => vec![crate::acp::wire::ContentBlock::from(text)],
+        };
+        match self.connection.start_prompt(&self.session, blocks) {
             Ok(id) => {
                 self.current = Some((ticket, id));
-                self.send(WorkerEventKind::PromptStarted);
+                self.send(WorkerEventKind::PromptStarted { ticket });
             }
             Err(error) => {
                 self.send(WorkerEventKind::PromptFinished {
@@ -2851,8 +3341,8 @@ struct WorkerSetup {
     segment: SegmentId,
     agent: AgentId,
     workspace: PathBuf,
-    ticket: TurnTicket,
-    text: String,
+    generation: u64,
+    initial: Option<(TurnTicket, String, Option<HandoffPrompt>)>,
     existing: Option<ExistingSession>,
     stop: Arc<AtomicBool>,
 }
@@ -2864,6 +3354,7 @@ enum SetupOutcome {
         config_options: Vec<SessionConfigOption>,
         modes: Option<Box<SessionModeState>>,
         models: Option<Box<LegacySessionModelState>>,
+        embedded_context: bool,
         replay: Vec<SessionNotification>,
         pending: Vec<WorkerCommand>,
     },
@@ -2883,12 +3374,11 @@ fn worker_main(
         segment,
         agent,
         workspace,
-        ticket,
-        text,
+        generation,
+        initial,
         existing,
         stop,
     } = setup;
-    let generation = ticket.generation;
     let outcome = match setup_connection(
         agent,
         &workspace,
@@ -2904,48 +3394,55 @@ fn worker_main(
                 worker,
                 segment,
                 generation,
-                WorkerEventKind::SetupFailed { ticket, message },
+                WorkerEventKind::SetupFailed {
+                    ticket: initial.as_ref().map(|(ticket, _, _)| *ticket),
+                    message,
+                },
             );
             return;
         }
     };
-    let (connection, session, config_options, modes, models, replay, mut pending) = match outcome {
-        SetupOutcome::Ready {
-            connection,
-            session,
-            config_options,
-            modes,
-            models,
-            replay,
-            pending,
-        } => (
-            connection,
-            session,
-            config_options,
-            modes,
-            models,
-            replay,
-            pending,
-        ),
-        SetupOutcome::Stopped { pending } => {
-            if pending
-                .iter()
-                .any(|command| matches!(command, WorkerCommand::Cancel))
-            {
-                let _ = send_worker_event(
-                    &events,
-                    worker,
-                    segment,
-                    generation,
-                    WorkerEventKind::PromptFinished {
-                        ticket,
-                        result: Ok(StopReason::Cancelled),
-                    },
-                );
+    let (connection, session, config_options, modes, models, embedded_context, replay, mut pending) =
+        match outcome {
+            SetupOutcome::Ready {
+                connection,
+                session,
+                config_options,
+                modes,
+                models,
+                embedded_context,
+                replay,
+                pending,
+            } => (
+                connection,
+                session,
+                config_options,
+                modes,
+                models,
+                embedded_context,
+                replay,
+                pending,
+            ),
+            SetupOutcome::Stopped { pending } => {
+                if let Some((ticket, _, _)) = initial.as_ref()
+                    && pending
+                        .iter()
+                        .any(|command| matches!(command, WorkerCommand::Cancel))
+                {
+                    let _ = send_worker_event(
+                        &events,
+                        worker,
+                        segment,
+                        generation,
+                        WorkerEventKind::PromptFinished {
+                            ticket: *ticket,
+                            result: Ok(StopReason::Cancelled),
+                        },
+                    );
+                }
+                return;
             }
-            return;
-        }
-    };
+        };
     if !replay.is_empty()
         && !send_worker_event(
             &events,
@@ -2967,13 +3464,14 @@ fn worker_main(
         generation,
         session: session.clone(),
         connection,
+        embedded_context,
         current: None,
         permissions: HashMap::new(),
         pending_configs: HashMap::new(),
         next_permission: 1,
         events,
     };
-    let mut initial = Some((ticket, text));
+    let mut initial = initial;
     let mut deferred = Vec::new();
     let mut stopped = stop.load(Ordering::SeqCst);
     loop {
@@ -2999,14 +3497,18 @@ fn worker_main(
             }
             WorkerCommand::Cancel => {
                 worker.cancel();
-                if let Some((ticket, _)) = initial.take() {
+                if let Some((ticket, _, _)) = initial.take() {
                     let _ = worker.send(WorkerEventKind::PromptFinished {
                         ticket,
                         result: Ok(StopReason::Cancelled),
                     });
                 }
             }
-            WorkerCommand::Prompt { ticket, text } => deferred.push((ticket, text)),
+            WorkerCommand::Prompt {
+                ticket,
+                text,
+                handoff,
+            } => deferred.push((ticket, text, handoff)),
             WorkerCommand::Permission { local_id, decision } => {
                 worker.handle_permission_decision(local_id, decision);
             }
@@ -3045,17 +3547,21 @@ fn worker_main(
         let _ = worker.connection.shutdown();
         return;
     }
-    for (ticket, text) in deferred {
-        worker.prompt(ticket, text);
+    for (ticket, text, handoff) in deferred {
+        worker.prompt(ticket, text, handoff);
     }
-    if let Some((ticket, text)) = initial {
-        worker.prompt(ticket, text);
+    if let Some((ticket, text, handoff)) = initial {
+        worker.prompt(ticket, text, handoff);
     }
 
     loop {
         loop {
             match commands.try_recv() {
-                Ok(WorkerCommand::Prompt { ticket, text }) => worker.prompt(ticket, text),
+                Ok(WorkerCommand::Prompt {
+                    ticket,
+                    text,
+                    handoff,
+                }) => worker.prompt(ticket, text, handoff),
                 Ok(WorkerCommand::Cancel) => worker.cancel(),
                 Ok(WorkerCommand::Permission { local_id, decision }) => {
                     worker.handle_permission_decision(local_id, decision);
@@ -3169,6 +3675,10 @@ fn setup_connection(
         let _ = connection.shutdown();
         return Ok(SetupOutcome::Stopped { pending });
     }
+    let embedded_context = initialized
+        .agent_capabilities
+        .prompt_capabilities
+        .embedded_context;
     if let Some(existing) = existing {
         let session_id = SessionId::new(existing.session_id.as_str());
         let resume = initialized
@@ -3184,6 +3694,7 @@ fn setup_connection(
                 &session_id,
                 workspace,
                 &initialized.auth_methods,
+                embedded_context,
                 stop,
                 commands,
                 pending,
@@ -3195,6 +3706,7 @@ fn setup_connection(
                 agent,
                 &session_id,
                 workspace,
+                embedded_context,
                 stop,
                 commands,
                 pending,
@@ -3207,6 +3719,7 @@ fn setup_connection(
                 &session_id,
                 workspace,
                 &initialized.auth_methods,
+                embedded_context,
                 stop,
                 commands,
                 pending,
@@ -3241,6 +3754,7 @@ fn setup_connection(
         config_options: response.config_options.unwrap_or_default(),
         modes: response.modes.map(Box::new),
         models: response.models.map(Box::new),
+        embedded_context,
         replay: Vec::new(),
         pending,
     })
@@ -3253,6 +3767,7 @@ fn resume_existing(
     session_id: &SessionId,
     workspace: &Path,
     auth_methods: &[acp::AuthMethod],
+    embedded_context: bool,
     stop: &AtomicBool,
     commands: &Receiver<WorkerCommand>,
     mut pending: Vec<WorkerCommand>,
@@ -3275,16 +3790,19 @@ fn resume_existing(
         config_options: response.config_options.unwrap_or_default(),
         modes: response.modes.map(Box::new),
         models: None,
+        embedded_context,
         replay: Vec::new(),
         pending,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_existing(
     connection: Connection,
     agent: AgentId,
     session_id: &SessionId,
     workspace: &Path,
+    embedded_context: bool,
     stop: &AtomicBool,
     commands: &Receiver<WorkerCommand>,
     mut pending: Vec<WorkerCommand>,
@@ -3336,6 +3854,7 @@ fn load_existing(
                             config_options: response.config_options.unwrap_or_default(),
                             modes: response.modes.map(Box::new),
                             models: None,
+                            embedded_context,
                             replay,
                             pending,
                         });

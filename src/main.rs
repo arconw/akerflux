@@ -5,7 +5,7 @@ use akerflux::agents::{self, AgentId};
 use akerflux::app::{
     ConfigControl, ConfigSelection, Controller, PermissionId, SessionConfigState, login_hint,
 };
-use akerflux::domain::{Message, MessageKind, ThreadId, ToolStatus};
+use akerflux::domain::{Message, MessageKind, ThreadId, ToolStatus, TurnId};
 use akerflux::store::{AgentSetting, Store, UiSettings};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::{
@@ -32,6 +32,10 @@ struct ViewState {
     config: SessionConfigState,
     workspace: Option<(ThreadId, std::path::PathBuf)>,
     import_open: bool,
+    edit_target: Option<ThreadId>,
+    edit_desired_agent: Option<AgentId>,
+    fork_parent: Option<ThreadId>,
+    fork_anchor_ids: Vec<TurnId>,
     threads: Rc<VecModel<Thread>>,
     items: Rc<VecModel<ChatItem>>,
     queue: Rc<VecModel<Queued>>,
@@ -52,6 +56,10 @@ impl ViewState {
             config: SessionConfigState::default(),
             workspace: None,
             import_open: false,
+            edit_target: None,
+            edit_desired_agent: None,
+            fork_parent: None,
+            fork_anchor_ids: Vec::new(),
             threads: Rc::new(VecModel::default()),
             items: Rc::new(VecModel::default()),
             queue: Rc::new(VecModel::default()),
@@ -276,6 +284,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     refresh_import(ui, controller, view);
 
     let Some(id) = view.current else {
+        refresh_edit_dialog(ui, controller, view);
         view.shown_thread = None;
         if view.items.row_count() > 0 {
             view.items.set_vec(Vec::new());
@@ -372,6 +381,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
         )));
     }
     ui.set_permission_open(permission.is_some());
+    refresh_edit_dialog(ui, controller, view);
 }
 
 fn refresh_import(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
@@ -398,6 +408,12 @@ fn agent_from_config(config: &AgentConfig) -> Option<AgentId> {
         "claude-code" => Some(AgentId::ClaudeCode),
         _ => None,
     }
+}
+
+fn agent_from_name(name: &str) -> Option<AgentId> {
+    [AgentId::ClaudeCode, AgentId::Codex, AgentId::OpenCode]
+        .into_iter()
+        .find(|agent| agent.display_name() == name)
 }
 
 fn new_thread_agent(controller: &Controller, cfgs: &VecModel<AgentConfig>) -> Option<AgentId> {
@@ -482,6 +498,120 @@ fn enabled_agent_at(cfgs: &VecModel<AgentConfig>, row: usize) -> Option<AgentId>
         .filter(|config| config.enabled && !config.name.is_empty())
         .nth(row)
         .and_then(|config| agent_from_config(&config))
+}
+
+fn enabled_agent_names(cfgs: &VecModel<AgentConfig>) -> Vec<SharedString> {
+    cfgs.iter()
+        .filter(|config| config.enabled && !config.name.is_empty())
+        .map(|config| config.name)
+        .collect()
+}
+
+/// The edit dialog keeps the current CLI selectable even when it was disabled
+/// later, so renaming alone cannot silently retarget the thread.
+fn edit_agent_names(cfgs: &VecModel<AgentConfig>, current: AgentId) -> Vec<SharedString> {
+    let mut names = enabled_agent_names(cfgs);
+    if !names
+        .iter()
+        .any(|name| name.as_str() == current.display_name())
+    {
+        names.insert(0, current.display_name().into());
+    }
+    names
+}
+
+fn edit_agent_at(
+    names: &[SharedString],
+    index: usize,
+    current: AgentId,
+    cfgs: &VecModel<AgentConfig>,
+) -> Option<AgentId> {
+    let agent = agent_from_name(names.get(index)?.as_str())?;
+    (agent == current
+        || cfgs
+            .iter()
+            .any(|config| config.enabled && agent_from_config(&config) == Some(agent)))
+    .then_some(agent)
+}
+
+fn enabled_agent_index(cfgs: &VecModel<AgentConfig>, agent: AgentId) -> i32 {
+    enabled_agent_names(cfgs)
+        .iter()
+        .position(|name| name.as_str() == agent.display_name())
+        .map_or(0, |index| index as i32)
+}
+
+fn close_edit(ui: &AppWindow, view: &mut ViewState) {
+    view.edit_target = None;
+    view.edit_desired_agent = None;
+    ui.set_edit_open(false);
+    ui.set_edit_busy(false);
+    ui.set_edit_error("".into());
+}
+
+/// Keeps the edit dialog open while a target session is prepared, then closes
+/// it only after the binding committed. A recoverable error stays visible.
+fn refresh_edit_dialog(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
+    if !ui.get_edit_open() {
+        return;
+    }
+    let Some(id) = view.edit_target else {
+        close_edit(ui, view);
+        return;
+    };
+    if controller.cli_change_pending(id) {
+        ui.set_edit_busy(true);
+        ui.set_edit_error(controller.cli_change_error(id).unwrap_or("").into());
+        return;
+    }
+    ui.set_edit_busy(false);
+    if let Some(error) = controller.cli_change_error(id) {
+        ui.set_edit_error(error.into());
+        return;
+    }
+    let done = edit_change_committed(controller, id, view.edit_desired_agent);
+    if done {
+        close_edit(ui, view);
+    }
+}
+
+/// A rename commits immediately, while a CLI change closes the dialog only
+/// after the submitted target agent became the thread's active agent. An
+/// unsubmitted dialog (`None`) must stay open.
+fn edit_change_committed(
+    controller: &Controller,
+    id: ThreadId,
+    desired_agent: Option<AgentId>,
+) -> bool {
+    desired_agent.is_some_and(|agent| {
+        controller
+            .thread(id)
+            .is_some_and(|thread| thread.agent == agent)
+    })
+}
+
+struct EditSubmission {
+    result: Result<(), String>,
+    pending: bool,
+    error: Option<String>,
+}
+
+/// Mutates and then reads the shared controller in separate borrows. The
+/// mutation result must not be a `match` scrutinee, because its `RefMut`
+/// would live through the arms and panic on the next borrow.
+fn submit_edit(
+    controller: &Shared<Controller>,
+    id: ThreadId,
+    title: String,
+    agent: AgentId,
+    carry: bool,
+) -> EditSubmission {
+    let result = controller.borrow_mut().edit_thread(id, title, agent, carry);
+    EditSubmission {
+        result,
+        pending: controller.borrow().cli_change_pending(id),
+        error: controller.borrow().cli_change_error(id).map(str::to_owned),
+    }
 }
 
 /// Builds the Slint agent rows from the stable provider specs and any saved
@@ -757,16 +887,124 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     {
-        let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-        ui.on_rename_thread(move |row, title| {
+        let (weak, controller, view, cfgs) = (
+            ui.as_weak(),
+            controller.clone(),
+            view.clone(),
+            agent_configs.clone(),
+        );
+        ui.on_edit_thread(move |row| {
             let Some(ui) = weak.upgrade() else { return };
             let id = {
                 let view = view.borrow();
                 view.ids.get(row.max(0) as usize).copied()
             };
-            if let Some(id) = id {
-                controller.borrow_mut().rename(id, title.to_string());
-                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            let Some(id) = id else { return };
+            let (title, agent, carry_available) = {
+                let controller = controller.borrow();
+                let Some(thread) = controller.thread(id) else {
+                    return;
+                };
+                (
+                    thread.title.clone(),
+                    thread.agent,
+                    thread.messages.iter().any(|message| {
+                        matches!(message.kind, MessageKind::User | MessageKind::Agent)
+                            && !message.text.trim().is_empty()
+                    }),
+                )
+            };
+            let agent_names = edit_agent_names(&cfgs, agent);
+            {
+                let mut view = view.borrow_mut();
+                view.edit_target = Some(id);
+                view.edit_desired_agent = None;
+            }
+            ui.set_edit_title(title.into());
+            ui.set_edit_agents(ModelRc::new(VecModel::from(agent_names.clone())));
+            ui.set_edit_agent_index(
+                agent_names
+                    .iter()
+                    .position(|name| name.as_str() == agent.display_name())
+                    .map_or(-1, |index| index as i32),
+            );
+            ui.set_edit_carry_available(carry_available);
+            ui.set_edit_carry(carry_available);
+            ui.set_edit_busy(false);
+            ui.set_edit_error("".into());
+            ui.set_edit_hint(
+                "The current CLI stays active until the target session is ready.".into(),
+            );
+            ui.set_edit_open(true);
+        });
+    }
+
+    {
+        let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+        ui.on_edit_close(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let target = view.borrow().edit_target;
+            if target.is_some_and(|id| controller.borrow().cli_change_pending(id)) {
+                return;
+            }
+            if let Some(id) = target {
+                controller.borrow_mut().clear_cli_change_error(id);
+            }
+            close_edit(&ui, &mut view.borrow_mut());
+            refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+        });
+    }
+
+    {
+        let (weak, controller, view, cfgs) = (
+            ui.as_weak(),
+            controller.clone(),
+            view.clone(),
+            agent_configs.clone(),
+        );
+        ui.on_edit_submit(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(id) = view.borrow().edit_target else {
+                return;
+            };
+            let title = ui.get_edit_title().to_string();
+            if title.trim().is_empty() {
+                ui.set_edit_error("Enter a thread title.".into());
+                return;
+            }
+            let index = ui.get_edit_agent_index().max(0) as usize;
+            let names = edit_agent_names(
+                &cfgs,
+                controller
+                    .borrow()
+                    .thread(id)
+                    .map_or(AgentId::OpenCode, |thread| thread.agent),
+            );
+            let Some(agent) = edit_agent_at(
+                &names,
+                index,
+                controller
+                    .borrow()
+                    .thread(id)
+                    .map_or(AgentId::OpenCode, |thread| thread.agent),
+                &cfgs,
+            ) else {
+                ui.set_edit_error("Enable an agent in Settings before switching.".into());
+                return;
+            };
+            let carry = ui.get_edit_carry();
+            view.borrow_mut().edit_desired_agent = Some(agent);
+            let submission = submit_edit(&controller, id, title, agent, carry);
+            match submission.result {
+                Ok(()) => {
+                    ui.set_edit_busy(submission.pending);
+                    ui.set_edit_error(submission.error.unwrap_or_default().into());
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+                Err(error) => {
+                    ui.set_edit_busy(false);
+                    ui.set_edit_error(error.into());
+                }
             }
         });
     }
@@ -856,7 +1094,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
         ui.on_import_select(move |row| {
             let Some(ui) = weak.upgrade() else { return };
-            match controller.borrow_mut().select_import(row.max(0) as usize) {
+            let result = controller.borrow_mut().select_import(row.max(0) as usize);
+            match result {
                 Ok(_) => view.borrow_mut().import_open = false,
                 Err(error) => ui.set_startup_notice(error.into()),
             }
@@ -877,7 +1116,116 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    ui.on_fork(|| {});
+    {
+        let (weak, controller, view, cfgs) = (
+            ui.as_weak(),
+            controller.clone(),
+            view.clone(),
+            agent_configs.clone(),
+        );
+        ui.on_fork(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(id) = current_thread(&ui, &view.borrow()) else {
+                return;
+            };
+            let anchors = controller.borrow().fork_anchors(id);
+            if anchors.is_empty() {
+                ui.set_startup_notice("Finish a turn with this chat before forking it.".into());
+                return;
+            }
+            let (title, agent) = {
+                let controller = controller.borrow();
+                let Some(thread) = controller.thread(id) else {
+                    return;
+                };
+                (thread.title.clone(), thread.agent)
+            };
+            ui.set_startup_notice("".into());
+            ui.set_fork_title(format!("{title} (fork)").into());
+            ui.set_fork_agents(ModelRc::new(VecModel::from(enabled_agent_names(&cfgs))));
+            ui.set_fork_agent_index(enabled_agent_index(&cfgs, agent));
+            ui.set_fork_anchors(ModelRc::new(VecModel::from(
+                anchors
+                    .iter()
+                    .map(|anchor| SharedString::from(anchor.label.clone()))
+                    .collect::<Vec<_>>(),
+            )));
+            ui.set_fork_anchor_index(anchors.len() as i32 - 1);
+            ui.set_fork_busy(false);
+            ui.set_fork_error("".into());
+            {
+                let mut view = view.borrow_mut();
+                view.fork_parent = Some(id);
+                view.fork_anchor_ids = anchors.iter().map(|anchor| anchor.id).collect();
+            }
+            ui.set_fork_open(true);
+        });
+    }
+
+    {
+        let (weak, view) = (ui.as_weak(), view.clone());
+        ui.on_fork_close(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            {
+                let mut view = view.borrow_mut();
+                view.fork_parent = None;
+                view.fork_anchor_ids.clear();
+            }
+            ui.set_fork_open(false);
+            ui.set_fork_error("".into());
+            ui.set_fork_busy(false);
+        });
+    }
+
+    {
+        let (weak, controller, view, cfgs) = (
+            ui.as_weak(),
+            controller.clone(),
+            view.clone(),
+            agent_configs.clone(),
+        );
+        ui.on_fork_submit(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let (parent, anchor) = {
+                let view = view.borrow();
+                let Some(parent) = view.fork_parent else {
+                    return;
+                };
+                let index = ui.get_fork_anchor_index().max(0) as usize;
+                let Some(anchor) = view.fork_anchor_ids.get(index).copied() else {
+                    ui.set_fork_error("Choose a completed turn to fork from.".into());
+                    return;
+                };
+                (parent, anchor)
+            };
+            let Some(agent) = enabled_agent_at(&cfgs, ui.get_fork_agent_index().max(0) as usize)
+            else {
+                ui.set_fork_error("Enable an agent in Settings before forking.".into());
+                return;
+            };
+            let title = ui.get_fork_title().to_string();
+            // Keep the mutable borrow out of the match scrutinee; `refresh`
+            // borrows the controller again in the success arm.
+            let result = controller.borrow_mut().fork(parent, title, agent, anchor);
+            match result {
+                Ok(_) => {
+                    {
+                        let mut view = view.borrow_mut();
+                        view.fork_parent = None;
+                        view.fork_anchor_ids.clear();
+                    }
+                    ui.set_fork_open(false);
+                    ui.set_fork_error("".into());
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+                Err(error) => {
+                    ui.set_fork_busy(false);
+                    ui.set_fork_error(error.into());
+                }
+            }
+        });
+    }
+
     ui.on_compact(|| {});
 
     {
@@ -1018,7 +1366,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_workspace_error("Enter an absolute workspace path".into());
                 return;
             }
-            match controller.borrow_mut().set_workspace(id, path.to_owned()) {
+            let result = controller.borrow_mut().set_workspace(id, path.to_owned());
+            // See `fork`: the refresh below must not run under the mutation borrow.
+            match result {
                 Ok(()) => {
                     ui.set_workspace_error("".into());
                     refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
@@ -1302,6 +1652,50 @@ mod tests {
             ["Anthropic", "OpenAI", "OpenAI"]
         );
         assert_eq!(view.group_count, 2);
+    }
+
+    #[test]
+    fn edit_submission_releases_the_shared_controller_borrow() {
+        let controller: Shared<Controller> = Rc::new(RefCell::new(Controller::load(
+            None,
+            Arc::new(agents::launch_for),
+        )));
+        let thread = controller
+            .borrow_mut()
+            .create_thread(AgentId::OpenCode, "/workspace");
+        let submission = submit_edit(
+            &controller,
+            thread,
+            "Renamed".into(),
+            AgentId::OpenCode,
+            false,
+        );
+        assert!(submission.result.is_ok());
+        assert!(!submission.pending);
+        assert!(submission.error.is_none());
+        assert_eq!(
+            controller.borrow().thread(thread).expect("thread").title,
+            "Renamed"
+        );
+    }
+
+    #[test]
+    fn edit_dialog_stays_open_until_a_submitted_target_commits() {
+        let mut controller = Controller::load(None, Arc::new(agents::launch_for));
+        let thread = controller.create_thread(AgentId::OpenCode, "/workspace");
+        assert!(
+            !edit_change_committed(&controller, thread, None),
+            "opening the dialog must not close it"
+        );
+        assert!(edit_change_committed(
+            &controller,
+            thread,
+            Some(AgentId::OpenCode)
+        ));
+        assert!(
+            !edit_change_committed(&controller, thread, Some(AgentId::Codex)),
+            "a prepared CLI change closes only after the binding commits"
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ import { ChatPane } from "chat.slint";
 import { DiffPane } from "diff.slint";
 import { SettingsDialog } from "settings.slint";
 import { ImportDialog } from "import.slint";
+import { ThreadDialog, ForkDialog } from "edit.slint";
 import { Divider, Segmented } from "widgets.slint";
 
 export { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, ImportRow }
@@ -69,8 +70,29 @@ export component AppWindow inherits Window {
     in property <bool> import-can-more;
     in property <[ImportRow]> import-sessions;
 
+    in-out property <bool> edit-open;
+    in-out property <string> edit-title;
+    in property <[string]> edit-agents;
+    in-out property <int> edit-agent-index;
+    in property <bool> edit-carry-available;
+    in-out property <bool> edit-carry;
+    in property <bool> edit-busy;
+    in property <string> edit-error;
+    in property <string> edit-hint;
+
+    in-out property <bool> fork-open;
+    in-out property <string> fork-title;
+    in property <[string]> fork-agents;
+    in-out property <int> fork-agent-index;
+    in property <[string]> fork-anchors;
+    in-out property <int> fork-anchor-index;
+    in property <bool> fork-busy;
+    in property <string> fork-error;
+
     callback select-thread(int);
-    callback rename-thread(int, string);
+    callback edit-thread(int);
+    callback edit-close;
+    callback edit-submit;
     callback delete-thread(int);
     callback new-thread;
     callback import-from(int);
@@ -81,6 +103,8 @@ export component AppWindow inherits Window {
     callback send(string) -> bool;
     callback stop;
     callback fork;
+    callback fork-close;
+    callback fork-submit;
     callback compact;
     callback queue-send-now(int);
     callback queue-cancel(int);
@@ -138,7 +162,7 @@ export component AppWindow inherits Window {
             current <=> root.current-thread;
             import-sources: root.agents;
             select(i) => { root.select-thread(i); }
-            rename(i, t) => { root.rename-thread(i, t); }
+            edit(i) => { root.edit-thread(i); }
             remove(i) => { root.delete-thread(i); }
             new-thread => { root.new-thread(); }
             import-from(i) => { root.import-from(i); }
@@ -244,5 +268,34 @@ export component AppWindow inherits Window {
         more => { root.import-more(); }
         select(i) => { root.import-select(i); }
         retry => { root.import-retry(); }
+    }
+
+    if root.edit-open: ThreadDialog {
+        width: 100%;
+        height: 100%;
+        thread-title <=> root.edit-title;
+        agents: root.edit-agents;
+        agent-index <=> root.edit-agent-index;
+        carry-available: root.edit-carry-available;
+        carry-context <=> root.edit-carry;
+        busy: root.edit-busy;
+        error: root.edit-error;
+        hint: root.edit-hint;
+        close => { root.edit-close(); }
+        submit => { root.edit-submit(); }
+    }
+
+    if root.fork-open: ForkDialog {
+        width: 100%;
+        height: 100%;
+        fork-title <=> root.fork-title;
+        agents: root.fork-agents;
+        agent-index <=> root.fork-agent-index;
+        anchors: root.fork-anchors;
+        anchor-index <=> root.fork-anchor-index;
+        busy: root.fork-busy;
+        error: root.fork-error;
+        close => { root.fork-close(); }
+        submit => { root.fork-submit(); }
     }
 }

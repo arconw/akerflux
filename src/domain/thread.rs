@@ -88,13 +88,35 @@ pub struct Branch {
 }
 
 /// Transcript context carried into another thread or CLI. The first target
-/// prompt consumes it; later tasks materialize and verify delivery.
+/// prompt consumes it. `file` records the materialized private file while a
+/// delivery attempt is outstanding; `attempted` and `error` keep an explicit
+/// retry path after a failed or ambiguous delivery.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextHandoff {
     pub source: ThreadId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<TurnId>,
     pub pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<PathBuf>,
+    #[serde(default)]
+    pub attempted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ContextHandoff {
+    #[must_use]
+    pub fn pending(source: ThreadId, anchor: Option<TurnId>) -> Self {
+        Self {
+            source,
+            anchor,
+            pending: true,
+            file: None,
+            attempted: false,
+            error: None,
+        }
+    }
 }
 
 /// A queued prompt. Queue order is dispatch order.
@@ -300,6 +322,196 @@ impl Thread {
         self.segments.push(segment);
         self.active_segment = Some(id);
         id
+    }
+
+    /// Adds a segment that stays inactive until its target session is ready.
+    /// The previous segment remains the routing target while setup is pending.
+    pub fn prepare_segment(&mut self, ids: &mut IdGenerator, agent: AgentId) -> SegmentId {
+        let segment = Segment::new(ids.segment(), agent);
+        let id = segment.id;
+        self.segments.push(segment);
+        id
+    }
+
+    /// Makes an existing segment the active routing target.
+    pub fn activate_segment(&mut self, segment: SegmentId) -> bool {
+        if self.segment(segment).is_none() {
+            return false;
+        }
+        self.active_segment = Some(segment);
+        true
+    }
+
+    /// Removes an inactive segment that never became a turn anchor. Used when a
+    /// prepared CLI binding fails before it is committed.
+    pub fn discard_segment(&mut self, segment: SegmentId) -> bool {
+        if self.active_segment == Some(segment)
+            || self
+                .active_turn
+                .as_ref()
+                .is_some_and(|active| active.segment == segment)
+            || self
+                .completed_turns
+                .iter()
+                .any(|turn| turn.segment == segment)
+        {
+            return false;
+        }
+        let before = self.segments.len();
+        self.segments.retain(|candidate| candidate.id != segment);
+        self.segments.len() != before
+    }
+
+    /// The most recent completed turn, used as the default CLI-switch anchor.
+    #[must_use]
+    pub fn latest_anchor(&self) -> Option<TurnId> {
+        self.completed_turns
+            .iter()
+            .rev()
+            .find(|turn| turn.outcome == TurnOutcome::Completed)
+            .map(|turn| turn.id)
+    }
+
+    /// The local transcript through a finished turn, inclusive. A missing
+    /// anchor yields an empty slice instead of silently copying later turns.
+    #[must_use]
+    pub fn transcript_through(&self, anchor: Option<TurnId>) -> &[Message] {
+        let Some(anchor) = anchor else {
+            return &self.messages;
+        };
+        match self
+            .messages
+            .iter()
+            .rposition(|message| message.turn == Some(anchor))
+        {
+            Some(index) => &self.messages[..=index],
+            None => &[],
+        }
+    }
+
+    /// Creates an independent thread whose transcript and anchors end at the
+    /// selected finished turn. Message identities are freshly allocated while
+    /// turn identities stay aligned with the parent's anchors.
+    #[must_use]
+    pub fn fork_from(
+        ids: &mut IdGenerator,
+        id: ThreadId,
+        title: impl Into<String>,
+        source: &Thread,
+        anchor: TurnId,
+        agent: AgentId,
+    ) -> Option<Self> {
+        let anchor_index = source
+            .messages
+            .iter()
+            .rposition(|message| message.turn == Some(anchor))?;
+        let anchor_turn = source
+            .completed_turns
+            .iter()
+            .find(|turn| turn.id == anchor)?;
+        if anchor_turn.outcome != TurnOutcome::Completed {
+            return None;
+        }
+        let mut thread = Self::new(id, title, source.workspace.clone(), agent);
+        thread.branch = Branch {
+            parent: Some(source.id),
+            anchor: Some(anchor),
+        };
+        let mut ids_by_message = HashMap::new();
+        for message in &source.messages[..=anchor_index] {
+            let mut copy = message.clone();
+            copy.id = ids.message();
+            ids_by_message.insert(message.id, copy.id);
+            thread.messages.push(copy);
+        }
+        for turn in &source.completed_turns {
+            if turn.outcome != TurnOutcome::Completed {
+                continue;
+            }
+            let Some(prompt) = ids_by_message.get(&turn.prompt).copied() else {
+                continue;
+            };
+            let mut copy = turn.clone();
+            copy.prompt = prompt;
+            thread.completed_turns.push(copy);
+            if turn.id == anchor {
+                break;
+            }
+        }
+        if !thread.completed_turns.iter().any(|turn| turn.id == anchor) {
+            return None;
+        }
+        if !source
+            .transcript_through(Some(anchor))
+            .iter()
+            .any(|message| {
+                matches!(message.kind, MessageKind::User | MessageKind::Agent)
+                    && !message.text.trim().is_empty()
+            })
+        {
+            return Some(thread);
+        }
+        thread.handoff = Some(ContextHandoff::pending(source.id, Some(anchor)));
+        Some(thread)
+    }
+
+    /// Records a handoff file for an outstanding delivery attempt.
+    pub fn materialize_handoff(&mut self, file: PathBuf) -> Option<PathBuf> {
+        let handoff = self.handoff.as_mut()?;
+        let previous = handoff.file.replace(file);
+        handoff.attempted = true;
+        handoff.error = None;
+        previous
+    }
+
+    /// Marks the bootstrap prompt as delivered to the adapter at the transport
+    /// write boundary. The private file stays until the prompt settles.
+    pub fn mark_handoff_delivered(&mut self, ticket: TurnTicket) -> bool {
+        if !self.is_current(ticket) {
+            return false;
+        }
+        let Some(handoff) = self.handoff.as_mut() else {
+            return false;
+        };
+        if !handoff.pending {
+            return false;
+        }
+        handoff.pending = false;
+        handoff.attempted = true;
+        handoff.error = None;
+        true
+    }
+
+    /// Settles an unsuccessful or ambiguous bootstrap attempt. The handoff
+    /// stays pending so the next prompt retries it; the private file is
+    /// returned for removal because it must not outlive the attempt.
+    pub fn settle_handoff(
+        &mut self,
+        ticket: TurnTicket,
+        error: impl Into<String>,
+    ) -> Option<PathBuf> {
+        if !self.is_current(ticket) {
+            return None;
+        }
+        let handoff = self.handoff.as_mut()?;
+        handoff.pending = true;
+        handoff.attempted = true;
+        handoff.error = Some(error.into());
+        handoff.file.take()
+    }
+
+    /// Settles a bootstrap attempt whose turn completed. The history was
+    /// delivered to the adapter and is no longer retried.
+    pub fn complete_handoff(&mut self, ticket: TurnTicket) -> Option<PathBuf> {
+        if !self.is_current(ticket) {
+            return None;
+        }
+        self.handoff.take().and_then(|handoff| handoff.file)
+    }
+
+    /// Drops pending handoff metadata without delivering it.
+    pub fn clear_handoff(&mut self) -> Option<PathBuf> {
+        self.handoff.take().and_then(|handoff| handoff.file)
     }
 
     pub fn bind_session(&mut self, segment: SegmentId, session_id: impl Into<String>) -> bool {
