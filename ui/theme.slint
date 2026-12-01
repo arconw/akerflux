@@ -27,6 +27,15 @@ export struct Thread {
 // `id` is the stable QueueEntryId; editing state must survive model updates.
 export struct Queued { id: string, text: string }
 
+// One adapter session offered by the sidebar import picker.
+export struct ImportRow {
+    id: string,
+    title: string,
+    workspace: string,
+    updated: string,
+    agent: string,
+}
+
 // kind: 0 context, 1 added, 2 removed, 3 hunk header
 export struct DiffLine { kind: int, old-no: string, new-no: string, text: string }
 

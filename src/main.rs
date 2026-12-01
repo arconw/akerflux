@@ -31,9 +31,11 @@ struct ViewState {
     config_thread: Option<ThreadId>,
     config: SessionConfigState,
     workspace: Option<(ThreadId, std::path::PathBuf)>,
+    import_open: bool,
     threads: Rc<VecModel<Thread>>,
     items: Rc<VecModel<ChatItem>>,
     queue: Rc<VecModel<Queued>>,
+    import_rows: Rc<VecModel<ImportRow>>,
 }
 
 impl ViewState {
@@ -49,9 +51,11 @@ impl ViewState {
             config_thread: None,
             config: SessionConfigState::default(),
             workspace: None,
+            import_open: false,
             threads: Rc::new(VecModel::default()),
             items: Rc::new(VecModel::default()),
             queue: Rc::new(VecModel::default()),
+            import_rows: Rc::new(VecModel::default()),
         }
     }
 }
@@ -103,6 +107,16 @@ fn chat_item(message: &Message) -> ChatItem {
         title: title.into(),
         status: status.into(),
         meta: "".into(),
+    }
+}
+
+fn import_row(session: &akerflux::app::ImportSession) -> ImportRow {
+    ImportRow {
+        id: session.session_id.clone().into(),
+        title: session.display_title().into(),
+        workspace: session.workspace.display().to_string().into(),
+        updated: session.updated_at.clone().unwrap_or_default().into(),
+        agent: session.agent.display_name().into(),
     }
 }
 
@@ -259,6 +273,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
         ui.set_workspace_error("".into());
     }
     view.current = selected;
+    refresh_import(ui, controller, view);
 
     let Some(id) = view.current else {
         view.shown_thread = None;
@@ -359,6 +374,23 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     ui.set_permission_open(permission.is_some());
 }
 
+fn refresh_import(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
+    let state = controller.import_state();
+    ui.set_import_open(view.import_open);
+    ui.set_import_agent(
+        state
+            .agent
+            .map(|agent| agent.display_name())
+            .unwrap_or("")
+            .into(),
+    );
+    ui.set_import_status(state.status().into());
+    ui.set_import_error(state.error.clone().unwrap_or_default().into());
+    ui.set_import_can_more(state.can_load_more());
+    let rows = state.sessions.iter().map(import_row).collect::<Vec<_>>();
+    sync_rows(&view.import_rows, rows);
+}
+
 fn agent_from_config(config: &AgentConfig) -> Option<AgentId> {
     match config.id.as_str() {
         "opencode" => Some(AgentId::OpenCode),
@@ -441,6 +473,15 @@ fn sync_enabled_agents(ui: &AppWindow, cfgs: &VecModel<AgentConfig>) {
         .map(|a| a.name)
         .collect();
     ui.set_agents(ModelRc::new(VecModel::from(names)));
+}
+
+/// Resolves the import-menu row back to a stable agent ID using the same
+/// enabled-and-named filter the sidebar uses.
+fn enabled_agent_at(cfgs: &VecModel<AgentConfig>, row: usize) -> Option<AgentId> {
+    cfgs.iter()
+        .filter(|config| config.enabled && !config.name.is_empty())
+        .nth(row)
+        .and_then(|config| agent_from_config(&config))
 }
 
 /// Builds the Slint agent rows from the stable provider specs and any saved
@@ -691,6 +732,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_threads(ModelRc::from(view.borrow().threads.clone()));
         ui.set_items(ModelRc::from(view.borrow().items.clone()));
         ui.set_queue(ModelRc::from(view.borrow().queue.clone()));
+        ui.set_import_sessions(ModelRc::from(view.borrow().import_rows.clone()));
         let controller = controller.borrow();
         let mut view = view.borrow_mut();
         refresh(&ui, &controller, &mut view);
@@ -771,8 +813,70 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Import, fork and compaction are completed by later tasks.
-    ui.on_import_from(|_| {});
+    // Import and fork are composed here; compaction follows in a later task.
+    {
+        let (weak, controller, view, cfgs) = (
+            ui.as_weak(),
+            controller.clone(),
+            view.clone(),
+            agent_configs.clone(),
+        );
+        ui.on_import_from(move |row| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(agent) = enabled_agent_at(&cfgs, row.max(0) as usize) else {
+                ui.set_startup_notice("Enable an agent in Settings before importing.".into());
+                return;
+            };
+            view.borrow_mut().import_open = true;
+            controller.borrow_mut().start_import(agent);
+            refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+        });
+    }
+
+    {
+        let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+        ui.on_import_close(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            view.borrow_mut().import_open = false;
+            controller.borrow_mut().close_import();
+            refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+        });
+    }
+
+    {
+        let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+        ui.on_import_more(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            controller.borrow_mut().import_more();
+            refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+        });
+    }
+
+    {
+        let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+        ui.on_import_select(move |row| {
+            let Some(ui) = weak.upgrade() else { return };
+            match controller.borrow_mut().select_import(row.max(0) as usize) {
+                Ok(_) => view.borrow_mut().import_open = false,
+                Err(error) => ui.set_startup_notice(error.into()),
+            }
+            refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+        });
+    }
+
+    {
+        let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+        ui.on_import_retry(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(agent) = controller.borrow().import_state().agent else {
+                return;
+            };
+            view.borrow_mut().import_open = true;
+            controller.borrow_mut().start_import(agent);
+            refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+        });
+    }
+
     ui.on_fork(|| {});
     ui.on_compact(|| {});
 

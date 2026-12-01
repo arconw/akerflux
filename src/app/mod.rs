@@ -4,5 +4,6 @@ mod controller;
 
 pub use controller::{
     ConfigChoice, ConfigControl, ConfigOption, ConfigSelection, ContextUsage, Controller,
-    LaunchProvider, PermissionId, PermissionView, SessionConfigState, login_hint,
+    ImportSession, ImportState, LaunchProvider, PermissionId, PermissionView, SessionConfigState,
+    login_hint,
 };

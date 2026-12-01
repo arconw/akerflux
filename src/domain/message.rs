@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// What a transcript entry represents. Streaming updates in later tasks merge
 /// into an entry through its stable [`MessageId`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageKind {
     User,
@@ -48,6 +48,51 @@ pub struct Message {
     pub tool: Option<ToolState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_id: Option<String>,
+}
+
+/// One reconciled entry from an adapter's replayed session history. The
+/// controller builds these from ACP updates without depending on wire types.
+/// Tool updates keep unspecified fields optional so replay merges by tool-call
+/// identity without inventing a title or status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryEntry {
+    Text {
+        kind: MessageKind,
+        stream_id: Option<String>,
+        text: String,
+    },
+    Tool {
+        stream_id: String,
+        text: Option<String>,
+        title: Option<String>,
+        status: Option<ToolStatus>,
+    },
+}
+
+impl HistoryEntry {
+    #[must_use]
+    pub fn text(kind: MessageKind, stream_id: Option<String>, text: impl Into<String>) -> Self {
+        Self::Text {
+            kind,
+            stream_id,
+            text: text.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn tool(
+        stream_id: String,
+        text: Option<String>,
+        title: Option<String>,
+        status: Option<ToolStatus>,
+    ) -> Self {
+        Self::Tool {
+            stream_id,
+            text,
+            title,
+            status,
+        }
+    }
 }
 
 impl Message {

@@ -6,10 +6,10 @@
 //! cancelled prompts.
 
 use super::ids::{IdGenerator, MessageId, QueueEntryId, SegmentId, ThreadId, TurnId};
-use super::message::{Message, MessageKind, ToolState, ToolStatus};
+use super::message::{HistoryEntry, Message, MessageKind, ToolState, ToolStatus};
 use crate::agents::AgentId;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// The chat state machine from the architecture document.
@@ -33,12 +33,16 @@ pub enum TurnOutcome {
 
 /// One adapter binding. The opaque ACP session ID stays scoped to this segment;
 /// `generation` fences events from an earlier binding or reconnection.
+/// `history_known` records whether the local transcript reflects the adapter's
+/// session history, so a fresh import is loaded instead of resumed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
     pub id: SegmentId,
     pub agent: AgentId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub history_known: bool,
     pub generation: u64,
 }
 
@@ -49,12 +53,21 @@ impl Segment {
             id,
             agent,
             session_id: None,
+            history_known: false,
             generation: 1,
         }
     }
 
+    /// Binds a session whose transcript has been created or reconciled locally.
     pub fn bind_session(&mut self, session_id: impl Into<String>) {
         self.session_id = Some(session_id.into());
+        self.history_known = true;
+    }
+
+    /// Binds a session listed by an adapter whose history is still only remote.
+    pub fn bind_imported_session(&mut self, session_id: impl Into<String>) {
+        self.session_id = Some(session_id.into());
+        self.history_known = false;
     }
 
     /// Invalidates work started against the previous session binding. Callers
@@ -296,6 +309,18 @@ impl Thread {
         })
     }
 
+    /// Binds a listed session while its transcript is still unknown locally.
+    pub fn bind_imported_session(
+        &mut self,
+        segment: SegmentId,
+        session_id: impl Into<String>,
+    ) -> bool {
+        self.segment_mut(segment).is_some_and(|segment| {
+            segment.bind_imported_session(session_id);
+            true
+        })
+    }
+
     /// Advances a segment's lifecycle generation. When that segment owns the
     /// active turn, the turn is settled as an interrupted anchor and its ticket
     /// stops matching, so late events and effects from the previous binding are
@@ -325,6 +350,70 @@ impl Thread {
         self.dispatch_paused = true;
         self.pending_send_now = None;
         Some(completed)
+    }
+
+    /// Advances a segment generation before reconnecting an existing ACP
+    /// session and returns the active turn's updated ticket. Late events from
+    /// an earlier connection or retry no longer match the generation.
+    pub fn reconnect_active_turn(&mut self, segment: SegmentId) -> Option<TurnTicket> {
+        let generation = self.segment_mut(segment)?.advance_generation();
+        let active = self
+            .active_turn
+            .as_mut()
+            .filter(|active| active.segment == segment)?;
+        active.generation = generation;
+        Some(active.ticket(self.id))
+    }
+
+    /// Inserts replayed adapter history before the active turn's prompt while
+    /// preserving local metadata, turn anchors and queued work. Entries that
+    /// already exist in the local transcript are skipped, missing entries are
+    /// anchored before the next matched local entry, and streamed chunks and
+    /// tool updates are merged by their adapter identity.
+    pub fn insert_history(&mut self, ids: &mut IdGenerator, entries: Vec<HistoryEntry>) -> bool {
+        let merged = merge_history(entries);
+        if merged.is_empty() {
+            return false;
+        }
+        let insert_at = self
+            .active_turn
+            .as_ref()
+            .and_then(|active| {
+                self.messages
+                    .iter()
+                    .position(|message| message.turn == Some(active.id))
+            })
+            .unwrap_or(self.messages.len());
+        let reconstructed = {
+            let existing = &self.messages[..insert_at];
+            let mut cursor = 0;
+            let mut rebuilt = Vec::with_capacity(existing.len() + merged.len());
+            let mut pending = Vec::new();
+            for entry in merged {
+                let matched = existing[cursor..]
+                    .iter()
+                    .enumerate()
+                    .find(|(_, message)| history_matches(message, &entry))
+                    .map(|(offset, _)| cursor + offset);
+                match matched {
+                    Some(index) => {
+                        rebuilt.extend_from_slice(&existing[cursor..index]);
+                        rebuilt.extend(pending.drain(..).map(|entry| history_message(ids, entry)));
+                        rebuilt.push(existing[index].clone());
+                        cursor = index + 1;
+                    }
+                    None => pending.push(entry),
+                }
+            }
+            rebuilt.extend_from_slice(&existing[cursor..]);
+            rebuilt.extend(pending.drain(..).map(|entry| history_message(ids, entry)));
+            rebuilt
+        };
+        if reconstructed.len() == insert_at {
+            return false;
+        }
+        self.messages.splice(..insert_at, reconstructed);
+        true
     }
 
     /// Starts a prompt or queues it when the thread is busy. The queue accepts
@@ -793,5 +882,165 @@ impl Thread {
             }
         }
         Ok(())
+    }
+}
+
+fn merge_history(entries: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
+    let mut merged: Vec<HistoryEntry> = Vec::new();
+    let mut tool_positions: HashMap<String, usize> = HashMap::new();
+    let mut text_positions: HashMap<(MessageKind, String), usize> = HashMap::new();
+    for entry in entries {
+        match entry {
+            HistoryEntry::Tool {
+                stream_id,
+                text,
+                title,
+                status,
+            } => {
+                if let Some(&index) = tool_positions.get(&stream_id) {
+                    if let HistoryEntry::Tool {
+                        text: merged_text,
+                        title: merged_title,
+                        status: merged_status,
+                        ..
+                    } = &mut merged[index]
+                    {
+                        if text.is_some() {
+                            *merged_text = text;
+                        }
+                        if title.is_some() {
+                            *merged_title = title;
+                        }
+                        if status.is_some() {
+                            *merged_status = status;
+                        }
+                    }
+                } else {
+                    tool_positions.insert(stream_id.clone(), merged.len());
+                    merged.push(HistoryEntry::Tool {
+                        stream_id,
+                        text,
+                        title,
+                        status,
+                    });
+                }
+            }
+            HistoryEntry::Text {
+                kind,
+                stream_id: Some(stream_id),
+                text,
+            } if kind != MessageKind::Plan => {
+                let key = (kind, stream_id.clone());
+                if let Some(&index) = text_positions.get(&key) {
+                    if let HistoryEntry::Text {
+                        text: merged_text, ..
+                    } = &mut merged[index]
+                    {
+                        merged_text.push_str(&text);
+                    }
+                } else {
+                    text_positions.insert(key, merged.len());
+                    merged.push(HistoryEntry::Text {
+                        kind,
+                        stream_id: Some(stream_id),
+                        text,
+                    });
+                }
+            }
+            entry @ HistoryEntry::Text { .. } => {
+                let same_as_last = match (merged.last_mut(), &entry) {
+                    (
+                        Some(HistoryEntry::Text {
+                            kind: last_kind,
+                            stream_id: last_stream,
+                            text: last_text,
+                        }),
+                        HistoryEntry::Text {
+                            kind,
+                            stream_id,
+                            text,
+                        },
+                    ) => {
+                        let same_stream = match (stream_id, last_stream) {
+                            (Some(expected), Some(actual)) => expected == actual,
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if *last_kind == *kind && same_stream {
+                            if *kind == MessageKind::Plan {
+                                *last_text = text.clone();
+                            } else {
+                                last_text.push_str(text);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if !same_as_last {
+                    merged.push(entry);
+                }
+            }
+        }
+    }
+    merged
+}
+
+fn history_matches(message: &Message, entry: &HistoryEntry) -> bool {
+    match entry {
+        HistoryEntry::Text {
+            kind,
+            stream_id,
+            text,
+        } => {
+            if message.kind != *kind {
+                return false;
+            }
+            if let (Some(expected), Some(actual)) = (stream_id, &message.stream_id)
+                && expected != actual
+            {
+                return false;
+            }
+            message.text == *text
+        }
+        HistoryEntry::Tool { stream_id, .. } => {
+            message.kind == MessageKind::Tool
+                && message.stream_id.as_deref() == Some(stream_id.as_str())
+        }
+    }
+}
+
+fn history_message(ids: &mut IdGenerator, entry: HistoryEntry) -> Message {
+    match entry {
+        HistoryEntry::Text {
+            kind,
+            stream_id,
+            text,
+        } => {
+            let mut message = Message::new(ids.message(), None, kind, text);
+            message.stream_id = stream_id;
+            message
+        }
+        HistoryEntry::Tool {
+            stream_id,
+            text,
+            title,
+            status,
+        } => {
+            let mut message = Message::new(
+                ids.message(),
+                None,
+                MessageKind::Tool,
+                text.unwrap_or_default(),
+            );
+            message.stream_id = Some(stream_id);
+            message.tool = Some(ToolState {
+                title: title.unwrap_or_else(|| "Tool call".into()),
+                status: status.unwrap_or(ToolStatus::Running),
+            });
+            message
+        }
     }
 }

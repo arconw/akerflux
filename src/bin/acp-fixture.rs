@@ -5,6 +5,7 @@
 
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::time::Duration;
 
 fn main() {
@@ -15,6 +16,7 @@ fn main() {
     let marker_env = std::env::var("AKERFLUX_FIXTURE_MARKER").ok();
     let marker_file = flag(&args, "--marker-file");
     let marker = marker_file.as_deref();
+    let list_cwd = flag(&args, "--list-cwd").map(PathBuf::from);
 
     if mode == "helper" {
         let executable = std::env::current_exe().expect("fixture executable path");
@@ -69,6 +71,9 @@ fn main() {
     let mut config_settle = 0u64;
     let mut set_mode_requests = 0u64;
     let mut held_config: Vec<(Option<Value>, Value, String)> = Vec::new();
+    let mut active_session = "fixture-session".to_owned();
+    let mut prompt_count = 0u64;
+    let mut loaded = false;
 
     loop {
         let Some(message) = read_message(&mut reader) else {
@@ -83,11 +88,17 @@ fn main() {
                     mark(marker, "initialize");
                     std::thread::sleep(Duration::from_millis(500));
                 }
-                let response = initialize(&profile, marker_env.as_deref(), marker_arg.as_deref());
+                let response = initialize(
+                    &profile,
+                    &mode,
+                    marker_env.as_deref(),
+                    marker_arg.as_deref(),
+                );
                 respond(&mut writer, id, response);
             }
             "session/new" => {
                 mark(marker, "session/new");
+                active_session = "fixture-session".to_owned();
                 if mode == "slow-new" {
                     std::thread::sleep(Duration::from_millis(500));
                 }
@@ -161,9 +172,121 @@ fn main() {
                     }
                 }
             }
+            "session/list" => {
+                mark(marker, "session/list");
+                let cursor = message
+                    .pointer("/params/cursor")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let cwd = list_cwd
+                    .clone()
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                let cwd = cwd.display().to_string();
+                if mode == "list-error" {
+                    respond_error(&mut writer, id, -32601, "Method not found");
+                    continue;
+                }
+                let result = match mode.as_str() {
+                    "list-pages" | "list-load" | "list-load-resume" | "list-load-tools"
+                        if cursor.is_empty() =>
+                    {
+                        json!({
+                            "sessions": [
+                                {
+                                    "sessionId": "list-a",
+                                    "cwd": cwd,
+                                    "title": "First imported",
+                                    "updatedAt": "2026-01-01T00:00:00Z"
+                                },
+                                {
+                                    "sessionId": "list-b",
+                                    "cwd": cwd,
+                                    "title": "Second imported",
+                                    "updatedAt": "2026-01-02T00:00:00Z"
+                                }
+                            ],
+                            "nextCursor": "page-2"
+                        })
+                    }
+                    "list-pages" if cursor == "page-2" => json!({
+                        "sessions": [
+                            {
+                                "sessionId": "list-b",
+                                "cwd": cwd,
+                                "title": "Second imported",
+                                "updatedAt": "2026-01-02T00:00:00Z"
+                            },
+                            {
+                                "sessionId": "list-c",
+                                "cwd": cwd,
+                                "updatedAt": "2026-01-03T00:00:00Z"
+                            }
+                        ]
+                    }),
+                    _ => json!({ "sessions": [] }),
+                };
+                respond(&mut writer, id, result);
+            }
+            "session/load" => {
+                mark(marker, "session/load");
+                active_session = message
+                    .pointer("/params/sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("fixture-session")
+                    .to_owned();
+                match mode.as_str() {
+                    "list-load-tools" => send_tools_replay(&mut writer, &active_session),
+                    "load-middle" => send_middle_replay(&mut writer, &active_session),
+                    "load-interleaved" => send_interleaved_replay(&mut writer, &active_session),
+                    _ => send_load_replay(&mut writer, &active_session),
+                }
+                loaded = true;
+                if mode == "load-slow" {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                respond(&mut writer, id, json!({}));
+            }
+            "session/resume" => {
+                mark(marker, "session/resume");
+                active_session = message
+                    .pointer("/params/sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("fixture-session")
+                    .to_owned();
+                respond(&mut writer, id, json!({}));
+            }
             "session/prompt" => {
                 let prompt = prompt_text(&message);
                 mark(marker, &format!("prompt:{prompt}"));
+                prompt_count = prompt_count.saturating_add(1);
+                if mode == "load-middle" {
+                    if !loaded && prompt_count == 1 {
+                        send_update_with_id(&mut writer, &active_session, "middle-a", "part-a");
+                        send_update_with_id(&mut writer, &active_session, "middle-c", "part-c");
+                    } else {
+                        send_update_for(
+                            &mut writer,
+                            &active_session,
+                            &format!("load-middle-reply:{prompt}"),
+                        );
+                    }
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
+                if mode == "load-interleaved" {
+                    if !loaded && prompt_count == 1 {
+                        send_interleaved_updates(&mut writer, &active_session);
+                    } else {
+                        send_update_for(
+                            &mut writer,
+                            &active_session,
+                            &format!("load-interleaved-reply:{prompt}"),
+                        );
+                    }
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
                 if mode == "hang" || mode == "config-running" {
                     pending_prompt = id;
                     continue;
@@ -214,6 +337,24 @@ fn main() {
                     write_permission_request(&mut writer);
                     std::thread::sleep(Duration::from_millis(200));
                     return;
+                }
+                if matches!(
+                    mode.as_str(),
+                    "load"
+                        | "load-slow"
+                        | "resume"
+                        | "no-reconnect"
+                        | "list-load"
+                        | "list-load-resume"
+                        | "list-load-tools"
+                ) {
+                    send_update_for(
+                        &mut writer,
+                        &active_session,
+                        &format!("{mode}-reply:{prompt}"),
+                    );
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
                 }
                 if mode == "chat" {
                     chat_turn(&mut writer, id, &prompt);
@@ -895,6 +1036,228 @@ fn config_options_without_mode(model: &str, thought: &str, fast: bool, verbosity
     options
 }
 
+fn send_update_with_id(writer: &mut impl Write, session_id: &str, message_id: &str, text: &str) {
+    write_value(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": message_id,
+                    "content": { "type": "text", "text": text }
+                }
+            }
+        }),
+    );
+}
+
+fn send_tools_replay(writer: &mut impl Write, session_id: &str) {
+    for update in [
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "history-tool",
+            "title": "History tool",
+            "kind": "search",
+            "status": "in_progress",
+            "content": [
+                { "type": "content", "content": { "type": "text", "text": "first output" } }
+            ]
+        }),
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "between-tools",
+            "content": { "type": "text", "text": "between tool updates" }
+        }),
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "history-tool",
+            "status": "completed"
+        }),
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "history-tool",
+            "title": "Completed tool"
+        }),
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "history-tool",
+            "content": [
+                { "type": "content", "content": { "type": "text", "text": "final output" } }
+            ]
+        }),
+    ] {
+        write_value(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": update
+                }
+            }),
+        );
+    }
+}
+
+fn send_middle_replay(writer: &mut impl Write, session_id: &str) {
+    for update in [
+        json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": { "type": "text", "text": "seed" }
+        }),
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "middle-a",
+            "content": { "type": "text", "text": "part-a" }
+        }),
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "middle-b",
+            "content": { "type": "text", "text": "part-b" }
+        }),
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "middle-c",
+            "content": { "type": "text", "text": "part-c" }
+        }),
+    ] {
+        write_value(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": update
+                }
+            }),
+        );
+    }
+}
+
+fn send_interleaved_replay(writer: &mut impl Write, session_id: &str) {
+    for update in [
+        json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": { "type": "text", "text": "seed" }
+        }),
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "interleaved-answer",
+            "content": { "type": "text", "text": "Hello " }
+        }),
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "interleaved-tool",
+            "title": "Interleaved tool",
+            "kind": "read",
+            "status": "completed"
+        }),
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "interleaved-answer",
+            "content": { "type": "text", "text": "world" }
+        }),
+    ] {
+        write_value(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": update
+                }
+            }),
+        );
+    }
+}
+
+fn send_interleaved_updates(writer: &mut impl Write, session_id: &str) {
+    for update in [
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "interleaved-answer",
+            "content": { "type": "text", "text": "Hello " }
+        }),
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "interleaved-tool",
+            "title": "Interleaved tool",
+            "kind": "read",
+            "status": "completed"
+        }),
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "interleaved-answer",
+            "content": { "type": "text", "text": "world" }
+        }),
+    ] {
+        write_value(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": update
+                }
+            }),
+        );
+    }
+}
+
+fn send_load_replay(writer: &mut impl Write, session_id: &str) {
+    for update in [
+        json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": { "type": "text", "text": "history question" }
+        }),
+        json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "history-thought",
+            "content": { "type": "text", "text": "history reasoning" }
+        }),
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "history-tool",
+            "title": "History tool",
+            "kind": "read",
+            "status": "completed",
+            "content": [
+                { "type": "content", "content": { "type": "text", "text": "history tool output" } }
+            ]
+        }),
+        json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                { "content": "Replayed step", "priority": "high", "status": "completed" }
+            ]
+        }),
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "history-answer",
+            "content": { "type": "text", "text": "history answer" }
+        }),
+    ] {
+        write_value(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": update
+                }
+            }),
+        );
+    }
+}
+
 fn send_usage(writer: &mut impl Write) {
     send_usage_value(writer, 1234);
 }
@@ -1074,7 +1437,12 @@ fn request_unknown(reader: &mut impl BufRead, writer: &mut impl Write) -> String
         .unwrap_or_else(|| "no-error".to_owned())
 }
 
-fn initialize(profile: &str, marker_env: Option<&str>, marker_arg: Option<&str>) -> Value {
+fn initialize(
+    profile: &str,
+    mode: &str,
+    marker_env: Option<&str>,
+    marker_arg: Option<&str>,
+) -> Value {
     match profile {
         "claude" => json!({
             "protocolVersion": 1,
@@ -1115,18 +1483,37 @@ fn initialize(profile: &str, marker_env: Option<&str>, marker_arg: Option<&str>)
             ],
             "agentInfo": { "name": "fixture-env", "version": marker_env.unwrap_or("missing") }
         }),
-        _ => json!({
-            "protocolVersion": 1,
-            "agentCapabilities": {
-                "loadSession": false,
-                "promptCapabilities": { "image": true, "embeddedContext": true },
-                "sessionCapabilities": { "resume": {} }
-            },
-            "authMethods": [
-                { "id": "fixture-login", "name": "Fixture login" }
-            ],
-            "agentInfo": { "name": "fixture-agent", "version": "1.0.0" }
-        }),
+        _ => {
+            let (load_session, list, resume) = match mode {
+                "load" | "load-slow" | "load-middle" | "load-interleaved" => (true, false, false),
+                "resume" => (false, false, true),
+                "no-reconnect" => (false, false, false),
+                "list-load" | "list-load-tools" => (true, true, false),
+                "list-load-resume" => (true, true, true),
+                "list-pages" | "list-empty" | "list-error" => (false, true, false),
+                "list-unsupported" => (false, false, false),
+                _ => (false, false, true),
+            };
+            let mut session_capabilities = serde_json::Map::new();
+            if list {
+                session_capabilities.insert("list".into(), json!({}));
+            }
+            if resume {
+                session_capabilities.insert("resume".into(), json!({}));
+            }
+            json!({
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": load_session,
+                    "promptCapabilities": { "image": true, "embeddedContext": true },
+                    "sessionCapabilities": Value::Object(session_capabilities)
+                },
+                "authMethods": [
+                    { "id": "fixture-login", "name": "Fixture login" }
+                ],
+                "agentInfo": { "name": "fixture-agent", "version": "1.0.0" }
+            })
+        }
     }
 }
 

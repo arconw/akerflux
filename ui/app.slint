@@ -1,15 +1,16 @@
 import "fonts/AdwaitaSans-Regular.ttf";
 import "fonts/AdwaitaMono-Regular.ttf";
 import { Palette } from "std-widgets.slint";
-import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice } from "theme.slint";
+import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, ImportRow } from "theme.slint";
 import { AgentPane } from "agent.slint";
 import { Sidebar } from "sidebar.slint";
 import { ChatPane } from "chat.slint";
 import { DiffPane } from "diff.slint";
 import { SettingsDialog } from "settings.slint";
+import { ImportDialog } from "import.slint";
 import { Divider, Segmented } from "widgets.slint";
 
-export { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice }
+export { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, ImportRow }
 
 // Draggable vertical divider; reports horizontal drag deltas.
 component Splitter inherits Rectangle {
@@ -60,12 +61,23 @@ export component AppWindow inherits Window {
     in property <string> startup-notice;
     // Stable QueueEntryId being edited, or "".
     in-out property <string> editing-queue;
+    in-out property <bool> import-open;
+    in property <string> import-agent;
+    // "loading" | "loading-more" | "ready" | "empty" | "error" | "unsupported"
+    in property <string> import-status;
+    in property <string> import-error;
+    in property <bool> import-can-more;
+    in property <[ImportRow]> import-sessions;
 
     callback select-thread(int);
     callback rename-thread(int, string);
     callback delete-thread(int);
     callback new-thread;
     callback import-from(int);
+    callback import-close;
+    callback import-more;
+    callback import-select(int);
+    callback import-retry;
     callback send(string) -> bool;
     callback stop;
     callback fork;
@@ -218,5 +230,19 @@ export component AppWindow inherits Window {
         agent-edited(i, f, v) => { root.agent-edited(i, f, v); }
         agent-test(i) => { root.agent-test(i); }
         agents-rescan => { root.agents-rescan(); }
+    }
+
+    if root.import-open: ImportDialog {
+        width: 100%;
+        height: 100%;
+        agent: root.import-agent;
+        status: root.import-status;
+        error: root.import-error;
+        can-more: root.import-can-more;
+        sessions: root.import-sessions;
+        close => { root.import-close(); }
+        more => { root.import-more(); }
+        select(i) => { root.import-select(i); }
+        retry => { root.import-retry(); }
     }
 }

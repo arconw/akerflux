@@ -1193,6 +1193,80 @@ impl Connection {
         })
     }
 
+    /// Lists sessions from the adapter, optionally filtered by workspace and
+    /// continuing from an opaque cursor. Only call this after the agent
+    /// advertised `sessionCapabilities.list`.
+    pub fn list_sessions(
+        &self,
+        cwd: Option<&std::path::Path>,
+        cursor: Option<&str>,
+        timeout: Duration,
+    ) -> Result<crate::acp::wire::ListSessionsResponse> {
+        if cwd.is_some_and(|cwd| !cwd.is_absolute()) {
+            return Err(Error::InvalidArgument {
+                message: "session/list cwd must be an absolute path".into(),
+            });
+        }
+        let mut request = crate::acp::wire::ListSessionsRequest::new();
+        if let Some(cwd) = cwd {
+            request = request.cwd(cwd.to_path_buf());
+        }
+        if let Some(cursor) = cursor {
+            request = request.cursor(cursor.to_owned());
+        }
+        self.control_request_typed(
+            crate::acp::wire::AGENT_METHOD_NAMES.session_list,
+            &request,
+            timeout,
+        )
+    }
+
+    /// Starts a `session/load` request. The adapter replays the session's
+    /// history as ordinary session updates before its terminal response, so the
+    /// caller reads both from the ordered event stream.
+    pub fn start_load_session(
+        &self,
+        session_id: &crate::acp::wire::SessionId,
+        cwd: impl AsRef<std::path::Path>,
+    ) -> Result<RequestId> {
+        let cwd = cwd.as_ref();
+        if !cwd.is_absolute() {
+            return Err(Error::InvalidArgument {
+                message: "session/load cwd must be an absolute path".into(),
+            });
+        }
+        let request =
+            crate::acp::wire::LoadSessionRequest::new(session_id.clone(), cwd.to_path_buf());
+        let method = crate::acp::wire::AGENT_METHOD_NAMES.session_load;
+        let params = serde_json::to_value(request).map_err(|error| Error::InvalidArgument {
+            message: format!("could not encode {method} params: {error}"),
+        })?;
+        self.start_request(method, &params)
+    }
+
+    /// Resumes an existing session without replaying its history. Only call
+    /// this after the agent advertised `sessionCapabilities.resume`.
+    pub fn resume_session(
+        &self,
+        session_id: &crate::acp::wire::SessionId,
+        cwd: impl AsRef<std::path::Path>,
+        timeout: Duration,
+    ) -> Result<crate::acp::wire::ResumeSessionResponse> {
+        let cwd = cwd.as_ref();
+        if !cwd.is_absolute() {
+            return Err(Error::InvalidArgument {
+                message: "session/resume cwd must be an absolute path".into(),
+            });
+        }
+        let request =
+            crate::acp::wire::ResumeSessionRequest::new(session_id.clone(), cwd.to_path_buf());
+        self.control_request_typed(
+            crate::acp::wire::AGENT_METHOD_NAMES.session_resume,
+            &request,
+            timeout,
+        )
+    }
+
     /// Sets one advertised session configuration option by its stable ID.
     pub fn set_session_config_option(
         &self,

@@ -551,3 +551,110 @@ fn next_client_request(connection: &Connection) -> ClientRequest {
         }
     }
 }
+
+#[test]
+fn session_list_returns_pages_and_cursor() {
+    let connection = initialized(&["--mode", "list-pages"]);
+    let first = connection
+        .list_sessions(None, None, TIMEOUT)
+        .expect("first session page");
+    assert_eq!(
+        first
+            .sessions
+            .iter()
+            .map(|session| session.session_id.to_string())
+            .collect::<Vec<_>>(),
+        ["list-a", "list-b"]
+    );
+    assert_eq!(first.next_cursor.as_deref(), Some("page-2"));
+    let second = connection
+        .list_sessions(None, first.next_cursor.as_deref(), TIMEOUT)
+        .expect("second session page");
+    assert_eq!(
+        second
+            .sessions
+            .iter()
+            .map(|session| session.session_id.to_string())
+            .collect::<Vec<_>>(),
+        ["list-b", "list-c"]
+    );
+    assert!(second.next_cursor.is_none());
+    connection.shutdown().expect("shutdown");
+}
+
+#[test]
+fn load_replays_history_before_its_terminal_response() {
+    let connection = initialized(&["--mode", "load"]);
+    let session = new_session(&connection);
+    let id = connection
+        .start_load_session(&session, std::env::current_dir().expect("current dir"))
+        .expect("start session/load");
+
+    let mut texts = Vec::new();
+    let mut kinds = Vec::new();
+    loop {
+        match connection.recv_event(TIMEOUT).expect("load event") {
+            Event::SessionUpdate(notification) => {
+                kinds.push(match &notification.update {
+                    acp::SessionUpdate::UserMessageChunk(_) => "user",
+                    acp::SessionUpdate::AgentThoughtChunk(_) => "thinking",
+                    acp::SessionUpdate::ToolCall(_) => "tool",
+                    acp::SessionUpdate::Plan(_) => "plan",
+                    acp::SessionUpdate::AgentMessageChunk(_) => "agent",
+                    other => panic!("unexpected replay update: {other:?}"),
+                });
+                if let acp::SessionUpdate::AgentMessageChunk(chunk) = &notification.update
+                    && let ContentBlock::Text(text) = &chunk.content
+                {
+                    texts.push(text.text.clone());
+                }
+            }
+            Event::Response(response) => {
+                assert_eq!(response.id, id);
+                let result = response.result.expect("load result");
+                let _: acp::LoadSessionResponse =
+                    serde_json::from_value(result).expect("load response schema");
+                break;
+            }
+            other => panic!("unexpected load event: {other:?}"),
+        }
+    }
+    assert_eq!(kinds, ["user", "thinking", "tool", "plan", "agent"]);
+    assert_eq!(texts, ["history answer"]);
+    connection.shutdown().expect("shutdown");
+}
+
+#[test]
+fn resume_reconnects_without_replaying_history() {
+    let connection = initialized(&["--mode", "resume"]);
+    let session = new_session(&connection);
+    let response = connection
+        .resume_session(
+            &session,
+            std::env::current_dir().expect("current dir"),
+            TIMEOUT,
+        )
+        .expect("session/resume");
+    assert!(response.config_options.is_none());
+    assert!(
+        matches!(
+            connection.recv_event(Duration::from_millis(50)),
+            Err(EventRecvError::Timeout)
+        ),
+        "resume must not stream replay updates"
+    );
+    connection.shutdown().expect("shutdown");
+}
+
+#[test]
+fn session_list_rejects_a_relative_cwd_locally() {
+    let connection = initialized(&["--mode", "list-pages"]);
+    let error = connection
+        .list_sessions(Some(std::path::Path::new("relative")), None, TIMEOUT)
+        .expect_err("relative cwd must be rejected");
+    assert!(
+        matches!(error, acp::Error::InvalidArgument { .. }),
+        "{error:?}"
+    );
+    connection.shutdown().expect("shutdown");
+}

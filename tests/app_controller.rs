@@ -1306,3 +1306,686 @@ fn workspace_must_be_absolute_and_persists_with_the_thread() {
         next
     );
 }
+
+fn fixture_with_list_cwd(mode: &'static str, cwd: PathBuf) -> LaunchProvider {
+    Arc::new(move |_agent| {
+        Ok(Launch::new(FIXTURE).args([
+            OsString::from("--mode"),
+            OsString::from(mode),
+            OsString::from("--list-cwd"),
+            cwd.clone().into_os_string(),
+        ]))
+    })
+}
+
+fn fixture_with_list_cwd_marker(
+    mode: &'static str,
+    cwd: PathBuf,
+    marker: PathBuf,
+) -> LaunchProvider {
+    Arc::new(move |_agent| {
+        Ok(Launch::new(FIXTURE).args([
+            OsString::from("--mode"),
+            OsString::from(mode),
+            OsString::from("--list-cwd"),
+            cwd.clone().into_os_string(),
+            OsString::from("--marker-file"),
+            marker.clone().into_os_string(),
+        ]))
+    })
+}
+
+#[test]
+fn import_pages_deduplicate_and_materialize_sessions() {
+    let dir = temp_dir();
+    let list_cwd = workspace(&dir, "imported");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_list_cwd("list-pages", list_cwd.clone()),
+    );
+    assert!(controller.start_import(AgentId::OpenCode));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        let state = controller.import_state();
+        state.status() == "ready" && state.next_cursor.is_some() && state.sessions.len() == 2
+    });
+    {
+        let state = controller.import_state();
+        assert_eq!(
+            state
+                .sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["list-a", "list-b"]
+        );
+        assert_eq!(state.sessions[0].title.as_deref(), Some("First imported"));
+        assert_eq!(state.sessions[0].workspace, list_cwd);
+    }
+
+    assert!(controller.import_more());
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        let state = controller.import_state();
+        state.next_cursor.is_none() && state.sessions.len() == 3
+    });
+    assert_eq!(
+        controller
+            .import_state()
+            .sessions
+            .iter()
+            .map(|session| session.session_id.as_str())
+            .collect::<Vec<_>>(),
+        ["list-a", "list-b", "list-c"],
+        "the duplicated second-page session must be merged"
+    );
+
+    let imported = controller
+        .import_session(2)
+        .expect("import untitled session");
+    {
+        let thread = controller.thread(imported).expect("imported thread");
+        assert_eq!(thread.title, "OpenCode session");
+        assert_eq!(thread.workspace, list_cwd);
+        assert_eq!(thread.agent, AgentId::OpenCode);
+        assert_eq!(
+            thread
+                .current_segment()
+                .expect("segment")
+                .session_id
+                .as_deref(),
+            Some("list-c")
+        );
+    }
+    assert!(controller.rename(imported, "Local title"));
+    assert_eq!(
+        controller.import_session(2).expect("repeated import"),
+        imported
+    );
+    assert_eq!(
+        controller.thread(imported).expect("thread").title,
+        "Local title",
+        "a repeated import must not replace the user's title"
+    );
+    assert_eq!(controller.threads().len(), 1);
+
+    let first = controller.import_session(0).expect("import titled session");
+    assert_ne!(first, imported);
+    assert_eq!(
+        controller.thread(first).expect("thread").title,
+        "First imported"
+    );
+    assert_eq!(controller.threads().len(), 2);
+    controller.shutdown();
+}
+
+#[test]
+fn import_selection_closes_the_picker_from_a_shared_controller() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let dir = temp_dir();
+    let list_cwd = workspace(&dir, "import-action");
+    let controller = Rc::new(RefCell::new(Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_list_cwd("list-pages", list_cwd),
+    )));
+    assert!(controller.borrow_mut().start_import(AgentId::OpenCode));
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        controller.borrow_mut().poll();
+        if controller.borrow().import_state().status() == "ready" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the import picker"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let imported = controller
+        .borrow_mut()
+        .select_import(0)
+        .expect("select imported session");
+    {
+        let controller = controller.borrow();
+        assert!(
+            controller.import_state().sessions.is_empty(),
+            "a successful selection closes the picker"
+        );
+        assert_eq!(controller.selection(), Some(imported));
+    }
+    controller.borrow_mut().shutdown();
+}
+
+#[test]
+fn import_reports_empty_error_and_unsupported_states() {
+    for (mode, expected, needle) in [
+        ("list-empty", "empty", None),
+        (
+            "list-error",
+            "unsupported",
+            Some("does not support session listing"),
+        ),
+        (
+            "list-unsupported",
+            "unsupported",
+            Some("does not advertise session listing"),
+        ),
+    ] {
+        let mut controller = Controller::load(None, fixture(mode));
+        assert!(controller.start_import(AgentId::OpenCode));
+        pump_until(&mut controller, TIMEOUT, |controller| {
+            controller.import_state().status() == expected
+        });
+        let state = controller.import_state();
+        assert!(state.sessions.is_empty());
+        if let Some(needle) = needle {
+            assert!(
+                state
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(needle)),
+                "unexpected import error: {:?}",
+                state.error
+            );
+        }
+        controller.shutdown();
+    }
+}
+
+#[test]
+fn imported_session_loads_history_before_the_live_turn() {
+    let dir = temp_dir();
+    let list_cwd = workspace(&dir, "load-history");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_list_cwd("list-load", list_cwd.clone()),
+    );
+    assert!(controller.start_import(AgentId::OpenCode));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.import_state().status() == "ready"
+            && !controller.import_state().sessions.is_empty()
+    });
+    let thread = controller.import_session(0).expect("import session");
+    assert!(controller.send(thread, "continue"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent).contains("list-load-reply:continue")
+    });
+
+    let messages = &controller.thread(thread).expect("thread").messages;
+    let position = |kind: MessageKind, needle: &str| {
+        messages
+            .iter()
+            .position(|message| message.kind == kind && message.text.contains(needle))
+            .unwrap_or_else(|| panic!("missing {kind:?} entry containing {needle:?}"))
+    };
+    let history_user = position(MessageKind::User, "history question");
+    let history_thought = position(MessageKind::Thinking, "history reasoning");
+    let history_tool = position(MessageKind::Tool, "history tool output");
+    let history_plan = position(MessageKind::Plan, "Replayed step");
+    let history_answer = position(MessageKind::Agent, "history answer");
+    let live_prompt = position(MessageKind::User, "continue");
+    let live_answer = position(MessageKind::Agent, "list-load-reply:continue");
+    assert!(
+        history_user < history_thought
+            && history_thought < history_tool
+            && history_tool < history_plan
+            && history_plan < history_answer
+            && history_answer < live_prompt
+            && live_prompt < live_answer,
+        "replay must precede the live prompt in wire order: {messages:?}"
+    );
+    let thread = controller.thread(thread).expect("thread");
+    assert_eq!(thread.completed_turns.len(), 1);
+    assert_eq!(thread.completed_turns[0].outcome, TurnOutcome::Completed);
+    let tool = thread
+        .messages
+        .iter()
+        .find(|message| message.kind == MessageKind::Tool)
+        .and_then(|message| message.tool.as_ref())
+        .expect("replayed tool");
+    assert_eq!(tool.title, "History tool");
+    assert_eq!(tool.status, akerflux::domain::ToolStatus::Completed);
+    controller.shutdown();
+}
+
+#[test]
+fn imported_session_prefers_load_when_resume_is_advertised() {
+    let dir = temp_dir();
+    let list_cwd = workspace(&dir, "load-resume");
+    let marker = dir.path().join("load-resume-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_list_cwd_marker("list-load-resume", list_cwd.clone(), marker.clone()),
+    );
+    assert!(controller.start_import(AgentId::OpenCode));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.import_state().status() == "ready"
+            && !controller.import_state().sessions.is_empty()
+    });
+    let thread = controller.import_session(0).expect("import session");
+    assert!(controller.send(thread, "continue"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent)
+                .contains("list-load-resume-reply:continue")
+    });
+
+    let log = wait_for_marker(&marker, "session/load", TIMEOUT);
+    assert!(!log.contains("session/resume"), "{log}");
+    assert!(!log.contains("session/new"), "{log}");
+    let messages = &controller.thread(thread).expect("thread").messages;
+    let position = |kind: MessageKind, needle: &str| {
+        messages
+            .iter()
+            .position(|message| message.kind == kind && message.text.contains(needle))
+            .unwrap_or_else(|| panic!("missing {kind:?} entry containing {needle:?}"))
+    };
+    assert!(
+        position(MessageKind::User, "history question")
+            < position(MessageKind::Agent, "history answer")
+    );
+    assert!(
+        position(MessageKind::Agent, "history answer") < position(MessageKind::User, "continue")
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn imported_tool_replay_merges_updates_by_tool_call_identity() {
+    let dir = temp_dir();
+    let list_cwd = workspace(&dir, "load-tools");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_list_cwd("list-load-tools", list_cwd.clone()),
+    );
+    assert!(controller.start_import(AgentId::OpenCode));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.import_state().status() == "ready"
+            && !controller.import_state().sessions.is_empty()
+    });
+    let thread = controller.import_session(0).expect("import session");
+    assert!(controller.send(thread, "continue"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent)
+                .contains("list-load-tools-reply:continue")
+    });
+
+    let thread = controller.thread(thread).expect("thread");
+    let tools = thread
+        .messages
+        .iter()
+        .filter(|message| message.kind == MessageKind::Tool)
+        .collect::<Vec<_>>();
+    assert_eq!(tools.len(), 1, "tool updates must merge by tool-call id");
+    let tool = tools[0].tool.as_ref().expect("tool state");
+    assert_eq!(
+        tool.title, "Completed tool",
+        "a status update keeps the title"
+    );
+    assert_eq!(
+        tool.status,
+        akerflux::domain::ToolStatus::Completed,
+        "a title-only update keeps the completed status"
+    );
+    assert_eq!(tools[0].text, "final output");
+    assert!(
+        joined(&controller, thread.id, MessageKind::Agent).contains("between tool updates"),
+        "an interleaved notification must not duplicate the tool"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn partial_middle_history_keeps_replay_order() {
+    let dir = temp_dir();
+    let marker = dir.path().join("middle-marker");
+    let store = Store::new(dir.path().join("state.json"));
+    let launch = || {
+        Controller::load(
+            Some(store.clone()),
+            fixture_with_marker("load-middle", marker.clone()),
+        )
+    };
+    let mut controller = launch();
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "middle"));
+    assert!(controller.send(thread, "seed"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent).contains("part-c")
+    });
+    assert!(controller.save().expect("save partial history"));
+    controller.shutdown();
+    drop(controller);
+    std::fs::remove_file(&marker).expect("clear first-run marker");
+
+    let mut controller = launch();
+    assert!(controller.send(thread, "second"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent).contains("load-middle-reply:second")
+    });
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(log.contains("session/load"), "{log}");
+
+    let messages = &controller.thread(thread).expect("thread").messages;
+    let position = |kind: MessageKind, needle: &str| {
+        messages
+            .iter()
+            .position(|message| message.kind == kind && message.text.contains(needle))
+            .unwrap_or_else(|| panic!("missing {kind:?} entry containing {needle:?}"))
+    };
+    let first = position(MessageKind::Agent, "part-a");
+    let middle = position(MessageKind::Agent, "part-b");
+    let last = position(MessageKind::Agent, "part-c");
+    assert!(
+        first < middle && middle < last,
+        "missing middle history must stay between its neighbours: {messages:?}"
+    );
+    assert!(
+        last < position(MessageKind::User, "second"),
+        "replay must precede the live prompt"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn interleaved_replay_chunks_do_not_duplicate_live_text() {
+    let dir = temp_dir();
+    let marker = dir.path().join("interleaved-marker");
+    let store = Store::new(dir.path().join("state.json"));
+    let launch = || {
+        Controller::load(
+            Some(store.clone()),
+            fixture_with_marker("load-interleaved", marker.clone()),
+        )
+    };
+    let mut controller = launch();
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "interleaved"));
+    assert!(controller.send(thread, "seed"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent).contains("Hello world")
+    });
+    assert_eq!(
+        texts(&controller, thread, MessageKind::Agent),
+        ["Hello world"],
+        "live chunks sharing a message ID merge across the tool update"
+    );
+    assert!(controller.save().expect("save live transcript"));
+    controller.shutdown();
+    drop(controller);
+    std::fs::remove_file(&marker).expect("clear first-run marker");
+
+    let mut controller = launch();
+    assert!(controller.send(thread, "second"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent)
+                .contains("load-interleaved-reply:second")
+    });
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(log.contains("session/load"), "{log}");
+    assert!(!log.contains("session/resume"), "{log}");
+
+    let agents = texts(&controller, thread, MessageKind::Agent);
+    assert_eq!(
+        agents
+            .iter()
+            .filter(|text| text.as_str() == "Hello world")
+            .count(),
+        1,
+        "replayed chunks must merge into the existing live message: {agents:?}"
+    );
+    assert!(
+        !agents
+            .iter()
+            .any(|text| text == "Hello " || text == "world"),
+        "replayed chunks must not duplicate the live message: {agents:?}"
+    );
+    let tools = controller
+        .thread(thread)
+        .expect("thread")
+        .messages
+        .iter()
+        .filter(|message| message.kind == MessageKind::Tool)
+        .count();
+    assert_eq!(
+        tools, 1,
+        "the interleaved tool replay must match its anchor"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn reconnect_uses_resume_and_keeps_the_local_transcript() {
+    let dir = temp_dir();
+    let marker = dir.path().join("resume-marker");
+    let store = Store::new(dir.path().join("state.json"));
+    let launch = || {
+        Controller::load(
+            Some(store.clone()),
+            fixture_with_marker("resume", marker.clone()),
+        )
+    };
+    let mut controller = launch();
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "resume"));
+    assert!(controller.send(thread, "first"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent).contains("resume-reply:first")
+    });
+    let session = controller
+        .thread(thread)
+        .and_then(|thread| thread.current_segment())
+        .and_then(|segment| segment.session_id.clone())
+        .expect("session id");
+    assert!(controller.save().expect("save resumed transcript"));
+    controller.shutdown();
+    drop(controller);
+    std::fs::remove_file(&marker).expect("clear first-run marker");
+
+    let mut controller = launch();
+    assert!(controller.send(thread, "second"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent).contains("resume-reply:second")
+    });
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(log.contains("session/resume"), "{log}");
+    assert!(!log.contains("session/new"), "{log}");
+    assert!(!log.contains("session/load"), "{log}");
+    let thread_state = controller.thread(thread).expect("thread");
+    assert_eq!(
+        thread_state
+            .current_segment()
+            .and_then(|segment| segment.session_id.as_deref()),
+        Some(session.as_str())
+    );
+    let agent = joined(&controller, thread, MessageKind::Agent);
+    assert!(agent.contains("resume-reply:first"), "{agent}");
+    assert!(agent.contains("resume-reply:second"), "{agent}");
+    assert_eq!(
+        outcomes(&controller, thread),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn failed_reconnect_keeps_cached_chat_and_never_creates_a_session() {
+    let dir = temp_dir();
+    let marker = dir.path().join("no-reconnect-marker");
+    let store = Store::new(dir.path().join("state.json"));
+    let launch = || {
+        Controller::load(
+            Some(store.clone()),
+            fixture_with_marker("no-reconnect", marker.clone()),
+        )
+    };
+    let mut controller = launch();
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "no-reconnect"));
+    assert!(controller.send(thread, "first"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent).contains("no-reconnect-reply:first")
+    });
+    assert!(controller.save().expect("save cached transcript"));
+    controller.shutdown();
+    drop(controller);
+    std::fs::remove_file(&marker).expect("clear first-run marker");
+
+    let mut controller = launch();
+    assert!(controller.send(thread, "second"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "failed"
+    });
+    let log = wait_for_marker(&marker, "closed", TIMEOUT);
+    assert!(!log.contains("session/new"), "{log}");
+    assert!(
+        !log.lines().any(|line| line.starts_with("prompt:")),
+        "{log}"
+    );
+    let thread_state = controller.thread(thread).expect("thread");
+    assert!(
+        thread_state
+            .messages
+            .iter()
+            .any(|message| message.kind == MessageKind::Agent
+                && message.text.contains("no-reconnect-reply:first")),
+        "the cached transcript must stay available"
+    );
+    assert_eq!(
+        thread_state.completed_turns.last().map(|turn| turn.outcome),
+        Some(TurnOutcome::Failed)
+    );
+    assert!(
+        joined(&controller, thread, MessageKind::Error).contains("cannot reopen this session"),
+        "{:?}",
+        joined(&controller, thread, MessageKind::Error)
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn deleting_a_chat_while_loading_never_prompts() {
+    let dir = temp_dir();
+    let marker = dir.path().join("load-delete-marker");
+    let store = Store::new(dir.path().join("state.json"));
+    let launch = || {
+        Controller::load(
+            Some(store.clone()),
+            fixture_with_marker("load-slow", marker.clone()),
+        )
+    };
+    let mut controller = launch();
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "load-delete"));
+    assert!(controller.send(thread, "first"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent).contains("load-slow-reply:first")
+    });
+    assert!(controller.save().expect("save loaded transcript"));
+    controller.shutdown();
+    drop(controller);
+    std::fs::remove_file(&marker).expect("clear first-run marker");
+
+    let mut controller = launch();
+    assert!(controller.send(thread, "must not be sent"));
+    wait_for_marker(&marker, "session/load", TIMEOUT);
+    assert!(controller.delete(thread));
+    let log = wait_for_marker(&marker, "closed", TIMEOUT);
+    assert!(
+        !log.lines().any(|line| line.starts_with("prompt:")),
+        "a deleted chat still sent its prompt during load: {log}"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn load_reconciliation_preserves_anchors_and_queued_work() {
+    let dir = temp_dir();
+    let marker = dir.path().join("load-preserve-marker");
+    let store = Store::new(dir.path().join("state.json"));
+    let launch = || {
+        Controller::load(
+            Some(store.clone()),
+            fixture_with_marker("load", marker.clone()),
+        )
+    };
+    let mut controller = launch();
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "load-preserve"));
+    assert!(controller.send(thread, "first"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "running"
+    });
+    assert!(controller.send(thread, "queued while running"));
+    assert!(controller.stop(thread));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+    });
+    assert_eq!(
+        controller
+            .thread(thread)
+            .expect("thread")
+            .queue
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>(),
+        ["queued while running"]
+    );
+    let anchors = controller
+        .thread(thread)
+        .expect("thread")
+        .completed_turns
+        .clone();
+    assert!(controller.save().expect("save cached load state"));
+    controller.shutdown();
+    drop(controller);
+    std::fs::remove_file(&marker).expect("clear first-run marker");
+
+    let mut controller = launch();
+    assert!(controller.send(thread, "second"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent).contains("load-reply:second")
+    });
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(log.contains("session/load"), "{log}");
+    assert!(!log.contains("session/new"), "{log}");
+    let load = log.find("session/load").expect("load marker");
+    let prompt = log.find("prompt:second").expect("second prompt marker");
+    assert!(
+        load < prompt,
+        "history must load before the live prompt: {log}"
+    );
+
+    let thread_state = controller.thread(thread).expect("thread");
+    assert_eq!(
+        &thread_state.completed_turns[..anchors.len()],
+        anchors.as_slice(),
+        "existing turn anchors must survive reconciliation"
+    );
+    assert_eq!(
+        thread_state
+            .queue
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>(),
+        ["queued while running"],
+        "queued work must stay pending"
+    );
+    assert!(
+        thread_state
+            .messages
+            .iter()
+            .any(|message| message.kind == MessageKind::User && message.text == "first"),
+        "the cached local prompt must survive reconciliation"
+    );
+    let agent = joined(&controller, thread, MessageKind::Agent);
+    assert!(agent.contains("history answer"), "{agent}");
+    assert!(agent.contains("load-reply:second"), "{agent}");
+    controller.shutdown();
+}

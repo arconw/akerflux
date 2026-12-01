@@ -2,8 +2,9 @@
 
 use akerflux::agents::AgentId;
 use akerflux::domain::{
-    Branch, ChatState, ContextHandoff, FinishOutcome, FinishedTurn, SendNowOutcome, SendOutcome,
-    StopOutcome, ThreadStatus, TurnEffect, TurnOutcome, TurnTicket,
+    Branch, ChatState, ContextHandoff, FinishOutcome, FinishedTurn, HistoryEntry, MessageKind,
+    SendNowOutcome, SendOutcome, StopOutcome, ThreadStatus, ToolStatus, TurnEffect, TurnOutcome,
+    TurnTicket,
 };
 use akerflux::store::{
     AgentSetting, AgentSettings, CURRENT_VERSION, PersistedState, Store, StoreError, UiSettings,
@@ -586,4 +587,109 @@ fn ui_settings_restore_panels_theme_fonts_and_expansion() {
     let mut invalid = ui;
     invalid.chat_font_size = 0.0;
     assert!(invalid.validate().is_err());
+}
+
+#[test]
+fn interleaved_replay_chunks_merge_into_one_message() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let thread_id = chat.create_thread("Replay", directory.path(), AgentId::OpenCode);
+    let first = started(chat.send(thread_id, "seed").expect("thread"));
+    {
+        let ChatState { threads, ids, .. } = &mut chat;
+        let thread = threads
+            .iter_mut()
+            .find(|thread| thread.id == thread_id)
+            .expect("thread");
+        assert!(thread.append_stream(ids, first, MessageKind::Agent, Some("answer"), "Hello "));
+        assert!(thread.apply_tool(
+            ids,
+            first,
+            "tool-a",
+            Some("Read"),
+            Some(ToolStatus::Completed),
+            None
+        ));
+        assert!(thread.append_stream(ids, first, MessageKind::Agent, Some("answer"), "world"));
+    }
+    assert_eq!(
+        applied(chat.finish_turn(thread_id, first, TurnOutcome::Completed))
+            .turn
+            .outcome,
+        TurnOutcome::Completed
+    );
+    let _second = started(chat.send(thread_id, "second").expect("thread"));
+    let ChatState { threads, ids, .. } = &mut chat;
+    let thread = threads
+        .iter_mut()
+        .find(|thread| thread.id == thread_id)
+        .expect("thread");
+    let before = thread.messages.len();
+
+    let inserted = thread.insert_history(
+        ids,
+        vec![
+            HistoryEntry::text(MessageKind::User, None, "seed"),
+            HistoryEntry::text(MessageKind::Agent, Some("answer".into()), "Hello "),
+            HistoryEntry::tool(
+                "tool-a".into(),
+                None,
+                Some("Read".into()),
+                Some(ToolStatus::Completed),
+            ),
+            HistoryEntry::text(MessageKind::Agent, Some("answer".into()), "world"),
+        ],
+    );
+
+    assert!(
+        !inserted,
+        "replay that matches the local transcript adds nothing"
+    );
+    assert_eq!(thread.messages.len(), before);
+    assert_eq!(
+        thread
+            .messages
+            .iter()
+            .filter(|message| message.kind == MessageKind::Agent)
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        ["Hello world"],
+        "interleaved chunks sharing an adapter message ID merge into one message"
+    );
+}
+
+#[test]
+fn reconnect_advances_generation_and_fences_the_previous_ticket() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let thread = chat.create_thread("Reconnect", directory.path(), AgentId::OpenCode);
+    let first = started(chat.send(thread, "first").expect("thread"));
+    let segment = chat
+        .thread(thread)
+        .and_then(|thread| thread.active_turn())
+        .map(|active| active.segment)
+        .expect("active segment");
+
+    let resumed = chat
+        .thread_mut(thread)
+        .expect("thread")
+        .reconnect_active_turn(segment)
+        .expect("active reconnect ticket");
+    assert!(resumed.generation > first.generation);
+    assert_eq!(
+        chat.thread(thread).expect("thread").active_ticket(),
+        Some(resumed)
+    );
+    assert_eq!(
+        chat.thread(thread).expect("thread").status,
+        ThreadStatus::Running
+    );
+    assert_eq!(
+        chat.finish_turn(thread, first, TurnOutcome::Completed),
+        Some(FinishOutcome::Stale)
+    );
+
+    let finished = applied(chat.finish_turn(thread, resumed, TurnOutcome::Completed));
+    assert_eq!(finished.turn.outcome, TurnOutcome::Completed);
+    assert_eq!(finished.turn.generation, resumed.generation);
 }

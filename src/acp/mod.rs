@@ -17,9 +17,11 @@ pub use transport::{
 pub use wire::{
     AGENT_METHOD_NAMES, AgentCapabilities, AuthMethod, CancelNotification, ClientCapabilities,
     ContentBlock, Implementation, InitializeRequest, InitializeResponse, LegacyCurrentModelUpdate,
-    LegacySessionModel, LegacySessionModelState, NewSessionRequest, NewSessionResponse,
+    LegacySessionModel, LegacySessionModelState, ListSessionsRequest, ListSessionsResponse,
+    LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse,
     PermissionOption, PromptRequest, PromptResponse, ProtocolVersion, RequestId,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionId, SessionNotification, SessionSetup, SessionUpdate,
-    StopReason, TextContent, ToolCall, ToolCallUpdate,
+    ResumeSessionRequest, ResumeSessionResponse, SelectedPermissionOutcome, SessionCapabilities,
+    SessionId, SessionInfo, SessionListCapabilities, SessionNotification, SessionSetup,
+    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallUpdate,
 };

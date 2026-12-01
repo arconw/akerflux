@@ -11,14 +11,15 @@ use crate::acp::wire::{
     SessionConfigSelectOptions, SessionModeState, UsageUpdate,
 };
 use crate::acp::{
-    self, ClientRequest, CloseReason, Connection, Event, Launch, PermissionOption, RequestId,
-    RpcError, SessionId, SessionUpdate, StopReason,
+    self, ClientRequest, CloseReason, Connection, Event, Launch, LoadSessionResponse,
+    PermissionOption, RequestId, ResumeSessionResponse, RpcError, SessionId, SessionInfo,
+    SessionNotification, SessionUpdate, StopReason,
 };
 use crate::agents::{AgentId, LaunchError};
 use crate::domain::{
-    ChatState, FinishOutcome, IdGenerator, MessageKind, QueueEntryId, SegmentId, SendNowOutcome,
-    SendOutcome, StopOutcome, Thread, ThreadId, ThreadStatus, ToolStatus, TurnEffect, TurnOutcome,
-    TurnTicket,
+    ChatState, FinishOutcome, HistoryEntry, IdGenerator, MessageKind, QueueEntryId, SegmentId,
+    SendNowOutcome, SendOutcome, StopOutcome, Thread, ThreadId, ThreadStatus, ToolStatus,
+    TurnEffect, TurnOutcome, TurnTicket,
 };
 use crate::store::{AgentSetting, AgentSettings, PersistedState, Store, UiSettings};
 use serde::Serialize;
@@ -29,9 +30,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
 const EVENT_POLL: Duration = Duration::from_millis(20);
 
 /// Builds the launch configuration for a stable agent identity. Tests inject a
@@ -106,6 +108,69 @@ pub struct SessionConfigState {
     pub usage: Option<ContextUsage>,
 }
 
+/// One session reported by an adapter for the sidebar import flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportSession {
+    pub agent: AgentId,
+    pub session_id: String,
+    pub workspace: PathBuf,
+    pub title: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl ImportSession {
+    /// The adapter title, or a stable fallback that still names the agent.
+    #[must_use]
+    pub fn display_title(&self) -> String {
+        self.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map_or_else(
+                || format!("{} session", self.agent.display_name()),
+                ToOwned::to_owned,
+            )
+    }
+}
+
+/// The import picker's observable state. Listing and pagination run off the UI
+/// thread; the controller only exposes the latest generation's results.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportState {
+    pub agent: Option<AgentId>,
+    pub sessions: Vec<ImportSession>,
+    pub next_cursor: Option<String>,
+    pub error: Option<String>,
+    pub loading: bool,
+    pub unsupported: bool,
+}
+
+impl ImportState {
+    #[must_use]
+    pub fn status(&self) -> &'static str {
+        if self.unsupported {
+            "unsupported"
+        } else if self.error.is_some() {
+            "error"
+        } else if self.loading {
+            if self.sessions.is_empty() {
+                "loading"
+            } else {
+                "loading-more"
+            }
+        } else if self.sessions.is_empty() {
+            "empty"
+        } else {
+            "ready"
+        }
+    }
+
+    #[must_use]
+    pub fn can_load_more(&self) -> bool {
+        !self.loading && self.next_cursor.is_some()
+    }
+}
+
 /// A user choice submitted through [`Controller::configure`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigSelection {
@@ -137,6 +202,32 @@ struct ConfigOptionTracking {
 pub(crate) enum PermissionDecision {
     Selected(String),
     Cancelled,
+}
+
+enum ImportCommand {
+    Next,
+    Shutdown,
+}
+
+enum ImportEventKind {
+    Page {
+        sessions: Vec<ImportSession>,
+        next_cursor: Option<String>,
+    },
+    Problem {
+        message: String,
+        unsupported: bool,
+    },
+}
+
+struct ImportEvent {
+    generation: u64,
+    kind: ImportEventKind,
+}
+
+struct ImportHandle {
+    generation: u64,
+    tx: Sender<ImportCommand>,
 }
 
 enum WorkerCommand {
@@ -180,6 +271,10 @@ enum WorkerEventKind {
         ticket: Option<TurnTicket>,
         update: Box<SessionUpdate>,
     },
+    Replay {
+        session: SessionId,
+        updates: Vec<SessionNotification>,
+    },
     Permission {
         session: SessionId,
         ticket: TurnTicket,
@@ -216,6 +311,7 @@ enum WorkerEventKind {
 struct WorkerEvent {
     worker: u64,
     segment: SegmentId,
+    generation: u64,
     kind: WorkerEventKind,
 }
 
@@ -254,6 +350,11 @@ pub struct Controller {
     workers: HashMap<SegmentId, WorkerHandle>,
     events_tx: Sender<WorkerEvent>,
     events_rx: Receiver<WorkerEvent>,
+    imports_tx: Sender<ImportEvent>,
+    imports_rx: Receiver<ImportEvent>,
+    import: ImportState,
+    import_worker: Option<ImportHandle>,
+    next_import: u64,
     permissions: Vec<PendingPermission>,
     configs: HashMap<ThreadId, SessionConfigState>,
     config_seq: HashMap<ThreadId, u64>,
@@ -295,6 +396,7 @@ impl Controller {
         launch: LaunchProvider,
     ) -> Self {
         let (events_tx, events_rx) = mpsc::channel();
+        let (imports_tx, imports_rx) = mpsc::channel();
         let ui = state.ui.clone();
         let agents = state.agents.clone();
         Self {
@@ -307,6 +409,11 @@ impl Controller {
             workers: HashMap::new(),
             events_tx,
             events_rx,
+            imports_tx,
+            imports_rx,
+            import: ImportState::default(),
+            import_worker: None,
+            next_import: 1,
             permissions: Vec::new(),
             configs: HashMap::new(),
             config_seq: HashMap::new(),
@@ -716,6 +823,149 @@ impl Controller {
         true
     }
 
+    /// The latest import picker state.
+    #[must_use]
+    pub fn import_state(&self) -> &ImportState {
+        &self.import
+    }
+
+    /// Starts listing sessions from an enabled adapter. The previous listing
+    /// generation is stopped, and late results are fenced by generation.
+    pub fn start_import(&mut self, agent: AgentId) -> bool {
+        self.stop_import_worker();
+        if self
+            .agents
+            .agents
+            .iter()
+            .any(|setting| setting.id == agent.as_str() && !setting.enabled)
+        {
+            self.import = ImportState {
+                agent: Some(agent),
+                error: Some(format!(
+                    "Enable {} in Settings before importing its sessions.",
+                    agent.display_name()
+                )),
+                ..ImportState::default()
+            };
+            return false;
+        }
+        let generation = self.next_import;
+        self.next_import = self.next_import.wrapping_add(1);
+        let (tx, rx) = mpsc::channel();
+        let events = self.imports_tx.clone();
+        let launch = self.launch.clone();
+        let join = thread::Builder::new()
+            .name(format!("akerflux-import-{}", agent.as_str()))
+            .spawn(move || import_main(agent, generation, launch, rx, events));
+        match join {
+            Ok(join) => {
+                self.import_worker = Some(ImportHandle { generation, tx });
+                drop(join);
+                self.import = ImportState {
+                    agent: Some(agent),
+                    loading: true,
+                    ..ImportState::default()
+                };
+                true
+            }
+            Err(error) => {
+                self.import = ImportState {
+                    agent: Some(agent),
+                    error: Some(format!("Could not start the import job: {error}")),
+                    ..ImportState::default()
+                };
+                false
+            }
+        }
+    }
+
+    /// Requests the next listing page from the current import generation.
+    pub fn import_more(&mut self) -> bool {
+        if !self.import.can_load_more() {
+            return false;
+        }
+        let Some(worker) = &self.import_worker else {
+            return false;
+        };
+        if worker.tx.send(ImportCommand::Next).is_err() {
+            self.import.error = Some("The import connection stopped.".into());
+            return false;
+        }
+        self.import.loading = true;
+        true
+    }
+
+    /// Materializes one listed session. A session is identified by agent,
+    /// opaque session ID and workspace; repeated imports select the existing
+    /// chat without replacing its local title or transcript.
+    pub fn import_session(&mut self, index: usize) -> Result<ThreadId, String> {
+        let session = self
+            .import
+            .sessions
+            .get(index)
+            .cloned()
+            .ok_or_else(|| "the selected session is no longer listed".to_owned())?;
+        self.materialize_import(session)
+    }
+
+    /// Materializes the picker's selected session and closes the picker on
+    /// success. UI actions call this once so the controller is not borrowed
+    /// again while the first borrow is still alive.
+    pub fn select_import(&mut self, index: usize) -> Result<ThreadId, String> {
+        let result = self.import_session(index);
+        if result.is_ok() {
+            self.close_import();
+        }
+        result
+    }
+
+    fn materialize_import(&mut self, session: ImportSession) -> Result<ThreadId, String> {
+        if !session.workspace.is_absolute() {
+            return Err(format!(
+                "{} reported a relative workspace for this session.",
+                session.agent.display_name()
+            ));
+        }
+        if let Some(existing) = self.chat.threads.iter().find(|thread| {
+            thread.workspace == session.workspace
+                && thread.segments.iter().any(|segment| {
+                    segment.agent == session.agent
+                        && segment.session_id.as_deref() == Some(session.session_id.as_str())
+                })
+        }) {
+            let id = existing.id;
+            self.chat.select(id);
+            self.touch();
+            return Ok(id);
+        }
+        let ChatState { threads, ids, .. } = &mut self.chat;
+        let id = ids.thread();
+        let mut thread = Thread::new(
+            id,
+            session.display_title(),
+            &session.workspace,
+            session.agent,
+        );
+        let segment = thread.add_segment(ids, session.agent);
+        thread.bind_imported_session(segment, session.session_id);
+        threads.insert(0, thread);
+        self.chat.selection = Some(id);
+        self.touch();
+        Ok(id)
+    }
+
+    /// Stops listing and clears the picker's transient state.
+    pub fn close_import(&mut self) {
+        self.stop_import_worker();
+        self.import = ImportState::default();
+    }
+
+    fn stop_import_worker(&mut self) {
+        if let Some(worker) = self.import_worker.take() {
+            let _ = worker.tx.send(ImportCommand::Shutdown);
+        }
+    }
+
     /// The first queued permission for a thread, if any.
     #[must_use]
     pub fn permission_for(&self, thread: ThreadId) -> Option<PermissionView> {
@@ -765,6 +1015,9 @@ impl Controller {
         while let Ok(event) = self.events_rx.try_recv() {
             changed |= self.apply(event);
         }
+        while let Ok(event) = self.imports_rx.try_recv() {
+            changed |= self.apply_import(event);
+        }
         if changed {
             self.touch();
         }
@@ -796,6 +1049,7 @@ impl Controller {
 
     /// Stops every worker and drops outstanding permissions.
     pub fn shutdown(&mut self) {
+        self.close_import();
         for (_, mut worker) in self.workers.drain() {
             worker.stop.store(true, Ordering::SeqCst);
             let _ = worker.tx.send(WorkerCommand::Shutdown);
@@ -836,11 +1090,18 @@ impl Controller {
         let Some(thread_id) = self.thread_for_segment(ticket.segment) else {
             return;
         };
-        let Some((agent, workspace)) = self.chat.thread(thread_id).and_then(|thread| {
-            thread
-                .segment(ticket.segment)
-                .map(|segment| (segment.agent, thread.workspace.clone()))
-        }) else {
+        let Some((agent, workspace, session_id, transcript_known)) =
+            self.chat.thread(thread_id).and_then(|thread| {
+                thread.segment(ticket.segment).map(|segment| {
+                    (
+                        segment.agent,
+                        thread.workspace.clone(),
+                        segment.session_id.clone(),
+                        segment.history_known,
+                    )
+                })
+            })
+        else {
             return;
         };
 
@@ -862,13 +1123,25 @@ impl Controller {
             let _ = previous.tx.send(WorkerCommand::Shutdown);
         }
 
+        let existing = session_id.map(|session_id| ExistingSession {
+            session_id,
+            transcript_known,
+        });
+        let worker_ticket = if existing.is_some() {
+            self.chat
+                .thread_mut(thread_id)
+                .and_then(|thread| thread.reconnect_active_turn(ticket.segment))
+                .unwrap_or(ticket)
+        } else {
+            ticket
+        };
+
         let worker_id = self.next_worker;
         self.next_worker = self.next_worker.wrapping_add(1);
         let (tx, rx) = mpsc::channel();
         let events = self.events_tx.clone();
         let launch = self.launch.clone();
         let segment = ticket.segment;
-        let worker_ticket = ticket;
         let stop = Arc::new(AtomicBool::new(false));
         let setup = WorkerSetup {
             worker: worker_id,
@@ -877,6 +1150,7 @@ impl Controller {
             workspace,
             ticket: worker_ticket,
             text,
+            existing,
             stop: Arc::clone(&stop),
         };
         let join = thread::Builder::new()
@@ -908,9 +1182,51 @@ impl Controller {
                 );
                 self.fail_turn(
                     thread_id,
-                    ticket,
+                    worker_ticket,
                     format!("Could not start a worker: {error}"),
                 );
+            }
+        }
+    }
+
+    fn apply_import(&mut self, event: ImportEvent) -> bool {
+        if self
+            .import_worker
+            .as_ref()
+            .is_none_or(|worker| worker.generation != event.generation)
+        {
+            return false;
+        }
+        match event.kind {
+            ImportEventKind::Page {
+                sessions,
+                next_cursor,
+            } => {
+                for session in sessions {
+                    let duplicate = self.import.sessions.iter().any(|existing| {
+                        existing.agent == session.agent
+                            && existing.session_id == session.session_id
+                            && existing.workspace == session.workspace
+                    });
+                    if !duplicate {
+                        self.import.sessions.push(session);
+                    }
+                }
+                self.import.next_cursor = next_cursor;
+                self.import.loading = false;
+                self.import.error = None;
+                self.import.unsupported = false;
+                true
+            }
+            ImportEventKind::Problem {
+                message,
+                unsupported,
+            } => {
+                self.import.loading = false;
+                self.import.next_cursor = None;
+                self.import.error = Some(message);
+                self.import.unsupported = unsupported;
+                true
             }
         }
     }
@@ -921,6 +1237,17 @@ impl Controller {
             .get(&event.segment)
             .is_none_or(|worker| worker.worker != event.worker)
         {
+            return false;
+        }
+        let Some(thread_id) = self.thread_for_segment(event.segment) else {
+            return false;
+        };
+        let generation_matches = self
+            .chat
+            .thread(thread_id)
+            .and_then(|thread| thread.segment(event.segment))
+            .is_some_and(|segment| segment.generation == event.generation);
+        if !generation_matches {
             return false;
         }
         match event.kind {
@@ -1008,6 +1335,21 @@ impl Controller {
                         apply_update(thread, ids, ticket, update)
                     }
                 }
+            }
+            WorkerEventKind::Replay { session, updates } => {
+                let session_ok = self
+                    .chat
+                    .thread(thread_id)
+                    .is_some_and(|thread| session_matches(thread, event.segment, &session));
+                if !session_ok {
+                    return false;
+                }
+                let entries = history_entries(updates);
+                let ChatState { threads, ids, .. } = &mut self.chat;
+                let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) else {
+                    return false;
+                };
+                thread.insert_history(ids, entries)
             }
             WorkerEventKind::Permission {
                 session,
@@ -2003,6 +2345,244 @@ fn close_reason(reason: &CloseReason) -> String {
     }
 }
 
+fn send_worker_event(
+    events: &Sender<WorkerEvent>,
+    worker: u64,
+    segment: SegmentId,
+    generation: u64,
+    kind: WorkerEventKind,
+) -> bool {
+    events
+        .send(WorkerEvent {
+            worker,
+            segment,
+            generation,
+            kind,
+        })
+        .is_ok()
+}
+
+fn history_entries(updates: Vec<SessionNotification>) -> Vec<HistoryEntry> {
+    let mut entries = Vec::new();
+    for notification in updates {
+        match notification.update {
+            SessionUpdate::UserMessageChunk(chunk) => {
+                if let Some(text) = content_text(&chunk.content) {
+                    entries.push(HistoryEntry::text(
+                        MessageKind::User,
+                        chunk.message_id.as_ref().map(ToString::to_string),
+                        text,
+                    ));
+                }
+            }
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                if let Some(text) = content_text(&chunk.content) {
+                    entries.push(HistoryEntry::text(
+                        MessageKind::Agent,
+                        chunk.message_id.as_ref().map(ToString::to_string),
+                        text,
+                    ));
+                }
+            }
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                if let Some(text) = content_text(&chunk.content) {
+                    entries.push(HistoryEntry::text(
+                        MessageKind::Thinking,
+                        chunk.message_id.as_ref().map(ToString::to_string),
+                        text,
+                    ));
+                }
+            }
+            SessionUpdate::ToolCall(tool) => {
+                entries.push(HistoryEntry::tool(
+                    tool.tool_call_id.to_string(),
+                    Some(tool_content_text(&tool.content)),
+                    Some(tool.title.clone()),
+                    Some(tool_status(tool.status)),
+                ));
+            }
+            SessionUpdate::ToolCallUpdate(update) => {
+                entries.push(HistoryEntry::tool(
+                    update.tool_call_id.to_string(),
+                    update
+                        .fields
+                        .content
+                        .as_ref()
+                        .map(|content| tool_content_text(content)),
+                    update.fields.title,
+                    update.fields.status.map(tool_status),
+                ));
+            }
+            SessionUpdate::Plan(plan) => entries.push(HistoryEntry::text(
+                MessageKind::Plan,
+                Some("plan".into()),
+                plan_text(&plan.entries),
+            )),
+            SessionUpdate::PlanUpdate(update) => match update.plan {
+                acp::wire::PlanUpdateContent::Markdown(markdown) => entries.push(
+                    HistoryEntry::text(MessageKind::Plan, Some("plan".into()), markdown.content),
+                ),
+                acp::wire::PlanUpdateContent::Items(items) => entries.push(HistoryEntry::text(
+                    MessageKind::Plan,
+                    Some("plan".into()),
+                    plan_text(&items.entries),
+                )),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    entries
+}
+
+struct ImportProblem {
+    message: String,
+    unsupported: bool,
+}
+
+fn import_main(
+    agent: AgentId,
+    generation: u64,
+    launch: LaunchProvider,
+    commands: Receiver<ImportCommand>,
+    events: Sender<ImportEvent>,
+) {
+    let result = (|| -> Result<(), ImportProblem> {
+        let launch = launch(agent).map_err(|error| ImportProblem {
+            message: error.to_string(),
+            unsupported: false,
+        })?;
+        let connection = Connection::spawn(launch).map_err(|error| ImportProblem {
+            message: error.to_string(),
+            unsupported: false,
+        })?;
+        let initialized = match connection.initialize(IMPORT_TIMEOUT) {
+            Ok(response) => response,
+            Err(error) => {
+                let _ = connection.shutdown();
+                return Err(ImportProblem {
+                    message: error.to_string(),
+                    unsupported: false,
+                });
+            }
+        };
+        if initialized
+            .agent_capabilities
+            .session_capabilities
+            .list
+            .is_none()
+        {
+            let _ = connection.shutdown();
+            return Err(ImportProblem {
+                message: format!(
+                    "{} does not advertise session listing. Update the adapter or start a new chat.",
+                    agent.display_name()
+                ),
+                unsupported: true,
+            });
+        }
+        let mut cursor: Option<String> = None;
+        loop {
+            match import_page(&connection, agent, cursor.as_deref()) {
+                Ok((sessions, next_cursor)) => {
+                    cursor = next_cursor.clone();
+                    if events
+                        .send(ImportEvent {
+                            generation,
+                            kind: ImportEventKind::Page {
+                                sessions,
+                                next_cursor,
+                            },
+                        })
+                        .is_err()
+                    {
+                        let _ = connection.shutdown();
+                        return Ok(());
+                    }
+                }
+                Err(problem) => {
+                    let _ = connection.shutdown();
+                    let _ = events.send(ImportEvent {
+                        generation,
+                        kind: ImportEventKind::Problem {
+                            message: problem.message,
+                            unsupported: problem.unsupported,
+                        },
+                    });
+                    return Ok(());
+                }
+            }
+            match commands.recv() {
+                Ok(ImportCommand::Next) => {}
+                Ok(ImportCommand::Shutdown) | Err(_) => break,
+            }
+        }
+        let _ = connection.shutdown();
+        Ok(())
+    })();
+    if let Err(problem) = result {
+        let _ = events.send(ImportEvent {
+            generation,
+            kind: ImportEventKind::Problem {
+                message: problem.message,
+                unsupported: problem.unsupported,
+            },
+        });
+    }
+}
+
+fn import_page(
+    connection: &Connection,
+    agent: AgentId,
+    cursor: Option<&str>,
+) -> Result<(Vec<ImportSession>, Option<String>), ImportProblem> {
+    let response = connection
+        .list_sessions(None, cursor, IMPORT_TIMEOUT)
+        .map_err(|error| {
+            let unsupported = rpc_code(&error) == Some(-32601);
+            let message = if unsupported {
+                format!(
+                    "{} does not support session listing. Update the adapter or start a new chat.",
+                    agent.display_name()
+                )
+            } else {
+                session_setup_error(agent, &error, &[])
+            };
+            ImportProblem {
+                message,
+                unsupported,
+            }
+        })?;
+    let sessions = response
+        .sessions
+        .into_iter()
+        .map(|session| import_session_from(agent, session))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((sessions, response.next_cursor))
+}
+
+fn import_session_from(
+    agent: AgentId,
+    session: SessionInfo,
+) -> Result<ImportSession, ImportProblem> {
+    if !session.cwd.is_absolute() {
+        return Err(ImportProblem {
+            message: format!(
+                "{} reported a session with a relative workspace.",
+                agent.display_name()
+            ),
+            unsupported: false,
+        });
+    }
+    Ok(ImportSession {
+        agent,
+        session_id: session.session_id.to_string(),
+        workspace: session.cwd,
+        title: session.title,
+        updated_at: session.updated_at,
+    })
+}
+
 enum PendingConfigRequest {
     Option { seq: u64, option_id: String },
     Mode { seq: u64, option_id: String },
@@ -2012,6 +2592,7 @@ enum PendingConfigRequest {
 struct Worker {
     worker: u64,
     segment: SegmentId,
+    generation: u64,
     session: SessionId,
     connection: Connection,
     current: Option<(TurnTicket, RequestId)>,
@@ -2023,13 +2604,13 @@ struct Worker {
 
 impl Worker {
     fn send(&self, kind: WorkerEventKind) -> bool {
-        self.events
-            .send(WorkerEvent {
-                worker: self.worker,
-                segment: self.segment,
-                kind,
-            })
-            .is_ok()
+        send_worker_event(
+            &self.events,
+            self.worker,
+            self.segment,
+            self.generation,
+            kind,
+        )
     }
 
     fn prompt(&mut self, ticket: TurnTicket, text: String) {
@@ -2259,6 +2840,12 @@ fn permission_options(options: &[PermissionOption]) -> (Vec<String>, Vec<String>
         .unzip()
 }
 
+#[derive(Clone, Debug)]
+struct ExistingSession {
+    session_id: String,
+    transcript_known: bool,
+}
+
 struct WorkerSetup {
     worker: u64,
     segment: SegmentId,
@@ -2266,6 +2853,7 @@ struct WorkerSetup {
     workspace: PathBuf,
     ticket: TurnTicket,
     text: String,
+    existing: Option<ExistingSession>,
     stop: Arc<AtomicBool>,
 }
 
@@ -2276,6 +2864,7 @@ enum SetupOutcome {
         config_options: Vec<SessionConfigOption>,
         modes: Option<Box<SessionModeState>>,
         models: Option<Box<LegacySessionModelState>>,
+        replay: Vec<SessionNotification>,
         pending: Vec<WorkerCommand>,
     },
     Stopped {
@@ -2296,48 +2885,86 @@ fn worker_main(
         workspace,
         ticket,
         text,
+        existing,
         stop,
     } = setup;
-    let outcome = match setup_connection(agent, &workspace, &launch, &stop, &commands) {
+    let generation = ticket.generation;
+    let outcome = match setup_connection(
+        agent,
+        &workspace,
+        existing.as_ref(),
+        &launch,
+        &stop,
+        &commands,
+    ) {
         Ok(outcome) => outcome,
         Err(message) => {
-            let _ = events.send(WorkerEvent {
+            let _ = send_worker_event(
+                &events,
                 worker,
                 segment,
-                kind: WorkerEventKind::SetupFailed { ticket, message },
-            });
+                generation,
+                WorkerEventKind::SetupFailed { ticket, message },
+            );
             return;
         }
     };
-    let (connection, session, config_options, modes, models, mut pending) = match outcome {
+    let (connection, session, config_options, modes, models, replay, mut pending) = match outcome {
         SetupOutcome::Ready {
             connection,
             session,
             config_options,
             modes,
             models,
+            replay,
             pending,
-        } => (connection, session, config_options, modes, models, pending),
+        } => (
+            connection,
+            session,
+            config_options,
+            modes,
+            models,
+            replay,
+            pending,
+        ),
         SetupOutcome::Stopped { pending } => {
             if pending
                 .iter()
                 .any(|command| matches!(command, WorkerCommand::Cancel))
             {
-                let _ = events.send(WorkerEvent {
+                let _ = send_worker_event(
+                    &events,
                     worker,
                     segment,
-                    kind: WorkerEventKind::PromptFinished {
+                    generation,
+                    WorkerEventKind::PromptFinished {
                         ticket,
                         result: Ok(StopReason::Cancelled),
                     },
-                });
+                );
             }
             return;
         }
     };
+    if !replay.is_empty()
+        && !send_worker_event(
+            &events,
+            worker,
+            segment,
+            generation,
+            WorkerEventKind::Replay {
+                session: session.clone(),
+                updates: replay,
+            },
+        )
+    {
+        let _ = connection.shutdown();
+        return;
+    }
     let mut worker = Worker {
         worker,
         segment,
+        generation,
         session: session.clone(),
         connection,
         current: None,
@@ -2513,6 +3140,7 @@ fn worker_main(
 fn setup_connection(
     agent: AgentId,
     workspace: &Path,
+    existing: Option<&ExistingSession>,
     launch: &LaunchProvider,
     stop: &AtomicBool,
     commands: &Receiver<WorkerCommand>,
@@ -2541,6 +3169,57 @@ fn setup_connection(
         let _ = connection.shutdown();
         return Ok(SetupOutcome::Stopped { pending });
     }
+    if let Some(existing) = existing {
+        let session_id = SessionId::new(existing.session_id.as_str());
+        let resume = initialized
+            .agent_capabilities
+            .session_capabilities
+            .resume
+            .is_some();
+        let load = initialized.agent_capabilities.load_session;
+        if resume && existing.transcript_known {
+            return resume_existing(
+                connection,
+                agent,
+                &session_id,
+                workspace,
+                &initialized.auth_methods,
+                stop,
+                commands,
+                pending,
+            );
+        }
+        if load {
+            return load_existing(
+                connection,
+                agent,
+                &session_id,
+                workspace,
+                stop,
+                commands,
+                pending,
+            );
+        }
+        if resume {
+            return resume_existing(
+                connection,
+                agent,
+                &session_id,
+                workspace,
+                &initialized.auth_methods,
+                stop,
+                commands,
+                pending,
+            );
+        }
+        let _ = connection.shutdown();
+        return Err(format!(
+            "{} cannot reopen this session: the adapter advertises neither session/load nor \
+             session/resume. The cached chat stays available; start a new chat or update the \
+             adapter.",
+            agent.display_name()
+        ));
+    }
     let response = match connection.new_session(workspace, SETUP_TIMEOUT) {
         Ok(response) => response,
         Err(error) => {
@@ -2562,8 +3241,144 @@ fn setup_connection(
         config_options: response.config_options.unwrap_or_default(),
         modes: response.modes.map(Box::new),
         models: response.models.map(Box::new),
+        replay: Vec::new(),
         pending,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resume_existing(
+    connection: Connection,
+    agent: AgentId,
+    session_id: &SessionId,
+    workspace: &Path,
+    auth_methods: &[acp::AuthMethod],
+    stop: &AtomicBool,
+    commands: &Receiver<WorkerCommand>,
+    mut pending: Vec<WorkerCommand>,
+) -> Result<SetupOutcome, String> {
+    let response: ResumeSessionResponse =
+        match connection.resume_session(session_id, workspace, SETUP_TIMEOUT) {
+            Ok(response) => response,
+            Err(error) => {
+                let _ = connection.shutdown();
+                return Err(session_setup_error(agent, &error, auth_methods));
+            }
+        };
+    if !setup_allows_continue(stop, commands, &mut pending) {
+        let _ = connection.shutdown();
+        return Ok(SetupOutcome::Stopped { pending });
+    }
+    Ok(SetupOutcome::Ready {
+        connection,
+        session: session_id.clone(),
+        config_options: response.config_options.unwrap_or_default(),
+        modes: response.modes.map(Box::new),
+        models: None,
+        replay: Vec::new(),
+        pending,
+    })
+}
+
+fn load_existing(
+    connection: Connection,
+    agent: AgentId,
+    session_id: &SessionId,
+    workspace: &Path,
+    stop: &AtomicBool,
+    commands: &Receiver<WorkerCommand>,
+    mut pending: Vec<WorkerCommand>,
+) -> Result<SetupOutcome, String> {
+    let request_id = match connection.start_load_session(session_id, workspace) {
+        Ok(id) => id,
+        Err(error) => {
+            let _ = connection.shutdown();
+            return Err(format!("session/load could not start: {error}"));
+        }
+    };
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let mut replay = Vec::new();
+    loop {
+        if !setup_allows_continue(stop, commands, &mut pending) {
+            let _ = connection.shutdown();
+            return Ok(SetupOutcome::Stopped { pending });
+        }
+        if Instant::now() >= deadline {
+            let _ = connection.shutdown();
+            return Err(format!(
+                "session/load timed out after {} s",
+                SETUP_TIMEOUT.as_secs()
+            ));
+        }
+        match connection.recv_event(EVENT_POLL) {
+            Ok(Event::SessionUpdate(notification)) => {
+                if notification.session_id == *session_id {
+                    replay.push(*notification);
+                }
+            }
+            Ok(Event::ClientRequest(request)) => {
+                if request.method() == acp::wire::CLIENT_METHOD_NAMES.session_request_permission {
+                    let _ = request.respond_permission(acp::RequestPermissionOutcome::Cancelled);
+                } else {
+                    let _ = request.respond_method_not_found();
+                }
+            }
+            Ok(Event::Response(response)) if response.id == request_id => match response.result {
+                Ok(value) => match serde_json::from_value::<LoadSessionResponse>(value) {
+                    Ok(response) => {
+                        if !setup_allows_continue(stop, commands, &mut pending) {
+                            let _ = connection.shutdown();
+                            return Ok(SetupOutcome::Stopped { pending });
+                        }
+                        return Ok(SetupOutcome::Ready {
+                            connection,
+                            session: session_id.clone(),
+                            config_options: response.config_options.unwrap_or_default(),
+                            modes: response.modes.map(Box::new),
+                            models: None,
+                            replay,
+                            pending,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = connection.shutdown();
+                        return Err(format!(
+                            "invalid session/load response at line {} column {}",
+                            error.line(),
+                            error.column()
+                        ));
+                    }
+                },
+                Err(error) => {
+                    let _ = connection.shutdown();
+                    let message = if error.code == -32601 {
+                        format!(
+                            "{} does not support session/load; update the adapter or start a new chat.",
+                            agent.display_name()
+                        )
+                    } else {
+                        format!("session/load failed: {error}")
+                    };
+                    return Err(message);
+                }
+            },
+            Ok(Event::Response(_))
+            | Ok(Event::LegacyCurrentModelUpdate(_))
+            | Ok(Event::ProtocolError(_)) => {}
+            Ok(Event::Closed(reason)) => {
+                let _ = connection.shutdown();
+                return Err(format!(
+                    "session/load disconnected: {}",
+                    close_reason(&reason)
+                ));
+            }
+            Err(acp::EventRecvError::Timeout) => {}
+            Err(acp::EventRecvError::Closed) => {
+                let _ = connection.shutdown();
+                return Err("session/load disconnected: the event stream closed".into());
+            }
+        }
+    }
 }
 
 /// Drains commands that arrived while the handshake blocked. Returns `false`

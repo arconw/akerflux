@@ -9,7 +9,7 @@ mod state;
 mod thread;
 
 pub use ids::{IdGenerator, MessageId, QueueEntryId, SegmentId, ThreadId, TurnId};
-pub use message::{Message, MessageKind, ToolState, ToolStatus};
+pub use message::{HistoryEntry, Message, MessageKind, ToolState, ToolStatus};
 pub use state::ChatState;
 pub use thread::{
     ActiveTurn, Branch, CompletedTurn, ContextHandoff, FinishOutcome, FinishedTurn, QueueEntry,
