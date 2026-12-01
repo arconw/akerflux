@@ -1,0 +1,661 @@
+//! A thread, its session segments, transcript, queue and turn transitions.
+//!
+//! The domain only returns [`TurnEffect`] values. The controller performs them
+//! off the UI thread and must reject results whose [`TurnTicket`] no longer
+//! matches [`Thread::active_ticket`], which fences stale ACP events and
+//! cancelled prompts.
+
+use super::ids::{IdGenerator, MessageId, QueueEntryId, SegmentId, ThreadId, TurnId};
+use super::message::{Message, MessageKind};
+use crate::agents::AgentId;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+/// The chat state machine from the architecture document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    Idle,
+    Running,
+    Cancelling,
+}
+
+/// How a prompt ended. Restored in-flight work becomes [`TurnOutcome::Interrupted`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Completed,
+    Cancelled,
+    Failed,
+    Interrupted,
+}
+
+/// One adapter binding. The opaque ACP session ID stays scoped to this segment;
+/// `generation` fences events from an earlier binding or reconnection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Segment {
+    pub id: SegmentId,
+    pub agent: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub generation: u64,
+}
+
+impl Segment {
+    #[must_use]
+    pub fn new(id: SegmentId, agent: AgentId) -> Self {
+        Self {
+            id,
+            agent,
+            session_id: None,
+            generation: 1,
+        }
+    }
+
+    pub fn bind_session(&mut self, session_id: impl Into<String>) {
+        self.session_id = Some(session_id.into());
+    }
+
+    /// Invalidates work started against the previous session binding. Callers
+    /// use [`Thread::advance_segment_generation`] so the active turn is fenced.
+    fn advance_generation(&mut self) -> u64 {
+        self.generation = self.generation.saturating_add(1);
+        self.generation
+    }
+}
+
+/// Fork ancestry. `anchor` is the completed turn the new thread branched from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Branch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<TurnId>,
+}
+
+/// Transcript context carried into another thread or CLI. The first target
+/// prompt consumes it; later tasks materialize and verify delivery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextHandoff {
+    pub source: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<TurnId>,
+    pub pending: bool,
+}
+
+/// A queued prompt. Queue order is dispatch order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueEntry {
+    pub id: QueueEntryId,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveTurn {
+    pub id: TurnId,
+    pub segment: SegmentId,
+    pub generation: u64,
+    pub prompt: MessageId,
+    pub cancel_requested: bool,
+}
+
+impl ActiveTurn {
+    #[must_use]
+    pub fn ticket(&self, thread: ThreadId) -> TurnTicket {
+        TurnTicket {
+            thread,
+            turn: self.id,
+            segment: self.segment,
+            generation: self.generation,
+        }
+    }
+}
+
+/// A finished turn retained as a branch anchor even after its segment changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletedTurn {
+    pub id: TurnId,
+    pub segment: SegmentId,
+    pub generation: u64,
+    pub prompt: MessageId,
+    pub outcome: TurnOutcome,
+}
+
+/// The identity a controller attaches to every asynchronous effect and ACP
+/// event. A mismatch means the effect is stale and must be dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TurnTicket {
+    pub thread: ThreadId,
+    pub turn: TurnId,
+    pub segment: SegmentId,
+    pub generation: u64,
+}
+
+/// Work the controller has to perform outside the domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnEffect {
+    Start { ticket: TurnTicket, text: String },
+    Cancel { ticket: TurnTicket },
+}
+
+impl TurnEffect {
+    #[must_use]
+    pub fn ticket(&self) -> TurnTicket {
+        match self {
+            Self::Start { ticket, .. } | Self::Cancel { ticket } => *ticket,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendOutcome {
+    Started(TurnEffect),
+    Queued(QueueEntryId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopOutcome {
+    Cancel(TurnEffect),
+    AlreadyCancelling,
+    Idle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendNowOutcome {
+    Started(TurnEffect),
+    Cancelling(TurnEffect),
+    Deferred,
+    NotFound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinishedTurn {
+    pub turn: CompletedTurn,
+    pub next: Option<TurnEffect>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FinishOutcome {
+    Applied(FinishedTurn),
+    Stale,
+}
+
+/// A chat thread with its own local title, workspace, agent binding, transcript,
+/// queue and ancestry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: ThreadId,
+    pub title: String,
+    pub workspace: PathBuf,
+    pub agent: AgentId,
+    #[serde(default)]
+    pub segments: Vec<Segment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_segment: Option<SegmentId>,
+    #[serde(default)]
+    pub messages: Vec<Message>,
+    #[serde(default)]
+    pub completed_turns: Vec<CompletedTurn>,
+    #[serde(default)]
+    pub branch: Branch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<ContextHandoff>,
+    #[serde(default)]
+    pub queue: Vec<QueueEntry>,
+    pub status: ThreadStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_turn: Option<ActiveTurn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_send_now: Option<QueueEntryId>,
+    #[serde(default)]
+    pub dispatch_paused: bool,
+}
+
+impl Thread {
+    #[must_use]
+    pub fn new(
+        id: ThreadId,
+        title: impl Into<String>,
+        workspace: impl Into<PathBuf>,
+        agent: AgentId,
+    ) -> Self {
+        Self {
+            id,
+            title: title.into(),
+            workspace: workspace.into(),
+            agent,
+            segments: Vec::new(),
+            active_segment: None,
+            messages: Vec::new(),
+            completed_turns: Vec::new(),
+            branch: Branch::default(),
+            handoff: None,
+            queue: Vec::new(),
+            status: ThreadStatus::Idle,
+            active_turn: None,
+            pending_send_now: None,
+            dispatch_paused: false,
+        }
+    }
+
+    #[must_use]
+    pub fn active_turn(&self) -> Option<&ActiveTurn> {
+        self.active_turn.as_ref()
+    }
+
+    #[must_use]
+    pub fn active_ticket(&self) -> Option<TurnTicket> {
+        self.active_turn.as_ref().map(|turn| turn.ticket(self.id))
+    }
+
+    #[must_use]
+    pub fn is_current(&self, ticket: TurnTicket) -> bool {
+        self.active_ticket() == Some(ticket)
+    }
+
+    #[must_use]
+    pub fn segment(&self, id: SegmentId) -> Option<&Segment> {
+        self.segments.iter().find(|segment| segment.id == id)
+    }
+
+    pub fn segment_mut(&mut self, id: SegmentId) -> Option<&mut Segment> {
+        self.segments.iter_mut().find(|segment| segment.id == id)
+    }
+
+    #[must_use]
+    pub fn current_segment(&self) -> Option<&Segment> {
+        self.active_segment.and_then(|id| self.segment(id))
+    }
+
+    /// Adds a segment and makes it active. A CLI switch keeps earlier segments
+    /// and their transcript bindings.
+    pub fn add_segment(&mut self, ids: &mut IdGenerator, agent: AgentId) -> SegmentId {
+        let segment = Segment::new(ids.segment(), agent);
+        let id = segment.id;
+        self.segments.push(segment);
+        self.active_segment = Some(id);
+        id
+    }
+
+    pub fn bind_session(&mut self, segment: SegmentId, session_id: impl Into<String>) -> bool {
+        self.segment_mut(segment).is_some_and(|segment| {
+            segment.bind_session(session_id);
+            true
+        })
+    }
+
+    /// Advances a segment's lifecycle generation. When that segment owns the
+    /// active turn, the turn is settled as an interrupted anchor and its ticket
+    /// stops matching, so late events and effects from the previous binding are
+    /// dropped. Pending queue work stays available for explicit recovery.
+    pub fn advance_segment_generation(&mut self, segment: SegmentId) -> Option<CompletedTurn> {
+        let is_active = self
+            .active_turn
+            .as_ref()
+            .is_some_and(|active| active.segment == segment);
+        self.segment_mut(segment)?.advance_generation();
+        if !is_active {
+            return None;
+        }
+        let active = self
+            .active_turn
+            .take()
+            .expect("the active turn was checked above");
+        let completed = CompletedTurn {
+            id: active.id,
+            segment: active.segment,
+            generation: active.generation,
+            prompt: active.prompt,
+            outcome: TurnOutcome::Interrupted,
+        };
+        self.completed_turns.push(completed.clone());
+        self.status = ThreadStatus::Idle;
+        self.dispatch_paused = true;
+        self.pending_send_now = None;
+        Some(completed)
+    }
+
+    /// Starts a prompt or queues it when the thread is busy. The queue accepts
+    /// work while cancelling as well, so nothing is lost during send-now.
+    pub fn send(&mut self, ids: &mut IdGenerator, text: impl Into<String>) -> SendOutcome {
+        let text = text.into();
+        if self.status == ThreadStatus::Idle {
+            SendOutcome::Started(self.begin_turn(ids, text))
+        } else {
+            SendOutcome::Queued(self.enqueue(ids, text))
+        }
+    }
+
+    /// Stops the active prompt and pauses automatic queue dispatch. A second
+    /// stop is a no-op; the controller must not send a duplicate cancel.
+    pub fn stop(&mut self) -> StopOutcome {
+        self.dispatch_paused = true;
+        self.pending_send_now = None;
+        let Some(active) = self.active_turn.as_mut() else {
+            return StopOutcome::Idle;
+        };
+        if self.status == ThreadStatus::Cancelling {
+            return StopOutcome::AlreadyCancelling;
+        }
+        self.status = ThreadStatus::Cancelling;
+        active.cancel_requested = true;
+        StopOutcome::Cancel(TurnEffect::Cancel {
+            ticket: active.ticket(self.id),
+        })
+    }
+
+    /// Moves the selected entry to the front and starts it as soon as the
+    /// current prompt resolves or its connection is torn down. Idle threads
+    /// start it immediately. Sending now also resumes automatic dispatch.
+    pub fn send_now(&mut self, ids: &mut IdGenerator, entry: QueueEntryId) -> SendNowOutcome {
+        let Some(index) = self.queue.iter().position(|queued| queued.id == entry) else {
+            return SendNowOutcome::NotFound;
+        };
+        if index > 0 {
+            let queued = self.queue.remove(index);
+            self.queue.insert(0, queued);
+        }
+        self.dispatch_paused = false;
+        match self.status {
+            ThreadStatus::Idle => {
+                let queued = self.queue.remove(0);
+                SendNowOutcome::Started(self.begin_turn(ids, queued.text))
+            }
+            ThreadStatus::Running => {
+                self.status = ThreadStatus::Cancelling;
+                self.pending_send_now = Some(entry);
+                let active = self
+                    .active_turn
+                    .as_mut()
+                    .expect("a running thread has an active turn");
+                active.cancel_requested = true;
+                SendNowOutcome::Cancelling(TurnEffect::Cancel {
+                    ticket: active.ticket(self.id),
+                })
+            }
+            ThreadStatus::Cancelling => {
+                self.pending_send_now = Some(entry);
+                SendNowOutcome::Deferred
+            }
+        }
+    }
+
+    /// Replaces queued text in place. Returns `false` for an unknown entry.
+    pub fn edit_queue(&mut self, entry: QueueEntryId, text: impl Into<String>) -> bool {
+        let Some(queued) = self.queue.iter_mut().find(|queued| queued.id == entry) else {
+            return false;
+        };
+        queued.text = text.into();
+        true
+    }
+
+    pub fn remove_queue(&mut self, entry: QueueEntryId) -> Option<QueueEntry> {
+        let index = self.queue.iter().position(|queued| queued.id == entry)?;
+        let queued = self.queue.remove(index);
+        if self.pending_send_now == Some(entry) {
+            self.pending_send_now = None;
+        }
+        Some(queued)
+    }
+
+    /// Applies a terminal prompt result. Stale tickets are ignored. A pending
+    /// send-now wins over the pause; otherwise only an unpaused queue dispatches.
+    /// Failed or interrupted turns pause automatic dispatch and keep the queue.
+    pub fn finish_turn(
+        &mut self,
+        ids: &mut IdGenerator,
+        ticket: TurnTicket,
+        outcome: TurnOutcome,
+    ) -> FinishOutcome {
+        if !self.is_current(ticket) {
+            return FinishOutcome::Stale;
+        }
+        let active = self
+            .active_turn
+            .take()
+            .expect("a matching ticket has an active turn");
+        let completed = CompletedTurn {
+            id: active.id,
+            segment: active.segment,
+            generation: active.generation,
+            prompt: active.prompt,
+            outcome,
+        };
+        self.completed_turns.push(completed.clone());
+        self.status = ThreadStatus::Idle;
+        if matches!(outcome, TurnOutcome::Failed | TurnOutcome::Interrupted) {
+            self.dispatch_paused = true;
+        }
+        let next = self.take_next_entry(ids);
+        FinishOutcome::Applied(FinishedTurn {
+            turn: completed,
+            next,
+        })
+    }
+
+    /// Settles a turn whose connection went away. A pending send-now entry
+    /// still starts; ordinary queued work pauses for explicit recovery.
+    pub fn disconnect(&mut self, ids: &mut IdGenerator, ticket: TurnTicket) -> FinishOutcome {
+        self.finish_turn(ids, ticket, TurnOutcome::Interrupted)
+    }
+
+    /// Converts in-flight work into an interrupted anchor, pauses dispatch and
+    /// clears transient send-now intent. Pending queue entries stay untouched.
+    pub fn restore_interrupted(&mut self) {
+        let interrupted = self.active_turn.take().is_some_and(|active| {
+            self.completed_turns.push(CompletedTurn {
+                id: active.id,
+                segment: active.segment,
+                generation: active.generation,
+                prompt: active.prompt,
+                outcome: TurnOutcome::Interrupted,
+            });
+            true
+        });
+        self.status = ThreadStatus::Idle;
+        if interrupted || !self.queue.is_empty() {
+            self.dispatch_paused = true;
+        }
+        self.pending_send_now = None;
+    }
+
+    fn begin_turn(&mut self, ids: &mut IdGenerator, text: String) -> TurnEffect {
+        let segment = match self.active_segment.filter(|id| self.segment(*id).is_some()) {
+            Some(id) => id,
+            None => self.add_segment(ids, self.agent),
+        };
+        let generation = self
+            .segment(segment)
+            .map_or(1, |segment| segment.generation);
+        let id = ids.turn();
+        let prompt = ids.message();
+        self.messages.push(Message::user(prompt, id, text.clone()));
+        let active = ActiveTurn {
+            id,
+            segment,
+            generation,
+            prompt,
+            cancel_requested: false,
+        };
+        let ticket = active.ticket(self.id);
+        self.active_turn = Some(active);
+        self.status = ThreadStatus::Running;
+        TurnEffect::Start { ticket, text }
+    }
+
+    fn enqueue(&mut self, ids: &mut IdGenerator, text: String) -> QueueEntryId {
+        let id = ids.queue_entry();
+        self.queue.push(QueueEntry { id, text });
+        id
+    }
+
+    fn take_next_entry(&mut self, ids: &mut IdGenerator) -> Option<TurnEffect> {
+        let pending = self.pending_send_now.take().and_then(|id| {
+            self.queue
+                .iter()
+                .position(|queued| queued.id == id)
+                .map(|index| self.queue.remove(index))
+        });
+        let next = pending.or_else(|| {
+            if !self.dispatch_paused && !self.queue.is_empty() {
+                Some(self.queue.remove(0))
+            } else {
+                None
+            }
+        });
+        next.map(|queued| self.begin_turn(ids, queued.text))
+    }
+
+    /// Checks invariants that must hold before saving or after loading. IDs are
+    /// unique per kind, the active turn matches its segment generation, and
+    /// transient fields point at existing rows.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.get() == 0 {
+            return Err("thread id must be positive".into());
+        }
+        if !self.workspace.is_absolute() {
+            return Err(format!("thread {} workspace must be absolute", self.id));
+        }
+        let mut segments = HashSet::new();
+        for segment in &self.segments {
+            if segment.id.get() == 0 {
+                return Err(format!("thread {} has a zero segment id", self.id));
+            }
+            if segment.generation == 0 {
+                return Err(format!(
+                    "thread {} segment {} has generation 0",
+                    self.id, segment.id
+                ));
+            }
+            if !segments.insert(segment.id) {
+                return Err(format!(
+                    "thread {} has duplicate segment {}",
+                    self.id, segment.id
+                ));
+            }
+        }
+        if let Some(active_segment) = self.active_segment
+            && !segments.contains(&active_segment)
+        {
+            return Err(format!(
+                "thread {} active segment {} does not exist",
+                self.id, active_segment
+            ));
+        }
+        let mut messages = HashSet::new();
+        for message in &self.messages {
+            if message.id.get() == 0 {
+                return Err(format!("thread {} has a zero message id", self.id));
+            }
+            if !messages.insert(message.id) {
+                return Err(format!(
+                    "thread {} has duplicate message {}",
+                    self.id, message.id
+                ));
+            }
+            if message.kind == MessageKind::Tool && message.tool.is_none() {
+                return Err(format!(
+                    "thread {} tool message {} lacks tool state",
+                    self.id, message.id
+                ));
+            }
+        }
+        let mut turns = HashSet::new();
+        for turn in &self.completed_turns {
+            if turn.id.get() == 0 {
+                return Err(format!("thread {} has a zero turn id", self.id));
+            }
+            if !turns.insert(turn.id) {
+                return Err(format!(
+                    "thread {} has duplicate completed turn {}",
+                    self.id, turn.id
+                ));
+            }
+            if !messages.contains(&turn.prompt) {
+                return Err(format!(
+                    "thread {} completed turn {} has no prompt message",
+                    self.id, turn.id
+                ));
+            }
+        }
+        let mut queue = HashSet::new();
+        for queued in &self.queue {
+            if queued.id.get() == 0 {
+                return Err(format!("thread {} has a zero queue id", self.id));
+            }
+            if !queue.insert(queued.id) {
+                return Err(format!(
+                    "thread {} has duplicate queue entry {}",
+                    self.id, queued.id
+                ));
+            }
+        }
+        if let Some(pending) = self.pending_send_now
+            && !queue.contains(&pending)
+        {
+            return Err(format!(
+                "thread {} pending send-now entry {} is not queued",
+                self.id, pending
+            ));
+        }
+        if self.pending_send_now.is_some() && self.status != ThreadStatus::Cancelling {
+            return Err(format!(
+                "thread {} has a pending send-now entry without a cancellation",
+                self.id
+            ));
+        }
+        match (self.status, &self.active_turn) {
+            (ThreadStatus::Idle, None) => {
+                if self.pending_send_now.is_some() {
+                    return Err(format!(
+                        "thread {} is idle with a pending send-now entry",
+                        self.id
+                    ));
+                }
+            }
+            (ThreadStatus::Idle, Some(_)) => {
+                return Err(format!("thread {} is idle but has an active turn", self.id));
+            }
+            (_, None) => {
+                return Err(format!("thread {} is busy without an active turn", self.id));
+            }
+            (status, Some(active)) => {
+                if active.id.get() == 0 {
+                    return Err(format!("thread {} has a zero active turn id", self.id));
+                }
+                if !turns.insert(active.id) {
+                    return Err(format!(
+                        "thread {} active turn {} reuses a completed turn id",
+                        self.id, active.id
+                    ));
+                }
+                if !messages.contains(&active.prompt) {
+                    return Err(format!(
+                        "thread {} active turn {} has no prompt message",
+                        self.id, active.id
+                    ));
+                }
+                let Some(segment) = self.segment(active.segment) else {
+                    return Err(format!(
+                        "thread {} active turn {} uses a missing segment",
+                        self.id, active.id
+                    ));
+                };
+                if active.generation != segment.generation {
+                    return Err(format!(
+                        "thread {} active turn {} has a stale segment generation",
+                        self.id, active.id
+                    ));
+                }
+                if active.cancel_requested != (status == ThreadStatus::Cancelling) {
+                    return Err(format!(
+                        "thread {} active turn {} has inconsistent cancel state",
+                        self.id, active.id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}

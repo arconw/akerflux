@@ -1,0 +1,113 @@
+//! Persisted agent and interface settings. These types grow additively through
+//! serde defaults so a newer build can still read an older store.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+pub const MIN_SCALE_PERCENT: i32 = 75;
+pub const MAX_SCALE_PERCENT: i32 = 150;
+
+/// Interface settings owned by the settings task. The prototype's `ui-scale`
+/// file is the only pre-store value and is migrated on first load.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    pub scale_percent: i32,
+    pub theme: String,
+    pub sidebar_width: f32,
+    pub right_visible: bool,
+    pub right_tab: i32,
+    pub right_width: f32,
+    pub font_size: f32,
+    pub mono_font_size: f32,
+    pub thinking_expanded: bool,
+    pub tool_expanded: bool,
+    pub thinking_lines: usize,
+    pub tool_lines: usize,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            scale_percent: 100,
+            theme: "system".into(),
+            sidebar_width: 272.0,
+            right_visible: true,
+            right_tab: 1,
+            right_width: 420.0,
+            font_size: 14.0,
+            mono_font_size: 13.0,
+            thinking_expanded: false,
+            tool_expanded: false,
+            thinking_lines: 3,
+            tool_lines: 2,
+        }
+    }
+}
+
+impl UiSettings {
+    #[must_use]
+    pub fn valid_scale(percent: i32) -> bool {
+        (MIN_SCALE_PERCENT..=MAX_SCALE_PERCENT).contains(&percent) && percent % 5 == 0
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !Self::valid_scale(self.scale_percent) {
+            return Err(format!(
+                "scale {} must be {MIN_SCALE_PERCENT}..={MAX_SCALE_PERCENT} in steps of 5",
+                self.scale_percent
+            ));
+        }
+        for (name, value) in [
+            ("sidebar width", self.sidebar_width),
+            ("right width", self.right_width),
+            ("font size", self.font_size),
+            ("monospace font size", self.mono_font_size),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!("{name} must be a positive finite number"));
+            }
+        }
+        if !(0..=1).contains(&self.right_tab) {
+            return Err(format!("right tab {} is out of range", self.right_tab));
+        }
+        if self.thinking_lines == 0 || self.tool_lines == 0 {
+            return Err("visible line defaults must be positive".into());
+        }
+        Ok(())
+    }
+}
+
+/// Launch configuration for one stable adapter identity. Derived paths and
+/// status are not persisted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentSetting {
+    pub id: String,
+    pub enabled: bool,
+    pub command: String,
+    pub args: String,
+    pub env: String,
+}
+
+/// All configurable adapters, keyed by stable ID in `id`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentSettings {
+    pub agents: Vec<AgentSetting>,
+}
+
+impl AgentSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        let mut ids = HashSet::new();
+        for agent in &self.agents {
+            if agent.id.trim().is_empty() {
+                return Err("agent id must not be empty".into());
+            }
+            if !ids.insert(agent.id.as_str()) {
+                return Err(format!("duplicate agent id {}", agent.id));
+            }
+        }
+        Ok(())
+    }
+}

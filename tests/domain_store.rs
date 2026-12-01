@@ -1,0 +1,557 @@
+//! Headless checks for chat transitions and the versioned local store.
+
+use akerflux::agents::AgentId;
+use akerflux::domain::{
+    Branch, ChatState, ContextHandoff, FinishOutcome, FinishedTurn, SendNowOutcome, SendOutcome,
+    StopOutcome, ThreadStatus, TurnEffect, TurnOutcome, TurnTicket,
+};
+use akerflux::store::{
+    AgentSetting, AgentSettings, CURRENT_VERSION, PersistedState, Store, StoreError, UiSettings,
+};
+use serde_json::Value;
+use std::fs;
+
+fn temp_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("akerflux-domain-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("temporary test directory")
+}
+
+fn started(outcome: SendOutcome) -> TurnTicket {
+    match outcome {
+        SendOutcome::Started(TurnEffect::Start { ticket, .. }) => ticket,
+        other => panic!("expected a started turn, got {other:?}"),
+    }
+}
+
+fn queued(outcome: SendOutcome) -> akerflux::domain::QueueEntryId {
+    match outcome {
+        SendOutcome::Queued(id) => id,
+        other => panic!("expected a queued entry, got {other:?}"),
+    }
+}
+
+fn applied(outcome: Option<FinishOutcome>) -> FinishedTurn {
+    match outcome.expect("known thread") {
+        FinishOutcome::Applied(finished) => finished,
+        FinishOutcome::Stale => panic!("turn was unexpectedly stale"),
+    }
+}
+
+fn start_effect(effect: Option<TurnEffect>) -> (TurnTicket, String) {
+    match effect.expect("expected a follow-up turn") {
+        TurnEffect::Start { ticket, text } => (ticket, text),
+        other => panic!("expected a start effect, got {other:?}"),
+    }
+}
+
+fn cancel_ticket(effect: TurnEffect) -> TurnTicket {
+    match effect {
+        TurnEffect::Cancel { ticket } => ticket,
+        other => panic!("expected a cancel effect, got {other:?}"),
+    }
+}
+
+fn queue_texts(chat: &ChatState, thread: akerflux::domain::ThreadId) -> Vec<String> {
+    chat.thread(thread)
+        .expect("known thread")
+        .queue
+        .iter()
+        .map(|entry| entry.text.clone())
+        .collect()
+}
+
+#[test]
+fn queue_edits_preserve_position_and_send_now_starts_after_resolution() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let thread = chat.create_thread("Queue", directory.path(), AgentId::OpenCode);
+
+    let first = started(chat.send(thread, "start").expect("thread"));
+    let early = queued(chat.send(thread, "a").expect("thread"));
+    let edited = queued(chat.send(thread, "b").expect("thread"));
+    let priority = queued(chat.send(thread, "c").expect("thread"));
+
+    assert!(chat.edit_queue(thread, edited, "b edited"));
+    assert_eq!(queue_texts(&chat, thread), ["a", "b edited", "c"]);
+    assert_eq!(chat.remove_queue(thread, early).expect("queued").text, "a");
+    assert_eq!(queue_texts(&chat, thread), ["b edited", "c"]);
+
+    let send_now = chat.send_now(thread, priority).expect("thread");
+    let SendNowOutcome::Cancelling(effect) = send_now else {
+        panic!("send now should cancel the active turn, got {send_now:?}");
+    };
+    assert_eq!(cancel_ticket(effect), first);
+    assert_eq!(queue_texts(&chat, thread), ["c", "b edited"]);
+    assert_eq!(
+        chat.thread(thread).expect("thread").pending_send_now,
+        Some(priority)
+    );
+    assert_eq!(
+        chat.thread(thread).expect("thread").status,
+        ThreadStatus::Cancelling
+    );
+
+    let finished = applied(chat.finish_turn(thread, first, TurnOutcome::Cancelled));
+    assert_eq!(finished.turn.outcome, TurnOutcome::Cancelled);
+    let (next_ticket, next_text) = start_effect(finished.next);
+    assert_eq!(next_text, "c");
+    assert_ne!(next_ticket.turn, first.turn);
+    assert_eq!(queue_texts(&chat, thread), ["b edited"]);
+    assert_eq!(
+        chat.thread(thread)
+            .expect("thread")
+            .messages
+            .last()
+            .expect("prompt")
+            .text,
+        "c"
+    );
+
+    let finished = applied(chat.finish_turn(thread, next_ticket, TurnOutcome::Completed));
+    let (_, next_text) = start_effect(finished.next);
+    assert_eq!(next_text, "b edited");
+    assert!(queue_texts(&chat, thread).is_empty());
+}
+
+#[test]
+fn stop_pauses_automatic_dispatch_until_send_now() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let thread = chat.create_thread("Stop", directory.path(), AgentId::Codex);
+
+    let first = started(chat.send(thread, "start").expect("thread"));
+    let queued_entry = queued(chat.send(thread, "later").expect("thread"));
+
+    let stop = chat.stop(thread).expect("thread");
+    let StopOutcome::Cancel(effect) = stop else {
+        panic!("stop should cancel the active turn, got {stop:?}");
+    };
+    assert_eq!(cancel_ticket(effect), first);
+    assert_eq!(
+        chat.stop(thread).expect("thread"),
+        StopOutcome::AlreadyCancelling
+    );
+
+    let finished = applied(chat.finish_turn(thread, first, TurnOutcome::Cancelled));
+    assert!(finished.next.is_none(), "stop must not dispatch the queue");
+    let stopped = chat.thread(thread).expect("thread");
+    assert_eq!(stopped.status, ThreadStatus::Idle);
+    assert!(stopped.dispatch_paused);
+    assert_eq!(queue_texts(&chat, thread), ["later"]);
+
+    let send_now = chat.send_now(thread, queued_entry).expect("thread");
+    let SendNowOutcome::Started(effect) = send_now else {
+        panic!("idle send now should start immediately, got {send_now:?}");
+    };
+    assert_eq!(start_effect(Some(effect)).1, "later");
+    let resumed = chat.thread(thread).expect("thread");
+    assert!(!resumed.dispatch_paused);
+    assert!(resumed.queue.is_empty());
+    assert_eq!(resumed.status, ThreadStatus::Running);
+}
+
+#[test]
+fn send_now_starts_after_failure_but_queued_work_stays_paused() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let thread = chat.create_thread("Failure", directory.path(), AgentId::OpenCode);
+
+    let first = started(chat.send(thread, "start").expect("thread"));
+    let _waiting = queued(chat.send(thread, "waiting").expect("thread"));
+    let priority = queued(chat.send(thread, "priority").expect("thread"));
+
+    let send_now = chat.send_now(thread, priority).expect("thread");
+    assert!(matches!(send_now, SendNowOutcome::Cancelling(_)));
+
+    let finished = applied(chat.finish_turn(thread, first, TurnOutcome::Failed));
+    let (failed_over, text) = start_effect(finished.next);
+    assert_eq!(text, "priority");
+    let failed = chat.thread(thread).expect("thread");
+    assert!(
+        failed.dispatch_paused,
+        "a failed turn pauses automatic dispatch"
+    );
+    assert_eq!(queue_texts(&chat, thread), ["waiting"]);
+
+    let finished = applied(chat.finish_turn(thread, failed_over, TurnOutcome::Completed));
+    assert!(
+        finished.next.is_none(),
+        "automatic dispatch stays paused after a failure"
+    );
+    assert_eq!(queue_texts(&chat, thread), ["waiting"]);
+}
+
+#[test]
+fn send_now_starts_when_the_active_connection_drops() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let thread = chat.create_thread("Disconnect", directory.path(), AgentId::OpenCode);
+
+    let active = started(chat.send(thread, "running").expect("thread"));
+    let priority = queued(chat.send(thread, "priority").expect("thread"));
+    let send_now = chat.send_now(thread, priority).expect("thread");
+    assert!(matches!(send_now, SendNowOutcome::Cancelling(_)));
+
+    let finished = applied(chat.disconnect(thread, active));
+    assert_eq!(finished.turn.outcome, TurnOutcome::Interrupted);
+    let (next, text) = start_effect(finished.next);
+    assert_eq!(text, "priority");
+    let recovered = chat.thread(thread).expect("thread");
+    assert_eq!(recovered.active_ticket(), Some(next));
+    assert!(recovered.dispatch_paused);
+}
+
+#[test]
+fn stale_turn_tickets_are_rejected() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let thread = chat.create_thread("Fence", directory.path(), AgentId::OpenCode);
+
+    let first = started(chat.send(thread, "one").expect("thread"));
+    let finished = applied(chat.finish_turn(thread, first, TurnOutcome::Completed));
+    assert_eq!(finished.turn.outcome, TurnOutcome::Completed);
+    assert_eq!(
+        chat.finish_turn(thread, first, TurnOutcome::Completed),
+        Some(FinishOutcome::Stale)
+    );
+
+    let second = started(chat.send(thread, "two").expect("thread"));
+    assert_eq!(
+        chat.finish_turn(thread, first, TurnOutcome::Cancelled),
+        Some(FinishOutcome::Stale)
+    );
+    let current = chat.thread(thread).expect("thread");
+    assert_eq!(current.active_ticket(), Some(second));
+    assert_eq!(current.status, ThreadStatus::Running);
+}
+
+#[test]
+fn generation_advance_interrupts_and_fences_the_active_turn() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let thread_id = chat.create_thread("Generation", directory.path(), AgentId::OpenCode);
+    let active = started(chat.send(thread_id, "running").expect("thread"));
+    let _waiting = queued(chat.send(thread_id, "waiting").expect("thread"));
+    let priority = queued(chat.send(thread_id, "priority").expect("thread"));
+    assert!(matches!(
+        chat.send_now(thread_id, priority).expect("thread"),
+        SendNowOutcome::Cancelling(_)
+    ));
+
+    let thread = chat.thread_mut(thread_id).expect("thread");
+    let segment = thread.active_segment.expect("segment");
+    let settled = thread
+        .advance_segment_generation(segment)
+        .expect("the active turn belongs to the advanced segment");
+    assert_eq!(settled.id, active.turn);
+    assert_eq!(settled.segment, active.segment);
+    assert_eq!(settled.generation, active.generation);
+    assert_eq!(settled.outcome, TurnOutcome::Interrupted);
+    assert_eq!(thread.segment(segment).expect("segment").generation, 2);
+    assert_eq!(thread.active_ticket(), None);
+    assert!(!thread.is_current(active));
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert!(thread.dispatch_paused, "interrupted work pauses dispatch");
+    assert_eq!(thread.pending_send_now, None);
+    assert_eq!(
+        thread
+            .queue
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>(),
+        ["priority", "waiting"]
+    );
+
+    assert_eq!(
+        chat.finish_turn(thread_id, active, TurnOutcome::Completed),
+        Some(FinishOutcome::Stale),
+        "the old generation's ticket must no longer match"
+    );
+    assert_eq!(
+        chat.thread(thread_id)
+            .expect("thread")
+            .completed_turns
+            .last()
+            .expect("anchor")
+            .outcome,
+        TurnOutcome::Interrupted,
+        "the interrupted turn stays recoverable as an anchor"
+    );
+}
+
+#[test]
+fn advancing_another_segment_keeps_the_active_turn() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let thread_id = chat.create_thread("Generation", directory.path(), AgentId::OpenCode);
+    let active = started(chat.send(thread_id, "running").expect("thread"));
+
+    let ChatState { threads, ids, .. } = &mut chat;
+    let thread = threads
+        .iter_mut()
+        .find(|thread| thread.id == thread_id)
+        .expect("thread");
+    let next = thread.add_segment(ids, AgentId::Codex);
+    assert_eq!(thread.advance_segment_generation(next), None);
+    assert_eq!(thread.active_ticket(), Some(active));
+    assert!(thread.is_current(active));
+    assert_eq!(thread.status, ThreadStatus::Running);
+}
+
+#[test]
+fn selection_survives_row_removal_by_stable_id() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let first = chat.create_thread("First", directory.path(), AgentId::OpenCode);
+    let second = chat.create_thread("Second", directory.path(), AgentId::Codex);
+    let third = chat.create_thread("Third", directory.path(), AgentId::OpenCode);
+
+    assert_eq!(
+        chat.threads
+            .iter()
+            .map(|thread| thread.id)
+            .collect::<Vec<_>>(),
+        [third, second, first]
+    );
+    assert!(chat.select(second));
+    assert_eq!(chat.selected().map(|thread| thread.id), Some(second));
+
+    let removed = chat.remove_thread(third).expect("row");
+    assert_eq!(removed.id, third);
+    assert_eq!(chat.selected().map(|thread| thread.id), Some(second));
+
+    let removed = chat.remove_thread(second).expect("row");
+    assert_eq!(removed.id, second);
+    assert_eq!(
+        chat.selected().map(|thread| thread.id),
+        Some(first),
+        "selection moves to the next row after deleting the selected one"
+    );
+
+    chat.remove_thread(first).expect("row");
+    assert_eq!(chat.selection, None);
+    assert!(!chat.select(third));
+}
+
+#[test]
+fn store_round_trips_threads_selection_settings_and_queue() {
+    let directory = temp_dir();
+    let store = Store::new(directory.path().join("akerflux/state.json"));
+    let mut chat = ChatState::new();
+    let workspace = directory.path().join("workspace");
+    let first = chat.create_thread("First", &workspace, AgentId::OpenCode);
+    let second = chat.create_thread("Second", &workspace, AgentId::Codex);
+    assert!(chat.select(second));
+
+    let active = started(chat.send(first, "hello").expect("thread"));
+    let waiting = queued(chat.send(first, "later").expect("thread"));
+    assert!(chat.edit_queue(first, waiting, "later, edited"));
+    let stop = chat.stop(first).expect("thread");
+    assert!(matches!(stop, StopOutcome::Cancel(_)));
+    let finished = applied(chat.finish_turn(first, active, TurnOutcome::Cancelled));
+    assert!(finished.next.is_none());
+
+    {
+        let thread = chat.thread_mut(first).expect("thread");
+        let segment = thread.active_segment.expect("segment");
+        assert!(thread.bind_session(segment, "opaque-session-id"));
+        thread.branch = Branch {
+            parent: Some(second),
+            anchor: Some(active.turn),
+        };
+        thread.handoff = Some(ContextHandoff {
+            source: second,
+            anchor: Some(active.turn),
+            pending: true,
+        });
+    }
+
+    let agents = AgentSettings {
+        agents: vec![AgentSetting {
+            id: "opencode".into(),
+            enabled: true,
+            command: "/usr/bin/opencode".into(),
+            args: "acp".into(),
+            env: "OPENCODE_CONFIG=/tmp/project".into(),
+        }],
+    };
+    let ui = UiSettings {
+        scale_percent: 125,
+        theme: "dark".into(),
+        sidebar_width: 300.0,
+        ..UiSettings::default()
+    };
+    let saved = PersistedState::from_chat(&chat, agents.clone(), ui.clone());
+    store.save(&saved).expect("save");
+
+    let entries: Vec<String> = fs::read_dir(store.path().parent().expect("parent"))
+        .expect("read directory")
+        .map(|entry| entry.expect("entry").file_name().to_string_lossy().into())
+        .collect();
+    assert_eq!(
+        entries,
+        ["state.json"],
+        "atomic save leaves no temporary file"
+    );
+
+    let loaded = store.load().expect("load");
+    assert_eq!(loaded.version, CURRENT_VERSION);
+    assert_eq!(loaded.threads, chat.threads);
+    assert_eq!(loaded.selection, Some(second));
+    assert_eq!(loaded.agents, agents);
+    assert_eq!(loaded.ui, ui);
+}
+
+#[test]
+fn interrupted_restore_keeps_pending_work_without_dispatching() {
+    let directory = temp_dir();
+    let store = Store::new(directory.path().join("state.json"));
+    let mut chat = ChatState::new();
+    let thread = chat.create_thread("Restore", directory.path(), AgentId::OpenCode);
+
+    let active = started(chat.send(thread, "running").expect("thread"));
+    let _waiting = queued(chat.send(thread, "waiting").expect("thread"));
+    let priority = queued(chat.send(thread, "priority").expect("thread"));
+    let send_now = chat.send_now(thread, priority).expect("thread");
+    assert!(matches!(send_now, SendNowOutcome::Cancelling(_)));
+
+    let saved = PersistedState::from_chat(&chat, AgentSettings::default(), UiSettings::default());
+    store.save(&saved).expect("save");
+
+    let mut restored = store.load().expect("load").into_chat();
+    let recovered = restored.thread(thread).expect("thread");
+    assert_eq!(recovered.status, ThreadStatus::Idle);
+    assert_eq!(recovered.active_ticket(), None);
+    assert!(recovered.dispatch_paused, "startup must not send");
+    assert_eq!(recovered.pending_send_now, None);
+    assert_eq!(
+        recovered
+            .queue
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>(),
+        ["priority", "waiting"]
+    );
+    assert_eq!(
+        recovered.completed_turns.last().expect("anchor").outcome,
+        TurnOutcome::Interrupted
+    );
+
+    assert_eq!(
+        restored.finish_turn(thread, active, TurnOutcome::Completed),
+        Some(FinishOutcome::Stale),
+        "the interrupted ticket must not match the restored thread"
+    );
+    let recovered = restored.thread(thread).expect("thread");
+    assert_eq!(recovered.queue.len(), 2);
+    assert_eq!(recovered.completed_turns.len(), 1);
+}
+
+#[test]
+fn missing_store_is_empty_and_migrates_the_prototype_scale() {
+    let directory = temp_dir();
+    let config = directory.path().join("akerflux");
+    fs::create_dir_all(&config).expect("config directory");
+    fs::write(config.join("ui-scale"), "125\n").expect("legacy scale");
+    let path = config.join("state.json");
+    let store = Store::new(&path);
+
+    let state = store.load().expect("missing store");
+    assert_eq!(state.version, CURRENT_VERSION);
+    assert!(state.threads.is_empty());
+    assert_eq!(state.selection, None);
+    assert_eq!(state.ui.scale_percent, 125);
+    assert!(!path.exists(), "loading must not create a store");
+
+    fs::write(config.join("ui-scale"), "77\n").expect("invalid legacy scale");
+    assert_eq!(store.load().expect("missing store").ui.scale_percent, 100);
+
+    fs::write(config.join("ui-scale"), "150\n").expect("legacy scale");
+    assert_eq!(store.load().expect("missing store").ui.scale_percent, 150);
+}
+
+#[test]
+fn unreadable_and_invalid_stores_are_recoverable_errors() {
+    let directory = temp_dir();
+    let path = directory.path().join("state.json");
+    let store = Store::new(&path);
+
+    fs::write(&path, b"{not json").expect("write garbage");
+    let before = fs::read(&path).expect("read garbage");
+    assert!(matches!(store.load(), Err(StoreError::Unreadable { .. })));
+    let (empty, error) = store.load_recovering();
+    assert!(error.is_some());
+    assert!(empty.threads.is_empty());
+    assert_eq!(
+        fs::read(&path).expect("read garbage"),
+        before,
+        "failed load must not rewrite the file"
+    );
+
+    fs::write(&path, br#"{"version":99,"threads":[],"selection":null}"#).expect("write future");
+    assert!(matches!(
+        store.load(),
+        Err(StoreError::UnsupportedVersion {
+            version: 99,
+            supported: CURRENT_VERSION,
+            ..
+        })
+    ));
+
+    fs::write(&path, br#"{"version":1,"threads":"wrong"}"#).expect("write invalid schema");
+    assert!(matches!(store.load(), Err(StoreError::Invalid { .. })));
+
+    let mut chat = ChatState::new();
+    chat.create_thread("One", directory.path(), AgentId::OpenCode);
+    chat.create_thread("Two", directory.path(), AgentId::Codex);
+    let valid = PersistedState::from_chat(&chat, AgentSettings::default(), UiSettings::default());
+    store.save(&valid).expect("save valid state");
+
+    let mut invalid = valid.clone();
+    invalid.ui.scale_percent = 77;
+    assert!(matches!(
+        store.save(&invalid),
+        Err(StoreError::Invalid { .. })
+    ));
+    assert_eq!(
+        store.load().expect("previous store survives"),
+        valid,
+        "a failed save must not replace the last valid store"
+    );
+
+    let mut value: Value =
+        serde_json::from_slice(&fs::read(&path).expect("read valid")).expect("parse valid");
+    value["selection"] = 999.into();
+    fs::write(&path, serde_json::to_vec(&value).expect("encode invalid")).expect("write invalid");
+    let error = store.load().expect_err("invalid selection must fail");
+    assert!(
+        matches!(&error, StoreError::Invalid { message, .. } if message.contains("selection")),
+        "{error}"
+    );
+}
+
+#[test]
+fn zero_active_turn_id_is_rejected_before_restore() {
+    let directory = temp_dir();
+    let path = directory.path().join("state.json");
+    let store = Store::new(&path);
+    let mut chat = ChatState::new();
+    let thread = chat.create_thread("Zero", directory.path(), AgentId::OpenCode);
+    let _active = started(chat.send(thread, "running").expect("thread"));
+
+    let saved = PersistedState::from_chat(&chat, AgentSettings::default(), UiSettings::default());
+    store.save(&saved).expect("save");
+
+    let mut value: Value =
+        serde_json::from_slice(&fs::read(&path).expect("read valid")).expect("parse valid");
+    value["threads"][0]["active_turn"]["id"] = 0.into();
+    fs::write(&path, serde_json::to_vec(&value).expect("encode invalid")).expect("write invalid");
+
+    let error = store.load().expect_err("zero active turn id must fail");
+    assert!(
+        matches!(&error, StoreError::Invalid { message, .. } if message.contains("active turn")),
+        "{error}"
+    );
+}

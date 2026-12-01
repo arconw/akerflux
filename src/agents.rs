@@ -11,10 +11,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Stable provider identity, independent of display name and UI order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum AgentId {
     ClaudeCode,
     Codex,
+    #[serde(rename = "opencode")]
     OpenCode,
 }
 
@@ -302,6 +304,16 @@ mod tests {
         assert_eq!(AgentId::Codex.adapter(), "codex-acp");
         assert_eq!(AgentId::OpenCode.adapter(), "opencode");
         assert_eq!(AgentId::OpenCode.default_args(), "acp");
+    }
+
+    #[test]
+    fn serialized_agent_ids_match_their_stable_ids() {
+        for id in [AgentId::ClaudeCode, AgentId::Codex, AgentId::OpenCode] {
+            let text = serde_json::to_string(&id).expect("serialize agent id");
+            assert_eq!(text, format!("\"{}\"", id.as_str()));
+            let parsed: AgentId = serde_json::from_str(&text).expect("deserialize agent id");
+            assert_eq!(parsed, id);
+        }
     }
 
     #[test]
