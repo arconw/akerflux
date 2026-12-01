@@ -2,9 +2,33 @@
 
 export enum ItemKind { user, agent, thinking, tool, compacted, plan, error, notice }
 
+export struct MarkdownCell {
+    rich-text: styled-text,
+    alignment: string,
+}
+
+export struct MarkdownRow {
+    cells: [MarkdownCell],
+    header: bool,
+}
+
+export struct MarkdownBlock {
+    // "paragraph" | "heading" | "quote" | "code" | "table" | "rule"
+    kind: string,
+    // Raw code contents; other blocks use rich-text.
+    text: string,
+    rich-text: styled-text,
+    language: string,
+    level: int,
+    rows: [MarkdownRow],
+}
+
 export struct ChatItem {
     kind: ItemKind,
     text: string,
+    blocks: [MarkdownBlock],
+    // Complete tool input/output, independent of the collapsed preview.
+    tool-details: string,
     // tool: command line; thinking: label
     title: string,
     // tool: "running" | "ok" | "failed"
@@ -179,6 +203,10 @@ export global Theme {
     out property <color> accent-soft: pick(#74a7ff26, #2d6be01f, #f2a65e26);
     out property <color> hover: pick(#ffffff0d, #0000000a, #ffffff0d);
     out property <color> selected: pick(#74a7ff1f, #2d6be01a, #f2a65e1f);
+    // Selectable transcript and input text. The accent background with the
+    // matching foreground stays legible in every theme.
+    out property <color> selection-bg: pick(#74a7ff, #2d6be0, #f2a65e);
+    out property <color> selection-fg: pick(#0f1520, #ffffff, #1d140b);
     out property <color> add-bg: pick(#3fb9501f, #2ea0431f, #8fc76a1f);
     out property <color> add-fg: pick(#7fd48f, #1a7f37, #a9d68c);
     out property <color> del-bg: pick(#f851491f, #cf222e17, #f0786a1f);

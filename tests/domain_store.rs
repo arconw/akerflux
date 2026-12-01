@@ -3,8 +3,8 @@
 use akerflux::agents::AgentId;
 use akerflux::domain::{
     Branch, ChatState, ContextHandoff, FinishOutcome, FinishedTurn, HistoryEntry, MessageKind,
-    SendNowOutcome, SendOutcome, StopOutcome, ThreadStatus, ToolStatus, TurnEffect, TurnOutcome,
-    TurnTicket,
+    SendNowOutcome, SendOutcome, StopOutcome, ThreadStatus, ToolStatus, ToolUpdate, TurnEffect,
+    TurnOutcome, TurnTicket,
 };
 use akerflux::store::{
     AgentSetting, AgentSettings, CURRENT_VERSION, PersistedState, Store, StoreError, UiSettings,
@@ -558,6 +558,7 @@ fn ui_settings_restore_panels_theme_fonts_and_expansion() {
     let directory = temp_dir();
     let store = Store::new(directory.path().join("state.json"));
     let ui = UiSettings {
+        default_agent: Some(AgentId::Codex),
         scale_percent: 125,
         theme: "ember".into(),
         sidebar_width: 311.0,
@@ -602,9 +603,11 @@ fn interleaved_replay_chunks_merge_into_one_message() {
             ids,
             first,
             "tool-a",
-            Some("Read"),
-            Some(ToolStatus::Completed),
-            None
+            ToolUpdate {
+                title: Some("Read".into()),
+                status: Some(ToolStatus::Completed),
+                ..ToolUpdate::default()
+            }
         ));
         assert!(thread.append_stream(ids, first, MessageKind::Agent, Some("answer"), "world"));
     }
@@ -628,10 +631,12 @@ fn interleaved_replay_chunks_merge_into_one_message() {
             HistoryEntry::text(MessageKind::User, None, "seed"),
             HistoryEntry::text(MessageKind::Agent, Some("answer".into()), "Hello "),
             HistoryEntry::tool(
-                "tool-a".into(),
-                None,
-                Some("Read".into()),
-                Some(ToolStatus::Completed),
+                "tool-a",
+                ToolUpdate {
+                    title: Some("Read".into()),
+                    status: Some(ToolStatus::Completed),
+                    ..ToolUpdate::default()
+                },
             ),
             HistoryEntry::text(MessageKind::Agent, Some("answer".into()), "world"),
         ],

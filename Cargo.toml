@@ -7,6 +7,7 @@ edition = "2024"
 agent-client-protocol-schema = { version = "1.22", default-features = false }
 base64 = "0.22"
 flate2 = "1"
+pulldown-cmark = { version = "0.13.6", default-features = false }
 rmcp = { version = "3", default-features = false, features = ["server", "transport-io"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }

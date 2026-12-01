@@ -32,6 +32,21 @@ pub enum ToolStatus {
 pub struct ToolState {
     pub title: String,
     pub status: ToolStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_input: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_output: Option<String>,
+}
+
+/// Fields supplied by a tool create/update notification. Absent fields leave
+/// the existing tool state untouched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolUpdate {
+    pub title: Option<String>,
+    pub status: Option<ToolStatus>,
+    pub text: Option<String>,
+    pub raw_input: Option<String>,
+    pub raw_output: Option<String>,
 }
 
 /// One transcript entry. `turn` is the turn that produced it; user prompts and
@@ -67,6 +82,8 @@ pub enum HistoryEntry {
         text: Option<String>,
         title: Option<String>,
         status: Option<ToolStatus>,
+        raw_input: Option<String>,
+        raw_output: Option<String>,
     },
 }
 
@@ -81,17 +98,14 @@ impl HistoryEntry {
     }
 
     #[must_use]
-    pub fn tool(
-        stream_id: String,
-        text: Option<String>,
-        title: Option<String>,
-        status: Option<ToolStatus>,
-    ) -> Self {
+    pub fn tool(stream_id: impl Into<String>, update: ToolUpdate) -> Self {
         Self::Tool {
-            stream_id,
-            text,
-            title,
-            status,
+            stream_id: stream_id.into(),
+            text: update.text,
+            title: update.title,
+            status: update.status,
+            raw_input: update.raw_input,
+            raw_output: update.raw_output,
         }
     }
 }

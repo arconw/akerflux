@@ -159,6 +159,7 @@ impl ChatState {
         }
         for thread in &mut self.threads {
             thread.restore_interrupted();
+            thread.discard_unturned_sessions();
         }
         self.observe_ids();
     }

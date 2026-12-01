@@ -1,18 +1,18 @@
 import "fonts/AdwaitaSans-Regular.ttf";
 import "fonts/AdwaitaMono-Regular.ttf";
 import { Palette } from "std-widgets.slint";
-import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
+import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
 import { AgentPane } from "agent.slint";
 import { Sidebar } from "sidebar.slint";
 import { ChatPane } from "chat.slint";
 import { DiffPane } from "diff.slint";
 import { SettingsDialog } from "settings.slint";
 import { ImportDialog } from "import.slint";
-import { ThreadDialog, ForkDialog } from "edit.slint";
+import { NewThreadDialog, ThreadDialog, ForkDialog } from "edit.slint";
 import { PluginViewDialog } from "plugin_view.slint";
 import { Divider, Segmented } from "widgets.slint";
 
-export { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow }
+export { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow }
 
 // Draggable vertical divider; reports horizontal drag deltas.
 component Splitter inherits Rectangle {
@@ -45,6 +45,10 @@ export component AppWindow inherits Window {
 
     in property <[Thread]> threads;
     in-out property <int> current-thread;
+    in-out property <bool> new-thread-open;
+    in-out property <int> new-thread-agent-index;
+    in property <int> new-thread-default-index: -1;
+    in-out property <string> new-thread-default-agent;
     in property <[ChatItem]> items;
     in property <[Queued]> queue;
     in property <[DiffFile]> diff-files;
@@ -119,6 +123,9 @@ export component AppWindow inherits Window {
     callback edit-submit;
     callback delete-thread(int);
     callback new-thread;
+    callback new-thread-close;
+    callback new-thread-submit;
+    callback new-thread-set-default;
     callback import-from(int);
     callback import-close;
     callback import-more;
@@ -178,7 +185,10 @@ export component AppWindow inherits Window {
     property <length> compact-inset: max(0px, 810px - root.width) / 2;
     property <length> right-min: max(170px, 260px - compact-inset);
     property <length> sidebar-min: max(114px, 200px - compact-inset);
-    property <length> side-space: root.width - 480px - (root.right-visible ? 10px : 5px);
+    // The chat keeps enough room for its header and composer even when both
+    // side panes are widened.
+    property <length> chat-min: 530px;
+    property <length> side-space: root.width - root.chat-min - (root.right-visible ? 10px : 5px);
     property <length> sidebar-actual: clamp(sidebar-width, sidebar-min,
         max(sidebar-min, side-space - (root.right-visible ? right-min : 0px)));
     property <length> right-actual: clamp(right-width, right-min, max(right-min, side-space - sidebar-actual));
@@ -357,6 +367,17 @@ export component AppWindow inherits Window {
         more => { root.import-more(); }
         select(i) => { root.import-select(i); }
         retry => { root.import-retry(); }
+    }
+
+    if root.new-thread-open: NewThreadDialog {
+        width: 100%;
+        height: 100%;
+        agents: root.agents;
+        agent-index <=> root.new-thread-agent-index;
+        default-index: root.new-thread-default-index;
+        close => { root.new-thread-close(); }
+        submit => { root.new-thread-submit(); }
+        set-default => { root.new-thread-set-default(); }
     }
 
     if root.edit-open: ThreadDialog {

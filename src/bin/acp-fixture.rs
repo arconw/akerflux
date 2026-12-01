@@ -1003,7 +1003,8 @@ fn chat_turn(writer: &mut impl Write, id: Option<Value>, prompt: &str) {
                     "toolCallId": "tool-a",
                     "title": "Read file",
                     "kind": "read",
-                    "status": "in_progress"
+                    "status": "in_progress",
+                    "rawInput": { "path": "file.txt" }
                 }
             }
         }),
@@ -1038,6 +1039,7 @@ fn chat_turn(writer: &mut impl Write, id: Option<Value>, prompt: &str) {
                     "sessionUpdate": "tool_call_update",
                     "toolCallId": "tool-a",
                     "status": "completed",
+                    "rawOutput": { "bytes": 9 },
                     "content": [
                         { "type": "content", "content": { "type": "text", "text": "file body" } }
                     ]

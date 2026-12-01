@@ -46,24 +46,117 @@ component UserMessage inherits Rectangle {
     VerticalLayout {
         padding: 12px;
         padding-left: 14px;
-        Text {
+        TextInput {
             text: root.item.text;
+            read-only: true;
+            single-line: false;
             font-size: Settings.user-font;
             color: Theme.text;
             wrap: word-wrap;
+            selection-background-color: Theme.selection-bg;
+            selection-foreground-color: Theme.selection-fg;
         }
     }
+}
+
+component MarkdownText inherits StyledText {
+    in property <length> size: Settings.agent-font;
+    in property <color> text-color: Theme.text;
+    in property <string> family: "";
+    in property <string> alignment: "left";
+    default-font-size: root.size;
+    default-color: root.text-color;
+    default-font-family: root.family;
+    horizontal-alignment: root.alignment == "center" ? center : root.alignment == "right" ? right : left;
+    link-color: Theme.accent;
+    selectable: true;
+    selection-background-color: Theme.selection-bg;
+    selection-foreground-color: Theme.selection-fg;
+    link-clicked(url) => { Platform.open-url(url); }
 }
 
 component AgentMessage inherits VerticalLayout {
     in property <ChatItem> item;
     padding-left: 2px;
     padding-right: 2px;
-    Text {
-        text: root.item.text;
-        font-size: Settings.agent-font;
-        color: Theme.text;
-        wrap: word-wrap;
+    spacing: 10px;
+
+    for block in root.item.blocks: VerticalLayout {
+        if block.kind == "paragraph": MarkdownText {
+            text: block.rich-text;
+        }
+        if block.kind == "heading": MarkdownText {
+            text: block.rich-text;
+            size: Settings.agent-font + (block.level == 1 ? 6px : block.level == 2 ? 4px : 2px);
+        }
+        if block.kind == "quote": Rectangle {
+            border-radius: 6px;
+            background: Theme.panel;
+            HorizontalLayout {
+                Rectangle {
+                    width: 3px;
+                    background: Theme.border-strong;
+                }
+                VerticalLayout {
+                    padding: 8px;
+                    MarkdownText {
+                        text: block.rich-text;
+                        text-color: Theme.muted;
+                    }
+                }
+            }
+        }
+        if block.kind == "code": Rectangle {
+            border-radius: 8px;
+            background: Theme.panel;
+            border-width: 1px;
+            border-color: Theme.border;
+            clip: true;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                if block.language != "": Text {
+                    text: block.language;
+                    font-family: "Adwaita Mono";
+                    font-size: 10px;
+                    color: Theme.faint;
+                }
+                MarkdownText {
+                    text: block.rich-text;
+                    family: "Adwaita Mono";
+                    size: Settings.agent-font - 1px;
+                }
+            }
+        }
+        if block.kind == "table": Rectangle {
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border;
+            clip: true;
+            VerticalLayout {
+                for row in block.rows: HorizontalLayout {
+                    for cell in row.cells: Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 110px;
+                        background: row.header ? Theme.surface : transparent;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        VerticalLayout {
+                            padding: 8px;
+                            MarkdownText {
+                                text: cell.rich-text;
+                                alignment: cell.alignment;
+                                size: Settings.agent-font - 1px;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if block.kind == "rule": Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
     }
 }
 
@@ -78,6 +171,19 @@ component Thinking inherits Rectangle {
         HorizontalLayout {
             spacing: 7px;
             height: 22px;
+            if root.hidden > 0: Rectangle {
+                width: 12px;
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                    size: 12px;
+                    colorize: Theme.faint;
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.expanded = !root.expanded; }
+                }
+            }
             Icon {
                 y: (parent.height - self.height) / 2;
                 source: @image-url("icons/sparkle.svg");
@@ -109,12 +215,16 @@ component Thinking inherits Rectangle {
             }
             VerticalLayout {
                 spacing: 2px;
-                Text {
+                TextInput {
                     text: root.expanded || root.hidden == 0 ? root.item.text : Logic.head-lines(root.item.text, Settings.thinking-lines);
+                    read-only: true;
+                    single-line: false;
                     font-size: Settings.chat-font;
                     font-italic: true;
                     color: Theme.muted;
                     wrap: word-wrap;
+                    selection-background-color: Theme.selection-bg;
+                    selection-foreground-color: Theme.selection-fg;
                 }
                 if root.hidden > 0: ExpandToggle {
                     expanded: root.expanded;
@@ -129,7 +239,7 @@ component Thinking inherits Rectangle {
 component ToolCall inherits Rectangle {
     in property <ChatItem> item;
     property <bool> expanded: Settings.tool-expanded;
-    property <int> total: Logic.line-count(item.text);
+    property <int> total: Logic.line-count(item.tool-details);
     property <int> hidden: max(0, total - Settings.tool-lines);
     property <color> status-color: item.status == "ok" ? Theme.success : item.status == "failed" ? Theme.danger : Theme.warning;
 
@@ -140,14 +250,24 @@ component ToolCall inherits Rectangle {
     clip: true;
 
     VerticalLayout {
-        // Header: command + status
+        // Every call expands, even when it has input but no textual output.
         Rectangle {
             height: 34px;
             background: Theme.surface;
+            header-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.expanded = !root.expanded; }
+            }
             HorizontalLayout {
                 padding-left: 10px;
                 padding-right: 10px;
                 spacing: 8px;
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                    size: 12px;
+                    colorize: Theme.faint;
+                }
                 Icon {
                     y: (parent.height - self.height) / 2;
                     source: @image-url("icons/terminal.svg");
@@ -176,19 +296,44 @@ component ToolCall inherits Rectangle {
                 }
             }
         }
-        Divider { }
-        // Output
-        VerticalLayout {
+        if root.expanded || root.item.tool-details != "": Divider { }
+        if root.expanded || root.item.tool-details != "": VerticalLayout {
             padding-left: 12px;
             padding-right: 12px;
             padding-top: 8px;
             padding-bottom: root.hidden > 0 ? 2px : 9px;
-            Text {
-                text: root.item.text == "" ? "…" : root.expanded || root.hidden == 0 ? root.item.text : Logic.head-lines(root.item.text, Settings.tool-lines);
+            spacing: 6px;
+            if root.expanded: VerticalLayout {
+                spacing: 3px;
+                Text {
+                    text: "Call";
+                    font-size: 10px;
+                    font-weight: 600;
+                    color: Theme.faint;
+                }
+                Text {
+                    text: root.item.title;
+                    font-family: "Adwaita Mono";
+                    font-size: Settings.chat-font - 1px;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+            }
+            if root.item.tool-details != "": TextInput {
+                text: root.expanded || root.hidden == 0 ? root.item.tool-details : Logic.head-lines(root.item.tool-details, Settings.tool-lines);
+                read-only: true;
+                single-line: false;
+                wrap: word-wrap;
                 font-family: "Adwaita Mono";
                 font-size: Settings.chat-font - 1px;
                 color: Theme.muted;
-                wrap: word-wrap;
+                selection-background-color: Theme.selection-bg;
+                selection-foreground-color: Theme.selection-fg;
+            }
+            if root.expanded && root.item.tool-details == "": Text {
+                text: "No input or output was provided.";
+                font-size: 11px;
+                color: Theme.faint;
             }
             if root.hidden > 0: ExpandToggle {
                 expanded: root.expanded;
@@ -241,11 +386,15 @@ component ErrorMessage inherits Rectangle {
             font-weight: 700;
             color: Theme.danger;
         }
-        Text {
+        TextInput {
             text: root.item.text;
+            read-only: true;
+            single-line: false;
             font-size: Settings.chat-font;
             color: Theme.text;
             wrap: word-wrap;
+            selection-background-color: Theme.selection-bg;
+            selection-foreground-color: Theme.selection-fg;
         }
     }
 }
@@ -335,7 +484,8 @@ component QueueRow inherits Rectangle {
             height: 24px;
             font-size: 13px;
             color: Theme.text;
-            selection-background-color: Theme.accent-soft;
+            selection-background-color: Theme.selection-bg;
+            selection-foreground-color: Theme.selection-fg;
             vertical-alignment: center;
             single-line: true;
             horizontal-stretch: 1;
@@ -471,7 +621,12 @@ export component ChatPane inherits Rectangle {
 
     // Keep the view pinned to the newest message.
     property <int> item-count: items.length;
+    property <length> transcript-height: scroll.content-height;
+    property <length> transcript-viewport-height: scroll.visible-height;
     changed item-count => { scroll-timer.running = true; }
+    // Coalesce streamed growth into one scroll adjustment per timer tick.
+    changed transcript-height => { scroll-timer.running = true; }
+    changed transcript-viewport-height => { scroll-timer.running = true; }
     scroll-timer := Timer {
         interval: 40ms;
         running: false;
@@ -574,6 +729,13 @@ export component ChatPane inherits Rectangle {
                     icon: @image-url("icons/compact.svg");
                     text: "Compact";
                     clicked => { root.compact(); }
+                }
+                if root.context-usage != "": usage-label := Text {
+                    text: root.context-usage;
+                    font-size: 11px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
                 IconButton {
                     y: (parent.height - self.height) / 2;
@@ -789,40 +951,119 @@ export component ChatPane inherits Rectangle {
                     Rectangle {
                         height: max(Settings.input-font * 2.8, min(input.preferred-height, Settings.input-font * 12));
                         clip: true;
-                        FocusScope {
-                            capture-key-pressed(event) => {
-                                if event.text == Key.Return && !event.modifiers.shift {
-                                    root.submit();
-                                    return accept;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+
+                            input-area := Rectangle {
+                                horizontal-stretch: 1;
+                                clip: true;
+                                input := TextInput {
+                                    width: 100%;
+                                    font-size: Settings.input-font;
+                                    color: Theme.text;
+                                    selection-background-color: Theme.selection-bg;
+                                    selection-foreground-color: Theme.selection-fg;
+                                    wrap: word-wrap;
+                                    single-line: false;
+                                    accessible-label: "Message input";
+                                    key-pressed(event) => {
+                                        if event.text == Key.Return && !event.modifiers.shift {
+                                            root.submit();
+                                            return accept;
+                                        }
+                                        if event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+                                            if !event.modifiers.shift {
+                                                if event.text == "a" || event.text == "A" {
+                                                    self.select-all();
+                                                    return accept;
+                                                }
+                                                if event.text == "c" || event.text == "C" {
+                                                    self.copy();
+                                                    return accept;
+                                                }
+                                                if event.text == "x" || event.text == "X" {
+                                                    self.cut();
+                                                    return accept;
+                                                }
+                                                if event.text == "v" || event.text == "V" {
+                                                    self.paste();
+                                                    return accept;
+                                                }
+                                                if event.text == "z" || event.text == "Z" {
+                                                    self.undo();
+                                                    return accept;
+                                                }
+                                                if event.text == "y" || event.text == "Y" {
+                                                    self.redo();
+                                                    return accept;
+                                                }
+                                            } else if event.text == "z" || event.text == "Z" {
+                                                self.redo();
+                                                return accept;
+                                            }
+                                        }
+                                        return reject;
+                                    }
                                 }
-                                return reject;
+                                if input.text == "": Text {
+                                    x: 0;
+                                    y: 0;
+                                    width: 100%;
+                                    text: root.thread.state == "disconnected"
+                                        ? "Disconnected — create a new thread to continue"
+                                        : root.thread.running ? "Agent is working — your message will be queued"
+                                        : "Ask " + root.thread.agent + " anything…  (Enter to send, Shift+Enter for newline)";
+                                    font-size: Settings.input-font;
+                                    color: Theme.faint;
+                                    overflow: elide;
+                                }
                             }
-                            input := TextInput {
-                                width: 100%;
-                                font-size: Settings.input-font;
-                                color: Theme.text;
-                                selection-background-color: Theme.accent-soft;
-                                wrap: word-wrap;
-                                single-line: false;
+
+                            if root.thread.running: VerticalLayout {
+                                width: 30px;
+                                alignment: center;
+                                stop-action := Rectangle {
+                                    width: 30px;
+                                    height: 30px;
+                                    border-radius: 8px;
+                                    background: stop-ta.has-hover ? Theme.danger.with-alpha(28%) : Theme.danger.with-alpha(18%);
+                                    Icon {
+                                        source: @image-url("icons/stop.svg");
+                                        size: 14px;
+                                        colorize: Theme.danger;
+                                    }
+                                    stop-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.stop(); }
+                                    }
+                                }
                             }
-                        }
-                        if input.text == "": Text {
-                            x: 0;
-                            y: 0;
-                            width: 100%;
-                            text: root.thread.state == "disconnected"
-                                ? "Disconnected — create a new thread to continue"
-                                : root.thread.running ? "Agent is working — your message will be queued"
-                                : "Ask " + root.thread.agent + " anything…  (Enter to send, Shift+Enter for newline)";
-                            font-size: Settings.input-font;
-                            color: Theme.faint;
-                            overflow: elide;
+                            VerticalLayout {
+                                width: 30px;
+                                alignment: center;
+                                send-action := Rectangle {
+                                    width: 30px;
+                                    height: 30px;
+                                    border-radius: 8px;
+                                    background: input.text == "" ? Theme.hover : send-ta.has-hover ? Theme.accent.brighter(8%) : Theme.accent;
+                                    Icon {
+                                        source: root.thread.running ? @image-url("icons/queue.svg") : @image-url("icons/send.svg");
+                                        size: 15px;
+                                        colorize: input.text == "" ? Theme.faint : Theme.accent-fg;
+                                    }
+                                    send-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.submit(); }
+                                    }
+                                }
+                            }
                         }
                     }
 
                     // Controls
-                    FlexboxLayout {
-                        alignment: stretch;
+                    composer-options := FlexboxLayout {
+                        alignment: start;
                         spacing-horizontal: 2px;
                         spacing-vertical: 4px;
                         cross-axis-alignment: center;
@@ -850,47 +1091,11 @@ export component ChatPane inherits Rectangle {
                                 toggled(id, on) => { root.config-toggle(id, on); }
                             }
                         }
-                        HorizontalLayout {
+                        // Keep the row's layout maximum unbounded so ChatPane can
+                        // still stretch with the window when no option stretches.
+                        Rectangle {
+                            min-width: 0;
                             horizontal-stretch: 1;
-                            spacing: 8px;
-                            height: 30px;
-                            Rectangle { horizontal-stretch: 1; }
-                            Text {
-                                text: root.context-usage;
-                                font-size: 11px;
-                                color: Theme.faint;
-                                vertical-alignment: center;
-                            }
-                            if root.thread.running: Rectangle {
-                                width: 30px;
-                                height: 30px;
-                                border-radius: 8px;
-                                background: stop-ta.has-hover ? Theme.danger.with-alpha(28%) : Theme.danger.with-alpha(18%);
-                                Icon {
-                                    source: @image-url("icons/stop.svg");
-                                    size: 14px;
-                                    colorize: Theme.danger;
-                                }
-                                stop-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.stop(); }
-                                }
-                            }
-                            Rectangle {
-                                width: 30px;
-                                height: 30px;
-                                border-radius: 8px;
-                                background: input.text == "" ? Theme.hover : send-ta.has-hover ? Theme.accent.brighter(8%) : Theme.accent;
-                                Icon {
-                                    source: root.thread.running ? @image-url("icons/queue.svg") : @image-url("icons/send.svg");
-                                    size: 15px;
-                                    colorize: input.text == "" ? Theme.faint : Theme.accent-fg;
-                                }
-                                send-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.submit(); }
-                                }
-                            }
                         }
                     }
                 }

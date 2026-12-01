@@ -21,6 +21,7 @@ flowchart LR
 | `src/app/` | Composes chat, session lifecycle, settings and diff workflows. Owns runtime jobs and maps ACP events to domain actions. UI updates stay on the Slint thread. |
 | `src/acp/` | Owns process lifecycle, JSON-RPC I/O and request correlation, typed ACP capabilities and events, optional protocol features, and responses to client requests. |
 | `src/agents.rs` | Stable agent IDs and process launch configuration. PATH discovery, explicit commands, arguments and environment overrides. |
+| `src/markdown.rs` | CommonMark block parsing and normalization for styled chat paragraphs, headings, tables, quotes, lists and code blocks. |
 | `src/managed/` | Pinned ACP distribution catalog, bounded verified downloads, staged installation, rollback and persisted managed selection. |
 | `src/store/` | Versioned local application state, atomic writes and restoration. ACP session IDs are scoped to agent identity and workspace. |
 | `src/git_diff.rs` | Read-only Git status and diff projection for an explicit workspace. |

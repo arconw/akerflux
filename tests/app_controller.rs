@@ -181,6 +181,11 @@ fn thinking_plan_and_tool_updates_reconcile_by_identity() {
     let state = read.tool.as_ref().expect("tool state");
     assert_eq!(state.title, "Read file");
     assert_eq!(state.status, akerflux::domain::ToolStatus::Completed);
+    assert_eq!(
+        state.raw_input.as_deref(),
+        Some("{\n  \"path\": \"file.txt\"\n}")
+    );
+    assert_eq!(state.raw_output.as_deref(), Some("{\n  \"bytes\": 9\n}"));
     let search = tools
         .iter()
         .find(|message| message.stream_id.as_deref() == Some("tool-b"))
@@ -2089,6 +2094,64 @@ fn rename_is_local_and_never_contacts_the_adapter() {
     assert!(
         !controller.rename(thread, "Another"),
         "unchanged titles are ignored"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn unturned_sessions_are_not_resumed_after_restart() {
+    let dir = temp_dir();
+    let marker = dir.path().join("unturned-marker");
+    let store = Store::new(dir.path().join("state.json"));
+    let launch = || {
+        Controller::load(
+            Some(store.clone()),
+            fixture_with_marker("resume", marker.clone()),
+        )
+    };
+    let mut controller = launch();
+    let thread = controller.create_thread(AgentId::Codex, workspace(&dir, "unturned"));
+    controller.connect(thread).expect("open an empty session");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller
+            .thread(thread)
+            .and_then(|thread| thread.current_segment())
+            .and_then(|segment| segment.session_id.as_ref())
+            .is_some()
+    });
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(log.contains("session/new"), "{log}");
+    assert!(controller.save().expect("save empty session"));
+    controller.shutdown();
+    drop(controller);
+    std::fs::remove_file(&marker).expect("clear first-run marker");
+
+    let mut controller = launch();
+    assert!(
+        controller
+            .thread(thread)
+            .and_then(|thread| thread.current_segment())
+            .and_then(|segment| segment.session_id.as_ref())
+            .is_none(),
+        "a session that never produced a turn must not be resumed"
+    );
+    controller.connect(thread).expect("open a fresh session");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller
+            .thread(thread)
+            .and_then(|thread| thread.current_segment())
+            .and_then(|segment| segment.session_id.as_ref())
+            .is_some()
+    });
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(log.contains("session/new"), "{log}");
+    assert!(!log.contains("session/resume"), "{log}");
+    assert!(
+        controller
+            .thread(thread)
+            .expect("thread")
+            .messages
+            .is_empty()
     );
     controller.shutdown();
 }

@@ -21,7 +21,7 @@ use crate::agents::{self, AgentId, LaunchError};
 use crate::domain::{
     ChatState, ContextHandoff, FinishOutcome, HistoryEntry, IdGenerator, MessageKind, QueueEntryId,
     SegmentId, SendNowOutcome, SendOutcome, StopOutcome, Thread, ThreadId, ThreadStatus,
-    ToolStatus, TurnEffect, TurnOutcome, TurnTicket,
+    ToolStatus, ToolUpdate, TurnEffect, TurnOutcome, TurnTicket,
 };
 use crate::extensions::{
     ContributionKind, ExtensionHost, HookOutcome, PackageInspection, PluginSummary, PluginView,
@@ -1696,6 +1696,81 @@ impl Controller {
         }
     }
 
+    /// Opens the chat's ACP session before the first prompt so adapter
+    /// controls (model, reasoning, mode) are available in the composer.
+    /// Bound sessions are reopened; brand-new chats create one lazily in a
+    /// worker without sending a prompt.
+    pub fn connect(&mut self, id: ThreadId) -> Result<(), String> {
+        let Some(thread) = self.chat.thread(id) else {
+            return Err("thread no longer exists".into());
+        };
+        if thread.status != ThreadStatus::Idle || thread.active_turn().is_some() {
+            return Ok(());
+        }
+        if self.pending_cli.contains_key(&id) {
+            return Ok(());
+        }
+        let agent = thread.agent;
+        let workspace = thread.workspace.clone();
+        let active = thread.active_segment;
+        let has_turn = |segment| {
+            self.chat.thread(id).is_some_and(|thread| {
+                thread
+                    .completed_turns
+                    .iter()
+                    .any(|turn| turn.segment == segment)
+            })
+        };
+        let segment = if let Some(segment) = active {
+            if self
+                .workers
+                .get(&segment)
+                .is_some_and(|worker| worker.state == RuntimeState::Alive)
+            {
+                return Ok(());
+            }
+            if has_turn(segment)
+                && thread
+                    .segment(segment)
+                    .is_some_and(|segment| segment.session_id.is_some())
+            {
+                self.reconnect(id)?;
+                return Ok(());
+            }
+            if let Some(thread) = self.chat.thread_mut(id) {
+                thread.unbind_session(segment);
+            }
+            segment
+        } else {
+            let ChatState { threads, ids, .. } = &mut self.chat;
+            let thread = threads
+                .iter_mut()
+                .find(|thread| thread.id == id)
+                .expect("the thread was checked above");
+            thread.add_segment(ids, agent)
+        };
+        if !workspace.is_absolute() {
+            return Err("workspace must be absolute".into());
+        }
+        let generation = self
+            .chat
+            .thread(id)
+            .and_then(|thread| thread.segment(segment))
+            .map_or(1, |segment| segment.generation);
+        if let Err(error) = self.launch_worker(segment, agent, workspace, generation, None, None) {
+            if let Some(thread) = self.chat.thread_mut(id) {
+                if thread.active_segment == Some(segment) {
+                    thread.active_segment = None;
+                }
+                thread.discard_segment(segment);
+            }
+            self.stop_worker(segment);
+            return Err(error);
+        }
+        self.touch();
+        Ok(())
+    }
+
     /// Reopens the thread's bound ACP session without sending a prompt. The
     /// worker setup is asynchronous; a live worker is reported as already
     /// connected and left untouched.
@@ -2341,10 +2416,24 @@ impl Controller {
             return;
         }
 
-        let existing = session_id.map(|session_id| ExistingSession {
-            session_id,
-            transcript_known,
+        let keep_binding = self.chat.thread(thread_id).is_some_and(|thread| {
+            thread
+                .completed_turns
+                .iter()
+                .any(|turn| turn.segment == ticket.segment)
+                || thread
+                    .segment(ticket.segment)
+                    .is_some_and(|segment| !segment.history_known)
         });
+        if !keep_binding && let Some(thread) = self.chat.thread_mut(thread_id) {
+            thread.unbind_session(ticket.segment);
+        }
+        let existing = session_id
+            .filter(|_| keep_binding)
+            .map(|session_id| ExistingSession {
+                session_id,
+                transcript_known,
+            });
         if existing.is_none() {
             self.commands.remove(&(thread_id, ticket.segment));
         }
@@ -2851,7 +2940,12 @@ impl Controller {
                     );
                     return true;
                 }
-                let Some(ticket) = ticket else {
+                let Some(ticket) = ticket.or_else(|| {
+                    self.chat
+                        .thread(thread_id)
+                        .and_then(Thread::active_ticket)
+                        .filter(|ticket| ticket.segment == event.segment)
+                }) else {
                     self.push_notice(
                         thread_id,
                         MessageKind::Error,
@@ -3839,9 +3933,13 @@ fn apply_update(
                 ids,
                 ticket,
                 &tool.tool_call_id.to_string(),
-                Some(&tool.title),
-                Some(tool_status(tool.status)),
-                (!text.is_empty()).then_some(text),
+                ToolUpdate {
+                    title: Some(tool.title.clone()),
+                    status: Some(tool_status(tool.status)),
+                    text: (!text.is_empty()).then_some(text),
+                    raw_input: raw_tool_value(tool.raw_input.as_ref()),
+                    raw_output: raw_tool_value(tool.raw_output.as_ref()),
+                },
             )
         }
         SessionUpdate::ToolCallUpdate(update) => {
@@ -3854,9 +3952,13 @@ fn apply_update(
                 ids,
                 ticket,
                 &update.tool_call_id.to_string(),
-                update.fields.title.as_deref(),
-                update.fields.status.map(tool_status),
-                text,
+                ToolUpdate {
+                    title: update.fields.title.clone(),
+                    status: update.fields.status.map(tool_status),
+                    text,
+                    raw_input: raw_tool_value(update.fields.raw_input.as_ref()),
+                    raw_output: raw_tool_value(update.fields.raw_output.as_ref()),
+                },
             )
         }
         SessionUpdate::Plan(plan) => thread.set_plan(ids, ticket, plan_text(&plan.entries)),
@@ -3918,6 +4020,13 @@ fn content_text(content: &acp::wire::ContentBlock) -> Option<String> {
         acp::wire::ContentBlock::Audio(_) => Some("[audio]".into()),
         _ => None,
     }
+}
+
+fn raw_tool_value(value: Option<&serde_json::Value>) -> Option<String> {
+    value.map(|value| match value {
+        serde_json::Value::String(text) => text.clone(),
+        _ => serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
+    })
 }
 
 fn tool_content_text(content: &[acp::wire::ToolCallContent]) -> String {
@@ -4083,21 +4192,29 @@ fn history_entries(updates: Vec<SessionNotification>) -> Vec<HistoryEntry> {
             SessionUpdate::ToolCall(tool) => {
                 entries.push(HistoryEntry::tool(
                     tool.tool_call_id.to_string(),
-                    Some(tool_content_text(&tool.content)),
-                    Some(tool.title.clone()),
-                    Some(tool_status(tool.status)),
+                    ToolUpdate {
+                        text: Some(tool_content_text(&tool.content)),
+                        title: Some(tool.title.clone()),
+                        status: Some(tool_status(tool.status)),
+                        raw_input: raw_tool_value(tool.raw_input.as_ref()),
+                        raw_output: raw_tool_value(tool.raw_output.as_ref()),
+                    },
                 ));
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 entries.push(HistoryEntry::tool(
                     update.tool_call_id.to_string(),
-                    update
-                        .fields
-                        .content
-                        .as_ref()
-                        .map(|content| tool_content_text(content)),
-                    update.fields.title,
-                    update.fields.status.map(tool_status),
+                    ToolUpdate {
+                        text: update
+                            .fields
+                            .content
+                            .as_ref()
+                            .map(|content| tool_content_text(content)),
+                        title: update.fields.title,
+                        status: update.fields.status.map(tool_status),
+                        raw_input: raw_tool_value(update.fields.raw_input.as_ref()),
+                        raw_output: raw_tool_value(update.fields.raw_output.as_ref()),
+                    },
                 ));
             }
             SessionUpdate::Plan(plan) => entries.push(HistoryEntry::text(
@@ -4706,12 +4823,24 @@ fn worker_main(
                 break;
             }
             WorkerCommand::Cancel => {
-                worker.cancel();
                 if let Some((ticket, _, _)) = initial.take() {
+                    worker.cancel();
                     let _ = worker.send(WorkerEventKind::PromptFinished {
                         ticket,
                         result: Ok(StopReason::Cancelled),
                     });
+                } else if deferred.is_empty() {
+                    worker.cancel();
+                } else {
+                    // A prompt queued during setup was cancelled before it
+                    // reached the adapter. Finish it locally so the queue can
+                    // advance instead of losing the cancellation.
+                    for (ticket, _, _) in deferred.drain(..) {
+                        let _ = worker.send(WorkerEventKind::PromptFinished {
+                            ticket,
+                            result: Ok(StopReason::Cancelled),
+                        });
+                    }
                 }
             }
             WorkerCommand::Prompt {

@@ -10,6 +10,7 @@ pub mod domain;
 pub mod extensions;
 pub mod git_diff;
 pub mod managed;
+pub mod markdown;
 pub mod mcp;
 pub mod store;
 pub mod ui;

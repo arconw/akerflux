@@ -6,7 +6,7 @@
 //! cancelled prompts.
 
 use super::ids::{IdGenerator, MessageId, QueueEntryId, SegmentId, ThreadId, TurnId};
-use super::message::{HistoryEntry, Message, MessageKind, ToolState, ToolStatus};
+use super::message::{HistoryEntry, Message, MessageKind, ToolState, ToolStatus, ToolUpdate};
 use crate::agents::AgentId;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -533,6 +533,16 @@ impl Thread {
         })
     }
 
+    /// Forgets a session binding that the adapter can no longer reopen. The
+    /// local transcript stays available; the next setup creates a new session.
+    pub fn unbind_session(&mut self, segment: SegmentId) -> bool {
+        self.segment_mut(segment).is_some_and(|segment| {
+            segment.session_id = None;
+            segment.history_known = false;
+            true
+        })
+    }
+
     /// Advances a segment's lifecycle generation. When that segment owns the
     /// active turn, the turn is settled as an interrupted anchor and its ticket
     /// stops matching, so late events and effects from the previous binding are
@@ -851,10 +861,15 @@ impl Thread {
         ids: &mut IdGenerator,
         ticket: TurnTicket,
         tool_call_id: &str,
-        title: Option<&str>,
-        status: Option<ToolStatus>,
-        text: Option<String>,
+        update: ToolUpdate,
     ) -> bool {
+        let ToolUpdate {
+            title,
+            status,
+            text,
+            raw_input,
+            raw_output,
+        } = update;
         if !self.is_current(ticket) {
             return false;
         }
@@ -867,10 +882,12 @@ impl Thread {
                 message
                     .tool
                     .get_or_insert_with(|| ToolState {
-                        title: title.to_owned(),
+                        title: title.clone(),
                         status: ToolStatus::Running,
+                        raw_input: None,
+                        raw_output: None,
                     })
-                    .title = title.to_owned();
+                    .title = title.clone();
             }
             if let Some(status) = status {
                 message
@@ -878,8 +895,32 @@ impl Thread {
                     .get_or_insert_with(|| ToolState {
                         title: "Tool call".into(),
                         status,
+                        raw_input: None,
+                        raw_output: None,
                     })
                     .status = status;
+            }
+            if let Some(raw_input) = raw_input {
+                message
+                    .tool
+                    .get_or_insert_with(|| ToolState {
+                        title: "Tool call".into(),
+                        status: ToolStatus::Running,
+                        raw_input: None,
+                        raw_output: None,
+                    })
+                    .raw_input = Some(raw_input);
+            }
+            if let Some(raw_output) = raw_output {
+                message
+                    .tool
+                    .get_or_insert_with(|| ToolState {
+                        title: "Tool call".into(),
+                        status: ToolStatus::Running,
+                        raw_input: None,
+                        raw_output: None,
+                    })
+                    .raw_output = Some(raw_output);
             }
             if let Some(text) = text {
                 message.text = text;
@@ -894,8 +935,10 @@ impl Thread {
         );
         message.stream_id = Some(tool_call_id.to_owned());
         message.tool = Some(ToolState {
-            title: title.unwrap_or("Tool call").to_owned(),
+            title: title.unwrap_or_else(|| "Tool call".into()),
             status: status.unwrap_or(ToolStatus::Running),
+            raw_input,
+            raw_output,
         });
         self.messages.push(message);
         true
@@ -933,6 +976,24 @@ impl Thread {
         message.kind = kind;
         message.text = text.into();
         Some(id)
+    }
+
+    /// Drops session bindings that never produced a turn. Adapters such as
+    /// Codex do not persist a thread until its first turn, so such an ID cannot
+    /// be resumed and carries no remote context to preserve. Imported sessions
+    /// (`history_known == false`) keep their binding even before a local turn.
+    pub fn discard_unturned_sessions(&mut self) {
+        let turned = self
+            .completed_turns
+            .iter()
+            .map(|turn| turn.segment)
+            .collect::<HashSet<_>>();
+        for segment in &mut self.segments {
+            if segment.history_known && !turned.contains(&segment.id) {
+                segment.session_id = None;
+                segment.history_known = false;
+            }
+        }
     }
 
     /// Converts in-flight work into an interrupted anchor, pauses dispatch and
@@ -1166,12 +1227,16 @@ fn merge_history(entries: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
                 text,
                 title,
                 status,
+                raw_input,
+                raw_output,
             } => {
                 if let Some(&index) = tool_positions.get(&stream_id) {
                     if let HistoryEntry::Tool {
                         text: merged_text,
                         title: merged_title,
                         status: merged_status,
+                        raw_input: merged_input,
+                        raw_output: merged_output,
                         ..
                     } = &mut merged[index]
                     {
@@ -1184,6 +1249,12 @@ fn merge_history(entries: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
                         if status.is_some() {
                             *merged_status = status;
                         }
+                        if raw_input.is_some() {
+                            *merged_input = raw_input;
+                        }
+                        if raw_output.is_some() {
+                            *merged_output = raw_output;
+                        }
                     }
                 } else {
                     tool_positions.insert(stream_id.clone(), merged.len());
@@ -1192,6 +1263,8 @@ fn merge_history(entries: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
                         text,
                         title,
                         status,
+                        raw_input,
+                        raw_output,
                     });
                 }
             }
@@ -1298,6 +1371,8 @@ fn history_message(ids: &mut IdGenerator, entry: HistoryEntry) -> Message {
             text,
             title,
             status,
+            raw_input,
+            raw_output,
         } => {
             let mut message = Message::new(
                 ids.message(),
@@ -1309,6 +1384,8 @@ fn history_message(ids: &mut IdGenerator, entry: HistoryEntry) -> Message {
             message.tool = Some(ToolState {
                 title: title.unwrap_or_else(|| "Tool call".into()),
                 status: status.unwrap_or(ToolStatus::Running),
+                raw_input,
+                raw_output,
             });
             message
         }

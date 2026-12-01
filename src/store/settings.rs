@@ -1,6 +1,7 @@
 //! Persisted agent and interface settings. These types grow additively through
 //! serde defaults so a newer build can still read an older store.
 
+use crate::agents::AgentId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -12,6 +13,7 @@ pub const MAX_SCALE_PERCENT: i32 = 150;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
+    pub default_agent: Option<AgentId>,
     pub scale_percent: i32,
     pub theme: String,
     pub sidebar_width: f32,
@@ -31,6 +33,7 @@ pub struct UiSettings {
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
+            default_agent: None,
             scale_percent: 100,
             theme: "midnight".into(),
             sidebar_width: 272.0,

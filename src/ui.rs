@@ -168,6 +168,26 @@ fn thread_row(thread: &crate::domain::Thread, state: &str) -> Thread {
     }
 }
 
+fn tool_details(message: &Message) -> String {
+    let mut sections = Vec::new();
+    if let Some(tool) = &message.tool {
+        if let Some(input) = tool.raw_input.as_ref().filter(|input| !input.is_empty()) {
+            sections.push(format!("Input\n{input}"));
+        }
+        if let Some(output) = tool.raw_output.as_ref().filter(|output| !output.is_empty()) {
+            sections.push(format!("Raw output\n{output}"));
+        }
+    }
+    if !message.text.is_empty() {
+        sections.push(if sections.is_empty() {
+            message.text.clone()
+        } else {
+            format!("Content\n{}", message.text)
+        });
+    }
+    sections.join("\n\n")
+}
+
 fn chat_item(message: &Message) -> ChatItem {
     let (kind, title, status) = match message.kind {
         MessageKind::User => (ItemKind::User, "", ""),
@@ -194,6 +214,16 @@ fn chat_item(message: &Message) -> ChatItem {
     ChatItem {
         kind,
         text: message.text.clone().into(),
+        blocks: if message.kind == MessageKind::Agent {
+            markdown_blocks(&message.text)
+        } else {
+            ModelRc::new(VecModel::default())
+        },
+        tool_details: if message.kind == MessageKind::Tool {
+            tool_details(message).into()
+        } else {
+            "".into()
+        },
         title: title.into(),
         status: status.into(),
         meta: "".into(),
@@ -273,6 +303,94 @@ fn strings(values: Vec<String>) -> ModelRc<SharedString> {
         values
             .into_iter()
             .map(SharedString::from)
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn styled_text(markdown: &str) -> slint::StyledText {
+    slint::StyledText::from_markdown(markdown)
+        .unwrap_or_else(|_| slint::StyledText::from_plain_text(markdown))
+}
+
+fn bold_styled_text(markdown: &str) -> slint::StyledText {
+    if markdown.is_empty() {
+        return slint::StyledText::default();
+    }
+    styled_text(&format!("**{markdown}**"))
+}
+
+fn markdown_block(block: crate::markdown::Block) -> MarkdownBlock {
+    match block {
+        crate::markdown::Block::Text(text) => MarkdownBlock {
+            kind: "paragraph".into(),
+            rich_text: styled_text(&text),
+            ..Default::default()
+        },
+        crate::markdown::Block::Heading { level, text } => MarkdownBlock {
+            kind: "heading".into(),
+            rich_text: bold_styled_text(&text),
+            level: i32::from(level),
+            ..Default::default()
+        },
+        crate::markdown::Block::Quote(text) => MarkdownBlock {
+            kind: "quote".into(),
+            rich_text: styled_text(&text),
+            ..Default::default()
+        },
+        crate::markdown::Block::Code { language, text } => MarkdownBlock {
+            kind: "code".into(),
+            rich_text: slint::StyledText::from_plain_text(&text),
+            text: text.into(),
+            language: language.into(),
+            ..Default::default()
+        },
+        crate::markdown::Block::Table { alignments, rows } => {
+            let rows = rows
+                .into_iter()
+                .map(|row| {
+                    let cells = row
+                        .cells
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, cell)| MarkdownCell {
+                            rich_text: if row.header {
+                                bold_styled_text(&cell)
+                            } else {
+                                styled_text(&cell)
+                            },
+                            alignment: match alignments.get(index) {
+                                Some(crate::markdown::Alignment::Left) => "left",
+                                Some(crate::markdown::Alignment::Center) => "center",
+                                Some(crate::markdown::Alignment::Right) => "right",
+                                _ => "left",
+                            }
+                            .into(),
+                        })
+                        .collect::<Vec<_>>();
+                    MarkdownRow {
+                        cells: ModelRc::new(VecModel::from(cells)),
+                        header: row.header,
+                    }
+                })
+                .collect::<Vec<_>>();
+            MarkdownBlock {
+                kind: "table".into(),
+                rows: ModelRc::new(VecModel::from(rows)),
+                ..Default::default()
+            }
+        }
+        crate::markdown::Block::Rule => MarkdownBlock {
+            kind: "rule".into(),
+            ..Default::default()
+        },
+    }
+}
+
+fn markdown_blocks(markdown: &str) -> ModelRc<MarkdownBlock> {
+    ModelRc::new(VecModel::from(
+        crate::markdown::parse(markdown)
+            .into_iter()
+            .map(markdown_block)
             .collect::<Vec<_>>(),
     ))
 }
@@ -376,12 +494,25 @@ where
 /// Expanded thinking and tool rows therefore survive streamed deltas. The
 /// transcript is append-only, so a shorter model is truncated from the end.
 fn sync_items(model: &VecModel<ChatItem>, rows: Vec<ChatItem>) {
+    fn same_content(current: &ChatItem, next: &ChatItem) -> bool {
+        current.kind == next.kind
+            && current.text == next.text
+            && current.title == next.title
+            && current.status == next.status
+            && current.meta == next.meta
+            && current.tool_details == next.tool_details
+    }
+
     while model.row_count() > rows.len() {
         let last = model.row_count() - 1;
         model.remove(last);
     }
     for (index, row) in rows.into_iter().enumerate() {
-        if model.row_data(index).as_ref() == Some(&row) {
+        if model
+            .row_data(index)
+            .as_ref()
+            .is_some_and(|current| same_content(current, &row))
+        {
             continue;
         }
         if index < model.row_count() {
@@ -967,6 +1098,11 @@ fn new_thread_agent(controller: &Controller, cfgs: &VecModel<AgentConfig>) -> Op
         cfgs.iter()
             .any(|config| config.enabled && agent_from_config(&config) == Some(id))
     };
+    if let Some(agent) = controller.ui_settings().default_agent
+        && enabled(agent)
+    {
+        return Some(agent);
+    }
     if let Some(agent) = controller
         .selection()
         .and_then(|id| controller.thread(id))
@@ -1285,6 +1421,13 @@ fn login_status(config: &AgentConfig, message: &str) -> (String, String) {
 }
 
 fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings) {
+    ui.set_new_thread_default_agent(
+        settings
+            .default_agent
+            .map(|agent| agent.as_str())
+            .unwrap_or("")
+            .into(),
+    );
     ui.global::<Theme>().set_index(settings.theme_index());
     let ui_settings = ui.global::<Settings>();
     ui_settings.set_scale_percent(settings.scale_percent);
@@ -1306,6 +1449,7 @@ fn current_ui_settings(ui: &AppWindow) -> UiSettings {
     let theme = ui.global::<Theme>().get_index();
     let settings = ui.global::<Settings>();
     UiSettings {
+        default_agent: AgentId::parse(ui.get_new_thread_default_agent().as_str()),
         scale_percent: settings.get_scale_percent(),
         theme: UiSettings::theme_name(theme).into(),
         sidebar_width: ui.get_sidebar_width(),
@@ -1545,6 +1689,12 @@ impl AppBridge {
                 ui.set_startup_notice(error.into());
             }
         }
+        let selected = controller.borrow().selection();
+        if let Some(id) = selected {
+            if let Err(error) = controller.borrow_mut().connect(id) {
+                ui.set_startup_notice(error.into());
+            }
+        }
 
         {
             let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
@@ -1555,7 +1705,14 @@ impl AppBridge {
                     view.ids.get(row.max(0) as usize).copied()
                 };
                 let Some(id) = id else { return };
-                controller.borrow_mut().select(id);
+                let connected = {
+                    let mut controller = controller.borrow_mut();
+                    controller.select(id);
+                    controller.connect(id)
+                };
+                if let Err(error) = connected {
+                    ui.set_startup_notice(error.into());
+                }
                 refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
             });
         }
@@ -1699,19 +1856,73 @@ impl AppBridge {
         }
 
         {
+            let (weak, controller, cfgs) =
+                (ui.as_weak(), controller.clone(), agent_configs.clone());
+            ui.on_new_thread(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let (agent, default_agent) = {
+                    let controller = controller.borrow();
+                    (
+                        new_thread_agent(&controller, &cfgs),
+                        controller.ui_settings().default_agent,
+                    )
+                };
+                let Some(agent) = agent else {
+                    ui.set_new_thread_open(false);
+                    ui.set_startup_notice(
+                        "Enable an agent in Settings before creating a chat.".into(),
+                    );
+                    return;
+                };
+                let names = enabled_agent_names(&cfgs);
+                ui.set_new_thread_agent_index(
+                    names
+                        .iter()
+                        .position(|name| name.as_str() == agent.display_name())
+                        .map_or(0, |index| index as i32),
+                );
+                ui.set_new_thread_default_index(
+                    default_agent
+                        .and_then(|default| {
+                            names
+                                .iter()
+                                .position(|name| name.as_str() == default.display_name())
+                        })
+                        .map_or(-1, |index| index as i32),
+                );
+                ui.set_new_thread_default_agent(
+                    default_agent
+                        .map(|agent| agent.as_str())
+                        .unwrap_or("")
+                        .into(),
+                );
+                ui.set_startup_notice("".into());
+                ui.set_new_thread_open(true);
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            ui.on_new_thread_close(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_new_thread_open(false);
+                }
+            });
+        }
+
+        {
             let (weak, controller, view, cfgs) = (
                 ui.as_weak(),
                 controller.clone(),
                 view.clone(),
                 agent_configs.clone(),
             );
-            ui.on_new_thread(move || {
+            ui.on_new_thread_submit(move || {
                 let Some(ui) = weak.upgrade() else { return };
-                let agent = {
-                    let controller = controller.borrow();
-                    new_thread_agent(&controller, &cfgs)
-                };
+                let agent =
+                    enabled_agent_at(&cfgs, ui.get_new_thread_agent_index().max(0) as usize);
                 let Some(agent) = agent else {
+                    ui.set_new_thread_open(false);
                     ui.set_startup_notice(
                         "Enable an agent in Settings before creating a chat.".into(),
                     );
@@ -1721,9 +1932,35 @@ impl AppBridge {
                     let controller = controller.borrow();
                     new_thread_workspace(&controller)
                 };
-                ui.set_startup_notice("".into());
-                controller.borrow_mut().create_thread(agent, workspace);
+                ui.set_new_thread_open(false);
+                let connected = {
+                    let mut controller = controller.borrow_mut();
+                    let id = controller.create_thread(agent, workspace);
+                    controller.connect(id)
+                };
+                if let Err(error) = connected {
+                    ui.set_startup_notice(error.into());
+                } else {
+                    ui.set_startup_notice("".into());
+                }
                 refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, cfgs) =
+                (ui.as_weak(), controller.clone(), agent_configs.clone());
+            ui.on_new_thread_set_default(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let index = ui.get_new_thread_agent_index().max(0) as usize;
+                let Some(agent) = enabled_agent_at(&cfgs, index) else {
+                    return;
+                };
+                let mut settings = controller.borrow().ui_settings().clone();
+                settings.default_agent = Some(agent);
+                controller.borrow_mut().set_ui_settings(settings);
+                ui.set_new_thread_default_agent(agent.as_str().into());
+                ui.set_new_thread_default_index(index as i32);
             });
         }
 
@@ -2683,6 +2920,75 @@ mod tests {
     }
 
     #[test]
+    fn agent_messages_render_markdown_blocks_without_raw_markup() {
+        let markdown = concat!(
+            "**Текст**: текст.\n\n",
+            "## Новости\n\n",
+            "| Сегмент | Что вышло |\n",
+            "| --- | --- |\n",
+            "| **Desktop** | [Ryzen](https://amd.com) |"
+        );
+        let message = Message::new(
+            crate::domain::MessageId::new(1),
+            None,
+            MessageKind::Agent,
+            markdown.into(),
+        );
+        let item = chat_item(&message);
+        assert_eq!(item.text, markdown);
+        let blocks = item.blocks.iter().collect::<Vec<_>>();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].kind, "paragraph");
+        assert_eq!(
+            blocks[0].rich_text,
+            slint::StyledText::from_markdown("**Текст**: текст.")
+                .expect("supported inline Markdown")
+        );
+        assert_eq!(blocks[1].kind, "heading");
+        assert_eq!(blocks[1].level, 2);
+        assert_eq!(
+            blocks[1].rich_text,
+            slint::StyledText::from_markdown("**Новости**").expect("heading")
+        );
+        assert_eq!(blocks[2].kind, "table");
+        let rows = blocks[2].rows.iter().collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].header);
+        let header = rows[0].cells.iter().collect::<Vec<_>>();
+        assert_eq!(
+            header[0].rich_text,
+            slint::StyledText::from_markdown("**Сегмент**").expect("header")
+        );
+        let body = rows[1].cells.iter().collect::<Vec<_>>();
+        assert_eq!(
+            body[1].rich_text,
+            slint::StyledText::from_markdown("[Ryzen](https://amd.com)").expect("link")
+        );
+    }
+
+    #[test]
+    fn tool_details_include_complete_raw_input_output_and_content() {
+        let mut message = Message::new(
+            crate::domain::MessageId::new(2),
+            None,
+            MessageKind::Tool,
+            "first line\nsecond line".into(),
+        );
+        message.tool = Some(crate::domain::ToolState {
+            title: "Run a command".into(),
+            status: ToolStatus::Completed,
+            raw_input: Some("{\"command\":\"printf hello\"}".into()),
+            raw_output: Some("raw output\nwithout truncation".into()),
+        });
+        let item = chat_item(&message);
+        assert_eq!(
+            item.tool_details,
+            "Input\n{\"command\":\"printf hello\"}\n\nRaw output\nraw output\nwithout truncation\n\nContent\nfirst line\nsecond line"
+        );
+        assert_eq!(item.title, "Run a command");
+    }
+
+    #[test]
     fn transcript_snapshots_append_and_update_in_place() {
         let first = ChatItem {
             kind: ItemKind::Agent,
@@ -2690,6 +2996,7 @@ mod tests {
             title: "".into(),
             status: "".into(),
             meta: "".into(),
+            ..Default::default()
         };
         let second = ChatItem {
             kind: ItemKind::Tool,
@@ -2697,6 +3004,7 @@ mod tests {
             title: "read".into(),
             status: "running".into(),
             meta: "".into(),
+            ..Default::default()
         };
         let model = VecModel::default();
         sync_items(&model, vec![first.clone()]);
@@ -2848,6 +3156,27 @@ mod tests {
             Some(AgentId::Codex)
         );
         assert_eq!(controller.selection(), Some(selected));
+
+        let mut settings = controller.ui_settings().clone();
+        settings.default_agent = Some(AgentId::OpenCode);
+        controller.set_ui_settings(settings);
+        assert_eq!(
+            new_thread_agent(&controller, &configs),
+            Some(AgentId::Codex),
+            "a disabled default is ignored"
+        );
+
+        let mut opencode = configs.row_data(0).expect("OpenCode config");
+        opencode.enabled = true;
+        configs.set_row_data(0, opencode);
+        let mut settings = controller.ui_settings().clone();
+        settings.default_agent = Some(AgentId::Codex);
+        controller.set_ui_settings(settings);
+        assert_eq!(
+            new_thread_agent(&controller, &configs),
+            Some(AgentId::Codex),
+            "the enabled default wins over the current thread"
+        );
     }
 
     #[test]

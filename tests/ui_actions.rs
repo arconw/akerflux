@@ -9,8 +9,10 @@ use akerflux::agents::AgentId;
 use akerflux::app::{Controller, LaunchProvider};
 use akerflux::domain::{MessageKind, ThreadId, TurnOutcome};
 use akerflux::store::Store;
-use akerflux::ui::{AgentConfig, AppBridge, AppWindow};
-use slint::{Model, ModelRc, VecModel};
+use akerflux::ui::{AgentConfig, AppBridge, AppWindow, ConfigOption};
+use i_slint_backend_testing::ElementHandle;
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalSize, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -51,13 +53,21 @@ fn scratch() -> tempfile::TempDir {
 }
 
 fn window(controller: Controller) -> (AppWindow, AppBridge) {
+    window_with_configs(controller, agent_configs())
+}
+
+fn window_with_configs(
+    controller: Controller,
+    configs: Rc<VecModel<AgentConfig>>,
+) -> (AppWindow, AppBridge) {
     let ui = AppWindow::new().expect("headless Slint window");
-    let configs = agent_configs();
+    let names = configs
+        .iter()
+        .filter(|config| config.enabled && !config.name.is_empty())
+        .map(|config| config.name)
+        .collect::<Vec<_>>();
     ui.set_agent_configs(ModelRc::from(configs.clone()));
-    ui.set_agents(ModelRc::new(VecModel::from(vec![
-        "OpenCode".into(),
-        "Codex".into(),
-    ])));
+    ui.set_agents(ModelRc::new(VecModel::from(names)));
     let bridge = AppBridge::attach(&ui, Rc::new(RefCell::new(controller)), configs);
     (ui, bridge)
 }
@@ -73,6 +83,34 @@ fn pump_until(bridge: &AppBridge, ui: &AppWindow, mut condition: impl FnMut(&Con
         assert!(Instant::now() < deadline, "timed out waiting for UI state");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn key_event(ui: &AppWindow, text: SharedString, pressed: bool) {
+    ui.window().dispatch_event(if pressed {
+        WindowEvent::KeyPressed { text }
+    } else {
+        WindowEvent::KeyReleased { text }
+    });
+}
+
+fn type_text(ui: &AppWindow, text: &str) {
+    for character in text.chars() {
+        let text = SharedString::from(character);
+        key_event(ui, text.clone(), true);
+        key_event(ui, text, false);
+    }
+}
+
+fn shortcut(ui: &AppWindow, key: char, shift: bool) {
+    key_event(ui, Key::Control.into(), true);
+    if shift {
+        key_event(ui, Key::Shift.into(), true);
+    }
+    type_text(ui, &key.to_string());
+    if shift {
+        key_event(ui, Key::Shift.into(), false);
+    }
+    key_event(ui, Key::Control.into(), false);
 }
 
 fn outcomes(controller: &Controller, thread: ThreadId) -> Vec<TurnOutcome> {
@@ -124,11 +162,305 @@ fn git_workspace(root: &Path) -> PathBuf {
 fn slint_callbacks_cover_persistence_queue_edit_handoff_fork_and_diff() {
     i_slint_backend_testing::init_no_event_loop();
 
+    new_chat_picker_filters_agents_and_remembers_default();
+    session_options_are_available_before_the_first_prompt();
+    composer_keyboard_shortcuts();
+    composer_layout();
+    right_panel_fills_the_window();
     persistence_and_rename();
     queue_edit_send_now_cancel_and_stop();
     context_handoff_through_the_edit_dialog();
     historical_fork_through_the_fork_dialog();
     selected_workspace_git_diff();
+}
+
+fn new_chat_picker_filters_agents_and_remembers_default() {
+    let dir = scratch();
+    let store = Store::new(dir.path().join("state.json"));
+    let controller = Controller::load(Some(store.clone()), fixture());
+    let configs = Rc::new(VecModel::from(vec![
+        AgentConfig {
+            id: "opencode".into(),
+            name: "OpenCode".into(),
+            enabled: true,
+            ..Default::default()
+        },
+        AgentConfig {
+            id: "codex".into(),
+            name: "Codex".into(),
+            enabled: true,
+            ..Default::default()
+        },
+        AgentConfig {
+            id: "claude-code".into(),
+            name: "Claude Code".into(),
+            enabled: false,
+            ..Default::default()
+        },
+    ]));
+    let (ui, bridge) = window_with_configs(controller, configs);
+
+    ui.invoke_new_thread();
+    assert!(ui.get_new_thread_open());
+    assert_eq!(bridge.controller.borrow().threads().len(), 0);
+    assert_eq!(
+        ui.get_agents().iter().collect::<Vec<_>>(),
+        ["OpenCode", "Codex"]
+    );
+    assert_eq!(ui.get_new_thread_agent_index(), 0);
+
+    ui.set_new_thread_agent_index(1);
+    ui.invoke_new_thread_set_default();
+    assert_eq!(ui.get_new_thread_default_index(), 1);
+    assert_eq!(
+        bridge.controller.borrow().ui_settings().default_agent,
+        Some(AgentId::Codex)
+    );
+    ui.invoke_new_thread_submit();
+    assert!(!ui.get_new_thread_open());
+    assert_eq!(bridge.controller.borrow().threads().len(), 1);
+    assert_eq!(
+        bridge.controller.borrow().threads()[0].agent,
+        AgentId::Codex
+    );
+
+    assert!(bridge.save().expect("save default agent"));
+    assert_eq!(
+        store.load().expect("reload store").ui.default_agent,
+        Some(AgentId::Codex)
+    );
+
+    ui.invoke_new_thread();
+    assert!(ui.get_new_thread_open());
+    assert_eq!(ui.get_new_thread_agent_index(), 1);
+    ui.invoke_new_thread_close();
+    assert!(!ui.get_new_thread_open());
+    assert_eq!(bridge.controller.borrow().threads().len(), 1);
+
+    ui.invoke_agent_edited(1, "enabled".into(), "0".into());
+    ui.invoke_new_thread();
+    assert_eq!(ui.get_agents().iter().collect::<Vec<_>>(), ["OpenCode"]);
+    assert_eq!(ui.get_new_thread_agent_index(), 0);
+    assert_eq!(ui.get_new_thread_default_index(), -1);
+    ui.invoke_new_thread_close();
+
+    ui.invoke_agent_edited(0, "enabled".into(), "0".into());
+    ui.invoke_new_thread();
+    assert!(!ui.get_new_thread_open());
+    assert_eq!(ui.get_agents().row_count(), 0);
+    assert_eq!(bridge.controller.borrow().threads().len(), 1);
+}
+
+fn session_options_are_available_before_the_first_prompt() {
+    let dir = scratch();
+    let provider: LaunchProvider = Arc::new(|_agent| {
+        Ok(Launch::new(env!("CARGO_BIN_EXE_acp-fixture")).args(["--mode", "config"]))
+    });
+    let mut controller = Controller::load(None, provider);
+    let thread = controller.create_thread(AgentId::OpenCode, dir.path());
+    let (ui, bridge) = window(controller);
+
+    pump_until(&bridge, &ui, |controller| {
+        !controller.session_config(thread).options.is_empty()
+    });
+    assert!(ui.get_config_options().row_count() > 0);
+    assert!(
+        bridge
+            .controller
+            .borrow()
+            .thread(thread)
+            .is_some_and(|thread| thread.messages.is_empty()),
+        "opening a session must not send a prompt"
+    );
+}
+
+fn composer_keyboard_shortcuts() {
+    let controller = Controller::load(None, fixture());
+    let (ui, _bridge) = window(controller);
+    let input = ElementHandle::find_by_element_id(&ui, "ChatPane::input")
+        .next()
+        .expect("composer input");
+    input.mock_single_click(PointerEventButton::Left);
+
+    type_text(&ui, "draft");
+    assert_eq!(input.accessible_value().as_deref(), Some("draft"));
+    shortcut(&ui, 'a', false);
+    key_event(&ui, Key::Backspace.into(), true);
+    key_event(&ui, Key::Backspace.into(), false);
+    assert_eq!(
+        input.accessible_value().as_deref(),
+        Some(""),
+        "Ctrl+A selects the whole draft"
+    );
+
+    shortcut(&ui, 'z', false);
+    assert_eq!(
+        input.accessible_value().as_deref(),
+        Some("draft"),
+        "Ctrl+Z undoes the deletion"
+    );
+    shortcut(&ui, 'z', true);
+    assert_eq!(
+        input.accessible_value().as_deref(),
+        Some(""),
+        "Ctrl+Shift+Z redoes the deletion"
+    );
+    type_text(&ui, "X");
+
+    shortcut(&ui, 'a', false);
+    shortcut(&ui, 'c', false);
+    key_event(&ui, Key::End.into(), true);
+    key_event(&ui, Key::End.into(), false);
+    shortcut(&ui, 'v', false);
+    assert_eq!(
+        input.accessible_value().as_deref(),
+        Some("XX"),
+        "Ctrl+C and Ctrl+V use the clipboard"
+    );
+
+    shortcut(&ui, 'a', false);
+    shortcut(&ui, 'x', false);
+    assert_eq!(
+        input.accessible_value().as_deref(),
+        Some(""),
+        "Ctrl+X cuts the selection"
+    );
+    shortcut(&ui, 'z', false);
+    assert_eq!(input.accessible_value().as_deref(), Some("XX"));
+    shortcut(&ui, 'y', false);
+    assert_eq!(
+        input.accessible_value().as_deref(),
+        Some(""),
+        "Ctrl+Y is an alternative redo shortcut"
+    );
+
+    shortcut(&ui, 'z', false);
+    shortcut(&ui, 'A', false);
+    type_text(&ui, "Y");
+    assert_eq!(
+        input.accessible_value().as_deref(),
+        Some("Y"),
+        "shortcuts also work with uppercase key text"
+    );
+
+    key_event(&ui, Key::Shift.into(), true);
+    type_text(&ui, "\n");
+    key_event(&ui, Key::Shift.into(), false);
+    assert_eq!(
+        input.accessible_value().as_deref(),
+        Some("Y\n"),
+        "Shift+Enter still inserts a newline"
+    );
+    type_text(&ui, "\n");
+    assert_eq!(
+        input.accessible_value().as_deref(),
+        Some("Y\n"),
+        "Enter is still reserved for submitting the draft"
+    );
+}
+
+fn composer_layout() {
+    let controller = Controller::load(None, fixture());
+    let (ui, _bridge) = window(controller);
+    ui.set_context_usage("108908 / 450000 tokens".into());
+    ui.set_config_options(ModelRc::new(VecModel::from(vec![ConfigOption {
+        kind: "select".into(),
+        labels: ModelRc::new(VecModel::from(vec![SharedString::from("Default")])),
+        values: ModelRc::new(VecModel::from(vec![SharedString::from("default")])),
+        ..Default::default()
+    }])));
+
+    let input = ElementHandle::find_by_element_id(&ui, "ChatPane::input")
+        .next()
+        .expect("composer input");
+    let usage = ElementHandle::find_by_element_id(&ui, "ChatPane::usage-label")
+        .next()
+        .expect("usage label");
+    let send = ElementHandle::find_by_element_id(&ui, "ChatPane::send-action")
+        .next()
+        .expect("send action");
+    let options = ElementHandle::find_by_element_id(&ui, "ChatPane::composer-options")
+        .next()
+        .expect("composer options");
+    let chat = ElementHandle::find_by_element_type_name(&ui, "ChatPane")
+        .next()
+        .expect("chat pane");
+
+    let input_position = input.absolute_position();
+    let input_size = input.size();
+    let input_right = input_position.x + input_size.width;
+    let input_bottom = input_position.y + input_size.height;
+    let usage_position = usage.absolute_position();
+    assert!(usage_position.y + usage.size().height <= input_position.y);
+    let chat_position = chat.absolute_position();
+    assert!(
+        usage_position.x > chat_position.x + chat.size().width / 2.0,
+        "token usage sits at the top right of the chat"
+    );
+    let send_position = send.absolute_position();
+    assert!(send_position.y >= input_position.y);
+    assert!(send_position.y + send.size().height <= input_position.y + input_size.height);
+    assert!(
+        send_position.x >= input_right,
+        "text must not run under Send"
+    );
+    assert!(
+        options.absolute_position().y >= input_bottom,
+        "session options stay below the editor"
+    );
+    let dropdown = ElementHandle::find_by_element_type_name(&ui, "Dropdown")
+        .next()
+        .expect("session option dropdown");
+    assert!(
+        dropdown.size().width > 0.0 && dropdown.size().height > 0.0,
+        "session option dropdowns stay visible"
+    );
+    assert!(dropdown.absolute_position().y >= input_bottom);
+}
+
+fn right_panel_fills_the_window() {
+    let controller = Controller::load(None, fixture());
+    let (ui, _bridge) = window(controller);
+
+    for width in [1480.0, 1800.0] {
+        ui.window().set_size(LogicalSize::new(width, 900.0));
+        let chat = ElementHandle::find_by_element_type_name(&ui, "ChatPane")
+            .next()
+            .expect("chat pane");
+        let diff = ElementHandle::find_by_element_type_name(&ui, "DiffPane")
+            .next()
+            .expect("diff pane");
+        let chat_size = chat.size();
+        let diff_position = diff.absolute_position();
+        let diff_size = diff.size();
+        assert!(
+            chat_size.width > 700.0,
+            "the chat stretches with the window: {width} -> {}",
+            chat_size.width
+        );
+        assert!(
+            (diff_position.x + diff_size.width - width).abs() < 2.0,
+            "the right panel ends at the window edge: {width}"
+        );
+    }
+
+    ui.window().set_size(LogicalSize::new(1480.0, 900.0));
+    ui.set_right_width(5000.0);
+    let chat = ElementHandle::find_by_element_type_name(&ui, "ChatPane")
+        .next()
+        .expect("chat pane");
+    let diff = ElementHandle::find_by_element_type_name(&ui, "DiffPane")
+        .next()
+        .expect("diff pane");
+    let diff_position = diff.absolute_position();
+    assert!(
+        (diff_position.x + diff.size().width - 1480.0).abs() < 2.0,
+        "a widened right panel still fits the window"
+    );
+    assert!(
+        chat.size().width >= 529.0,
+        "the chat keeps its minimum width"
+    );
 }
 
 fn persistence_and_rename() {

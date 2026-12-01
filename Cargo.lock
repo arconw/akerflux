@@ -180,6 +180,7 @@ dependencies = [
  "fontique",
  "i-slint-backend-testing",
  "libc",
+ "pulldown-cmark",
  "rmcp",
  "semver",
  "serde",

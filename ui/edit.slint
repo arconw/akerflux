@@ -5,6 +5,7 @@ component DialogFrame inherits Rectangle {
     in property <string> heading;
     in property <string> description;
     in property <bool> busy;
+    in property <length> dialog-height: 520px;
     callback close;
 
     background: Theme.scrim;
@@ -26,7 +27,7 @@ component DialogFrame inherits Rectangle {
 
     Rectangle {
         width: min(root.width - 80px, 460px);
-        height: min(root.height - 80px, 520px);
+        height: min(root.height - 80px, root.dialog-height);
         border-radius: 14px;
         background: Theme.surface;
         border-width: 1px;
@@ -80,6 +81,66 @@ component DialogFrame inherits Rectangle {
                 spacing: 10px;
                 @children
             }
+        }
+    }
+}
+
+export component NewThreadDialog inherits DialogFrame {
+    in property <[string]> agents;
+    in-out property <int> agent-index;
+    in property <int> default-index: -1;
+    callback submit;
+    callback set-default;
+
+    heading: "New chat";
+    description: "Choose an enabled CLI for this chat.";
+    dialog-height: 280px;
+
+    Text {
+        text: "CLI";
+        font-size: 11px;
+        font-weight: 600;
+        color: Theme.faint;
+    }
+    HorizontalLayout {
+        height: 30px;
+        Dropdown {
+            label: "";
+            options: root.agents;
+            index <=> root.agent-index;
+            selected(i) => { root.agent-index = i; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    Text {
+        text: root.default-index >= 0 && root.default-index < root.agents.length
+            ? "Default: " + root.agents[root.default-index]
+            : "Set a default to preselect it next time.";
+        font-size: 11px;
+        color: Theme.muted;
+        wrap: word-wrap;
+    }
+
+    Rectangle { vertical-stretch: 1; }
+    HorizontalLayout {
+        spacing: 8px;
+        Button {
+            text: root.agent-index == root.default-index ? "Default" : "Set as default";
+            enabled: root.agent-index >= 0 && root.agent-index < root.agents.length
+                && root.agent-index != root.default-index;
+            clicked => { root.set-default(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Button {
+            text: "Cancel";
+            subtle: true;
+            clicked => { root.close(); }
+        }
+        Button {
+            text: "Create";
+            primary: true;
+            enabled: root.agent-index >= 0 && root.agent-index < root.agents.length;
+            clicked => { root.submit(); }
         }
     }
 }
