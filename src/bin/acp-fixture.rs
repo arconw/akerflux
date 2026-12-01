@@ -13,6 +13,8 @@ fn main() {
     let profile = flag(&args, "--profile").unwrap_or_else(|| "basic".to_owned());
     let marker_arg = flag(&args, "--marker-arg");
     let marker_env = std::env::var("AKERFLUX_FIXTURE_MARKER").ok();
+    let marker_file = flag(&args, "--marker-file");
+    let marker = marker_file.as_deref();
 
     if mode == "helper" {
         let executable = std::env::current_exe().expect("fixture executable path");
@@ -68,10 +70,18 @@ fn main() {
         match method {
             "" => {}
             "initialize" => {
+                if mode == "slow-init" {
+                    mark(marker, "initialize");
+                    std::thread::sleep(Duration::from_millis(500));
+                }
                 let response = initialize(&profile, marker_env.as_deref(), marker_arg.as_deref());
                 respond(&mut writer, id, response);
             }
             "session/new" => {
+                mark(marker, "session/new");
+                if mode == "slow-new" {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
                 respond(&mut writer, id, json!({ "sessionId": "fixture-session" }));
                 if mode == "stall" {
                     std::thread::sleep(Duration::from_secs(30));
@@ -85,12 +95,59 @@ fn main() {
                 }
             }
             "session/prompt" => {
+                let prompt = prompt_text(&message);
+                mark(marker, &format!("prompt:{prompt}"));
                 if mode == "hang" {
                     pending_prompt = id;
                     continue;
                 }
                 if mode == "exit" {
                     return;
+                }
+                if mode == "permission-exit" {
+                    write_permission_request(&mut writer);
+                    std::thread::sleep(Duration::from_millis(200));
+                    return;
+                }
+                if mode == "chat" {
+                    chat_turn(&mut writer, id, &prompt);
+                    continue;
+                }
+                if mode == "launch-echo" {
+                    send_update(
+                        &mut writer,
+                        &format!(
+                            "launch:{}:{}",
+                            marker_arg.as_deref().unwrap_or("no-arg"),
+                            marker_env.as_deref().unwrap_or("no-env")
+                        ),
+                    );
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
+                if mode == "paced" {
+                    send_update(&mut writer, &format!("reply:{prompt}:1"));
+                    std::thread::sleep(Duration::from_millis(40));
+                    send_update(&mut writer, &format!("reply:{prompt}:2"));
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
+                if mode == "fail" {
+                    send_update(&mut writer, "before failure");
+                    respond_error(&mut writer, id, -32000, "fixture prompt failure");
+                    continue;
+                }
+                if mode == "late" {
+                    send_update(&mut writer, "late-before");
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    send_update(&mut writer, "late-after");
+                    return;
+                }
+                if mode == "foreign" {
+                    send_update_for(&mut writer, "other-session", "foreign");
+                    send_update(&mut writer, "local");
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
                 }
                 if mode == "oversized" {
                     let oversized = vec![b'x'; akerflux::acp::MAX_FRAME_BYTES + 1];
@@ -127,7 +184,7 @@ fn main() {
                     send_update(&mut writer, "Hel");
                     send_update(&mut writer, "lo");
                 }
-                if mode == "cancel" {
+                if mode == "cancel" && prompt.contains("cancel") {
                     pending_prompt = id;
                     continue;
                 }
@@ -172,6 +229,158 @@ fn main() {
             }
         }
     }
+    mark(marker, "closed");
+}
+
+fn mark(path: Option<&str>, line: &str) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+        let _ = file.flush();
+    }
+}
+
+fn prompt_text(message: &Value) -> String {
+    message
+        .pointer("/params/prompt/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect()
+}
+
+fn chat_turn(writer: &mut impl Write, id: Option<Value>, prompt: &str) {
+    write_value(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "fixture-session",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "messageId": "thought-1",
+                    "content": { "type": "text", "text": "reasoning about the request\n" }
+                }
+            }
+        }),
+    );
+    write_value(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "fixture-session",
+                "update": {
+                    "sessionUpdate": "plan",
+                    "entries": [
+                        { "content": "Inspect the request", "priority": "high", "status": "in_progress" },
+                        { "content": "Report the result", "priority": "medium", "status": "pending" }
+                    ]
+                }
+            }
+        }),
+    );
+    write_value(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "fixture-session",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tool-a",
+                    "title": "Read file",
+                    "kind": "read",
+                    "status": "in_progress"
+                }
+            }
+        }),
+    );
+    write_value(writer, &update_with_id("message-a", "Hello "));
+    write_value(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "fixture-session",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tool-b",
+                    "title": "Search",
+                    "kind": "search",
+                    "status": "pending"
+                }
+            }
+        }),
+    );
+    write_value(writer, &update_with_id("message-a", "world"));
+    write_value(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "fixture-session",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tool-a",
+                    "status": "completed",
+                    "content": [
+                        { "type": "content", "content": { "type": "text", "text": "file body" } }
+                    ]
+                }
+            }
+        }),
+    );
+    write_value(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "fixture-session",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tool-b",
+                    "status": "failed",
+                    "content": [
+                        { "type": "content", "content": { "type": "text", "text": "not found" } }
+                    ]
+                }
+            }
+        }),
+    );
+    write_value(
+        writer,
+        &update_with_id("message-b", &format!("Done: {prompt}")),
+    );
+    respond(writer, id, json!({ "stopReason": "end_turn" }));
+}
+
+fn update_with_id(message_id: &str, text: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "fixture-session",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": message_id,
+                "content": { "type": "text", "text": text }
+            }
+        }
+    })
 }
 
 fn flag(args: &[String], name: &str) -> Option<String> {
@@ -235,7 +444,7 @@ fn wait_for_response(reader: &mut impl BufRead, id: &str) -> Option<Value> {
     }
 }
 
-fn request_permission(reader: &mut impl BufRead, writer: &mut impl Write) -> String {
+fn write_permission_request(writer: &mut impl Write) {
     write_value(
         writer,
         &json!({
@@ -257,6 +466,10 @@ fn request_permission(reader: &mut impl BufRead, writer: &mut impl Write) -> Str
             }
         }),
     );
+}
+
+fn request_permission(reader: &mut impl BufRead, writer: &mut impl Write) -> String {
+    write_permission_request(writer);
     let Some(response) = wait_for_response(reader, "perm-1") else {
         return "closed".to_owned();
     };
@@ -366,6 +579,12 @@ fn update(text: &str) -> Value {
 
 fn send_update(writer: &mut impl Write, text: &str) {
     write_value(writer, &update(text));
+}
+
+fn send_update_for(writer: &mut impl Write, session_id: &str, text: &str) {
+    let mut value = update(text);
+    value["params"]["sessionId"] = json!(session_id);
+    write_value(writer, &value);
 }
 
 fn send_framed_updates(writer: &mut impl Write) {

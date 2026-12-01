@@ -44,4 +44,6 @@ stateDiagram-v2
 
 ## Status
 
-UI mock only: data is fake, no ACP yet.
+Chat turns, streaming transcript, queue and permissions run over ACP. Composer
+options, Git diff, persisted settings and import/fork/compaction remain
+placeholders for later tasks.

@@ -11,10 +11,29 @@ export global AgentColors {
 component ThreadRow inherits Rectangle {
     in property <Thread> thread;
     in property <bool> selected;
-    in-out property <bool> editing;
+    // Owned by the sidebar so a model refresh cannot drop an in-progress rename.
+    in property <bool> editing;
     callback select;
+    callback edit-start;
+    callback edit-cancel;
     callback rename(string);
     callback remove;
+
+    // Restore the editor when a refresh recreates the delegate.
+    init => {
+        if root.editing {
+            input.text = root.thread.title;
+            input.focus();
+            input.select-all();
+        }
+    }
+    changed editing => {
+        if root.editing {
+            input.text = root.thread.title;
+            input.focus();
+            input.select-all();
+        }
+    }
 
     height: 52px;
     border-radius: 7px;
@@ -25,12 +44,7 @@ component ThreadRow inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.select(); }
-        double-clicked => {
-            root.editing = true;
-            input.text = root.thread.title;
-            input.focus();
-            input.select-all();
-        }
+        double-clicked => { root.edit-start(); }
 
         HorizontalLayout {
             padding-left: 10px;
@@ -105,12 +119,7 @@ component ThreadRow inherits Rectangle {
                     size: 24px;
                     icon-size: 13px;
                     icon: @image-url("icons/pencil.svg");
-                    clicked => {
-                        root.editing = true;
-                        input.text = root.thread.title;
-                        input.focus();
-                        input.select-all();
-                    }
+                    clicked => { root.edit-start(); }
                 }
                 IconButton {
                     size: 24px;
@@ -136,11 +145,11 @@ component ThreadRow inherits Rectangle {
             single-line: true;
             accepted => {
                 if self.text != "" { root.rename(self.text); }
-                root.editing = false;
+                else { root.edit-cancel(); }
             }
             key-pressed(event) => {
                 if event.text == Key.Escape {
-                    root.editing = false;
+                    root.edit-cancel();
                     return accept;
                 }
                 return reject;
@@ -152,6 +161,8 @@ component ThreadRow inherits Rectangle {
 export component Sidebar inherits Rectangle {
     in property <[Thread]> threads;
     in-out property <int> current;
+    // Stable ThreadId being renamed, or "".
+    in-out property <string> editing-thread;
     in property <[string]> import-sources;
     callback select(int);
     callback rename(int, string);
@@ -247,12 +258,22 @@ export component Sidebar inherits Rectangle {
                     if Logic.matches(t.title + " " + t.agent, root.query): ThreadRow {
                         thread: t;
                         selected: i == root.current;
+                        editing: root.editing-thread == t.id;
                         select => {
+                            root.editing-thread = "";
                             root.current = i;
                             root.select(i);
                         }
-                        rename(title) => { root.rename(i, title); }
-                        remove => { root.remove(i); }
+                        edit-start => { root.editing-thread = t.id; }
+                        edit-cancel => { root.editing-thread = ""; }
+                        rename(title) => {
+                            root.rename(i, title);
+                            root.editing-thread = "";
+                        }
+                        remove => {
+                            root.remove(i);
+                            if root.editing-thread == t.id { root.editing-thread = ""; }
+                        }
                     }
                 }
             }

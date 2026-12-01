@@ -1,6 +1,6 @@
 // Shared data types, theme palette, user settings and Rust-backed helpers.
 
-export enum ItemKind { user, agent, thinking, tool, compacted }
+export enum ItemKind { user, agent, thinking, tool, compacted, plan, error, notice }
 
 export struct ChatItem {
     kind: ItemKind,
@@ -14,13 +14,18 @@ export struct ChatItem {
 }
 
 export struct Thread {
+    // Stable ThreadId; view state such as inline rename is keyed by it.
+    id: string,
     title: string,
     agent: string,
     time: string,
     running: bool,
+    // "idle" | "running" | "cancelling" | "failed" | "disconnected"
+    state: string,
 }
 
-export struct Queued { text: string }
+// `id` is the stable QueueEntryId; editing state must survive model updates.
+export struct Queued { id: string, text: string }
 
 // kind: 0 context, 1 added, 2 removed, 3 hunk header
 export struct DiffLine { kind: int, old-no: string, new-no: string, text: string }

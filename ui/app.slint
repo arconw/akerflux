@@ -59,19 +59,28 @@ export component AppWindow inherits Window {
     in property <[string]> models;
     in-out property <int> model-index;
     in property <string> context-usage;
+    in property <bool> permission-open;
+    in property <string> permission-title;
+    in property <[string]> permission-options;
+    in property <string> startup-notice;
+    // Stable QueueEntryId being edited, or "".
+    in-out property <string> editing-queue;
 
     callback select-thread(int);
     callback rename-thread(int, string);
     callback delete-thread(int);
     callback new-thread;
     callback import-from(int);
-    callback send(string);
+    callback send(string) -> bool;
     callback stop;
     callback fork;
     callback compact;
     callback queue-send-now(int);
     callback queue-cancel(int);
+    callback queue-edit(int, string);
     callback option-changed(string, int);
+    callback permission-choice(int);
+    callback permission-cancel;
     callback refresh-diff;
     // "path:from-to" for file index + selection byte range (whole file when empty).
     pure callback diff-reference(int, int, int) -> string;
@@ -97,7 +106,7 @@ export component AppWindow inherits Window {
     changed scale-percent => { root.scale-changed(root.scale-percent); }
 
     property <Thread> active-thread: root.current-thread >= 0 && root.current-thread < root.threads.length
-        ? root.threads[root.current-thread] : { title: "No thread", agent: "" };
+        ? root.threads[root.current-thread] : { id: "", title: "No thread", agent: "", time: "", running: false, state: "idle" };
 
     // Std widgets (scrollbars) follow the app theme.
     property <bool> dark: Theme.dark;
@@ -142,14 +151,22 @@ export component AppWindow inherits Window {
             models: root.models;
             model-index <=> root.model-index;
             context-usage: root.context-usage;
-            send(t) => { root.send(t); }
+            permission-open: root.permission-open;
+            permission-title: root.permission-title;
+            permission-options: root.permission-options;
+            startup-notice: root.startup-notice;
+            editing-queue <=> root.editing-queue;
+            send(t) => { return root.send(t); }
             stop => { root.stop(); }
             fork => { root.fork(); }
             compact => { root.compact(); }
             toggle-right-panel => { root.right-visible = !root.right-visible; }
             queue-send-now(i) => { root.queue-send-now(i); }
             queue-cancel(i) => { root.queue-cancel(i); }
+            queue-edit(i, t) => { root.queue-edit(i, t); }
             option-changed(k, i) => { root.option-changed(k, i); }
+            permission-choice(i) => { root.permission-choice(i); }
+            permission-cancel => { root.permission-cancel(); }
         }
         if root.right-visible: Splitter {
             dragged(dx) => { root.right-width = clamp(root.right-actual - dx, root.right-min, max(root.right-min, root.side-space - root.sidebar-actual)); }

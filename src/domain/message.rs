@@ -34,7 +34,8 @@ pub struct ToolState {
 }
 
 /// One transcript entry. `turn` is the turn that produced it; user prompts and
-/// completed-turn anchors share that identity.
+/// completed-turn anchors share that identity. `stream_id` is the adapter's
+/// message or tool-call identity, used to merge deltas and reconcile tools.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub id: MessageId,
@@ -45,6 +46,8 @@ pub struct Message {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<ToolState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<String>,
 }
 
 impl Message {
@@ -56,6 +59,7 @@ impl Message {
             kind,
             text,
             tool: None,
+            stream_id: None,
         }
     }
 

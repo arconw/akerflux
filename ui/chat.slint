@@ -199,6 +199,66 @@ component ToolCall inherits Rectangle {
     }
 }
 
+component PlanMessage inherits Rectangle {
+    in property <ChatItem> item;
+    border-radius: 9px;
+    background: Theme.panel;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 5px;
+        Text {
+            text: root.item.title;
+            font-size: 11px;
+            font-weight: 700;
+            color: Theme.accent;
+        }
+        Text {
+            text: root.item.text;
+            font-family: "Adwaita Mono";
+            font-size: Settings.chat-font - 1px;
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component ErrorMessage inherits Rectangle {
+    in property <ChatItem> item;
+    border-radius: 9px;
+    background: Theme.danger.with-alpha(10%);
+    border-width: 1px;
+    border-color: Theme.danger.with-alpha(35%);
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 3px;
+        Text {
+            text: root.item.title;
+            font-size: 11px;
+            font-weight: 700;
+            color: Theme.danger;
+        }
+        Text {
+            text: root.item.text;
+            font-size: Settings.chat-font;
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component NoticeMessage inherits Text {
+    in property <ChatItem> item;
+    text: root.item.text;
+    font-size: 11px;
+    color: Theme.faint;
+    horizontal-alignment: center;
+    wrap: word-wrap;
+}
+
 component CompactedMarker inherits HorizontalLayout {
     in property <ChatItem> item;
     spacing: 10px;
@@ -222,8 +282,11 @@ component CompactedMarker inherits HorizontalLayout {
 component QueueRow inherits Rectangle {
     in property <Queued> entry;
     in property <int> position;
+    in property <bool> editing;
     callback send-now;
-    callback edit;
+    callback edit-start;
+    callback edit-cancel;
+    callback edit(string);
     callback cancel;
 
     height: 34px;
@@ -231,6 +294,20 @@ component QueueRow inherits Rectangle {
     background: ta.has-hover ? Theme.hover : transparent;
 
     ta := TouchArea { }
+
+    // Keep the editor usable when the queue model resets for an unrelated row.
+    init => {
+        if root.editing {
+            row-input.focus();
+            row-input.select-all();
+        }
+    }
+    changed editing => {
+        if root.editing {
+            row-input.focus();
+            row-input.select-all();
+        }
+    }
 
     HorizontalLayout {
         padding-left: 8px;
@@ -244,13 +321,36 @@ component QueueRow inherits Rectangle {
             vertical-alignment: center;
             width: 12px;
         }
-        Text {
+        if !root.editing: Text {
             text: root.entry.text;
             font-size: 13px;
             color: Theme.text;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
+        }
+        row-input := TextInput {
+            visible: root.editing;
+            enabled: root.editing;
+            height: 24px;
+            font-size: 13px;
+            color: Theme.text;
+            selection-background-color: Theme.accent-soft;
+            vertical-alignment: center;
+            single-line: true;
+            horizontal-stretch: 1;
+            text: root.entry.text;
+            accepted => {
+                if self.text != "" { root.edit(self.text); }
+                else { root.edit-cancel(); }
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.edit-cancel();
+                    return accept;
+                }
+                return reject;
+            }
         }
         Button {
             y: (parent.height - self.height) / 2;
@@ -267,7 +367,7 @@ component QueueRow inherits Rectangle {
             size: 24px;
             icon-size: 13px;
             icon: @image-url("icons/pencil.svg");
-            clicked => { root.edit(); }
+            clicked => { root.edit-start(); row-input.focus(); row-input.select-all(); }
         }
         IconButton {
             y: (parent.height - self.height) / 2;
@@ -295,16 +395,25 @@ export component ChatPane inherits Rectangle {
     in property <[string]> models;
     in-out property <int> model-index;
     in property <string> context-usage;
+    in property <bool> permission-open;
+    in property <string> permission-title;
+    in property <[string]> permission-options;
+    in property <string> startup-notice;
+    // Stable QueueEntryId being edited, or "".
+    in-out property <string> editing-queue;
 
-    callback send(string);
+    callback send(string) -> bool;
     callback stop;
     callback fork;
     callback compact;
     callback toggle-right-panel;
     callback queue-send-now(int);
     callback queue-cancel(int);
+    callback queue-edit(int, string);
     // kind: "mode" | "fast" | "reasoning" | "model"
     callback option-changed(string, int);
+    callback permission-choice(int);
+    callback permission-cancel;
 
     background: Theme.bg;
 
@@ -316,8 +425,7 @@ export component ChatPane inherits Rectangle {
     }
 
     function submit() {
-        if input.text != "" {
-            root.send(input.text);
+        if input.text != "" && root.send(input.text) {
             input.text = "";
         }
     }
@@ -360,11 +468,29 @@ export component ChatPane inherits Rectangle {
                     fg: AgentColors.of(root.thread.agent);
                     bg: AgentColors.of(root.thread.agent).with-alpha(14%);
                 }
-                if root.thread.running: Badge {
+                if root.thread.state == "running": Badge {
                     y: (parent.height - self.height) / 2;
                     text: "● running";
                     fg: Theme.success;
                     bg: Theme.success.with-alpha(12%);
+                }
+                if root.thread.state == "cancelling": Badge {
+                    y: (parent.height - self.height) / 2;
+                    text: "● stopping";
+                    fg: Theme.warning;
+                    bg: Theme.warning.with-alpha(12%);
+                }
+                if root.thread.state == "failed": Badge {
+                    y: (parent.height - self.height) / 2;
+                    text: "failed";
+                    fg: Theme.danger;
+                    bg: Theme.danger.with-alpha(12%);
+                }
+                if root.thread.state == "disconnected": Badge {
+                    y: (parent.height - self.height) / 2;
+                    text: "disconnected";
+                    fg: Theme.danger;
+                    bg: Theme.danger.with-alpha(12%);
                 }
                 Rectangle { horizontal-stretch: 1; }
                 Button {
@@ -391,6 +517,20 @@ export component ChatPane inherits Rectangle {
                 }
             }
             Divider { y: parent.height - 1px; width: parent.width; }
+        }
+
+        if root.startup-notice != "": Rectangle {
+            height: 26px;
+            background: Theme.danger.with-alpha(10%);
+            Text {
+                x: 20px;
+                width: parent.width - 40px;
+                text: root.startup-notice;
+                font-size: 11px;
+                color: Theme.danger;
+                vertical-alignment: center;
+                overflow: elide;
+            }
         }
 
         // Messages
@@ -420,7 +560,9 @@ export component ChatPane inherits Rectangle {
                             colorize: Theme.faint;
                         }
                         Text {
-                            text: "Start a conversation with " + root.thread.agent;
+                            text: root.thread.title == "No thread"
+                                ? "Create a thread to start"
+                                : "Start a conversation with " + root.thread.agent;
                             font-size: 14px;
                             color: Theme.muted;
                             horizontal-alignment: center;
@@ -432,6 +574,9 @@ export component ChatPane inherits Rectangle {
                         if it.kind == ItemKind.agent: AgentMessage { item: it; }
                         if it.kind == ItemKind.thinking: Thinking { item: it; }
                         if it.kind == ItemKind.tool: ToolCall { item: it; }
+                        if it.kind == ItemKind.plan: PlanMessage { item: it; }
+                        if it.kind == ItemKind.error: ErrorMessage { item: it; }
+                        if it.kind == ItemKind.notice: NoticeMessage { item: it; }
                         if it.kind == ItemKind.compacted: CompactedMarker { item: it; }
                     }
 
@@ -447,7 +592,7 @@ export component ChatPane inherits Rectangle {
                             opacity: 0.35 + 0.65 * abs(sin(animation-tick() * 0.36deg / 1ms));
                         }
                         Text {
-                            text: "Working…";
+                            text: root.thread.state == "cancelling" ? "Stopping…" : "Working…";
                             font-size: Settings.chat-font;
                             color: Theme.muted;
                             vertical-alignment: center;
@@ -466,6 +611,38 @@ export component ChatPane inherits Rectangle {
             padding-bottom: 16px;
             padding-top: 4px;
             spacing: 8px;
+
+            // Pending ACP permission, shown in the chat that owns the session.
+            if root.permission-open: Rectangle {
+                border-radius: 10px;
+                background: Theme.warning.with-alpha(8%);
+                border-width: 1px;
+                border-color: Theme.warning.with-alpha(35%);
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    Text {
+                        text: root.permission-title;
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: Theme.warning;
+                        wrap: word-wrap;
+                    }
+                    FlexboxLayout {
+                        spacing-horizontal: 6px;
+                        spacing-vertical: 6px;
+                        for opt[i] in root.permission-options: Button {
+                            text: opt;
+                            clicked => { root.permission-choice(i); }
+                        }
+                        Button {
+                            text: "Cancel";
+                            subtle: true;
+                            clicked => { root.permission-cancel(); }
+                        }
+                    }
+                }
+            }
 
             // Queue
             if root.queue.length > 0: Rectangle {
@@ -497,13 +674,18 @@ export component ChatPane inherits Rectangle {
                     for q[i] in root.queue: QueueRow {
                         entry: q;
                         position: i;
+                        editing: root.editing-queue == q.id;
                         send-now => { root.queue-send-now(i); }
-                        edit => {
-                            input.text = q.text;
-                            root.queue-cancel(i);
-                            input.focus();
+                        edit-start => { root.editing-queue = q.id; }
+                        edit-cancel => { root.editing-queue = ""; }
+                        edit(text) => {
+                            root.queue-edit(i, text);
+                            root.editing-queue = "";
                         }
-                        cancel => { root.queue-cancel(i); }
+                        cancel => {
+                            root.queue-cancel(i);
+                            if root.editing-queue == q.id { root.editing-queue = ""; }
+                        }
                     }
                 }
             }
@@ -548,7 +730,10 @@ export component ChatPane inherits Rectangle {
                             x: 0;
                             y: 0;
                             width: 100%;
-                            text: root.thread.running ? "Agent is working — your message will be queued" : "Ask " + root.thread.agent + " anything…  (Enter to send, Shift+Enter for newline)";
+                            text: root.thread.state == "disconnected"
+                                ? "Disconnected — create a new thread to continue"
+                                : root.thread.running ? "Agent is working — your message will be queued"
+                                : "Ask " + root.thread.agent + " anything…  (Enter to send, Shift+Enter for newline)";
                             font-size: Settings.input-font;
                             color: Theme.faint;
                             overflow: elide;

@@ -6,7 +6,7 @@
 //! cancelled prompts.
 
 use super::ids::{IdGenerator, MessageId, QueueEntryId, SegmentId, ThreadId, TurnId};
-use super::message::{Message, MessageKind};
+use super::message::{Message, MessageKind, ToolState, ToolStatus};
 use crate::agents::AgentId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -438,6 +438,131 @@ impl Thread {
     /// still starts; ordinary queued work pauses for explicit recovery.
     pub fn disconnect(&mut self, ids: &mut IdGenerator, ticket: TurnTicket) -> FinishOutcome {
         self.finish_turn(ids, ticket, TurnOutcome::Interrupted)
+    }
+
+    /// Appends a streamed agent or thinking chunk to the active turn. Chunks
+    /// sharing an adapter `messageId` merge into one entry; without an ID the
+    /// latest entry of the same kind in this turn is used. Stale turns are
+    /// rejected without touching the transcript.
+    pub fn append_stream(
+        &mut self,
+        ids: &mut IdGenerator,
+        ticket: TurnTicket,
+        kind: MessageKind,
+        stream_id: Option<&str>,
+        text: &str,
+    ) -> bool {
+        if !self.is_current(ticket) || !matches!(kind, MessageKind::Agent | MessageKind::Thinking) {
+            return false;
+        }
+        let existing = self.messages.iter_mut().rev().find(|message| {
+            message.turn == Some(ticket.turn)
+                && message.kind == kind
+                && match (stream_id, message.stream_id.as_deref()) {
+                    (Some(expected), Some(actual)) => expected == actual,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                }
+        });
+        if let Some(message) = existing {
+            message.text.push_str(text);
+            return true;
+        }
+        let mut message = Message::new(ids.message(), Some(ticket.turn), kind, text.to_owned());
+        message.stream_id = stream_id.map(ToOwned::to_owned);
+        self.messages.push(message);
+        true
+    }
+
+    /// Replaces the active turn's plan with the adapter's full checklist.
+    pub fn set_plan(&mut self, ids: &mut IdGenerator, ticket: TurnTicket, text: String) -> bool {
+        if !self.is_current(ticket) {
+            return false;
+        }
+        if let Some(message) =
+            self.messages.iter_mut().rev().find(|message| {
+                message.turn == Some(ticket.turn) && message.kind == MessageKind::Plan
+            })
+        {
+            message.text = text;
+            return true;
+        }
+        let mut message = Message::new(ids.message(), Some(ticket.turn), MessageKind::Plan, text);
+        message.stream_id = Some("plan".into());
+        self.messages.push(message);
+        true
+    }
+
+    /// Creates or updates a tool entry by its adapter tool-call ID. Updates are
+    /// merged even when they arrive before the create notification.
+    pub fn apply_tool(
+        &mut self,
+        ids: &mut IdGenerator,
+        ticket: TurnTicket,
+        tool_call_id: &str,
+        title: Option<&str>,
+        status: Option<ToolStatus>,
+        text: Option<String>,
+    ) -> bool {
+        if !self.is_current(ticket) {
+            return false;
+        }
+        if let Some(message) = self.messages.iter_mut().rev().find(|message| {
+            message.turn == Some(ticket.turn)
+                && message.kind == MessageKind::Tool
+                && message.stream_id.as_deref() == Some(tool_call_id)
+        }) {
+            if let Some(title) = title {
+                message
+                    .tool
+                    .get_or_insert_with(|| ToolState {
+                        title: title.to_owned(),
+                        status: ToolStatus::Running,
+                    })
+                    .title = title.to_owned();
+            }
+            if let Some(status) = status {
+                message
+                    .tool
+                    .get_or_insert_with(|| ToolState {
+                        title: "Tool call".into(),
+                        status,
+                    })
+                    .status = status;
+            }
+            if let Some(text) = text {
+                message.text = text;
+            }
+            return true;
+        }
+        let mut message = Message::new(
+            ids.message(),
+            Some(ticket.turn),
+            MessageKind::Tool,
+            text.unwrap_or_default(),
+        );
+        message.stream_id = Some(tool_call_id.to_owned());
+        message.tool = Some(ToolState {
+            title: title.unwrap_or("Tool call").to_owned(),
+            status: status.unwrap_or(ToolStatus::Running),
+        });
+        self.messages.push(message);
+        true
+    }
+
+    /// Adds a local error, notice or stop entry. It is attached to the active
+    /// turn when there is one so the transcript keeps its chronological order.
+    pub fn push_notice(
+        &mut self,
+        ids: &mut IdGenerator,
+        kind: MessageKind,
+        text: impl Into<String>,
+    ) -> MessageId {
+        let id = ids.message();
+        let turn = self.active_turn.as_ref().map(|active| active.id);
+        self.messages
+            .push(Message::new(id, turn, kind, text.into()));
+        id
     }
 
     /// Converts in-flight work into an interrupted anchor, pauses dispatch and
