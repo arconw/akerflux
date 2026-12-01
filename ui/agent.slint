@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { AgentConfig, Theme } from "theme.slint";
+import { AgentConfig, ConfigOption, Theme } from "theme.slint";
 import { Divider } from "widgets.slint";
 
 component InfoRow inherits HorizontalLayout {
@@ -33,9 +33,7 @@ component SectionTitle inherits Text {
 export component AgentPane inherits ScrollView {
     in property <string> agent;
     in property <[AgentConfig]> configs;
-    in property <string> model;
-    in property <string> mode;
-    in property <string> reasoning;
+    in property <[ConfigOption]> config;
 
     VerticalLayout {
         alignment: start;
@@ -52,10 +50,51 @@ export component AgentPane inherits ScrollView {
 
         if root.agent != "": VerticalLayout {
             spacing: 8px;
-            SectionTitle { text: "Session preview"; }
-            InfoRow { label: "Model"; value: root.model; }
-            InfoRow { label: "Mode"; value: root.mode; }
-            InfoRow { label: "Reasoning"; value: root.reasoning; }
+            SectionTitle { text: "Session configuration"; }
+            if root.config.length == 0: Text {
+                text: "This adapter has not advertised any session configuration options.";
+                font-size: 12px;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+            for option in root.config: VerticalLayout {
+                spacing: 3px;
+                padding-bottom: 4px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: option.label;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    if option.category != "": Text {
+                        text: option.category;
+                        font-size: 10px;
+                        font-weight: 600;
+                        color: Theme.faint;
+                        vertical-alignment: center;
+                    }
+                }
+                InfoRow {
+                    label: "ID";
+                    value: option.id;
+                    mono: true;
+                }
+                InfoRow {
+                    label: "Selected";
+                    value: option.value-label;
+                    mono: false;
+                }
+                if option.description != "": Text {
+                    text: option.description;
+                    font-size: 11px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+            }
         }
 
         if root.agent != "": Divider { }

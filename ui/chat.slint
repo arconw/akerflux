@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Settings, Logic, ChatItem, ItemKind, Queued, Thread } from "theme.slint";
-import { Icon, IconButton, Button, Dropdown, Badge, Divider } from "widgets.slint";
+import { Theme, Settings, Logic, ChatItem, ItemKind, Queued, Thread, ConfigOption } from "theme.slint";
+import { Icon, IconButton, Button, Dropdown, Badge, Divider, Switch } from "widgets.slint";
 import { AgentColors } from "sidebar.slint";
 
 // "Show N more lines" / "Show less" toggle under a clipped block.
@@ -379,21 +379,46 @@ component QueueRow inherits Rectangle {
     }
 }
 
+component ConfigToggle inherits Rectangle {
+    in property <ConfigOption> option;
+    callback toggled(string, bool);
+
+    height: 26px;
+    min-width: toggle-row.preferred-width;
+    preferred-width: toggle-row.preferred-width;
+    border-radius: 6px;
+    background: toggle-ta.has-hover ? Theme.hover : transparent;
+
+    // Keep the hover surface behind the row so the switch receives clicks.
+    toggle-ta := TouchArea { }
+    toggle-row := HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 6px;
+        spacing: 7px;
+        Text {
+            text: root.option.label;
+            font-size: 12px;
+            color: Theme.faint;
+            vertical-alignment: center;
+        }
+        Switch {
+            y: (parent.height - self.height) / 2;
+            checked: root.option.checked;
+            toggled(on) => { root.toggled(root.option.id, on); }
+        }
+    }
+}
+
 export component ChatPane inherits Rectangle {
     in property <Thread> thread;
     in property <[ChatItem]> items;
     in property <[Queued]> queue;
     in property <bool> right-visible;
+    in property <string> workspace;
+    in property <string> workspace-error;
 
-    // Options are provided by the agent CLI at runtime.
-    in property <[string]> modes;
-    in-out property <int> mode-index;
-    in property <[string]> fast-options;
-    in-out property <int> fast-index;
-    in property <[string]> reasoning-levels;
-    in-out property <int> reasoning-index;
-    in property <[string]> models;
-    in-out property <int> model-index;
+    // Session configuration advertised by the live adapter.
+    in property <[ConfigOption]> config-options;
     in property <string> context-usage;
     in property <bool> permission-open;
     in property <string> permission-title;
@@ -410,12 +435,21 @@ export component ChatPane inherits Rectangle {
     callback queue-send-now(int);
     callback queue-cancel(int);
     callback queue-edit(int, string);
-    // kind: "mode" | "fast" | "reasoning" | "model"
-    callback option-changed(string, int);
+    // Stable adapter config ID plus the selected value ID.
+    callback config-select(string, string);
+    callback config-toggle(string, bool);
+    callback workspace-updated(string);
     callback permission-choice(int);
     callback permission-cancel;
 
     background: Theme.bg;
+
+    init => { workspace-input.text = root.workspace; }
+    changed workspace => {
+        if !workspace-input.has-focus {
+            workspace-input.text = root.workspace;
+        }
+    }
 
     // Appends a reference to the draft without sending it.
     public function append-draft(text: string) {
@@ -461,6 +495,36 @@ export component ChatPane inherits Rectangle {
                     color: Theme.text;
                     vertical-alignment: center;
                     overflow: elide;
+                }
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 240px;
+                    height: 26px;
+                    border-radius: 6px;
+                    background: workspace-input.has-focus ? Theme.bg : transparent;
+                    border-width: 1px;
+                    border-color: workspace-input.has-focus ? Theme.accent.with-alpha(60%) : Theme.border;
+                    HorizontalLayout {
+                        padding-left: 7px;
+                        padding-right: 7px;
+                        spacing: 5px;
+                        Icon {
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("icons/file.svg");
+                            size: 12px;
+                            colorize: Theme.faint;
+                        }
+                        workspace-input := TextInput {
+                            width: 100%;
+                            height: 100%;
+                            font-family: "Adwaita Mono";
+                            font-size: 11px;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                            single-line: true;
+                            accepted => { root.workspace-updated(self.text); }
+                        }
+                    }
                 }
                 Badge {
                     y: (parent.height - self.height) / 2;
@@ -517,6 +581,20 @@ export component ChatPane inherits Rectangle {
                 }
             }
             Divider { y: parent.height - 1px; width: parent.width; }
+        }
+
+        if root.workspace-error != "": Rectangle {
+            height: 24px;
+            background: Theme.danger.with-alpha(10%);
+            Text {
+                x: 20px;
+                width: parent.width - 40px;
+                text: root.workspace-error;
+                font-size: 11px;
+                color: Theme.danger;
+                vertical-alignment: center;
+                overflow: elide;
+            }
         }
 
         if root.startup-notice != "": Rectangle {
@@ -747,30 +825,28 @@ export component ChatPane inherits Rectangle {
                         spacing-vertical: 4px;
                         cross-axis-alignment: center;
                         cross-axis-line-alignment: start;
-                        Dropdown {
-                            options: root.modes;
-                            index <=> root.mode-index;
-                            dot: self.options[self.index] == "bypass" ? Theme.danger
-                               : self.options[self.index] == "plan" ? Theme.info
-                               : self.options[self.index] == "accept" ? Theme.success : Theme.faint;
-                            selected(i) => { root.option-changed("mode", i); }
-                        }
-                        Dropdown {
-                            label: "Fast";
-                            options: root.fast-options;
-                            index <=> root.fast-index;
-                            selected(i) => { root.option-changed("fast", i); }
-                        }
-                        Dropdown {
-                            label: "Reasoning";
-                            options: root.reasoning-levels;
-                            index <=> root.reasoning-index;
-                            selected(i) => { root.option-changed("reasoning", i); }
-                        }
-                        Dropdown {
-                            options: root.models;
-                            index <=> root.model-index;
-                            selected(i) => { root.option-changed("model", i); }
+                        for option in root.config-options: VerticalLayout {
+                            if option.kind == "select": Dropdown {
+                                label: option.label;
+                                options: option.labels;
+                                groups: option.groups;
+                                group-count: option.group-count;
+                                index: option.current-index;
+                                dot: option.category == "mode"
+                                    ? (option.value == "bypass" ? Theme.danger
+                                       : option.value == "plan" ? Theme.info
+                                       : option.value == "accept" ? Theme.success : Theme.faint)
+                                    : transparent;
+                                selected(i) => {
+                                    if i >= 0 && i < option.values.length {
+                                        root.config-select(option.id, option.values[i]);
+                                    }
+                                }
+                            }
+                            if option.kind == "boolean": ConfigToggle {
+                                option: option;
+                                toggled(id, on) => { root.config-toggle(id, on); }
+                            }
                         }
                         HorizontalLayout {
                             horizontal-stretch: 1;

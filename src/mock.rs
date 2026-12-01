@@ -1,48 +1,7 @@
-//! Stand-ins for composer options and the Git diff until later tasks wire them up.
+//! Stand-in Git diff data until the workspace Git task wires it up.
 
 use crate::{DiffFile, DiffLine};
-use slint::{ModelRc, SharedString, VecModel};
-
-/// Options an agent CLI reports for the composer dropdowns.
-pub struct AgentOptions {
-    pub modes: &'static [&'static str],
-    pub fast: &'static [&'static str],
-    pub reasoning: &'static [&'static str],
-    pub models: &'static [&'static str],
-}
-
-pub fn options(agent: &str) -> AgentOptions {
-    match agent {
-        "Codex" => AgentOptions {
-            modes: &["manual", "accept", "plan", "bypass"],
-            fast: &["Off", "On"],
-            reasoning: &["Minimal", "Low", "Medium", "High"],
-            models: &["GPT-5 Codex", "GPT-5", "GPT-5 mini"],
-        },
-        "OpenCode" => AgentOptions {
-            modes: &["manual", "accept", "plan"],
-            fast: &["Off"],
-            reasoning: &["Default", "High"],
-            models: &[
-                "anthropic/claude-sonnet-5-5",
-                "openai/gpt-5",
-                "local/qwen3-coder",
-            ],
-        },
-        "Claude Code" => AgentOptions {
-            modes: &["manual", "accept", "plan", "bypass"],
-            fast: &["Off", "On"],
-            reasoning: &["Low", "Medium", "High", "Max"],
-            models: &["Opus 5.5", "Sonnet 5.5", "Haiku 5.5"],
-        },
-        _ => AgentOptions {
-            modes: &["manual", "accept"],
-            fast: &["Off"],
-            reasoning: &["Default"],
-            models: &["Default"],
-        },
-    }
-}
+use slint::{ModelRc, VecModel};
 
 pub fn branch() -> &'static str {
     "feat/thread-store"
@@ -157,10 +116,4 @@ pub fn diff() -> Vec<DiffFile> {
             ],
         ),
     ]
-}
-
-pub fn strings(v: &[&str]) -> ModelRc<SharedString> {
-    ModelRc::new(VecModel::from(
-        v.iter().map(|s| SharedString::from(*s)).collect::<Vec<_>>(),
-    ))
 }

@@ -239,6 +239,17 @@ impl Thread {
         }
     }
 
+    /// Updates the workspace a new session will use. The path is explicit and
+    /// absolute because ACP resolves session files against it.
+    pub fn set_workspace(&mut self, workspace: impl Into<PathBuf>) -> Result<(), String> {
+        let workspace = workspace.into();
+        if !workspace.is_absolute() {
+            return Err("workspace must be an absolute path".into());
+        }
+        self.workspace = workspace;
+        Ok(())
+    }
+
     #[must_use]
     pub fn active_turn(&self) -> Option<&ActiveTurn> {
         self.active_turn.as_ref()

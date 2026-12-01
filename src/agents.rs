@@ -104,6 +104,7 @@ pub const SPECS: [AgentSpec; 3] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchError {
     MissingCommand,
+    Disabled,
     CommandNotFound { command: String },
     InvalidArguments { message: String },
     InvalidEnvironment { message: String },
@@ -113,6 +114,7 @@ impl fmt::Display for LaunchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingCommand => f.write_str("no ACP command is configured"),
+            Self::Disabled => f.write_str("agent is disabled in Settings"),
             Self::CommandNotFound { command } => write!(f, "ACP command not found: {command}"),
             Self::InvalidArguments { message } => write!(f, "invalid arguments: {message}"),
             Self::InvalidEnvironment { message } => {

@@ -2,9 +2,11 @@ mod mock;
 mod ui_scale;
 
 use akerflux::agents::{self, AgentId};
-use akerflux::app::{Controller, PermissionId};
+use akerflux::app::{
+    ConfigControl, ConfigSelection, Controller, PermissionId, SessionConfigState, login_hint,
+};
 use akerflux::domain::{Message, MessageKind, ThreadId, ToolStatus};
-use akerflux::store::{AgentSetting, Store};
+use akerflux::store::{AgentSetting, Store, UiSettings};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::{
     cell::RefCell,
@@ -26,7 +28,9 @@ struct ViewState {
     permission_title: String,
     permission_options: Vec<String>,
     shown_thread: Option<ThreadId>,
-    options: HashMap<ThreadId, [i32; 4]>,
+    config_thread: Option<ThreadId>,
+    config: SessionConfigState,
+    workspace: Option<(ThreadId, std::path::PathBuf)>,
     threads: Rc<VecModel<Thread>>,
     items: Rc<VecModel<ChatItem>>,
     queue: Rc<VecModel<Queued>>,
@@ -42,7 +46,9 @@ impl ViewState {
             permission_title: String::new(),
             permission_options: Vec::new(),
             shown_thread: None,
-            options: HashMap::new(),
+            config_thread: None,
+            config: SessionConfigState::default(),
+            workspace: None,
             threads: Rc::new(VecModel::default()),
             items: Rc::new(VecModel::default()),
             queue: Rc::new(VecModel::default()),
@@ -100,22 +106,83 @@ fn chat_item(message: &Message) -> ChatItem {
     }
 }
 
-fn apply_options(ui: &AppWindow, thread: &akerflux::domain::Thread, view: &ViewState) {
-    let opts = mock::options(thread.agent.display_name());
-    let indexes = view
-        .options
-        .get(&thread.id)
-        .copied()
-        .unwrap_or([0, 0, 1, 0]);
-    ui.set_modes(mock::strings(opts.modes));
-    ui.set_fast_options(mock::strings(opts.fast));
-    ui.set_reasoning_levels(mock::strings(opts.reasoning));
-    ui.set_models(mock::strings(opts.models));
-    ui.set_mode_index(indexes[0].clamp(0, opts.modes.len() as i32 - 1));
-    ui.set_fast_index(indexes[1].clamp(0, opts.fast.len() as i32 - 1));
-    ui.set_reasoning_index(indexes[2].clamp(0, opts.reasoning.len() as i32 - 1));
-    ui.set_model_index(indexes[3].clamp(0, opts.models.len() as i32 - 1));
-    ui.set_context_usage("".into());
+fn strings(values: Vec<String>) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from(
+        values
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn config_option(option: &akerflux::app::ConfigOption) -> ConfigOption {
+    let (kind, value, value_label, checked, current_index, values, labels, groups, group_count) =
+        match &option.control {
+            ConfigControl::Select { current, choices } => {
+                let index = choices
+                    .iter()
+                    .position(|choice| choice.value == *current)
+                    .map_or(-1, |index| index as i32);
+                let label = if index >= 0 {
+                    choices[index as usize].label.clone()
+                } else {
+                    current.clone()
+                };
+                let mut groups = Vec::with_capacity(choices.len());
+                let mut last = "";
+                let mut group_count = 0;
+                for choice in choices {
+                    if !choice.group.is_empty() && choice.group != last {
+                        group_count += 1;
+                        last = choice.group.as_str();
+                    }
+                    groups.push(choice.group.clone());
+                }
+                (
+                    "select",
+                    current.clone(),
+                    label,
+                    false,
+                    index,
+                    choices.iter().map(|choice| choice.value.clone()).collect(),
+                    choices.iter().map(|choice| choice.label.clone()).collect(),
+                    groups,
+                    group_count,
+                )
+            }
+            ConfigControl::Boolean { current } => (
+                "boolean",
+                current.to_string(),
+                if *current { "On" } else { "Off" }.into(),
+                *current,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0,
+            ),
+        };
+    ConfigOption {
+        id: option.id.clone().into(),
+        label: option.label.clone().into(),
+        category: option.category.clone().into(),
+        description: option.description.clone().unwrap_or_default().into(),
+        kind: kind.into(),
+        value: value.into(),
+        value_label: value_label.into(),
+        checked,
+        current_index,
+        values: strings(values),
+        labels: strings(labels),
+        groups: strings(groups),
+        group_count,
+    }
+}
+
+fn usage_text(usage: Option<akerflux::app::ContextUsage>) -> String {
+    usage.map_or_else(String::new, |usage| {
+        format!("{} / {} tokens", usage.used, usage.size)
+    })
 }
 
 fn queue_matches(model: &VecModel<Queued>, rows: &[Queued]) -> bool {
@@ -189,6 +256,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     let selected = controller.selection();
     if view.current != selected {
         ui.set_editing_queue("".into());
+        ui.set_workspace_error("".into());
     }
     view.current = selected;
 
@@ -203,6 +271,12 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
         view.permission = None;
         ui.set_current_thread(-1);
         ui.set_permission_open(false);
+        view.config_thread = None;
+        view.config = SessionConfigState::default();
+        view.workspace = None;
+        ui.set_config_options(ModelRc::new(VecModel::<ConfigOption>::default()));
+        ui.set_context_usage("".into());
+        ui.set_workspace("".into());
         if view.shown_permission.take().is_some() || !view.permission_options.is_empty() {
             view.permission_options.clear();
             ui.set_permission_options(ModelRc::new(VecModel::<SharedString>::default()));
@@ -237,11 +311,28 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     if switched || !queue_matches(&view.queue, &queue) {
         view.queue.set_vec(queue);
     }
-    if switched || !view.options.contains_key(&id) {
-        view.options.entry(id).or_insert([0, 0, 1, 0]);
-        apply_options(ui, thread, view);
-        view.shown_thread = Some(id);
+    if view
+        .workspace
+        .as_ref()
+        .is_none_or(|(thread_id, path)| *thread_id != id || *path != thread.workspace)
+    {
+        view.workspace = Some((id, thread.workspace.clone()));
+        ui.set_workspace(thread.workspace.display().to_string().into());
     }
+    let config = controller.session_config(id);
+    if view.config_thread != Some(id) || view.config != config {
+        view.config_thread = Some(id);
+        view.config = config;
+        ui.set_config_options(ModelRc::new(VecModel::from(
+            view.config
+                .options
+                .iter()
+                .map(config_option)
+                .collect::<Vec<_>>(),
+        )));
+        ui.set_context_usage(usage_text(view.config.usage).into());
+    }
+    view.shown_thread = Some(id);
     let permission = controller.permission_for(id);
     view.permission = permission.as_ref().map(|permission| permission.id);
     let title = permission
@@ -277,14 +368,22 @@ fn agent_from_config(config: &AgentConfig) -> Option<AgentId> {
     }
 }
 
-fn new_thread_agent(controller: &Controller, cfgs: &VecModel<AgentConfig>) -> AgentId {
-    if let Some(thread) = controller.selection().and_then(|id| controller.thread(id)) {
-        return thread.agent;
+fn new_thread_agent(controller: &Controller, cfgs: &VecModel<AgentConfig>) -> Option<AgentId> {
+    let enabled = |id: AgentId| {
+        cfgs.iter()
+            .any(|config| config.enabled && agent_from_config(&config) == Some(id))
+    };
+    if let Some(agent) = controller
+        .selection()
+        .and_then(|id| controller.thread(id))
+        .map(|thread| thread.agent)
+        && enabled(agent)
+    {
+        return Some(agent);
     }
     cfgs.iter()
         .find(|config| config.enabled)
         .and_then(|config| agent_from_config(&config))
-        .unwrap_or(AgentId::OpenCode)
 }
 
 fn new_thread_workspace(controller: &Controller) -> std::path::PathBuf {
@@ -378,7 +477,7 @@ fn agent_defaults(controller: &Controller) -> Vec<AgentConfig> {
         .collect()
 }
 
-/// Resolves the CLI and ACP command paths and derives the status.
+/// Resolves the CLI and ACP command paths and derives actionable status text.
 fn detect_agent(config: &mut AgentConfig) {
     config.cli_path = agents::resolve(&config.cli)
         .map(|path| path.display().to_string())
@@ -388,14 +487,78 @@ fn detect_agent(config: &mut AgentConfig) {
         .map(|path| path.display().to_string())
         .unwrap_or_default()
         .into();
-    config.status = if !config.command_path.is_empty() {
-        "ready"
+    let (status, detail) = if !config.command_path.is_empty() {
+        (
+            "ready",
+            "Adapter detected on PATH. Test runs an ACP initialize handshake.",
+        )
     } else if !config.cli_path.is_empty() {
-        "no-adapter"
+        (
+            "no-adapter",
+            "The agent is installed, but its ACP adapter was not found. Install the adapter or set the command in Settings.",
+        )
     } else {
-        "missing"
+        (
+            "missing",
+            "Neither the agent nor its ACP adapter was found on PATH. Install one or set its command in Settings.",
+        )
+    };
+    config.status = status.into();
+    config.detail = detail.into();
+}
+
+fn login_status(config: &AgentConfig, message: &str) -> (String, String) {
+    let lower = message.to_ascii_lowercase();
+    let login = ["auth", "login", "sign in", "sign-in", "unauthorized"]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    if !login {
+        return ("failed".into(), message.into());
     }
-    .into();
+    let hint = agent_from_config(config).map_or_else(
+        || "Sign in with the adapter's own login flow, then test again.".to_owned(),
+        |agent| login_hint(agent).to_owned(),
+    );
+    ("login-required".into(), format!("{message} {hint}"))
+}
+
+fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings) {
+    ui.global::<Theme>().set_index(settings.theme_index());
+    let ui_settings = ui.global::<Settings>();
+    ui_settings.set_scale_percent(settings.scale_percent);
+    ui_settings.set_chat_font(settings.chat_font_size);
+    ui_settings.set_input_font(settings.input_font_size);
+    ui_settings.set_agent_font(settings.agent_font_size);
+    ui_settings.set_user_font(settings.user_font_size);
+    ui_settings.set_thinking_expanded(settings.thinking_expanded);
+    ui_settings.set_thinking_lines(settings.thinking_lines as i32);
+    ui_settings.set_tool_expanded(settings.tool_expanded);
+    ui_settings.set_tool_lines(settings.tool_lines as i32);
+    ui.set_sidebar_width(settings.sidebar_width);
+    ui.set_right_visible(settings.right_visible);
+    ui.set_right_tab(settings.right_tab);
+    ui.set_right_width(settings.right_width);
+}
+
+fn current_ui_settings(ui: &AppWindow) -> UiSettings {
+    let theme = ui.global::<Theme>().get_index();
+    let settings = ui.global::<Settings>();
+    UiSettings {
+        scale_percent: settings.get_scale_percent(),
+        theme: UiSettings::theme_name(theme).into(),
+        sidebar_width: ui.get_sidebar_width(),
+        right_visible: ui.get_right_visible(),
+        right_tab: ui.get_right_tab(),
+        right_width: ui.get_right_width(),
+        chat_font_size: settings.get_chat_font(),
+        input_font_size: settings.get_input_font(),
+        agent_font_size: settings.get_agent_font(),
+        user_font_size: settings.get_user_font(),
+        thinking_expanded: settings.get_thinking_expanded(),
+        thinking_lines: settings.get_thinking_lines().max(1) as usize,
+        tool_expanded: settings.get_tool_expanded(),
+        tool_lines: settings.get_tool_lines().max(1) as usize,
+    }
 }
 
 fn current_thread(ui: &AppWindow, view: &ViewState) -> Option<ThreadId> {
@@ -418,7 +581,6 @@ fn queue_entry(
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
-    ui_scale::init(&ui);
 
     let logic = ui.global::<Logic>();
     logic.on_head_lines(|text, n| {
@@ -443,6 +605,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let controller: Shared<Controller> =
         Rc::new(RefCell::new(Controller::production(Store::open_default())));
+    let initial_ui = controller.borrow().ui_settings().clone();
+    apply_ui_settings(&ui, &initial_ui);
+    ui_scale::init(&ui, initial_ui.scale_percent);
     let agent_configs = Rc::new(VecModel::from(agent_defaults(&controller.borrow())));
     ui.set_agent_configs(ModelRc::from(agent_configs.clone()));
     sync_enabled_agents(&ui, &agent_configs);
@@ -477,6 +642,24 @@ fn main() -> Result<(), slint::PlatformError> {
                                 .as_ref()
                                 .map(|info| info.name.as_str())
                                 .unwrap_or("unknown");
+                            let methods = check
+                                .auth_methods
+                                .iter()
+                                .map(akerflux::acp::AuthMethod::name)
+                                .collect::<Vec<_>>();
+                            config.detail = if methods.is_empty() {
+                                format!(
+                                    "Initialize succeeded: protocol v{}, {agent}.",
+                                    check.protocol_version
+                                )
+                                .into()
+                            } else {
+                                format!(
+                                    "Initialize succeeded with {agent}. Sign-in methods: {}.",
+                                    methods.join(", ")
+                                )
+                                .into()
+                            };
                             println!(
                                 "[acp] {}: protocol v{}, adapter {agent}, loadSession={}, {} auth method(s)",
                                 config.name,
@@ -486,7 +669,9 @@ fn main() -> Result<(), slint::PlatformError> {
                             );
                         }
                         Err(error) => {
-                            config.status = "failed".into();
+                            let (status, detail) = login_status(&config, &error.to_string());
+                            config.status = status.into();
+                            config.detail = detail.into();
                             println!("[acp] {}: {error}", config.name);
                         }
                     }
@@ -572,10 +757,15 @@ fn main() -> Result<(), slint::PlatformError> {
                 let controller = controller.borrow();
                 new_thread_agent(&controller, &cfgs)
             };
+            let Some(agent) = agent else {
+                ui.set_startup_notice("Enable an agent in Settings before creating a chat.".into());
+                return;
+            };
             let workspace = {
                 let controller = controller.borrow();
                 new_thread_workspace(&controller)
             };
+            ui.set_startup_notice("".into());
             controller.borrow_mut().create_thread(agent, workspace);
             refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
         });
@@ -683,31 +873,86 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     {
-        let (ui_ptr, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-        ui.on_option_changed(move |kind, index| {
-            let Some(ui) = ui_ptr.upgrade() else { return };
+        let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+        ui.on_config_select(move |option, value| {
+            let Some(ui) = weak.upgrade() else { return };
             let id = current_thread(&ui, &view.borrow());
             let Some(id) = id else { return };
-            let agent = controller
-                .borrow()
-                .thread(id)
-                .map(|thread| thread.agent.display_name())
-                .unwrap_or("agent");
-            {
-                let mut view = view.borrow_mut();
-                let indexes = view.options.entry(id).or_insert([0, 0, 1, 0]);
-                match kind.as_str() {
-                    "mode" => indexes[0] = index,
-                    "fast" => indexes[1] = index,
-                    "reasoning" => indexes[2] = index,
-                    _ => indexes[3] = index,
-                }
+            if controller.borrow_mut().configure(
+                id,
+                option.as_str(),
+                ConfigSelection::Value(value.to_string()),
+            ) {
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
             }
-            println!("[acp] {agent}: set {kind} = {index}");
+        });
+    }
+
+    {
+        let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+        ui.on_config_toggle(move |option, on| {
+            let Some(ui) = weak.upgrade() else { return };
+            let id = current_thread(&ui, &view.borrow());
+            let Some(id) = id else { return };
+            if controller
+                .borrow_mut()
+                .configure(id, option.as_str(), ConfigSelection::Boolean(on))
+            {
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            }
+        });
+    }
+
+    {
+        let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+        ui.on_workspace_updated(move |path| {
+            let Some(ui) = weak.upgrade() else { return };
+            let id = current_thread(&ui, &view.borrow());
+            let Some(id) = id else { return };
+            let path = path.trim();
+            if path.is_empty() {
+                ui.set_workspace_error("Enter an absolute workspace path".into());
+                return;
+            }
+            match controller.borrow_mut().set_workspace(id, path.to_owned()) {
+                Ok(()) => {
+                    ui.set_workspace_error("".into());
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+                Err(error) => ui.set_workspace_error(error.into()),
+            }
         });
     }
 
     ui.on_refresh_diff(|| println!("[git] refresh diff"));
+
+    {
+        let (weak, controller) = (ui.as_weak(), controller.clone());
+        ui.global::<Settings>().on_settings_changed(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            controller
+                .borrow_mut()
+                .set_ui_settings(current_ui_settings(&ui));
+        });
+    }
+    {
+        let (weak, controller) = (ui.as_weak(), controller.clone());
+        ui.on_layout_changed(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            controller
+                .borrow_mut()
+                .set_ui_settings(current_ui_settings(&ui));
+        });
+    }
+    {
+        let (weak, controller) = (ui.as_weak(), controller.clone());
+        ui.global::<Theme>().on_theme_changed(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            controller
+                .borrow_mut()
+                .set_ui_settings(current_ui_settings(&ui));
+        });
+    }
 
     {
         let (weak, cfgs, controller) = (ui.as_weak(), agent_configs.clone(), controller.clone());
@@ -756,6 +1001,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 *revision
             };
             config.status = "checking".into();
+            config.detail = "Running the ACP initialize handshake...".into();
             cfgs.set_row_data(i, config.clone());
             let command = config.command.to_string();
             let args = config.args.to_string();
@@ -903,6 +1149,96 @@ mod tests {
         );
         assert_eq!(model.row_count(), 2);
         assert_eq!(model.row_data(1), Some(finished));
+    }
+
+    #[test]
+    fn config_option_view_preserves_ids_groups_and_selection() {
+        let option = akerflux::app::ConfigOption {
+            id: "model".into(),
+            label: "Model".into(),
+            description: Some("Adapter model".into()),
+            category: "model".into(),
+            legacy_mode: false,
+            legacy_model: false,
+            control: ConfigControl::Select {
+                current: "gpt-5".into(),
+                choices: vec![
+                    akerflux::app::ConfigChoice {
+                        value: "claude-sonnet".into(),
+                        label: "Claude Sonnet".into(),
+                        group: "Anthropic".into(),
+                    },
+                    akerflux::app::ConfigChoice {
+                        value: "gpt-5".into(),
+                        label: "GPT-5".into(),
+                        group: "OpenAI".into(),
+                    },
+                    akerflux::app::ConfigChoice {
+                        value: "gpt-5-mini".into(),
+                        label: "GPT-5 mini".into(),
+                        group: "OpenAI".into(),
+                    },
+                ],
+            },
+        };
+        let view = config_option(&option);
+        assert_eq!(view.id, "model");
+        assert_eq!(view.label, "Model");
+        assert_eq!(view.category, "model");
+        assert_eq!(view.description, "Adapter model");
+        assert_eq!(view.current_index, 1);
+        assert_eq!(view.value, "gpt-5");
+        assert_eq!(view.value_label, "GPT-5");
+        assert_eq!(
+            view.values.iter().collect::<Vec<_>>(),
+            ["claude-sonnet", "gpt-5", "gpt-5-mini"]
+        );
+        assert_eq!(
+            view.groups.iter().collect::<Vec<_>>(),
+            ["Anthropic", "OpenAI", "OpenAI"]
+        );
+        assert_eq!(view.group_count, 2);
+    }
+
+    #[test]
+    fn auth_failures_are_actionable_and_env_is_not_reported() {
+        let config = AgentConfig {
+            id: "opencode".into(),
+            ..Default::default()
+        };
+        let (status, detail) = login_status(
+            &config,
+            "session/new failed: Authentication required (-32000)",
+        );
+        assert_eq!(status, "login-required");
+        assert!(detail.contains("opencode auth login"), "{detail}");
+        let (status, _) = login_status(&config, "fixture prompt failure");
+        assert_eq!(status, "failed");
+    }
+
+    #[test]
+    fn new_thread_agent_resolves_enabled_agents_by_stable_id() {
+        let mut controller = Controller::load(None, Arc::new(agents::launch_for));
+        let selected = controller.create_thread(AgentId::OpenCode, "/workspace");
+        let configs = VecModel::from(vec![
+            AgentConfig {
+                id: "opencode".into(),
+                name: "OpenCode".into(),
+                enabled: false,
+                ..Default::default()
+            },
+            AgentConfig {
+                id: "codex".into(),
+                name: "Codex".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(
+            new_thread_agent(&controller, &configs),
+            Some(AgentId::Codex)
+        );
+        assert_eq!(controller.selection(), Some(selected));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import "fonts/AdwaitaSans-Regular.ttf";
 import "fonts/AdwaitaMono-Regular.ttf";
 import { Palette } from "std-widgets.slint";
-import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig } from "theme.slint";
+import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice } from "theme.slint";
 import { AgentPane } from "agent.slint";
 import { Sidebar } from "sidebar.slint";
 import { ChatPane } from "chat.slint";
@@ -9,7 +9,7 @@ import { DiffPane } from "diff.slint";
 import { SettingsDialog } from "settings.slint";
 import { Divider, Segmented } from "widgets.slint";
 
-export { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig }
+export { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice }
 
 // Draggable vertical divider; reports horizontal drag deltas.
 component Splitter inherits Rectangle {
@@ -50,15 +50,10 @@ export component AppWindow inherits Window {
     in property <[string]> agents;
     in property <[AgentConfig]> agent-configs;
 
-    in property <[string]> modes;
-    in-out property <int> mode-index;
-    in property <[string]> fast-options;
-    in-out property <int> fast-index;
-    in property <[string]> reasoning-levels;
-    in-out property <int> reasoning-index;
-    in property <[string]> models;
-    in-out property <int> model-index;
+    in property <[ConfigOption]> config-options;
     in property <string> context-usage;
+    in property <string> workspace;
+    in property <string> workspace-error;
     in property <bool> permission-open;
     in property <string> permission-title;
     in property <[string]> permission-options;
@@ -78,7 +73,9 @@ export component AppWindow inherits Window {
     callback queue-send-now(int);
     callback queue-cancel(int);
     callback queue-edit(int, string);
-    callback option-changed(string, int);
+    callback config-select(string, string);
+    callback config-toggle(string, bool);
+    callback workspace-updated(string);
     callback permission-choice(int);
     callback permission-cancel;
     callback refresh-diff;
@@ -88,11 +85,16 @@ export component AppWindow inherits Window {
     callback agent-test(int);
     callback agents-rescan;
     callback scale-changed(int);
+    callback layout-changed;
 
-    property <bool> right-visible: true;
-    property <int> right-tab: 1;
-    property <length> right-width: 420px;
-    property <length> sidebar-width: 272px;
+    in-out property <bool> right-visible: true;
+    in-out property <int> right-tab: 1;
+    in-out property <length> right-width: 420px;
+    in-out property <length> sidebar-width: 272px;
+    changed right-visible => { root.layout-changed(); }
+    changed right-tab => { root.layout-changed(); }
+    changed right-width => { root.layout-changed(); }
+    changed sidebar-width => { root.layout-changed(); }
     // Keep both side panes reachable at high zoom in a small window.
     property <length> compact-inset: max(0px, 810px - root.width) / 2;
     property <length> right-min: max(170px, 260px - compact-inset);
@@ -142,15 +144,10 @@ export component AppWindow inherits Window {
             items: root.items;
             queue: root.queue;
             right-visible: root.right-visible;
-            modes: root.modes;
-            mode-index <=> root.mode-index;
-            fast-options: root.fast-options;
-            fast-index <=> root.fast-index;
-            reasoning-levels: root.reasoning-levels;
-            reasoning-index <=> root.reasoning-index;
-            models: root.models;
-            model-index <=> root.model-index;
+            config-options: root.config-options;
             context-usage: root.context-usage;
+            workspace: root.workspace;
+            workspace-error: root.workspace-error;
             permission-open: root.permission-open;
             permission-title: root.permission-title;
             permission-options: root.permission-options;
@@ -164,7 +161,9 @@ export component AppWindow inherits Window {
             queue-send-now(i) => { root.queue-send-now(i); }
             queue-cancel(i) => { root.queue-cancel(i); }
             queue-edit(i, t) => { root.queue-edit(i, t); }
-            option-changed(k, i) => { root.option-changed(k, i); }
+            config-select(id, value) => { root.config-select(id, value); }
+            config-toggle(id, on) => { root.config-toggle(id, on); }
+            workspace-updated(path) => { root.workspace-updated(path); }
             permission-choice(i) => { root.permission-choice(i); }
             permission-cancel => { root.permission-cancel(); }
         }
@@ -195,9 +194,7 @@ export component AppWindow inherits Window {
                         height: parent.height;
                         agent: root.active-thread.agent;
                         configs: root.agent-configs;
-                        model: root.models[root.model-index];
-                        mode: root.modes[root.mode-index];
-                        reasoning: root.reasoning-levels[root.reasoning-index];
+                        config: root.config-options;
                     }
                     DiffPane {
                         visible: root.right-tab == 1;

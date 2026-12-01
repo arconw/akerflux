@@ -44,6 +44,6 @@ stateDiagram-v2
 
 ## Status
 
-Chat turns, streaming transcript, queue and permissions run over ACP. Composer
-options, Git diff, persisted settings and import/fork/compaction remain
-placeholders for later tasks.
+Chat turns, streaming transcript, queue, permissions, persisted UI settings and
+adapter-supplied session configuration run over ACP. The Git diff, import, fork
+and compaction flows remain placeholders for later tasks.

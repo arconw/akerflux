@@ -2,7 +2,7 @@
 
 use akerflux::acp::Launch;
 use akerflux::agents::AgentId;
-use akerflux::app::{Controller, LaunchProvider};
+use akerflux::app::{ConfigControl, ConfigSelection, Controller, LaunchProvider};
 use akerflux::domain::{MessageKind, TurnOutcome};
 use akerflux::store::{AgentSetting, AgentSettings, PersistedState, Store, UiSettings};
 use std::ffi::OsString;
@@ -588,4 +588,721 @@ fn edited_agent_fields_reach_the_next_chat_launch() {
     });
     assert_eq!(outcomes(&controller, thread), [TurnOutcome::Completed]);
     controller.shutdown();
+}
+
+fn config_option(
+    controller: &Controller,
+    thread: akerflux::domain::ThreadId,
+    id: &str,
+) -> Option<akerflux::app::ConfigOption> {
+    controller
+        .session_config(thread)
+        .options
+        .into_iter()
+        .find(|option| option.id == id)
+}
+
+fn config_current(
+    controller: &Controller,
+    thread: akerflux::domain::ThreadId,
+    id: &str,
+) -> Option<String> {
+    config_option(controller, thread, id).and_then(|option| match option.control {
+        ConfigControl::Select { current, .. } => Some(current),
+        ConfigControl::Boolean { .. } => None,
+    })
+}
+
+#[test]
+fn session_config_comes_from_the_adapter_and_changes_by_stable_id() {
+    let dir = temp_dir();
+    let mut controller = controller(&dir, "config");
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "config"));
+    assert!(controller.session_config(thread).options.is_empty());
+    assert!(controller.send(thread, "config"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        let state = controller.session_config(thread);
+        controller.thread_state(thread) == "idle"
+            && state.options.len() == 5
+            && state.usage.is_some()
+    });
+
+    let state = controller.session_config(thread);
+    let ids = state
+        .options
+        .iter()
+        .map(|option| option.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        ["mode", "model", "thought_level", "fast", "verbosity"],
+        "adapter labels and IDs are preserved"
+    );
+    let mode = state
+        .options
+        .iter()
+        .find(|option| option.category == "mode")
+        .expect("mode");
+    assert_eq!(mode.label, "Mode");
+    assert!(
+        !mode.legacy_mode,
+        "configOptions take precedence over legacy modes"
+    );
+    let model = state
+        .options
+        .iter()
+        .find(|option| option.id == "model")
+        .expect("model");
+    assert_eq!(model.label, "Model");
+    match &model.control {
+        ConfigControl::Select { current, choices } => {
+            assert_eq!(current, "claude-sonnet");
+            assert!(choices.iter().any(|choice| choice.group == "Anthropic"));
+            assert!(choices.iter().any(|choice| choice.group == "OpenAI"));
+        }
+        other => panic!("model must be selectable: {other:?}"),
+    }
+    let usage = state.usage.expect("reported usage");
+    assert_eq!((usage.used, usage.size), (1234, 200_000));
+    assert_eq!(
+        state
+            .options
+            .iter()
+            .filter(|option| option.category == "mode")
+            .count(),
+        1
+    );
+
+    assert!(controller.configure(thread, "model", ConfigSelection::Value("gpt-5".into())));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        let Some(thought) = config_option(controller, thread, "thought_level") else {
+            return false;
+        };
+        let ConfigControl::Select { choices, .. } = thought.control else {
+            return false;
+        };
+        config_current(controller, thread, "model").as_deref() == Some("gpt-5")
+            && choices.iter().any(|choice| choice.value == "minimal")
+            && !choices.iter().any(|choice| choice.value == "medium")
+            && controller.session_config(thread).usage
+                == Some(akerflux::app::ContextUsage {
+                    used: 5001,
+                    size: 200_000,
+                })
+    });
+    assert_eq!(
+        config_current(&controller, thread, "thought_level").as_deref(),
+        Some("high")
+    );
+
+    assert!(controller.configure(thread, "fast", ConfigSelection::Boolean(true)));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        config_option(controller, thread, "fast").is_some_and(|option| {
+            matches!(option.control, ConfigControl::Boolean { current: true })
+        }) && controller.session_config(thread).usage
+            == Some(akerflux::app::ContextUsage {
+                used: 5002,
+                size: 200_000,
+            })
+    });
+    assert_eq!(
+        controller.session_config(thread).usage,
+        Some(akerflux::app::ContextUsage {
+            used: 5002,
+            size: 200_000
+        }),
+        "usage is reconciled with the authoritative response"
+    );
+
+    let other = controller.create_thread(AgentId::Codex, workspace(&dir, "other"));
+    assert!(other != thread);
+    assert!(controller.select(thread));
+    assert_eq!(
+        config_current(&controller, thread, "model").as_deref(),
+        Some("gpt-5")
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn config_race_applies_the_latest_authoritative_snapshot() {
+    let dir = temp_dir();
+    let marker = dir.path().join("race-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("config-race", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "race"));
+    assert!(controller.send(thread, "config"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.session_config(thread).options.is_empty()
+    });
+
+    assert!(controller.configure(thread, "model", ConfigSelection::Value("gpt-5".into())));
+    assert!(controller.configure(
+        thread,
+        "thought_level",
+        ConfigSelection::Value("low".into())
+    ));
+    wait_for_marker(&marker, "config-held:model", TIMEOUT);
+    wait_for_marker(&marker, "config-settled:2:model", TIMEOUT);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).usage
+            == Some(akerflux::app::ContextUsage {
+                used: 5002,
+                size: 200_000,
+            })
+    });
+    assert_eq!(
+        config_current(&controller, thread, "model").as_deref(),
+        Some("gpt-5")
+    );
+    assert_eq!(
+        config_current(&controller, thread, "thought_level").as_deref(),
+        Some("low"),
+        "the stale first response must not roll back the later snapshot"
+    );
+    assert!(
+        !joined(&controller, thread, MessageKind::Error).contains("Could not change"),
+        "a stale snapshot must not be reported as a failure"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn held_success_survives_later_snapshot_from_another_option() {
+    let dir = temp_dir();
+    let marker = dir.path().join("held-success-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("config-held-success", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "held-success"));
+    assert!(controller.send(thread, "config"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).options.len() == 5
+            && config_current(controller, thread, "model").as_deref() == Some("claude-sonnet")
+    });
+
+    assert!(controller.configure(thread, "model", ConfigSelection::Value("gpt-5".into())));
+    wait_for_marker(&marker, "config-held:model", TIMEOUT);
+    assert!(controller.configure(
+        thread,
+        "thought_level",
+        ConfigSelection::Value("low".into())
+    ));
+    wait_for_marker(&marker, "config-settled:1:thought_level", TIMEOUT);
+    wait_for_marker(&marker, "config-settled:2:model", TIMEOUT);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).usage
+            == Some(akerflux::app::ContextUsage {
+                used: 5002,
+                size: 200_000,
+            })
+    });
+    assert_eq!(
+        config_current(&controller, thread, "model").as_deref(),
+        Some("gpt-5"),
+        "the held model response must win over the earlier pre-change snapshot"
+    );
+    assert_eq!(
+        config_current(&controller, thread, "thought_level").as_deref(),
+        Some("low")
+    );
+    let thought = config_option(&controller, thread, "thought_level").expect("thought level");
+    let ConfigControl::Select { current, choices } = thought.control else {
+        panic!("thought level must stay selectable");
+    };
+    assert_eq!(current, "low");
+    assert_eq!(
+        choices
+            .iter()
+            .map(|choice| choice.value.as_str())
+            .collect::<Vec<_>>(),
+        ["minimal", "low", "high"],
+        "the held model response carries the newest model-dependent choices"
+    );
+    assert!(
+        choices
+            .iter()
+            .all(|choice| choice.group == "OpenAI reasoning"),
+        "choice groups follow the held authoritative snapshot"
+    );
+    assert!(
+        !joined(&controller, thread, MessageKind::Error).contains("Could not change"),
+        "a successful held response must not be reported as a failure"
+    );
+
+    assert!(controller.configure(
+        thread,
+        "thought_level",
+        ConfigSelection::Value("minimal".into())
+    ));
+    wait_for_marker(&marker, "config-settled:3:thought-failed", TIMEOUT);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).usage
+            == Some(akerflux::app::ContextUsage {
+                used: 5003,
+                size: 200_000,
+            })
+            && joined(controller, thread, MessageKind::Error).contains("Could not change Reasoning")
+    });
+    let thought = config_option(&controller, thread, "thought_level").expect("thought level");
+    let ConfigControl::Select { current, choices } = thought.control else {
+        panic!("thought level must stay selectable");
+    };
+    assert_eq!(
+        current, "low",
+        "the rejected edit rolls back to the last applied value"
+    );
+    assert_eq!(
+        choices
+            .iter()
+            .map(|choice| choice.value.as_str())
+            .collect::<Vec<_>>(),
+        ["minimal", "low", "high"],
+        "rollback keeps the newest advertised model-dependent choices"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn rejected_config_change_reverts_and_reports_support() {
+    let dir = temp_dir();
+    let marker = dir.path().join("fail-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("config-fail", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "fail"));
+    assert!(controller.send(thread, "config"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.session_config(thread).options.is_empty()
+    });
+    assert_eq!(
+        config_current(&controller, thread, "model").as_deref(),
+        Some("claude-sonnet")
+    );
+    assert!(controller.configure(thread, "model", ConfigSelection::Value("gpt-5".into())));
+    wait_for_marker(&marker, "config-settled:1:model-failed", TIMEOUT);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).usage
+            == Some(akerflux::app::ContextUsage {
+                used: 5001,
+                size: 200_000,
+            })
+            && joined(controller, thread, MessageKind::Error).contains("Could not change Model")
+    });
+    assert_eq!(
+        config_current(&controller, thread, "model").as_deref(),
+        Some("claude-sonnet"),
+        "the optimistic value is reverted"
+    );
+    assert!(
+        joined(&controller, thread, MessageKind::Error).contains("value is not allowed"),
+        "the adapter failure is retained"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn legacy_modes_are_used_only_without_config_options() {
+    let dir = temp_dir();
+    let mut controller = controller(&dir, "modes");
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "modes"));
+    assert!(controller.send(thread, "mode"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !controller.session_config(thread).options.is_empty()
+    });
+    let state = controller.session_config(thread);
+    assert_eq!(state.options.len(), 1);
+    let mode = &state.options[0];
+    assert!(mode.legacy_mode);
+    assert_eq!(mode.category, "mode");
+    assert_eq!(mode.label, "Mode");
+    let ConfigControl::Select { current, choices } = &mode.control else {
+        panic!("legacy mode must be a select");
+    };
+    assert_eq!(current, "ask");
+    assert_eq!(
+        choices
+            .iter()
+            .map(|choice| choice.value.as_str())
+            .collect::<Vec<_>>(),
+        ["ask", "code"]
+    );
+
+    let id = mode.id.clone();
+    assert!(controller.configure(thread, &id, ConfigSelection::Value("code".into())));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        config_current(controller, thread, &id).as_deref() == Some("code")
+            && controller.session_config(thread).usage
+                == Some(akerflux::app::ContextUsage {
+                    used: 5001,
+                    size: 200_000,
+                })
+    });
+    controller.shutdown();
+}
+
+#[test]
+fn config_changes_work_while_a_prompt_is_running() {
+    let dir = temp_dir();
+    let mut controller = controller(&dir, "config-running");
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "running"));
+    assert!(controller.send(thread, "hold"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "running"
+            && !controller.session_config(thread).options.is_empty()
+    });
+    assert!(controller.configure(thread, "fast", ConfigSelection::Boolean(true)));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        config_option(controller, thread, "fast").is_some_and(|option| {
+            matches!(option.control, ConfigControl::Boolean { current: true })
+        }) && controller.session_config(thread).usage
+            == Some(akerflux::app::ContextUsage {
+                used: 5001,
+                size: 200_000,
+            })
+    });
+    assert!(controller.stop(thread));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+    });
+    controller.shutdown();
+}
+
+#[test]
+fn legacy_models_fall_back_only_without_config_options() {
+    let dir = temp_dir();
+    let mut controller = controller(&dir, "legacy-model");
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "legacy-model"));
+    assert!(controller.send(thread, "mode"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller.session_config(thread).options.len() == 1
+    });
+    let model = config_option(&controller, thread, "$legacy-model").expect("legacy model");
+    assert!(model.legacy_model);
+    assert!(!model.legacy_mode);
+    assert_eq!(model.category, "model");
+    assert_eq!(model.label, "Model");
+    let ConfigControl::Select { current, choices } = &model.control else {
+        panic!("legacy model must be a select");
+    };
+    assert_eq!(current, "legacy-a");
+    assert_eq!(
+        choices
+            .iter()
+            .map(|choice| choice.value.as_str())
+            .collect::<Vec<_>>(),
+        ["legacy-a", "legacy-b"]
+    );
+
+    assert!(controller.configure(
+        thread,
+        "$legacy-model",
+        ConfigSelection::Value("legacy-b".into())
+    ));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        config_current(controller, thread, "$legacy-model").as_deref() == Some("legacy-b")
+            && controller.session_config(thread).usage
+                == Some(akerflux::app::ContextUsage {
+                    used: 5001,
+                    size: 200_000,
+                })
+    });
+    controller.shutdown();
+}
+
+#[test]
+fn out_of_order_mode_success_then_model_failure_reverts() {
+    let dir = temp_dir();
+    let marker = dir.path().join("out-of-order-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("config-out-of-order-fail", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "out-of-order"));
+    assert!(controller.send(thread, "config"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).options.len() == 5
+            && config_current(controller, thread, "model").as_deref() == Some("claude-sonnet")
+    });
+    let mode = controller
+        .session_config(thread)
+        .options
+        .into_iter()
+        .find(|option| option.category == "mode")
+        .expect("legacy mode");
+    assert!(mode.legacy_mode);
+
+    assert!(controller.configure(thread, "model", ConfigSelection::Value("gpt-5".into())));
+    assert!(controller.configure(thread, &mode.id, ConfigSelection::Value("code".into())));
+    wait_for_marker(&marker, "config-settled:2:model-failed", TIMEOUT);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).usage
+            == Some(akerflux::app::ContextUsage {
+                used: 5002,
+                size: 200_000,
+            })
+            && config_current(controller, thread, "model").as_deref() == Some("claude-sonnet")
+            && config_current(controller, thread, &mode.id).as_deref() == Some("code")
+    });
+    assert!(
+        joined(&controller, thread, MessageKind::Error).contains("Could not change Model"),
+        "the later model failure must be reported even after the mode succeeded"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn repeated_failing_edits_roll_back_to_the_last_authoritative_value() {
+    let dir = temp_dir();
+    let marker = dir.path().join("retry-fail-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("config-retry-fail-both", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "retry-fail"));
+    assert!(controller.send(thread, "config"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).options.len() == 5
+            && config_current(controller, thread, "model").as_deref() == Some("claude-sonnet")
+    });
+
+    assert!(controller.configure(
+        thread,
+        "model",
+        ConfigSelection::Value("claude-haiku".into())
+    ));
+    assert!(controller.configure(thread, "model", ConfigSelection::Value("gpt-5".into())));
+    wait_for_marker(&marker, "config-settled:1:model-failed", TIMEOUT);
+    wait_for_marker(&marker, "config-settled:2:model-failed", TIMEOUT);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).usage
+            == Some(akerflux::app::ContextUsage {
+                used: 5002,
+                size: 200_000,
+            })
+            && joined(controller, thread, MessageKind::Error).contains("Could not change Model")
+    });
+    assert_eq!(
+        config_current(&controller, thread, "model").as_deref(),
+        Some("claude-sonnet"),
+        "two rejected edits must not restore the intermediate optimistic value"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn same_option_success_then_failure_keeps_authority_and_accepts_updates() {
+    let dir = temp_dir();
+    let marker = dir.path().join("retry-success-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("config-retry-fail", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "retry-success"));
+    assert!(controller.send(thread, "config"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).options.len() == 5
+            && config_current(controller, thread, "model").as_deref() == Some("claude-sonnet")
+    });
+
+    assert!(controller.configure(
+        thread,
+        "model",
+        ConfigSelection::Value("claude-haiku".into())
+    ));
+    assert!(controller.configure(thread, "model", ConfigSelection::Value("gpt-5".into())));
+    wait_for_marker(&marker, "config-settled:1:model", TIMEOUT);
+    wait_for_marker(&marker, "config-settled:2:model-failed", TIMEOUT);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).usage
+            == Some(akerflux::app::ContextUsage {
+                used: 5002,
+                size: 200_000,
+            })
+            && joined(controller, thread, MessageKind::Error).contains("Could not change Model")
+    });
+    assert_eq!(
+        config_current(&controller, thread, "model").as_deref(),
+        Some("claude-haiku"),
+        "the accepted first edit is the authority for the rejected second edit"
+    );
+
+    assert!(controller.send(thread, "notify"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && controller.session_config(thread).usage
+                == Some(akerflux::app::ContextUsage {
+                    used: 6000,
+                    size: 200_000,
+                })
+            && config_current(controller, thread, "model").as_deref() == Some("claude-sonnet")
+    });
+    controller.shutdown();
+}
+
+#[test]
+fn config_notification_is_the_rollback_authority_for_a_later_rejection() {
+    let dir = temp_dir();
+    let marker = dir.path().join("notify-authority-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("config-notify-fail", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "notify-authority"));
+    assert!(controller.send(thread, "config"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).options.len() == 5
+            && config_current(controller, thread, "model").as_deref() == Some("claude-sonnet")
+    });
+
+    assert!(controller.configure(
+        thread,
+        "model",
+        ConfigSelection::Value("claude-haiku".into())
+    ));
+    wait_for_marker(&marker, "config-held:model", TIMEOUT);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).usage
+            == Some(akerflux::app::ContextUsage {
+                used: 4001,
+                size: 200_000,
+            })
+    });
+    assert!(controller.configure(thread, "model", ConfigSelection::Value("gpt-5".into())));
+    wait_for_marker(&marker, "config-settled:1:model-failed", TIMEOUT);
+    wait_for_marker(&marker, "config-settled:2:model", TIMEOUT);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).usage
+            == Some(akerflux::app::ContextUsage {
+                used: 5002,
+                size: 200_000,
+            })
+            && joined(controller, thread, MessageKind::Error).contains("Could not change Model")
+    });
+    assert_eq!(
+        config_current(&controller, thread, "model").as_deref(),
+        Some("claude-haiku"),
+        "the notification for the accepted first edit remains the rollback authority"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn legacy_selection_updates_adopt_authoritative_adapter_values() {
+    let dir = temp_dir();
+    let mut controller = controller(&dir, "legacy-authority");
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "legacy-authority"));
+    assert!(controller.send(thread, "mode"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).options.len() == 2
+            && config_current(controller, thread, "$legacy-mode").as_deref() == Some("ask")
+            && config_current(controller, thread, "$legacy-model").as_deref() == Some("legacy-a")
+    });
+
+    assert!(controller.configure(
+        thread,
+        "$legacy-mode",
+        ConfigSelection::Value("code".into())
+    ));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        config_current(controller, thread, "$legacy-mode").as_deref() == Some("ask")
+            && controller.session_config(thread).usage
+                == Some(akerflux::app::ContextUsage {
+                    used: 5001,
+                    size: 200_000,
+                })
+    });
+
+    assert!(controller.configure(
+        thread,
+        "$legacy-model",
+        ConfigSelection::Value("legacy-b".into())
+    ));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        config_current(controller, thread, "$legacy-model").as_deref() == Some("legacy-a")
+            && controller.session_config(thread).usage
+                == Some(akerflux::app::ContextUsage {
+                    used: 5002,
+                    size: 200_000,
+                })
+    });
+    controller.shutdown();
+}
+
+#[test]
+fn legacy_notification_does_not_hide_a_later_failure() {
+    let dir = temp_dir();
+    let marker = dir.path().join("legacy-retry-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("legacy-retry-fail", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "legacy-retry"));
+    assert!(controller.send(thread, "mode"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).options.len() == 1
+            && config_current(controller, thread, "$legacy-mode").as_deref() == Some("ask")
+    });
+
+    assert!(controller.configure(
+        thread,
+        "$legacy-mode",
+        ConfigSelection::Value("code".into())
+    ));
+    assert!(controller.configure(thread, "$legacy-mode", ConfigSelection::Value("ask".into())));
+    wait_for_marker(&marker, "config-settled:2:mode-failed", TIMEOUT);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(thread).usage
+            == Some(akerflux::app::ContextUsage {
+                used: 5002,
+                size: 200_000,
+            })
+            && joined(controller, thread, MessageKind::Error).contains("Could not change Mode")
+    });
+    assert_eq!(
+        config_current(&controller, thread, "$legacy-mode").as_deref(),
+        Some("code"),
+        "the notification for the accepted first edit remains authoritative"
+    );
+    assert!(
+        joined(&controller, thread, MessageKind::Error).contains("mode is not allowed"),
+        "the rejected second request is reported"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn workspace_must_be_absolute_and_persists_with_the_thread() {
+    let dir = temp_dir();
+    let store = Store::new(dir.path().join("state.json"));
+    let mut controller = Controller::load(Some(store.clone()), fixture("chat"));
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "first"));
+    assert!(
+        controller.set_workspace(thread, "relative/path").is_err(),
+        "relative workspaces are rejected"
+    );
+    let next = workspace(&dir, "second");
+    controller
+        .set_workspace(thread, &next)
+        .expect("absolute workspace");
+    assert_eq!(controller.thread(thread).expect("thread").workspace, next);
+    assert!(controller.save().expect("save workspace"));
+    controller.shutdown();
+    drop(controller);
+
+    let restored = Store::new(store.path()).load().expect("restore workspace");
+    assert_eq!(
+        restored
+            .threads
+            .iter()
+            .find(|candidate| candidate.id == thread)
+            .expect("thread")
+            .workspace,
+        next
+    );
 }

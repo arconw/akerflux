@@ -159,6 +159,9 @@ impl ClientRequest {
 pub enum Event {
     /// A `session/update` notification from the adapter.
     SessionUpdate(Box<SessionNotification>),
+    /// A legacy `current_model_update` notification from an adapter that still
+    /// uses the pre-`configOptions` model field.
+    LegacyCurrentModelUpdate(Box<crate::acp::wire::LegacyCurrentModelUpdate>),
     /// A request from the adapter that needs a client response.
     ClientRequest(ClientRequest),
     /// A malformed message that did not stop the connection.
@@ -542,9 +545,12 @@ impl Shared {
 
     fn handle_notification(&self, method: &str, params: Value) {
         if method == crate::acp::wire::CLIENT_METHOD_NAMES.session_update {
-            match serde_json::from_value::<SessionNotification>(params) {
-                Ok(update) => self.send_event(Event::SessionUpdate(Box::new(update))),
-                Err(_) => self.protocol_error("invalid session update payload"),
+            if let Ok(update) = serde_json::from_value::<SessionNotification>(params.clone()) {
+                self.send_event(Event::SessionUpdate(Box::new(update)));
+            } else if let Some(update) = legacy_current_model_update(&params) {
+                self.send_event(Event::LegacyCurrentModelUpdate(Box::new(update)));
+            } else {
+                self.protocol_error("invalid session update payload");
             }
         }
     }
@@ -852,6 +858,21 @@ fn schema_error(error: &serde_json::Error) -> String {
     )
 }
 
+fn legacy_current_model_update(
+    params: &Value,
+) -> Option<crate::acp::wire::LegacyCurrentModelUpdate> {
+    let update = params.get("update")?;
+    if update.get("sessionUpdate")?.as_str()? != "current_model_update" {
+        return None;
+    }
+    let session_id = serde_json::from_value(params.get("sessionId")?.clone()).ok()?;
+    let model_id = update.get("currentModelId")?.as_str()?.to_owned();
+    Some(crate::acp::wire::LegacyCurrentModelUpdate {
+        session_id,
+        model_id,
+    })
+}
+
 enum LineRead {
     Eof,
     Line { truncated: bool },
@@ -1128,20 +1149,80 @@ impl Connection {
     }
 
     /// Creates a session rooted at an absolute working directory.
+    ///
+    /// The typed response drops the legacy `models` field, so the raw result is
+    /// also inspected for adapters that have not adopted `configOptions` yet.
     pub fn new_session(
         &self,
         cwd: impl AsRef<std::path::Path>,
         timeout: Duration,
-    ) -> Result<crate::acp::wire::NewSessionResponse> {
+    ) -> Result<crate::acp::wire::SessionSetup> {
         let cwd = cwd.as_ref();
         if !cwd.is_absolute() {
             return Err(Error::InvalidArgument {
                 message: "session cwd must be an absolute path".into(),
             });
         }
+        let method = crate::acp::wire::AGENT_METHOD_NAMES.session_new;
         let request = crate::acp::wire::NewSessionRequest::new(cwd.to_path_buf());
+        let params = serde_json::to_value(&request).map_err(|error| Error::InvalidArgument {
+            message: format!("could not encode {method} params: {error}"),
+        })?;
+        let value = self.transport.control_request(method, &params, timeout)?;
+        let response: crate::acp::wire::NewSessionResponse = serde_json::from_value(value.clone())
+            .map_err(|error| Error::InvalidResponse {
+                method: method.to_owned(),
+                message: schema_error(&error),
+            })?;
+        let models = match value.get("models") {
+            Some(value) if !value.is_null() => {
+                Some(serde_json::from_value(value.clone()).map_err(|error| {
+                    Error::InvalidResponse {
+                        method: method.to_owned(),
+                        message: schema_error(&error),
+                    }
+                })?)
+            }
+            _ => None,
+        };
+        Ok(crate::acp::wire::SessionSetup {
+            session_id: response.session_id,
+            modes: response.modes,
+            config_options: response.config_options,
+            models,
+        })
+    }
+
+    /// Sets one advertised session configuration option by its stable ID.
+    pub fn set_session_config_option(
+        &self,
+        session_id: &crate::acp::wire::SessionId,
+        config_id: impl Into<crate::acp::wire::SessionConfigId>,
+        value: crate::acp::wire::SessionConfigOptionValue,
+        timeout: Duration,
+    ) -> Result<crate::acp::wire::SetSessionConfigOptionResponse> {
+        let request = crate::acp::wire::SetSessionConfigOptionRequest::new(
+            session_id.clone(),
+            config_id,
+            value,
+        );
         self.control_request_typed(
-            crate::acp::wire::AGENT_METHOD_NAMES.session_new,
+            crate::acp::wire::AGENT_METHOD_NAMES.session_set_config_option,
+            &request,
+            timeout,
+        )
+    }
+
+    /// Sets the legacy session mode by its stable mode ID.
+    pub fn set_session_mode(
+        &self,
+        session_id: &crate::acp::wire::SessionId,
+        mode_id: impl Into<crate::acp::wire::SessionModeId>,
+        timeout: Duration,
+    ) -> Result<crate::acp::wire::SetSessionModeResponse> {
+        let request = crate::acp::wire::SetSessionModeRequest::new(session_id.clone(), mode_id);
+        self.control_request_typed(
+            crate::acp::wire::AGENT_METHOD_NAMES.session_set_mode,
             &request,
             timeout,
         )

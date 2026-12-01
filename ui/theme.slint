@@ -33,6 +33,33 @@ export struct DiffLine { kind: int, old-no: string, new-no: string, text: string
 // body: all line texts joined with "\n" (selectable layer)
 export struct DiffFile { path: string, added: int, removed: int, lines: [DiffLine], body: string }
 
+// One selectable value in adapter-advertised session configuration.
+export struct ConfigChoice {
+    value: string,
+    label: string,
+    group: string,
+}
+
+// Normalized session/configOptions entry shown in the composer and agent pane.
+export struct ConfigOption {
+    id: string,
+    label: string,
+    category: string,
+    description: string,
+    // "select" | "boolean"
+    kind: string,
+    // Current select value ID, or "true"/"false" for booleans.
+    value: string,
+    // Human-readable current value.
+    value-label: string,
+    checked: bool,
+    current-index: int,
+    values: [string],
+    labels: [string],
+    groups: [string],
+    group-count: int,
+}
+
 // An ACP agent server: `command args` speaks ACP over stdio; `cli` is the agent itself.
 export struct AgentConfig {
     // Stable provider id: "claude-code" | "codex" | "opencode".
@@ -45,8 +72,10 @@ export struct AgentConfig {
     env: string,
     command-path: string,
     enabled: bool,
-    // "ready" | "no-adapter" | "missing" | "connected" | "failed"
+    // "ready" | "no-adapter" | "missing" | "checking" | "connected" | "login-required" | "failed"
     status: string,
+    // Actionable explanation for the current status; never contains env values.
+    detail: string,
 }
 
 export global Theme {
@@ -54,6 +83,9 @@ export global Theme {
     in-out property <int> index: 0;
     out property <[string]> names: ["Midnight", "Daylight", "Ember"];
     out property <bool> dark: index != 1;
+
+    callback theme-changed;
+    changed index => { theme-changed(); }
 
     pure function pick(a: color, b: color, c: color) -> color {
         return index == 0 ? a : index == 1 ? b : c;
@@ -95,6 +127,18 @@ export global Settings {
     in-out property <int> thinking-lines: 3;
     in-out property <bool> tool-expanded: false;
     in-out property <int> tool-lines: 2;
+
+    callback settings-changed;
+
+    changed scale-percent => { settings-changed(); }
+    changed chat-font => { settings-changed(); }
+    changed input-font => { settings-changed(); }
+    changed agent-font => { settings-changed(); }
+    changed user-font => { settings-changed(); }
+    changed thinking-expanded => { settings-changed(); }
+    changed thinking-lines => { settings-changed(); }
+    changed tool-expanded => { settings-changed(); }
+    changed tool-lines => { settings-changed(); }
 }
 
 // Small string helpers implemented in Rust.

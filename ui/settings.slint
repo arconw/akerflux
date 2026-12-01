@@ -176,11 +176,13 @@ component AgentCard inherits Rectangle {
 
     property <bool> open;
     property <color> status-color: agent.status == "connected" || agent.status == "ready" ? Theme.success
-        : agent.status == "no-adapter" || agent.status == "checking" ? Theme.warning : Theme.danger;
+        : agent.status == "no-adapter" || agent.status == "checking" || agent.status == "login-required" ? Theme.warning
+        : Theme.danger;
     property <string> status-text: agent.status == "connected" ? "Connected"
         : agent.status == "ready" ? "Detected"
         : agent.status == "no-adapter" ? "ACP adapter missing"
         : agent.status == "checking" ? "Checking..."
+        : agent.status == "login-required" ? "Sign-in required"
         : agent.status == "failed" ? "Connection failed" : "Not installed";
 
     border-radius: 10px;
@@ -250,6 +252,12 @@ component AgentCard inherits Rectangle {
                 label: "ACP";
                 path: root.agent.command-path;
                 missing: root.agent.command == "" ? "no command set" : root.agent.command + " not found in PATH";
+            }
+            if root.agent.detail != "": Text {
+                text: root.agent.detail;
+                font-size: 11px;
+                color: root.status-color;
+                wrap: word-wrap;
             }
         }
 

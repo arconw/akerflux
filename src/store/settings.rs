@@ -18,8 +18,10 @@ pub struct UiSettings {
     pub right_visible: bool,
     pub right_tab: i32,
     pub right_width: f32,
-    pub font_size: f32,
-    pub mono_font_size: f32,
+    pub chat_font_size: f32,
+    pub input_font_size: f32,
+    pub agent_font_size: f32,
+    pub user_font_size: f32,
     pub thinking_expanded: bool,
     pub tool_expanded: bool,
     pub thinking_lines: usize,
@@ -30,13 +32,15 @@ impl Default for UiSettings {
     fn default() -> Self {
         Self {
             scale_percent: 100,
-            theme: "system".into(),
+            theme: "midnight".into(),
             sidebar_width: 272.0,
             right_visible: true,
             right_tab: 1,
             right_width: 420.0,
-            font_size: 14.0,
-            mono_font_size: 13.0,
+            chat_font_size: 13.0,
+            input_font_size: 14.0,
+            agent_font_size: 14.0,
+            user_font_size: 14.0,
             thinking_expanded: false,
             tool_expanded: false,
             thinking_lines: 3,
@@ -51,6 +55,26 @@ impl UiSettings {
         (MIN_SCALE_PERCENT..=MAX_SCALE_PERCENT).contains(&percent) && percent % 5 == 0
     }
 
+    /// Maps a saved theme name to the three appearance choices. Unknown names
+    /// from older stores fall back to the default palette.
+    #[must_use]
+    pub fn theme_index(&self) -> i32 {
+        match self.theme.to_ascii_lowercase().as_str() {
+            "daylight" | "light" => 1,
+            "ember" => 2,
+            _ => 0,
+        }
+    }
+
+    #[must_use]
+    pub fn theme_name(index: i32) -> &'static str {
+        match index {
+            1 => "daylight",
+            2 => "ember",
+            _ => "midnight",
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !Self::valid_scale(self.scale_percent) {
             return Err(format!(
@@ -61,8 +85,10 @@ impl UiSettings {
         for (name, value) in [
             ("sidebar width", self.sidebar_width),
             ("right width", self.right_width),
-            ("font size", self.font_size),
-            ("monospace font size", self.mono_font_size),
+            ("chat font size", self.chat_font_size),
+            ("input font size", self.input_font_size),
+            ("agent font size", self.agent_font_size),
+            ("user font size", self.user_font_size),
         ] {
             if !value.is_finite() || value <= 0.0 {
                 return Err(format!("{name} must be a positive finite number"));

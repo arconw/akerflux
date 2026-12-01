@@ -555,3 +555,35 @@ fn zero_active_turn_id_is_rejected_before_restore() {
         "{error}"
     );
 }
+
+#[test]
+fn ui_settings_restore_panels_theme_fonts_and_expansion() {
+    let directory = temp_dir();
+    let store = Store::new(directory.path().join("state.json"));
+    let ui = UiSettings {
+        scale_percent: 125,
+        theme: "ember".into(),
+        sidebar_width: 311.0,
+        right_visible: false,
+        right_tab: 0,
+        right_width: 377.0,
+        chat_font_size: 12.0,
+        input_font_size: 15.0,
+        agent_font_size: 16.0,
+        user_font_size: 17.0,
+        thinking_expanded: true,
+        tool_expanded: true,
+        thinking_lines: 5,
+        tool_lines: 7,
+    };
+    assert_eq!(ui.theme_index(), 2);
+    assert_eq!(UiSettings::theme_name(2), "ember");
+    assert_eq!(UiSettings::theme_name(99), "midnight");
+    let state = PersistedState::empty(ui.clone());
+    store.save(&state).expect("save UI settings");
+    assert_eq!(store.load().expect("load UI settings").ui, ui);
+
+    let mut invalid = ui;
+    invalid.chat_font_size = 0.0;
+    assert!(invalid.validate().is_err());
+}

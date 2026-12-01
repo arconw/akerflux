@@ -60,6 +60,15 @@ fn main() {
     let mut writer = io::stdout().lock();
     let mut held = Vec::new();
     let mut pending_prompt: Option<Value> = None;
+    let mut config_model = "claude-sonnet".to_owned();
+    let mut config_thought = "medium".to_owned();
+    let mut config_fast = false;
+    let mut config_mode = "ask".to_owned();
+    let mut config_verbosity = "normal".to_owned();
+    let mut legacy_model = "legacy-a".to_owned();
+    let mut config_settle = 0u64;
+    let mut set_mode_requests = 0u64;
+    let mut held_config: Vec<(Option<Value>, Value, String)> = Vec::new();
 
     loop {
         let Some(message) = read_message(&mut reader) else {
@@ -82,7 +91,65 @@ fn main() {
                 if mode == "slow-new" {
                     std::thread::sleep(Duration::from_millis(500));
                 }
-                respond(&mut writer, id, json!({ "sessionId": "fixture-session" }));
+                let mut result = json!({ "sessionId": "fixture-session" });
+                if matches!(
+                    mode.as_str(),
+                    "config"
+                        | "config-race"
+                        | "config-fail"
+                        | "config-running"
+                        | "config-retry-fail"
+                        | "config-retry-fail-both"
+                        | "config-held-success"
+                        | "config-notify-fail"
+                ) {
+                    result["configOptions"] = config_options(
+                        &config_model,
+                        &config_thought,
+                        config_fast,
+                        &config_mode,
+                        &config_verbosity,
+                    );
+                    result["modes"] = config_modes();
+                    result["models"] = legacy_models(&legacy_model);
+                }
+                if mode == "config-out-of-order-fail" {
+                    result["configOptions"] = config_options_without_mode(
+                        &config_model,
+                        &config_thought,
+                        config_fast,
+                        &config_verbosity,
+                    );
+                    result["modes"] = config_modes();
+                }
+                if mode == "modes" {
+                    result["modes"] = config_modes();
+                }
+                if mode == "legacy-model" {
+                    result["models"] = legacy_models(&legacy_model);
+                }
+                if mode == "legacy-authority" {
+                    result["modes"] = config_modes();
+                    result["models"] = legacy_models(&legacy_model);
+                }
+                if mode == "legacy-retry-fail" {
+                    result["modes"] = config_modes();
+                }
+                respond(&mut writer, id, result);
+                if matches!(
+                    mode.as_str(),
+                    "config"
+                        | "config-race"
+                        | "config-fail"
+                        | "config-running"
+                        | "config-out-of-order-fail"
+                        | "config-retry-fail"
+                        | "config-retry-fail-both"
+                        | "config-held-success"
+                        | "config-notify-fail"
+                ) {
+                    send_usage(&mut writer);
+                }
                 if mode == "stall" {
                     std::thread::sleep(Duration::from_secs(30));
                     return;
@@ -97,9 +164,48 @@ fn main() {
             "session/prompt" => {
                 let prompt = prompt_text(&message);
                 mark(marker, &format!("prompt:{prompt}"));
-                if mode == "hang" {
+                if mode == "hang" || mode == "config-running" {
                     pending_prompt = id;
                     continue;
+                }
+                if matches!(mode.as_str(), "config" | "config-race" | "config-fail") {
+                    send_config_update(
+                        &mut writer,
+                        &config_options(
+                            &config_model,
+                            &config_thought,
+                            config_fast,
+                            &config_mode,
+                            &config_verbosity,
+                        ),
+                    );
+                    send_usage(&mut writer);
+                }
+                if mode == "config-out-of-order-fail" {
+                    send_config_update(
+                        &mut writer,
+                        &config_options_without_mode(
+                            &config_model,
+                            &config_thought,
+                            config_fast,
+                            &config_verbosity,
+                        ),
+                    );
+                    send_usage(&mut writer);
+                }
+                if mode == "config-retry-fail" {
+                    config_model = "claude-sonnet".to_owned();
+                    send_config_update(
+                        &mut writer,
+                        &config_options(
+                            &config_model,
+                            &config_thought,
+                            config_fast,
+                            &config_mode,
+                            &config_verbosity,
+                        ),
+                    );
+                    send_usage_value(&mut writer, 6000);
                 }
                 if mode == "exit" {
                     return;
@@ -190,6 +296,288 @@ fn main() {
                 }
                 respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
                 pending_prompt = None;
+            }
+            "session/set_config_option" => {
+                let config_id = message
+                    .pointer("/params/configId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let value = message
+                    .pointer("/params/value")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if mode == "config-fail" && config_id == "model" && value == json!("gpt-5") {
+                    respond_error(&mut writer, id, -32602, "value is not allowed");
+                    settle_config(&mut writer, marker, &mut config_settle, "model-failed");
+                    continue;
+                }
+                if mode == "config-notify-fail" && config_id == "model" {
+                    if value == json!("claude-haiku") {
+                        config_model = "claude-haiku".to_owned();
+                        let options = config_options(
+                            &config_model,
+                            &config_thought,
+                            config_fast,
+                            &config_mode,
+                            &config_verbosity,
+                        );
+                        send_config_update(&mut writer, &options);
+                        send_usage_value(&mut writer, 4001);
+                        held_config.push((id, json!({}), config_id.to_owned()));
+                        mark(marker, "config-held:model");
+                        continue;
+                    }
+                    if value == json!("gpt-5") {
+                        respond_error(&mut writer, id, -32602, "value is not allowed");
+                        settle_config(&mut writer, marker, &mut config_settle, "model-failed");
+                        if let Some((held_id, held_result, held_name)) = held_config.pop() {
+                            respond(&mut writer, held_id, held_result);
+                            settle_config(&mut writer, marker, &mut config_settle, &held_name);
+                        }
+                        continue;
+                    }
+                }
+                if matches!(
+                    mode.as_str(),
+                    "config-retry-fail" | "config-retry-fail-both"
+                ) && config_id == "model"
+                {
+                    if value == json!("claude-haiku") {
+                        config_model = "claude-haiku".to_owned();
+                        let options = config_options(
+                            &config_model,
+                            &config_thought,
+                            config_fast,
+                            &config_mode,
+                            &config_verbosity,
+                        );
+                        held_config.push((
+                            id,
+                            json!({ "configOptions": options }),
+                            config_id.to_owned(),
+                        ));
+                        mark(marker, "config-held:model");
+                        continue;
+                    }
+                    if value == json!("gpt-5") {
+                        let held = held_config.pop();
+                        if mode == "config-retry-fail" {
+                            if let Some((held_id, held_result, held_name)) = held {
+                                respond(&mut writer, held_id, held_result);
+                                settle_config(&mut writer, marker, &mut config_settle, &held_name);
+                            }
+                        } else if let Some((held_id, _, held_name)) = held {
+                            respond_error(&mut writer, held_id, -32602, "value is not allowed");
+                            settle_config(
+                                &mut writer,
+                                marker,
+                                &mut config_settle,
+                                &format!("{held_name}-failed"),
+                            );
+                        }
+                        respond_error(&mut writer, id, -32602, "value is not allowed");
+                        settle_config(&mut writer, marker, &mut config_settle, "model-failed");
+                        continue;
+                    }
+                }
+                if mode == "config-held-success" && config_id == "model" && value == json!("gpt-5")
+                {
+                    held_config.push((id, json!({}), config_id.to_owned()));
+                    mark(marker, "config-held:model");
+                    continue;
+                }
+                if mode == "config-held-success"
+                    && config_id == "thought_level"
+                    && value == json!("minimal")
+                {
+                    respond_error(&mut writer, id, -32602, "value is not allowed");
+                    settle_config(&mut writer, marker, &mut config_settle, "thought-failed");
+                    continue;
+                }
+                match config_id {
+                    "model" => {
+                        config_model = value.as_str().unwrap_or(&config_model).to_owned();
+                        if config_model == "gpt-5"
+                            && !matches!(config_thought.as_str(), "minimal" | "low" | "high")
+                        {
+                            config_thought = "high".to_owned();
+                        } else if config_model != "gpt-5"
+                            && !matches!(config_thought.as_str(), "low" | "medium" | "high" | "max")
+                        {
+                            config_thought = "medium".to_owned();
+                        }
+                    }
+                    "thought_level" => {
+                        config_thought = value.as_str().unwrap_or(&config_thought).to_owned();
+                    }
+                    "fast" => {
+                        config_fast = value.as_bool().unwrap_or(config_fast);
+                    }
+                    "mode" => {
+                        config_mode = value.as_str().unwrap_or(&config_mode).to_owned();
+                    }
+                    "verbosity" => {
+                        config_verbosity = value.as_str().unwrap_or(&config_verbosity).to_owned();
+                    }
+                    _ => {
+                        respond_error(&mut writer, id, -32602, "unknown configId");
+                        settle_config(&mut writer, marker, &mut config_settle, "unknown");
+                        continue;
+                    }
+                }
+                let options = config_options(
+                    &config_model,
+                    &config_thought,
+                    config_fast,
+                    &config_mode,
+                    &config_verbosity,
+                );
+                if mode == "config-held-success" {
+                    send_config_update(&mut writer, &options);
+                    respond(&mut writer, id, json!({ "configOptions": options }));
+                    settle_config(&mut writer, marker, &mut config_settle, config_id);
+                    if config_id == "thought_level"
+                        && let Some((held_id, _, _)) = held_config.pop()
+                    {
+                        config_model = "gpt-5".to_owned();
+                        let held_options = config_options(
+                            &config_model,
+                            &config_thought,
+                            config_fast,
+                            &config_mode,
+                            &config_verbosity,
+                        );
+                        respond(
+                            &mut writer,
+                            held_id,
+                            json!({ "configOptions": held_options }),
+                        );
+                        settle_config(&mut writer, marker, &mut config_settle, "model");
+                    }
+                    continue;
+                }
+                if mode == "config-race" {
+                    send_config_update(&mut writer, &options);
+                    if held_config.is_empty() {
+                        held_config.push((
+                            id,
+                            json!({ "configOptions": options }),
+                            config_id.to_owned(),
+                        ));
+                        mark(marker, &format!("config-held:{config_id}"));
+                        continue;
+                    }
+                    respond(&mut writer, id, json!({ "configOptions": options }));
+                    settle_config(&mut writer, marker, &mut config_settle, config_id);
+                    if let Some((held_id, held_result, held_name)) = held_config.pop() {
+                        respond(&mut writer, held_id, held_result);
+                        settle_config(&mut writer, marker, &mut config_settle, &held_name);
+                    }
+                    continue;
+                }
+                if mode == "config-out-of-order-fail"
+                    && config_id == "model"
+                    && value == json!("gpt-5")
+                {
+                    held_config.push((
+                        id,
+                        json!({ "error": { "code": -32602, "message": "value is not allowed" } }),
+                        config_id.to_owned(),
+                    ));
+                    mark(marker, "config-held:model");
+                    continue;
+                }
+                respond(&mut writer, id, json!({ "configOptions": options }));
+                settle_config(&mut writer, marker, &mut config_settle, config_id);
+            }
+            "session/set_mode" => {
+                set_mode_requests += 1;
+                if mode == "legacy-retry-fail" && set_mode_requests > 1 {
+                    respond_error(&mut writer, id, -32602, "mode is not allowed");
+                    settle_config(&mut writer, marker, &mut config_settle, "mode-failed");
+                    continue;
+                }
+                let mode_id = message
+                    .pointer("/params/modeId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if mode_id.is_empty() {
+                    respond_error(&mut writer, id, -32602, "modeId is required");
+                    continue;
+                }
+                config_mode = if mode == "legacy-authority" {
+                    if mode_id == "code" { "ask" } else { "code" }.to_owned()
+                } else {
+                    mode_id.to_owned()
+                };
+                send_value(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "fixture-session",
+                            "update": {
+                                "sessionUpdate": "current_mode_update",
+                                "currentModeId": config_mode
+                            }
+                        }
+                    }),
+                );
+                respond(&mut writer, id, json!({}));
+                settle_config(&mut writer, marker, &mut config_settle, "mode");
+                if mode == "config-out-of-order-fail"
+                    && let Some((held_id, held_result, held_name)) = held_config.pop()
+                {
+                    let error = held_result
+                        .get("error")
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "code": -32602, "message": "failed" }));
+                    respond_value_error(&mut writer, held_id, error);
+                    settle_config(
+                        &mut writer,
+                        marker,
+                        &mut config_settle,
+                        &format!("{held_name}-failed"),
+                    );
+                }
+            }
+            "session/set_model" => {
+                let model_id = message
+                    .pointer("/params/modelId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if model_id.is_empty() {
+                    respond_error(&mut writer, id, -32602, "modelId is required");
+                    settle_config(&mut writer, marker, &mut config_settle, "model-failed");
+                    continue;
+                }
+                legacy_model = if mode == "legacy-authority" {
+                    if model_id == "legacy-b" {
+                        "legacy-a"
+                    } else {
+                        "legacy-b"
+                    }
+                    .to_owned()
+                } else {
+                    model_id.to_owned()
+                };
+                send_value(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "fixture-session",
+                            "update": {
+                                "sessionUpdate": "current_model_update",
+                                "currentModelId": legacy_model
+                            }
+                        }
+                    }),
+                );
+                respond(&mut writer, id, json!({}));
+                settle_config(&mut writer, marker, &mut config_settle, "model");
             }
             "session/cancel" => {
                 if let Some(prompt_id) = pending_prompt.take() {
@@ -383,6 +771,181 @@ fn update_with_id(message_id: &str, text: &str) -> Value {
     })
 }
 
+fn config_modes() -> Value {
+    json!({
+        "currentModeId": "ask",
+        "availableModes": [
+            { "id": "ask", "name": "Ask" },
+            { "id": "code", "name": "Code" }
+        ]
+    })
+}
+
+fn legacy_models(current: &str) -> Value {
+    json!({
+        "currentModelId": current,
+        "availableModels": [
+            { "modelId": "legacy-a", "name": "Legacy A" },
+            { "modelId": "legacy-b", "name": "Legacy B" }
+        ]
+    })
+}
+
+fn config_options(model: &str, thought: &str, fast: bool, mode: &str, verbosity: &str) -> Value {
+    let thought_options = if model == "gpt-5" {
+        json!([
+            {
+                "group": "openai-reasoning",
+                "name": "OpenAI reasoning",
+                "options": [
+                    { "value": "minimal", "name": "Minimal" },
+                    { "value": "low", "name": "Low" },
+                    { "value": "high", "name": "High" }
+                ]
+            }
+        ])
+    } else {
+        json!([
+            {
+                "group": "anthropic-reasoning",
+                "name": "Anthropic reasoning",
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" },
+                    { "value": "max", "name": "Max" }
+                ]
+            }
+        ])
+    };
+    json!([
+        {
+            "id": "mode",
+            "name": "Mode",
+            "description": "How the agent treats tool calls.",
+            "category": "mode",
+            "type": "select",
+            "currentValue": mode,
+            "options": [
+                { "value": "ask", "name": "Ask" },
+                { "value": "code", "name": "Code" }
+            ]
+        },
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": model,
+            "options": [
+                {
+                    "group": "anthropic",
+                    "name": "Anthropic",
+                    "options": [
+                        { "value": "claude-sonnet", "name": "Claude Sonnet" },
+                        { "value": "claude-haiku", "name": "Claude Haiku" }
+                    ]
+                },
+                {
+                    "group": "openai",
+                    "name": "OpenAI",
+                    "options": [
+                        { "value": "gpt-5", "name": "GPT-5" }
+                    ]
+                }
+            ]
+        },
+        {
+            "id": "thought_level",
+            "name": "Reasoning",
+            "description": "Model-dependent reasoning effort.",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": thought,
+            "options": thought_options
+        },
+        {
+            "id": "fast",
+            "name": "Fast mode",
+            "description": "Prefer lower latency responses.",
+            "category": "speed",
+            "type": "boolean",
+            "currentValue": fast
+        },
+        {
+            "id": "verbosity",
+            "name": "Verbosity",
+            "category": "style",
+            "type": "select",
+            "currentValue": verbosity,
+            "options": [
+                { "value": "quiet", "name": "Quiet" },
+                { "value": "normal", "name": "Normal" },
+                { "value": "detailed", "name": "Detailed" }
+            ]
+        }
+    ])
+}
+
+fn config_options_without_mode(model: &str, thought: &str, fast: bool, verbosity: &str) -> Value {
+    let mut options = config_options(model, thought, fast, "ask", verbosity);
+    if let Some(options) = options.as_array_mut() {
+        options.retain(|option| option.get("category") != Some(&json!("mode")));
+    }
+    options
+}
+
+fn send_usage(writer: &mut impl Write) {
+    send_usage_value(writer, 1234);
+}
+
+fn send_usage_value(writer: &mut impl Write, used: u64) {
+    send_value(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "fixture-session",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": used,
+                    "size": 200000
+                }
+            }
+        }),
+    );
+}
+
+/// Records that a config request was answered and then emits a distinguishable
+/// usage update, so tests can wait until the controller consumed the response.
+fn settle_config(writer: &mut impl Write, marker: Option<&str>, counter: &mut u64, id: &str) {
+    *counter += 1;
+    mark(marker, &format!("config-settled:{}:{id}", *counter));
+    send_usage_value(writer, 5000 + *counter);
+}
+
+fn send_config_update(writer: &mut impl Write, config_options: &Value) {
+    send_value(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "fixture-session",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": config_options
+                }
+            }
+        }),
+    );
+}
+
+fn send_value(writer: &mut impl Write, value: &Value) {
+    write_value(writer, value);
+}
+
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.windows(2)
         .find(|pair| pair[0] == name)
@@ -424,13 +987,17 @@ fn respond(writer: &mut impl Write, id: Option<Value>, result: Value) {
 }
 
 fn respond_error(writer: &mut impl Write, id: Option<Value>, code: i32, message: &str) {
+    respond_value_error(writer, id, json!({ "code": code, "message": message }));
+}
+
+fn respond_value_error(writer: &mut impl Write, id: Option<Value>, error: Value) {
     let Some(id) = id else { return };
     write_value(
         writer,
         &json!({
             "jsonrpc": "2.0",
             "id": id,
-            "error": { "code": code, "message": message },
+            "error": error,
         }),
     );
 }

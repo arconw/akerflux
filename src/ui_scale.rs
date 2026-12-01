@@ -1,18 +1,11 @@
 use crate::{AppWindow, Settings};
 use slint::platform::WindowEvent;
-use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent as NativeEvent};
+use slint::winit_030::{
+    EventResult, WinitWindowAccessor, winit::event::WindowEvent as NativeEvent,
+};
 use slint::{ComponentHandle, Window};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
 
-pub fn init(ui: &AppWindow) {
-    let path = config_path();
-    let percent = path
-        .as_ref()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|value| value.trim().parse::<i32>().ok())
-        .filter(|value| (75..=150).contains(value) && value % 5 == 0)
-        .unwrap_or(100);
+pub fn init(ui: &AppWindow, percent: i32) {
     ui.global::<Settings>().set_scale_percent(percent);
 
     let base_override = std::env::var("SLINT_SCALE_FACTOR")
@@ -22,10 +15,15 @@ pub fn init(ui: &AppWindow) {
 
     let weak = ui.as_weak();
     ui.window().on_winit_window_event(move |window, event| {
-        if !matches!(event, NativeEvent::ScaleFactorChanged { .. } | NativeEvent::Resized(_)) {
+        if !matches!(
+            event,
+            NativeEvent::ScaleFactorChanged { .. } | NativeEvent::Resized(_)
+        ) {
             return EventResult::Propagate;
         }
-        let Some(ui) = weak.upgrade() else { return EventResult::Propagate };
+        let Some(ui) = weak.upgrade() else {
+            return EventResult::Propagate;
+        };
         let zoom = ui.global::<Settings>().get_scale_percent() as f32 / 100.0;
         match event {
             NativeEvent::ScaleFactorChanged { scale_factor, .. } if zoom != 1.0 => {
@@ -34,7 +32,10 @@ pub fn init(ui: &AppWindow) {
             }
             NativeEvent::Resized(_) => {
                 // Set the scale before winit recalculates logical window geometry.
-                set_scale(window, base_override.unwrap_or_else(|| native_scale(window)) * zoom);
+                set_scale(
+                    window,
+                    base_override.unwrap_or_else(|| native_scale(window)) * zoom,
+                );
             }
             _ => {}
         }
@@ -47,12 +48,11 @@ pub fn init(ui: &AppWindow) {
         let window = ui.window();
         let base = base_override.unwrap_or_else(|| native_scale(window));
         apply_scale(window, base * (percent as f32 / 100.0));
-        if let Some(path) = &path
-            && let Err(error) = save(path, percent)
-        {
-            eprintln!("Could not save interface scale: {error}");
-        }
     });
+
+    let window = ui.window();
+    let base = base_override.unwrap_or_else(|| native_scale(window));
+    apply_scale(window, base * (percent as f32 / 100.0));
 }
 
 fn native_scale(window: &Window) -> f32 {
@@ -79,27 +79,4 @@ fn apply_scale(window: &Window, factor: f32) {
         });
         window.request_redraw();
     }
-}
-
-fn config_path() -> Option<PathBuf> {
-    let directory = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::home_dir().map(|home| home.join("Library/Application Support"))
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
-    }?;
-    Some(directory.join("akerflux").join("ui-scale"))
-}
-
-fn save(path: &Path, percent: i32) -> io::Result<()> {
-    let directory = path.parent().expect("scale path has a config directory");
-    std::fs::create_dir_all(directory)?;
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    writeln!(file, "{percent}")?;
-    file.persist(path)?;
-    Ok(())
 }
