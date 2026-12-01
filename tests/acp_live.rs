@@ -206,9 +206,17 @@ fn codex_launch() -> Launch {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(".tmp/akerflux-acp/04-settings-options")
-        .join(name);
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = std::env::var_os("AKERFLUX_LIVE_SCRATCH").map_or_else(
+        || manifest.join(".tmp/akerflux-acp/04-settings-options"),
+        PathBuf::from,
+    );
+    let root = if root.is_absolute() {
+        root
+    } else {
+        manifest.join(root)
+    };
+    let directory = root.join(name);
     std::fs::create_dir_all(&directory).expect("create scratch directory");
     directory
 }

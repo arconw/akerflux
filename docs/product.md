@@ -42,10 +42,61 @@ stateDiagram-v2
     Running --> Idle: stop
 ```
 
+## Run
+
+```sh
+cargo run
+```
+
+The app stores threads and settings in `$XDG_CONFIG_HOME/akerflux/state.json`
+(`%APPDATA%` on Windows). Set `XDG_CONFIG_HOME` to a disposable directory for
+isolated runs. Tests: `cargo test --all-targets`; the Slint window callbacks run
+headlessly in `tests/ui_actions.rs`.
+
+## Connecting agents
+
+Agents are local ACP servers over stdio. Configure `command`, `args` and `env`
+in Settings, or keep the PATH defaults:
+
+- **OpenCode:** `opencode` / `acp`. Verified with 1.19.6 for initialize,
+  streaming, cancel, session configuration, import/restart, handoff and fork.
+- **Codex:** official `codex-acp` (verified with
+  `@agentclientprotocol/codex-acp` 2.12.1 and Codex CLI 0.172.0). Verified for
+  initialize, prompts, import/restart, OpenCode-to-Codex handoff and compaction.
+- **Claude Code:** never launched in this environment; only the ACP fixture
+  contract is covered.
+
+Live smoke tests are opt-in and must select one flow, because each test asserts
+that its own agent is enabled. For example:
+
+```sh
+AKERFLUX_LIVE_ACP=opencode cargo test --test app_live opencode_reads_a_file_and_completes -- --ignored --test-threads=1
+```
+
+Run the whole target with `AKERFLUX_LIVE_ACP=all` only when both OpenCode and
+the pinned Codex adapter are installed. Filter by any test name from
+`tests/app_live.rs` (for example `codex_compacts` or `opencode_cancels`) and set
+`AKERFLUX_LIVE_SCRATCH=<dir>` to redirect live workspaces.
+
 ## Status
 
 Chat turns, streaming transcript, queue, permissions, persisted UI settings,
 adapter-supplied session configuration, import, fork and adapter-advertised
 compaction run over ACP. The File Diff panel reads the selected workspace's
-branch and working-tree changes with read-only Git plumbing. Remaining work is
-covered by the later integration, automation and plugin tasks.
+branch and working-tree changes with read-only Git plumbing. The normal Slint
+window starts, and its callbacks and models are exercised with the headless
+Slint backend. Remaining work is covered by the later automation and plugin
+tasks.
+
+## Interoperability limits
+
+- ACP v1 only. Operations not advertised by the adapter stay disabled with an
+  explanatory message.
+- Fork uses an anchored transcript handoff rather than native `session/fork`;
+  the pinned schema has no fork cursor. Delivery is verified at the ACP request,
+  but model consumption is outside the protocol contract.
+- Compaction requires an advertised compact command. OpenCode 1.19.6 does not
+  advertise one, so Compact stays disabled there; Codex 2.12.1 advertises
+  `/compact`.
+- Session configuration is adapter-defined; rejected or unsupported changes
+  roll back to the authoritative value. Sign-in happens in the agent's CLI.

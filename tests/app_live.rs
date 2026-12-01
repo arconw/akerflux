@@ -1,6 +1,9 @@
 //! Opt-in live controller prompts against real adapters.
 //!
-//! `AKERFLUX_LIVE_ACP=opencode cargo test --test app_live -- --ignored --nocapture`
+//! Select one flow per run, for example:
+//! `AKERFLUX_LIVE_ACP=opencode cargo test --test app_live opencode_reads_a_file_and_completes -- --ignored --nocapture`
+//! Run the whole target with `AKERFLUX_LIVE_ACP=all` only when both adapters are
+//! installed; every test asserts that its own agent is enabled.
 //!
 //! Scratch workspaces stay under `.tmp/akerflux-acp/03-live-chat`, and import
 //! reopen checks use `.tmp/akerflux-acp/05-import-resume`. Claude Code is never
@@ -371,17 +374,13 @@ fn live_enabled(name: &str) -> bool {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(".tmp/akerflux-acp/03-live-chat")
-        .join(name);
+    let directory = scratch_root(".tmp/akerflux-acp/03-live-chat").join(name);
     std::fs::create_dir_all(&directory).expect("create scratch directory");
     directory
 }
 
 fn scratch_import(name: &str) -> PathBuf {
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(".tmp/akerflux-acp/05-import-resume/live")
-        .join(name);
+    let directory = scratch_root(".tmp/akerflux-acp/05-import-resume/live").join(name);
     std::fs::create_dir_all(&directory).expect("create import scratch directory");
     directory
 }
@@ -525,9 +524,7 @@ fn opencode_switches_to_codex_with_handoff_when_its_adapter_is_available() {
 }
 
 fn scratch_edit(name: &str) -> PathBuf {
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(".tmp/akerflux-acp/06-edit-fork-handoff/live")
-        .join(name);
+    let directory = scratch_root(".tmp/akerflux-acp/06-edit-fork-handoff/live").join(name);
     std::fs::create_dir_all(&directory).expect("create edit/fork scratch directory");
     directory
 }
@@ -539,9 +536,34 @@ fn opencode_compacts_a_session_with_the_advertised_command() {
         live_enabled("opencode"),
         "{LIVE_ENV} must list `opencode` or `all` when this ignored check is run"
     );
-    let workspace = scratch_compaction("opencode-compact");
+    compacts_when_the_adapter_advertises_it(
+        AgentId::OpenCode,
+        "OpenCode 1.19.6",
+        scratch_compaction("opencode-compact"),
+    );
+}
+
+#[test]
+#[ignore = "set AKERFLUX_LIVE_ACP=codex (or all) and run with --ignored"]
+fn codex_compacts_a_session_when_its_adapter_is_available() {
+    assert!(
+        live_enabled("codex"),
+        "{LIVE_ENV} must list `codex` or `all` when this ignored check is run"
+    );
+    if agents::resolve(AgentId::Codex.adapter()).is_none() {
+        eprintln!("codex-acp is not installed; no supported Codex adapter to exercise");
+        return;
+    }
+    compacts_when_the_adapter_advertises_it(
+        AgentId::Codex,
+        "codex-acp",
+        scratch_compaction("codex-compact"),
+    );
+}
+
+fn compacts_when_the_adapter_advertises_it(agent: AgentId, label: &str, workspace: PathBuf) {
     let mut controller = Controller::load(None, Arc::new(agents::launch_for));
-    let thread = controller.create_thread(AgentId::OpenCode, workspace);
+    let thread = controller.create_thread(agent, workspace);
     assert!(controller.send(
         thread,
         "Reply with exactly: akerflux-compact-ready. Do not use tools."
@@ -553,7 +575,7 @@ fn opencode_compacts_a_session_with_the_advertised_command() {
         std::thread::sleep(Duration::from_millis(50));
     }
     if !controller.can_compact(thread) {
-        eprintln!("OpenCode 1.19.6 did not advertise a compact command; the button stays disabled");
+        eprintln!("{label} did not advertise a compact command; the button stays disabled");
         controller.shutdown();
         return;
     }
@@ -571,7 +593,7 @@ fn opencode_compacts_a_session_with_the_advertised_command() {
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for OpenCode compaction"
+            "timed out waiting for {label} compaction"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -592,10 +614,96 @@ fn opencode_compacts_a_session_with_the_advertised_command() {
     controller.shutdown();
 }
 
+#[test]
+#[ignore = "set AKERFLUX_LIVE_ACP=opencode (or all) and run with --ignored"]
+fn opencode_cancels_a_streaming_turn() {
+    assert!(
+        live_enabled("opencode"),
+        "{LIVE_ENV} must list `opencode` or `all` when this ignored check is run"
+    );
+    let workspace = scratch_cancel("opencode-cancel");
+    let mut controller = Controller::load(None, Arc::new(agents::launch_for));
+    let thread = controller.create_thread(AgentId::OpenCode, workspace);
+    assert!(controller.send(
+        thread,
+        "Write a detailed 3000-word essay about the history of computing, one paragraph at a time. Do not use tools."
+    ));
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        controller.poll();
+        let streaming = controller.thread(thread).is_some_and(|thread| {
+            thread.messages.iter().any(|message| {
+                matches!(message.kind, MessageKind::Agent | MessageKind::Thinking)
+                    && !message.text.is_empty()
+            })
+        });
+        if controller.thread_state(thread) == "running" && streaming {
+            break;
+        }
+        assert!(
+            controller.thread_state(thread) != "idle",
+            "the live turn completed before cancellation could be observed"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the live turn to stream"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(controller.stop(thread));
+    assert_eq!(controller.thread_state(thread), "cancelling");
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        controller.poll();
+        if controller.thread_state(thread) == "idle"
+            && controller
+                .thread(thread)
+                .is_some_and(|thread| !thread.completed_turns.is_empty())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for OpenCode cancellation"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let state = controller.thread(thread).expect("thread");
+    assert_eq!(
+        state.completed_turns.last().map(|turn| turn.outcome),
+        Some(TurnOutcome::Cancelled)
+    );
+    assert!(
+        state
+            .messages
+            .iter()
+            .any(|message| message.kind == MessageKind::Notice
+                && message.text.contains("Stopped by user")),
+        "the cancellation must be reported as a user stop"
+    );
+    assert!(state.queue.is_empty());
+    controller.shutdown();
+}
+
+fn scratch_cancel(name: &str) -> PathBuf {
+    let directory = scratch_root(".tmp/akerflux-acp/08-integration/live").join(name);
+    std::fs::create_dir_all(&directory).expect("create cancel scratch directory");
+    directory
+}
+
 fn scratch_compaction(name: &str) -> PathBuf {
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(".tmp/akerflux-acp/07-compaction-diff")
-        .join(name);
+    let directory = scratch_root(".tmp/akerflux-acp/07-compaction-diff").join(name);
     std::fs::create_dir_all(&directory).expect("create scratch directory");
     directory
+}
+
+fn scratch_root(default: &str) -> PathBuf {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = std::env::var_os("AKERFLUX_LIVE_SCRATCH")
+        .map_or_else(|| manifest.join(default), PathBuf::from);
+    if root.is_absolute() {
+        root
+    } else {
+        manifest.join(root)
+    }
 }

@@ -14,6 +14,9 @@ tempfile = "3"
 [build-dependencies]
 slint-build = "1.19"
 
+[dev-dependencies]
+i-slint-backend-testing = "1.19"
+
 # Load fontconfig at runtime: no pkg-config needed to build on Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
 fontique = { version = "0.12", features = ["fontconfig-dlopen"] }

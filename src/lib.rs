@@ -6,3 +6,5 @@ pub mod app;
 pub mod domain;
 pub mod git_diff;
 pub mod store;
+pub mod ui;
+pub mod ui_scale;

@@ -1,0 +1,2022 @@
+use crate::agents::{self, AgentId};
+use crate::app::{
+    ConfigControl, ConfigSelection, Controller, DiffSnapshot, PermissionId, SessionConfigState,
+    login_hint,
+};
+use crate::domain::{Message, MessageKind, ThreadId, ToolStatus, TurnId};
+use crate::store::{AgentSetting, Store, UiSettings};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+slint::include_modules!();
+
+pub struct ViewState {
+    ids: Vec<ThreadId>,
+    current: Option<ThreadId>,
+    permission: Option<PermissionId>,
+    // Last permission model contents, so a poll that changes nothing visible
+    // does not replace the option delegates under the pointer.
+    shown_permission: Option<PermissionId>,
+    permission_title: String,
+    permission_options: Vec<String>,
+    shown_thread: Option<ThreadId>,
+    config_thread: Option<ThreadId>,
+    config: SessionConfigState,
+    workspace: Option<(ThreadId, std::path::PathBuf)>,
+    import_open: bool,
+    edit_target: Option<ThreadId>,
+    edit_desired_agent: Option<AgentId>,
+    fork_parent: Option<ThreadId>,
+    fork_anchor_ids: Vec<TurnId>,
+    diff_key: Option<(ThreadId, u64)>,
+    diff_files: Rc<RefCell<Vec<DiffFile>>>,
+    threads: Rc<VecModel<Thread>>,
+    items: Rc<VecModel<ChatItem>>,
+    queue: Rc<VecModel<Queued>>,
+    import_rows: Rc<VecModel<ImportRow>>,
+}
+
+impl ViewState {
+    fn new() -> Self {
+        Self {
+            ids: Vec::new(),
+            current: None,
+            permission: None,
+            shown_permission: None,
+            permission_title: String::new(),
+            permission_options: Vec::new(),
+            shown_thread: None,
+            config_thread: None,
+            config: SessionConfigState::default(),
+            workspace: None,
+            import_open: false,
+            edit_target: None,
+            edit_desired_agent: None,
+            fork_parent: None,
+            fork_anchor_ids: Vec::new(),
+            diff_key: None,
+            diff_files: Rc::new(RefCell::new(Vec::new())),
+            threads: Rc::new(VecModel::default()),
+            items: Rc::new(VecModel::default()),
+            queue: Rc::new(VecModel::default()),
+            import_rows: Rc::new(VecModel::default()),
+        }
+    }
+}
+
+struct AgentCheckOutcome {
+    row: usize,
+    revision: u64,
+    result: Result<agents::AgentCheck, agents::CheckError>,
+}
+
+pub type Shared<T> = Rc<RefCell<T>>;
+
+fn thread_row(thread: &crate::domain::Thread, state: &str) -> Thread {
+    Thread {
+        id: thread.id.to_string().into(),
+        title: thread.title.clone().into(),
+        agent: thread.agent.display_name().into(),
+        time: "".into(),
+        running: matches!(state, "running" | "cancelling"),
+        state: state.into(),
+    }
+}
+
+fn chat_item(message: &Message) -> ChatItem {
+    let (kind, title, status) = match message.kind {
+        MessageKind::User => (ItemKind::User, "", ""),
+        MessageKind::Agent => (ItemKind::Agent, "", ""),
+        MessageKind::Thinking => (ItemKind::Thinking, "Thinking", ""),
+        MessageKind::Plan => (ItemKind::Plan, "Plan", ""),
+        MessageKind::Tool => {
+            let (title, status) = message.tool.as_ref().map_or(("Tool call", ""), |tool| {
+                (
+                    tool.title.as_str(),
+                    match tool.status {
+                        ToolStatus::Running => "running",
+                        ToolStatus::Completed => "ok",
+                        ToolStatus::Failed => "failed",
+                    },
+                )
+            });
+            (ItemKind::Tool, title, status)
+        }
+        MessageKind::Compacted => (ItemKind::Compacted, "", ""),
+        MessageKind::Error => (ItemKind::Error, "Error", ""),
+        MessageKind::Notice => (ItemKind::Notice, "", ""),
+    };
+    ChatItem {
+        kind,
+        text: message.text.clone().into(),
+        title: title.into(),
+        status: status.into(),
+        meta: "".into(),
+    }
+}
+
+fn workspace_file(file: &crate::git_diff::DiffFile) -> DiffFile {
+    let lines = file
+        .lines
+        .iter()
+        .map(|line| DiffLine {
+            kind: match line.kind {
+                crate::git_diff::LineKind::Context => 0,
+                crate::git_diff::LineKind::Added => 1,
+                crate::git_diff::LineKind::Removed => 2,
+                crate::git_diff::LineKind::Hunk => 3,
+            },
+            old_no: line
+                .old_no
+                .map(|number| number.to_string())
+                .unwrap_or_default()
+                .into(),
+            new_no: line
+                .new_no
+                .map(|number| number.to_string())
+                .unwrap_or_default()
+                .into(),
+            text: line.text.clone().into(),
+        })
+        .collect::<Vec<_>>();
+    DiffFile {
+        path: file.path.clone().into(),
+        added: file.added as i32,
+        removed: file.removed as i32,
+        body: file.body.clone().into(),
+        lines: ModelRc::new(VecModel::from(lines)),
+    }
+}
+
+fn diff_status(snapshot: Option<&DiffSnapshot>) -> String {
+    let Some(snapshot) = snapshot else {
+        return "Select a thread to see changes".to_owned();
+    };
+    if let Some(error) = &snapshot.error {
+        return error.clone();
+    }
+    if snapshot.loading && snapshot.revision == 0 {
+        return "Loading changes…".to_owned();
+    }
+    if snapshot.files.is_empty() {
+        return if snapshot.truncated {
+            "Changes truncated"
+        } else {
+            "Working tree clean"
+        }
+        .to_owned();
+    }
+    if snapshot.truncated {
+        "Changes truncated".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn import_row(session: &crate::app::ImportSession) -> ImportRow {
+    ImportRow {
+        id: session.session_id.clone().into(),
+        title: session.display_title().into(),
+        workspace: session.workspace.display().to_string().into(),
+        updated: session.updated_at.clone().unwrap_or_default().into(),
+        agent: session.agent.display_name().into(),
+    }
+}
+
+fn strings(values: Vec<String>) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from(
+        values
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn config_option(option: &crate::app::ConfigOption) -> ConfigOption {
+    let (kind, value, value_label, checked, current_index, values, labels, groups, group_count) =
+        match &option.control {
+            ConfigControl::Select { current, choices } => {
+                let index = choices
+                    .iter()
+                    .position(|choice| choice.value == *current)
+                    .map_or(-1, |index| index as i32);
+                let label = if index >= 0 {
+                    choices[index as usize].label.clone()
+                } else {
+                    current.clone()
+                };
+                let mut groups = Vec::with_capacity(choices.len());
+                let mut last = "";
+                let mut group_count = 0;
+                for choice in choices {
+                    if !choice.group.is_empty() && choice.group != last {
+                        group_count += 1;
+                        last = choice.group.as_str();
+                    }
+                    groups.push(choice.group.clone());
+                }
+                (
+                    "select",
+                    current.clone(),
+                    label,
+                    false,
+                    index,
+                    choices.iter().map(|choice| choice.value.clone()).collect(),
+                    choices.iter().map(|choice| choice.label.clone()).collect(),
+                    groups,
+                    group_count,
+                )
+            }
+            ConfigControl::Boolean { current } => (
+                "boolean",
+                current.to_string(),
+                if *current { "On" } else { "Off" }.into(),
+                *current,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0,
+            ),
+        };
+    ConfigOption {
+        id: option.id.clone().into(),
+        label: option.label.clone().into(),
+        category: option.category.clone().into(),
+        description: option.description.clone().unwrap_or_default().into(),
+        kind: kind.into(),
+        value: value.into(),
+        value_label: value_label.into(),
+        checked,
+        current_index,
+        values: strings(values),
+        labels: strings(labels),
+        groups: strings(groups),
+        group_count,
+    }
+}
+
+fn usage_text(usage: Option<crate::app::ContextUsage>) -> String {
+    usage.map_or_else(String::new, |usage| {
+        format!("{} / {} tokens", usage.used, usage.size)
+    })
+}
+
+fn queue_matches(model: &VecModel<Queued>, rows: &[Queued]) -> bool {
+    model.row_count() == rows.len()
+        && rows
+            .iter()
+            .enumerate()
+            .all(|(index, row)| model.row_data(index).is_some_and(|current| &current == row))
+}
+
+/// Updates only changed sidebar rows, so an unrelated poll cannot reset the
+/// inline rename state. A row-count change still needs a full reset.
+fn sync_rows<T>(model: &VecModel<T>, rows: Vec<T>)
+where
+    T: Clone + PartialEq + 'static,
+{
+    if model.row_count() != rows.len() {
+        model.set_vec(rows);
+        return;
+    }
+    for (index, row) in rows.into_iter().enumerate() {
+        if model.row_data(index).as_ref() != Some(&row) {
+            model.set_row_data(index, row);
+        }
+    }
+}
+
+/// Appends or replaces transcript rows without replacing unchanged delegates.
+/// Expanded thinking and tool rows therefore survive streamed deltas. The
+/// transcript is append-only, so a shorter model is truncated from the end.
+fn sync_items(model: &VecModel<ChatItem>, rows: Vec<ChatItem>) {
+    while model.row_count() > rows.len() {
+        let last = model.row_count() - 1;
+        model.remove(last);
+    }
+    for (index, row) in rows.into_iter().enumerate() {
+        if model.row_data(index).as_ref() == Some(&row) {
+            continue;
+        }
+        if index < model.row_count() {
+            model.set_row_data(index, row);
+        } else {
+            model.push(row);
+        }
+    }
+}
+
+/// Saves only when a command changed the controller. The dirty check must drop
+/// its immutable borrow before `save` takes the mutable one.
+fn save_if_dirty(controller: &Shared<Controller>) -> Result<bool, crate::store::StoreError> {
+    let dirty = controller.borrow().dirty();
+    if dirty {
+        controller.borrow_mut().save()
+    } else {
+        Ok(false)
+    }
+}
+
+fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
+    let rows: Vec<Thread> = controller
+        .threads()
+        .iter()
+        .map(|thread| thread_row(thread, controller.thread_state(thread.id)))
+        .collect();
+    view.ids = controller
+        .threads()
+        .iter()
+        .map(|thread| thread.id)
+        .collect();
+    sync_rows(&view.threads, rows);
+    let selected = controller.selection();
+    if view.current != selected {
+        ui.set_editing_queue("".into());
+        ui.set_workspace_error("".into());
+    }
+    view.current = selected;
+    refresh_import(ui, controller, view);
+
+    let Some(id) = view.current else {
+        refresh_edit_dialog(ui, controller, view);
+        view.shown_thread = None;
+        if view.items.row_count() > 0 {
+            view.items.set_vec(Vec::new());
+        }
+        if view.queue.row_count() > 0 {
+            view.queue.set_vec(Vec::new());
+        }
+        view.permission = None;
+        ui.set_current_thread(-1);
+        ui.set_permission_open(false);
+        view.config_thread = None;
+        view.config = SessionConfigState::default();
+        view.workspace = None;
+        ui.set_config_options(ModelRc::new(VecModel::<ConfigOption>::default()));
+        ui.set_context_usage("".into());
+        ui.set_workspace("".into());
+        ui.set_branch("".into());
+        ui.set_diff_status("Select a thread to see changes".into());
+        ui.set_can_compact(false);
+        if view.diff_key.is_some() {
+            view.diff_key = None;
+            view.diff_files.borrow_mut().clear();
+            ui.set_diff_files(ModelRc::new(VecModel::<DiffFile>::default()));
+        }
+        if view.shown_permission.take().is_some() || !view.permission_options.is_empty() {
+            view.permission_options.clear();
+            ui.set_permission_options(ModelRc::new(VecModel::<SharedString>::default()));
+        }
+        if !view.permission_title.is_empty() {
+            view.permission_title.clear();
+            ui.set_permission_title("".into());
+        }
+        return;
+    };
+    if let Some(index) = view.ids.iter().position(|candidate| *candidate == id) {
+        ui.set_current_thread(index as i32);
+    }
+    let Some(thread) = controller.thread(id) else {
+        return;
+    };
+    let switched = view.shown_thread != Some(id);
+    let items = thread.messages.iter().map(chat_item).collect::<Vec<_>>();
+    if switched {
+        view.items.set_vec(items);
+    } else {
+        sync_items(&view.items, items);
+    }
+    let queue = thread
+        .queue
+        .iter()
+        .map(|entry| Queued {
+            id: entry.id.to_string().into(),
+            text: entry.text.clone().into(),
+        })
+        .collect::<Vec<_>>();
+    if switched || !queue_matches(&view.queue, &queue) {
+        view.queue.set_vec(queue);
+    }
+    if view
+        .workspace
+        .as_ref()
+        .is_none_or(|(thread_id, path)| *thread_id != id || *path != thread.workspace)
+    {
+        view.workspace = Some((id, thread.workspace.clone()));
+        ui.set_workspace(thread.workspace.display().to_string().into());
+    }
+    let diff = controller.diff_snapshot(id);
+    let diff_key = (id, diff.map_or(0, |snapshot| snapshot.revision));
+    if view.diff_key != Some(diff_key) {
+        let files: Vec<DiffFile> = diff
+            .map(|snapshot| snapshot.files.iter().map(workspace_file).collect())
+            .unwrap_or_default();
+        *view.diff_files.borrow_mut() = files.clone();
+        ui.set_diff_files(ModelRc::new(VecModel::from(files)));
+        view.diff_key = Some(diff_key);
+    }
+    ui.set_branch(
+        diff.map(|snapshot| snapshot.branch.clone())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_diff_status(diff_status(diff).into());
+    ui.set_can_compact(controller.can_compact(id));
+    let config = controller.session_config(id);
+    if view.config_thread != Some(id) || view.config != config {
+        view.config_thread = Some(id);
+        view.config = config;
+        ui.set_config_options(ModelRc::new(VecModel::from(
+            view.config
+                .options
+                .iter()
+                .map(config_option)
+                .collect::<Vec<_>>(),
+        )));
+        ui.set_context_usage(usage_text(view.config.usage).into());
+    }
+    view.shown_thread = Some(id);
+    let permission = controller.permission_for(id);
+    view.permission = permission.as_ref().map(|permission| permission.id);
+    let title = permission
+        .as_ref()
+        .map_or_else(String::new, |permission| permission.title.clone());
+    if view.permission_title != title {
+        view.permission_title = title;
+        ui.set_permission_title(view.permission_title.clone().into());
+    }
+    let options = permission
+        .as_ref()
+        .map(|permission| permission.options.clone())
+        .unwrap_or_default();
+    if view.shown_permission != view.permission || view.permission_options != options {
+        view.shown_permission = view.permission;
+        view.permission_options = options;
+        ui.set_permission_options(ModelRc::new(VecModel::from(
+            view.permission_options
+                .iter()
+                .map(SharedString::from)
+                .collect::<Vec<_>>(),
+        )));
+    }
+    ui.set_permission_open(permission.is_some());
+    refresh_edit_dialog(ui, controller, view);
+}
+
+fn refresh_import(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
+    let state = controller.import_state();
+    ui.set_import_open(view.import_open);
+    ui.set_import_agent(
+        state
+            .agent
+            .map(|agent| agent.display_name())
+            .unwrap_or("")
+            .into(),
+    );
+    ui.set_import_status(state.status().into());
+    ui.set_import_error(state.error.clone().unwrap_or_default().into());
+    ui.set_import_can_more(state.can_load_more());
+    let rows = state.sessions.iter().map(import_row).collect::<Vec<_>>();
+    sync_rows(&view.import_rows, rows);
+}
+
+fn agent_from_config(config: &AgentConfig) -> Option<AgentId> {
+    match config.id.as_str() {
+        "opencode" => Some(AgentId::OpenCode),
+        "codex" => Some(AgentId::Codex),
+        "claude-code" => Some(AgentId::ClaudeCode),
+        _ => None,
+    }
+}
+
+fn agent_from_name(name: &str) -> Option<AgentId> {
+    [AgentId::ClaudeCode, AgentId::Codex, AgentId::OpenCode]
+        .into_iter()
+        .find(|agent| agent.display_name() == name)
+}
+
+fn new_thread_agent(controller: &Controller, cfgs: &VecModel<AgentConfig>) -> Option<AgentId> {
+    let enabled = |id: AgentId| {
+        cfgs.iter()
+            .any(|config| config.enabled && agent_from_config(&config) == Some(id))
+    };
+    if let Some(agent) = controller
+        .selection()
+        .and_then(|id| controller.thread(id))
+        .map(|thread| thread.agent)
+        && enabled(agent)
+    {
+        return Some(agent);
+    }
+    cfgs.iter()
+        .find(|config| config.enabled)
+        .and_then(|config| agent_from_config(&config))
+}
+
+fn new_thread_workspace(controller: &Controller) -> std::path::PathBuf {
+    controller
+        .selection()
+        .and_then(|id| controller.thread(id))
+        .map(|thread| thread.workspace.clone())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("/"))
+}
+
+/// `path:a-b` for the lines touched by byte range `from..to` of the file body
+/// (the whole file when the range is empty). New line numbers win over old ones.
+fn diff_reference(files: &[DiffFile], file: i32, from: i32, to: i32) -> String {
+    let Some(f) = files.get(file as usize) else {
+        return String::new();
+    };
+    let lines: Vec<DiffLine> = f.lines.iter().collect();
+    let row_at = |offset: i32| {
+        let end = (offset.max(0) as usize).min(f.body.len());
+        f.body.as_bytes()[..end]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count()
+    };
+    let rows = if from == to {
+        0..lines.len()
+    } else {
+        row_at(from)..row_at(to) + 1
+    };
+    let numbers: Vec<u32> = lines[rows.start.min(lines.len())..rows.end.min(lines.len())]
+        .iter()
+        .filter_map(|l| {
+            if l.new_no.is_empty() {
+                &l.old_no
+            } else {
+                &l.new_no
+            }
+            .parse()
+            .ok()
+        })
+        .collect();
+    match (numbers.iter().min(), numbers.iter().max()) {
+        (Some(a), Some(b)) if a == b => format!("{}:{a}", f.path),
+        (Some(a), Some(b)) => format!("{}:{a}-{b}", f.path),
+        _ => f.path.to_string(),
+    }
+}
+
+/// Sidebar footer and import menu list the enabled, named agents.
+fn sync_enabled_agents(ui: &AppWindow, cfgs: &VecModel<AgentConfig>) {
+    let names: Vec<SharedString> = cfgs
+        .iter()
+        .filter(|a| a.enabled && !a.name.is_empty())
+        .map(|a| a.name)
+        .collect();
+    ui.set_agents(ModelRc::new(VecModel::from(names)));
+}
+
+/// Resolves the import-menu row back to a stable agent ID using the same
+/// enabled-and-named filter the sidebar uses.
+fn enabled_agent_at(cfgs: &VecModel<AgentConfig>, row: usize) -> Option<AgentId> {
+    cfgs.iter()
+        .filter(|config| config.enabled && !config.name.is_empty())
+        .nth(row)
+        .and_then(|config| agent_from_config(&config))
+}
+
+fn enabled_agent_names(cfgs: &VecModel<AgentConfig>) -> Vec<SharedString> {
+    cfgs.iter()
+        .filter(|config| config.enabled && !config.name.is_empty())
+        .map(|config| config.name)
+        .collect()
+}
+
+/// The edit dialog keeps the current CLI selectable even when it was disabled
+/// later, so renaming alone cannot silently retarget the thread.
+fn edit_agent_names(cfgs: &VecModel<AgentConfig>, current: AgentId) -> Vec<SharedString> {
+    let mut names = enabled_agent_names(cfgs);
+    if !names
+        .iter()
+        .any(|name| name.as_str() == current.display_name())
+    {
+        names.insert(0, current.display_name().into());
+    }
+    names
+}
+
+fn edit_agent_at(
+    names: &[SharedString],
+    index: usize,
+    current: AgentId,
+    cfgs: &VecModel<AgentConfig>,
+) -> Option<AgentId> {
+    let agent = agent_from_name(names.get(index)?.as_str())?;
+    (agent == current
+        || cfgs
+            .iter()
+            .any(|config| config.enabled && agent_from_config(&config) == Some(agent)))
+    .then_some(agent)
+}
+
+fn enabled_agent_index(cfgs: &VecModel<AgentConfig>, agent: AgentId) -> i32 {
+    enabled_agent_names(cfgs)
+        .iter()
+        .position(|name| name.as_str() == agent.display_name())
+        .map_or(0, |index| index as i32)
+}
+
+fn close_edit(ui: &AppWindow, view: &mut ViewState) {
+    view.edit_target = None;
+    view.edit_desired_agent = None;
+    ui.set_edit_open(false);
+    ui.set_edit_busy(false);
+    ui.set_edit_error("".into());
+}
+
+/// Keeps the edit dialog open while a target session is prepared, then closes
+/// it only after the binding committed. A recoverable error stays visible.
+fn refresh_edit_dialog(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
+    if !ui.get_edit_open() {
+        return;
+    }
+    let Some(id) = view.edit_target else {
+        close_edit(ui, view);
+        return;
+    };
+    if controller.cli_change_pending(id) {
+        ui.set_edit_busy(true);
+        ui.set_edit_error(controller.cli_change_error(id).unwrap_or("").into());
+        return;
+    }
+    ui.set_edit_busy(false);
+    if let Some(error) = controller.cli_change_error(id) {
+        ui.set_edit_error(error.into());
+        return;
+    }
+    let done = edit_change_committed(controller, id, view.edit_desired_agent);
+    if done {
+        close_edit(ui, view);
+    }
+}
+
+/// A rename commits immediately, while a CLI change closes the dialog only
+/// after the submitted target agent became the thread's active agent. An
+/// unsubmitted dialog (`None`) must stay open.
+fn edit_change_committed(
+    controller: &Controller,
+    id: ThreadId,
+    desired_agent: Option<AgentId>,
+) -> bool {
+    desired_agent.is_some_and(|agent| {
+        controller
+            .thread(id)
+            .is_some_and(|thread| thread.agent == agent)
+    })
+}
+
+struct EditSubmission {
+    result: Result<(), String>,
+    pending: bool,
+    error: Option<String>,
+}
+
+/// Mutates and then reads the shared controller in separate borrows. The
+/// mutation result must not be a `match` scrutinee, because its `RefMut`
+/// would live through the arms and panic on the next borrow.
+fn submit_edit(
+    controller: &Shared<Controller>,
+    id: ThreadId,
+    title: String,
+    agent: AgentId,
+    carry: bool,
+) -> EditSubmission {
+    let result = controller.borrow_mut().edit_thread(id, title, agent, carry);
+    EditSubmission {
+        result,
+        pending: controller.borrow().cli_change_pending(id),
+        error: controller.borrow().cli_change_error(id).map(str::to_owned),
+    }
+}
+
+/// Builds the Slint agent rows from the stable provider specs and any saved
+/// per-agent launch fields, so tests and chat launches use the same values.
+fn agent_defaults(controller: &Controller) -> Vec<AgentConfig> {
+    agents::SPECS
+        .iter()
+        .map(|spec| {
+            let mut config = AgentConfig {
+                id: spec.id.as_str().into(),
+                name: spec.id.display_name().into(),
+                cli: spec.cli.into(),
+                command: spec.command.into(),
+                args: spec.args.into(),
+                ..Default::default()
+            };
+            let saved = controller
+                .agent_settings()
+                .agents
+                .iter()
+                .find(|setting| setting.id == spec.id.as_str());
+            if let Some(setting) = saved {
+                config.command = setting.command.clone().into();
+                config.args = setting.args.clone().into();
+                config.env = setting.env.clone().into();
+                config.enabled = setting.enabled;
+            }
+            detect_agent(&mut config);
+            if saved.is_none() {
+                config.enabled = !config.cli_path.is_empty();
+            }
+            config
+        })
+        .collect()
+}
+
+/// Resolves the CLI and ACP command paths and derives actionable status text.
+fn detect_agent(config: &mut AgentConfig) {
+    config.cli_path = agents::resolve(&config.cli)
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
+        .into();
+    config.command_path = agents::resolve(&config.command)
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
+        .into();
+    let (status, detail) = if !config.command_path.is_empty() {
+        (
+            "ready",
+            "Adapter detected on PATH. Test runs an ACP initialize handshake.",
+        )
+    } else if !config.cli_path.is_empty() {
+        (
+            "no-adapter",
+            "The agent is installed, but its ACP adapter was not found. Install the adapter or set the command in Settings.",
+        )
+    } else {
+        (
+            "missing",
+            "Neither the agent nor its ACP adapter was found on PATH. Install one or set its command in Settings.",
+        )
+    };
+    config.status = status.into();
+    config.detail = detail.into();
+}
+
+fn login_status(config: &AgentConfig, message: &str) -> (String, String) {
+    let lower = message.to_ascii_lowercase();
+    let login = ["auth", "login", "sign in", "sign-in", "unauthorized"]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    if !login {
+        return ("failed".into(), message.into());
+    }
+    let hint = agent_from_config(config).map_or_else(
+        || "Sign in with the adapter's own login flow, then test again.".to_owned(),
+        |agent| login_hint(agent).to_owned(),
+    );
+    ("login-required".into(), format!("{message} {hint}"))
+}
+
+fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings) {
+    ui.global::<Theme>().set_index(settings.theme_index());
+    let ui_settings = ui.global::<Settings>();
+    ui_settings.set_scale_percent(settings.scale_percent);
+    ui_settings.set_chat_font(settings.chat_font_size);
+    ui_settings.set_input_font(settings.input_font_size);
+    ui_settings.set_agent_font(settings.agent_font_size);
+    ui_settings.set_user_font(settings.user_font_size);
+    ui_settings.set_thinking_expanded(settings.thinking_expanded);
+    ui_settings.set_thinking_lines(settings.thinking_lines as i32);
+    ui_settings.set_tool_expanded(settings.tool_expanded);
+    ui_settings.set_tool_lines(settings.tool_lines as i32);
+    ui.set_sidebar_width(settings.sidebar_width);
+    ui.set_right_visible(settings.right_visible);
+    ui.set_right_tab(settings.right_tab);
+    ui.set_right_width(settings.right_width);
+}
+
+fn current_ui_settings(ui: &AppWindow) -> UiSettings {
+    let theme = ui.global::<Theme>().get_index();
+    let settings = ui.global::<Settings>();
+    UiSettings {
+        scale_percent: settings.get_scale_percent(),
+        theme: UiSettings::theme_name(theme).into(),
+        sidebar_width: ui.get_sidebar_width(),
+        right_visible: ui.get_right_visible(),
+        right_tab: ui.get_right_tab(),
+        right_width: ui.get_right_width(),
+        chat_font_size: settings.get_chat_font(),
+        input_font_size: settings.get_input_font(),
+        agent_font_size: settings.get_agent_font(),
+        user_font_size: settings.get_user_font(),
+        thinking_expanded: settings.get_thinking_expanded(),
+        thinking_lines: settings.get_thinking_lines().max(1) as usize,
+        tool_expanded: settings.get_tool_expanded(),
+        tool_lines: settings.get_tool_lines().max(1) as usize,
+    }
+}
+
+fn current_thread(ui: &AppWindow, view: &ViewState) -> Option<ThreadId> {
+    view.ids
+        .get(ui.get_current_thread().max(0) as usize)
+        .copied()
+}
+
+fn queue_entry(
+    controller: &Controller,
+    thread: ThreadId,
+    row: i32,
+) -> Option<crate::domain::QueueEntryId> {
+    controller
+        .thread(thread)?
+        .queue
+        .get(row.max(0) as usize)
+        .map(|entry| entry.id)
+}
+
+/// Runs the desktop application with the production store and agent discovery.
+pub fn run() -> Result<(), slint::PlatformError> {
+    let ui = AppWindow::new()?;
+    let controller: Shared<Controller> =
+        Rc::new(RefCell::new(Controller::production(Store::open_default())));
+    controller.borrow_mut().refresh_selected_diff();
+    let initial_ui = controller.borrow().ui_settings().clone();
+    apply_ui_settings(&ui, &initial_ui);
+    crate::ui_scale::init(&ui, initial_ui.scale_percent);
+    let agent_configs = Rc::new(VecModel::from(agent_defaults(&controller.borrow())));
+    ui.set_agent_configs(ModelRc::from(agent_configs.clone()));
+    sync_enabled_agents(&ui, &agent_configs);
+    let _bridge = AppBridge::attach(&ui, controller.clone(), agent_configs);
+    let result = ui.run();
+    if let Err(error) = controller.borrow_mut().save() {
+        eprintln!("[store] {error}");
+    }
+    controller.borrow_mut().shutdown();
+    result
+}
+
+/// The UI handlers and shared controller state owned by one window.
+pub struct AppBridge {
+    pub controller: Shared<Controller>,
+    pub view: Shared<ViewState>,
+    _check_timer: Timer,
+    _poll_timer: Timer,
+    _save_timer: Timer,
+}
+
+impl AppBridge {
+    /// Wires the Slint callbacks to the controller and returns the shared state.
+    pub fn attach(
+        ui: &AppWindow,
+        controller: Shared<Controller>,
+        agent_configs: Rc<VecModel<AgentConfig>>,
+    ) -> Self {
+        let logic = ui.global::<Logic>();
+        logic.on_head_lines(|text, n| {
+            text.lines()
+                .take(n.max(0) as usize)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into()
+        });
+        logic.on_line_count(|text| text.lines().count() as i32);
+        logic.on_initial(|text| {
+            text.chars()
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>())
+                .unwrap_or_default()
+                .into()
+        });
+        logic.on_matches(|text, query| {
+            let q = query.trim().to_lowercase();
+            q.is_empty() || text.to_lowercase().contains(&q)
+        });
+
+        let agent_checks = Rc::new(RefCell::new(HashMap::<usize, u64>::new()));
+        let agent_check_result: Arc<Mutex<Vec<AgentCheckOutcome>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let check_timer = Timer::default();
+        {
+            let cfgs = agent_configs.clone();
+            let checks = agent_checks.clone();
+            let results = agent_check_result.clone();
+            check_timer.start(
+            TimerMode::Repeated,
+            Duration::from_millis(100),
+            move || {
+                let outcomes = results
+                    .lock()
+                    .map(|mut pending| std::mem::take(&mut *pending))
+                    .unwrap_or_default();
+                for outcome in outcomes {
+                    if checks.borrow().get(&outcome.row).copied() != Some(outcome.revision) {
+                        continue;
+                    }
+                    let Some(mut config) = cfgs.row_data(outcome.row) else {
+                        continue;
+                    };
+                    match outcome.result {
+                        Ok(check) => {
+                            config.status = "connected".into();
+                            let agent = check
+                                .agent_info
+                                .as_ref()
+                                .map(|info| info.name.as_str())
+                                .unwrap_or("unknown");
+                            let methods = check
+                                .auth_methods
+                                .iter()
+                                .map(crate::acp::AuthMethod::name)
+                                .collect::<Vec<_>>();
+                            config.detail = if methods.is_empty() {
+                                format!(
+                                    "Initialize succeeded: protocol v{}, {agent}.",
+                                    check.protocol_version
+                                )
+                                .into()
+                            } else {
+                                format!(
+                                    "Initialize succeeded with {agent}. Sign-in methods: {}.",
+                                    methods.join(", ")
+                                )
+                                .into()
+                            };
+                            println!(
+                                "[acp] {}: protocol v{}, adapter {agent}, loadSession={}, {} auth method(s)",
+                                config.name,
+                                check.protocol_version,
+                                check.capabilities.load_session,
+                                check.auth_methods.len()
+                            );
+                        }
+                        Err(error) => {
+                            let (status, detail) = login_status(&config, &error.to_string());
+                            config.status = status.into();
+                            config.detail = detail.into();
+                            println!("[acp] {}: {error}", config.name);
+                        }
+                    }
+                    cfgs.set_row_data(outcome.row, config);
+                }
+            },
+        );
+        }
+
+        let view: Shared<ViewState> = Rc::new(RefCell::new(ViewState::new()));
+        {
+            ui.set_threads(ModelRc::from(view.borrow().threads.clone()));
+            ui.set_items(ModelRc::from(view.borrow().items.clone()));
+            ui.set_queue(ModelRc::from(view.borrow().queue.clone()));
+            ui.set_import_sessions(ModelRc::from(view.borrow().import_rows.clone()));
+            let diff_files = view.borrow().diff_files.clone();
+            ui.on_diff_reference(move |file, from, to| {
+                diff_reference(&diff_files.borrow(), file, from, to).into()
+            });
+            let controller = controller.borrow();
+            let mut view = view.borrow_mut();
+            refresh(ui, &controller, &mut view);
+            if let Some(error) = controller.startup_error() {
+                eprintln!("[store] {error}");
+                ui.set_startup_notice(error.into());
+            }
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_select_thread(move |row| {
+                let Some(ui) = weak.upgrade() else { return };
+                let id = {
+                    let view = view.borrow();
+                    view.ids.get(row.max(0) as usize).copied()
+                };
+                let Some(id) = id else { return };
+                controller.borrow_mut().select(id);
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, view, cfgs) = (
+                ui.as_weak(),
+                controller.clone(),
+                view.clone(),
+                agent_configs.clone(),
+            );
+            ui.on_edit_thread(move |row| {
+                let Some(ui) = weak.upgrade() else { return };
+                let id = {
+                    let view = view.borrow();
+                    view.ids.get(row.max(0) as usize).copied()
+                };
+                let Some(id) = id else { return };
+                let (title, agent, carry_available) = {
+                    let controller = controller.borrow();
+                    let Some(thread) = controller.thread(id) else {
+                        return;
+                    };
+                    (
+                        thread.title.clone(),
+                        thread.agent,
+                        thread.messages.iter().any(|message| {
+                            matches!(message.kind, MessageKind::User | MessageKind::Agent)
+                                && !message.text.trim().is_empty()
+                        }),
+                    )
+                };
+                let agent_names = edit_agent_names(&cfgs, agent);
+                {
+                    let mut view = view.borrow_mut();
+                    view.edit_target = Some(id);
+                    view.edit_desired_agent = None;
+                }
+                ui.set_edit_title(title.into());
+                ui.set_edit_agents(ModelRc::new(VecModel::from(agent_names.clone())));
+                ui.set_edit_agent_index(
+                    agent_names
+                        .iter()
+                        .position(|name| name.as_str() == agent.display_name())
+                        .map_or(-1, |index| index as i32),
+                );
+                ui.set_edit_carry_available(carry_available);
+                ui.set_edit_carry(carry_available);
+                ui.set_edit_busy(false);
+                ui.set_edit_error("".into());
+                ui.set_edit_hint(
+                    "The current CLI stays active until the target session is ready.".into(),
+                );
+                ui.set_edit_open(true);
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_edit_close(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let target = view.borrow().edit_target;
+                if target.is_some_and(|id| controller.borrow().cli_change_pending(id)) {
+                    return;
+                }
+                if let Some(id) = target {
+                    controller.borrow_mut().clear_cli_change_error(id);
+                }
+                close_edit(&ui, &mut view.borrow_mut());
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, view, cfgs) = (
+                ui.as_weak(),
+                controller.clone(),
+                view.clone(),
+                agent_configs.clone(),
+            );
+            ui.on_edit_submit(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let Some(id) = view.borrow().edit_target else {
+                    return;
+                };
+                let title = ui.get_edit_title().to_string();
+                if title.trim().is_empty() {
+                    ui.set_edit_error("Enter a thread title.".into());
+                    return;
+                }
+                let index = ui.get_edit_agent_index().max(0) as usize;
+                let names = edit_agent_names(
+                    &cfgs,
+                    controller
+                        .borrow()
+                        .thread(id)
+                        .map_or(AgentId::OpenCode, |thread| thread.agent),
+                );
+                let Some(agent) = edit_agent_at(
+                    &names,
+                    index,
+                    controller
+                        .borrow()
+                        .thread(id)
+                        .map_or(AgentId::OpenCode, |thread| thread.agent),
+                    &cfgs,
+                ) else {
+                    ui.set_edit_error("Enable an agent in Settings before switching.".into());
+                    return;
+                };
+                let carry = ui.get_edit_carry();
+                view.borrow_mut().edit_desired_agent = Some(agent);
+                let submission = submit_edit(&controller, id, title, agent, carry);
+                match submission.result {
+                    Ok(()) => {
+                        ui.set_edit_busy(submission.pending);
+                        ui.set_edit_error(submission.error.unwrap_or_default().into());
+                        refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                    }
+                    Err(error) => {
+                        ui.set_edit_busy(false);
+                        ui.set_edit_error(error.into());
+                    }
+                }
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_delete_thread(move |row| {
+                let Some(ui) = weak.upgrade() else { return };
+                let id = {
+                    let view = view.borrow();
+                    view.ids.get(row.max(0) as usize).copied()
+                };
+                if let Some(id) = id {
+                    controller.borrow_mut().delete(id);
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+            });
+        }
+
+        {
+            let (weak, controller, view, cfgs) = (
+                ui.as_weak(),
+                controller.clone(),
+                view.clone(),
+                agent_configs.clone(),
+            );
+            ui.on_new_thread(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let agent = {
+                    let controller = controller.borrow();
+                    new_thread_agent(&controller, &cfgs)
+                };
+                let Some(agent) = agent else {
+                    ui.set_startup_notice(
+                        "Enable an agent in Settings before creating a chat.".into(),
+                    );
+                    return;
+                };
+                let workspace = {
+                    let controller = controller.borrow();
+                    new_thread_workspace(&controller)
+                };
+                ui.set_startup_notice("".into());
+                controller.borrow_mut().create_thread(agent, workspace);
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, view, cfgs) = (
+                ui.as_weak(),
+                controller.clone(),
+                view.clone(),
+                agent_configs.clone(),
+            );
+            ui.on_import_from(move |row| {
+                let Some(ui) = weak.upgrade() else { return };
+                let Some(agent) = enabled_agent_at(&cfgs, row.max(0) as usize) else {
+                    ui.set_startup_notice("Enable an agent in Settings before importing.".into());
+                    return;
+                };
+                view.borrow_mut().import_open = true;
+                controller.borrow_mut().start_import(agent);
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_import_close(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                view.borrow_mut().import_open = false;
+                controller.borrow_mut().close_import();
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_import_more(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                controller.borrow_mut().import_more();
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_import_select(move |row| {
+                let Some(ui) = weak.upgrade() else { return };
+                let result = controller.borrow_mut().select_import(row.max(0) as usize);
+                match result {
+                    Ok(_) => view.borrow_mut().import_open = false,
+                    Err(error) => ui.set_startup_notice(error.into()),
+                }
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_import_retry(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let Some(agent) = controller.borrow().import_state().agent else {
+                    return;
+                };
+                view.borrow_mut().import_open = true;
+                controller.borrow_mut().start_import(agent);
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, view, cfgs) = (
+                ui.as_weak(),
+                controller.clone(),
+                view.clone(),
+                agent_configs.clone(),
+            );
+            ui.on_fork(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let Some(id) = current_thread(&ui, &view.borrow()) else {
+                    return;
+                };
+                let anchors = controller.borrow().fork_anchors(id);
+                if anchors.is_empty() {
+                    ui.set_startup_notice("Finish a turn with this chat before forking it.".into());
+                    return;
+                }
+                let (title, agent) = {
+                    let controller = controller.borrow();
+                    let Some(thread) = controller.thread(id) else {
+                        return;
+                    };
+                    (thread.title.clone(), thread.agent)
+                };
+                ui.set_startup_notice("".into());
+                ui.set_fork_title(format!("{title} (fork)").into());
+                ui.set_fork_agents(ModelRc::new(VecModel::from(enabled_agent_names(&cfgs))));
+                ui.set_fork_agent_index(enabled_agent_index(&cfgs, agent));
+                ui.set_fork_anchors(ModelRc::new(VecModel::from(
+                    anchors
+                        .iter()
+                        .map(|anchor| SharedString::from(anchor.label.clone()))
+                        .collect::<Vec<_>>(),
+                )));
+                ui.set_fork_anchor_index(anchors.len() as i32 - 1);
+                ui.set_fork_busy(false);
+                ui.set_fork_error("".into());
+                {
+                    let mut view = view.borrow_mut();
+                    view.fork_parent = Some(id);
+                    view.fork_anchor_ids = anchors.iter().map(|anchor| anchor.id).collect();
+                }
+                ui.set_fork_open(true);
+            });
+        }
+
+        {
+            let (weak, view) = (ui.as_weak(), view.clone());
+            ui.on_fork_close(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                {
+                    let mut view = view.borrow_mut();
+                    view.fork_parent = None;
+                    view.fork_anchor_ids.clear();
+                }
+                ui.set_fork_open(false);
+                ui.set_fork_error("".into());
+                ui.set_fork_busy(false);
+            });
+        }
+
+        {
+            let (weak, controller, view, cfgs) = (
+                ui.as_weak(),
+                controller.clone(),
+                view.clone(),
+                agent_configs.clone(),
+            );
+            ui.on_fork_submit(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let (parent, anchor) = {
+                    let view = view.borrow();
+                    let Some(parent) = view.fork_parent else {
+                        return;
+                    };
+                    let index = ui.get_fork_anchor_index().max(0) as usize;
+                    let Some(anchor) = view.fork_anchor_ids.get(index).copied() else {
+                        ui.set_fork_error("Choose a completed turn to fork from.".into());
+                        return;
+                    };
+                    (parent, anchor)
+                };
+                let Some(agent) =
+                    enabled_agent_at(&cfgs, ui.get_fork_agent_index().max(0) as usize)
+                else {
+                    ui.set_fork_error("Enable an agent in Settings before forking.".into());
+                    return;
+                };
+                let title = ui.get_fork_title().to_string();
+                // Keep the mutable borrow out of the match scrutinee; `refresh`
+                // borrows the controller again in the success arm.
+                let result = controller.borrow_mut().fork(parent, title, agent, anchor);
+                match result {
+                    Ok(_) => {
+                        {
+                            let mut view = view.borrow_mut();
+                            view.fork_parent = None;
+                            view.fork_anchor_ids.clear();
+                        }
+                        ui.set_fork_open(false);
+                        ui.set_fork_error("".into());
+                        refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                    }
+                    Err(error) => {
+                        ui.set_fork_busy(false);
+                        ui.set_fork_error(error.into());
+                    }
+                }
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_compact(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let Some(id) = current_thread(&ui, &view.borrow()) else {
+                    return;
+                };
+                let result = controller.borrow_mut().compact(id);
+                if let Err(error) = result {
+                    ui.set_startup_notice(error.into());
+                } else {
+                    ui.set_startup_notice("".into());
+                }
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_send(move |text| -> bool {
+                let Some(ui) = weak.upgrade() else {
+                    return false;
+                };
+                let Some(id) = current_thread(&ui, &view.borrow()) else {
+                    return false;
+                };
+                if !controller.borrow_mut().send(id, text.to_string()) {
+                    return false;
+                }
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                true
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_stop(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let id = current_thread(&ui, &view.borrow());
+                if let Some(id) = id {
+                    controller.borrow_mut().stop(id);
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_queue_send_now(move |row| {
+                let Some(ui) = weak.upgrade() else { return };
+                let id = current_thread(&ui, &view.borrow());
+                let entry = id.and_then(|id| queue_entry(&controller.borrow(), id, row));
+                if let (Some(id), Some(entry)) = (id, entry) {
+                    controller.borrow_mut().send_now(id, entry);
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_queue_cancel(move |row| {
+                let Some(ui) = weak.upgrade() else { return };
+                let id = current_thread(&ui, &view.borrow());
+                let entry = id.and_then(|id| queue_entry(&controller.borrow(), id, row));
+                if let (Some(id), Some(entry)) = (id, entry) {
+                    controller.borrow_mut().remove_queue(id, entry);
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_queue_edit(move |row, text| {
+                let Some(ui) = weak.upgrade() else { return };
+                let id = current_thread(&ui, &view.borrow());
+                let entry = id.and_then(|id| queue_entry(&controller.borrow(), id, row));
+                if let (Some(id), Some(entry)) = (id, entry) {
+                    controller
+                        .borrow_mut()
+                        .edit_queue(id, entry, text.to_string());
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_permission_choice(move |index| {
+                let Some(ui) = weak.upgrade() else { return };
+                let permission = view.borrow().permission;
+                if let Some(permission) = permission {
+                    controller
+                        .borrow_mut()
+                        .resolve_permission(permission, Some(index.max(0) as usize));
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_permission_cancel(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let permission = view.borrow().permission;
+                if let Some(permission) = permission {
+                    controller.borrow_mut().resolve_permission(permission, None);
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_config_select(move |option, value| {
+                let Some(ui) = weak.upgrade() else { return };
+                let id = current_thread(&ui, &view.borrow());
+                let Some(id) = id else { return };
+                if controller.borrow_mut().configure(
+                    id,
+                    option.as_str(),
+                    ConfigSelection::Value(value.to_string()),
+                ) {
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_config_toggle(move |option, on| {
+                let Some(ui) = weak.upgrade() else { return };
+                let id = current_thread(&ui, &view.borrow());
+                let Some(id) = id else { return };
+                if controller.borrow_mut().configure(
+                    id,
+                    option.as_str(),
+                    ConfigSelection::Boolean(on),
+                ) {
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_workspace_updated(move |path| {
+                let Some(ui) = weak.upgrade() else { return };
+                let id = current_thread(&ui, &view.borrow());
+                let Some(id) = id else { return };
+                let path = path.trim();
+                if path.is_empty() {
+                    ui.set_workspace_error("Enter an absolute workspace path".into());
+                    return;
+                }
+                let result = controller.borrow_mut().set_workspace(id, path.to_owned());
+                // See `fork`: the refresh below must not run under the mutation borrow.
+                match result {
+                    Ok(()) => {
+                        ui.set_workspace_error("".into());
+                        refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                    }
+                    Err(error) => ui.set_workspace_error(error.into()),
+                }
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_refresh_diff(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let Some(id) = current_thread(&ui, &view.borrow()) else {
+                    return;
+                };
+                controller.borrow_mut().refresh_diff(id);
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller) = (ui.as_weak(), controller.clone());
+            ui.global::<Settings>().on_settings_changed(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                controller
+                    .borrow_mut()
+                    .set_ui_settings(current_ui_settings(&ui));
+            });
+        }
+        {
+            let (weak, controller) = (ui.as_weak(), controller.clone());
+            ui.on_layout_changed(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                controller
+                    .borrow_mut()
+                    .set_ui_settings(current_ui_settings(&ui));
+            });
+        }
+        {
+            let (weak, controller) = (ui.as_weak(), controller.clone());
+            ui.global::<Theme>().on_theme_changed(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                controller
+                    .borrow_mut()
+                    .set_ui_settings(current_ui_settings(&ui));
+            });
+        }
+
+        {
+            let (weak, cfgs, controller) =
+                (ui.as_weak(), agent_configs.clone(), controller.clone());
+            let checks = agent_checks.clone();
+            ui.on_agent_edited(move |i, field, value| {
+                let i = i as usize;
+                let Some(mut a) = cfgs.row_data(i) else {
+                    return;
+                };
+                match field.as_str() {
+                    "enabled" => a.enabled = value == "1",
+                    "command" => a.command = value,
+                    "args" => a.args = value,
+                    "env" => a.env = value,
+                    _ => return,
+                }
+                *checks.borrow_mut().entry(i).or_insert(0) += 1;
+                detect_agent(&mut a);
+                controller.borrow_mut().upsert_agent_setting(AgentSetting {
+                    id: a.id.to_string(),
+                    enabled: a.enabled,
+                    command: a.command.to_string(),
+                    args: a.args.to_string(),
+                    env: a.env.to_string(),
+                });
+                cfgs.set_row_data(i, a);
+                if let Some(ui) = weak.upgrade() {
+                    sync_enabled_agents(&ui, &cfgs);
+                }
+            });
+        }
+
+        {
+            let cfgs = agent_configs.clone();
+            let checks = agent_checks.clone();
+            let results = agent_check_result.clone();
+            ui.on_agent_test(move |i| {
+                let i = i as usize;
+                let Some(mut config) = cfgs.row_data(i) else {
+                    return;
+                };
+                let revision = {
+                    let mut checks = checks.borrow_mut();
+                    let revision = checks.entry(i).or_insert(0);
+                    *revision += 1;
+                    *revision
+                };
+                config.status = "checking".into();
+                config.detail = "Running the ACP initialize handshake...".into();
+                cfgs.set_row_data(i, config.clone());
+                let command = config.command.to_string();
+                let args = config.args.to_string();
+                let env = config.env.to_string();
+                let slot = results.clone();
+                std::thread::spawn(move || {
+                    let result =
+                        agents::check_fields(&command, &args, &env, Duration::from_secs(8));
+                    if let Ok(mut pending) = slot.lock() {
+                        pending.push(AgentCheckOutcome {
+                            row: i,
+                            revision,
+                            result,
+                        });
+                    }
+                });
+            });
+        }
+
+        {
+            let cfgs = agent_configs.clone();
+            ui.on_agents_rescan(move || {
+                for i in 0..cfgs.row_count() {
+                    if let Some(mut a) = cfgs.row_data(i) {
+                        detect_agent(&mut a);
+                        cfgs.set_row_data(i, a);
+                    }
+                }
+            });
+        }
+
+        let poll_timer = Timer::default();
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            poll_timer.start(TimerMode::Repeated, Duration::from_millis(40), move || {
+                let changed = controller.borrow_mut().poll();
+                if !changed {
+                    return;
+                }
+                if let Some(ui) = weak.upgrade() {
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+            });
+        }
+
+        let save_timer = Timer::default();
+        {
+            let controller = controller.clone();
+            save_timer.start(TimerMode::Repeated, Duration::from_millis(500), move || {
+                if let Err(error) = save_if_dirty(&controller) {
+                    eprintln!("[store] {error}");
+                }
+            });
+        }
+
+        Self {
+            controller,
+            view,
+            _check_timer: check_timer,
+            _poll_timer: poll_timer,
+            _save_timer: save_timer,
+        }
+    }
+
+    /// Applies pending controller events and refreshes the window models.
+    pub fn pump(&self, ui: &AppWindow) -> bool {
+        let changed = self.controller.borrow_mut().poll();
+        if changed {
+            refresh(ui, &self.controller.borrow(), &mut self.view.borrow_mut());
+        }
+        changed
+    }
+
+    /// Refreshes the window models from the current controller state.
+    pub fn refresh(&self, ui: &AppWindow) {
+        refresh(ui, &self.controller.borrow(), &mut self.view.borrow_mut());
+    }
+
+    /// Saves controller changes when there are any.
+    pub fn save(&self) -> Result<bool, crate::store::StoreError> {
+        save_if_dirty(&self.controller)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_snapshots_compare_stable_ids_and_text() {
+        let queue = Queued {
+            id: "queue-1".into(),
+            text: "one".into(),
+        };
+        let other = Queued {
+            id: "queue-2".into(),
+            text: "two".into(),
+        };
+        let model = VecModel::default();
+        assert!(queue_matches(&model, &[]));
+        model.set_vec(vec![queue.clone(), other.clone()]);
+        assert!(queue_matches(&model, &[queue.clone(), other.clone()]));
+        assert!(!queue_matches(&model, &[other.clone(), queue.clone()]));
+        assert!(!queue_matches(
+            &model,
+            &[
+                queue,
+                Queued {
+                    id: "queue-2".into(),
+                    text: "edited".into(),
+                },
+            ]
+        ));
+    }
+
+    #[test]
+    fn thread_snapshots_update_changed_rows_only() {
+        let thread = Thread {
+            id: "thread-1".into(),
+            title: "One".into(),
+            agent: "OpenCode".into(),
+            time: "".into(),
+            running: false,
+            state: "idle".into(),
+        };
+        let model = VecModel::default();
+        sync_rows(&model, vec![thread.clone()]);
+        sync_rows(&model, vec![thread.clone()]);
+        assert_eq!(model.row_data(0), Some(thread.clone()));
+        let mut running = thread;
+        running.running = true;
+        running.state = "running".into();
+        sync_rows(&model, vec![running.clone()]);
+        assert_eq!(model.row_count(), 1);
+        assert_eq!(model.row_data(0), Some(running));
+    }
+
+    #[test]
+    fn transcript_snapshots_append_and_update_in_place() {
+        let first = ChatItem {
+            kind: ItemKind::Agent,
+            text: "first".into(),
+            title: "".into(),
+            status: "".into(),
+            meta: "".into(),
+        };
+        let second = ChatItem {
+            kind: ItemKind::Tool,
+            text: "running".into(),
+            title: "read".into(),
+            status: "running".into(),
+            meta: "".into(),
+        };
+        let model = VecModel::default();
+        sync_items(&model, vec![first.clone()]);
+        let mut streamed = first;
+        streamed.text = "first delta".into();
+        sync_items(&model, vec![streamed.clone(), second.clone()]);
+        assert_eq!(model.row_count(), 2);
+        assert_eq!(model.row_data(0), Some(streamed));
+        assert_eq!(model.row_data(1), Some(second.clone()));
+        let mut finished = second;
+        finished.status = "ok".into();
+        sync_items(
+            &model,
+            vec![model.row_data(0).expect("first"), finished.clone()],
+        );
+        assert_eq!(model.row_count(), 2);
+        assert_eq!(model.row_data(1), Some(finished));
+    }
+
+    #[test]
+    fn config_option_view_preserves_ids_groups_and_selection() {
+        let option = crate::app::ConfigOption {
+            id: "model".into(),
+            label: "Model".into(),
+            description: Some("Adapter model".into()),
+            category: "model".into(),
+            legacy_mode: false,
+            legacy_model: false,
+            control: ConfigControl::Select {
+                current: "gpt-5".into(),
+                choices: vec![
+                    crate::app::ConfigChoice {
+                        value: "claude-sonnet".into(),
+                        label: "Claude Sonnet".into(),
+                        group: "Anthropic".into(),
+                    },
+                    crate::app::ConfigChoice {
+                        value: "gpt-5".into(),
+                        label: "GPT-5".into(),
+                        group: "OpenAI".into(),
+                    },
+                    crate::app::ConfigChoice {
+                        value: "gpt-5-mini".into(),
+                        label: "GPT-5 mini".into(),
+                        group: "OpenAI".into(),
+                    },
+                ],
+            },
+        };
+        let view = config_option(&option);
+        assert_eq!(view.id, "model");
+        assert_eq!(view.label, "Model");
+        assert_eq!(view.category, "model");
+        assert_eq!(view.description, "Adapter model");
+        assert_eq!(view.current_index, 1);
+        assert_eq!(view.value, "gpt-5");
+        assert_eq!(view.value_label, "GPT-5");
+        assert_eq!(
+            view.values.iter().collect::<Vec<_>>(),
+            ["claude-sonnet", "gpt-5", "gpt-5-mini"]
+        );
+        assert_eq!(
+            view.groups.iter().collect::<Vec<_>>(),
+            ["Anthropic", "OpenAI", "OpenAI"]
+        );
+        assert_eq!(view.group_count, 2);
+    }
+
+    #[test]
+    fn edit_submission_releases_the_shared_controller_borrow() {
+        let controller: Shared<Controller> = Rc::new(RefCell::new(Controller::load(
+            None,
+            Arc::new(agents::launch_for),
+        )));
+        let thread = controller
+            .borrow_mut()
+            .create_thread(AgentId::OpenCode, "/workspace");
+        let submission = submit_edit(
+            &controller,
+            thread,
+            "Renamed".into(),
+            AgentId::OpenCode,
+            false,
+        );
+        assert!(submission.result.is_ok());
+        assert!(!submission.pending);
+        assert!(submission.error.is_none());
+        assert_eq!(
+            controller.borrow().thread(thread).expect("thread").title,
+            "Renamed"
+        );
+    }
+
+    #[test]
+    fn edit_dialog_stays_open_until_a_submitted_target_commits() {
+        let mut controller = Controller::load(None, Arc::new(agents::launch_for));
+        let thread = controller.create_thread(AgentId::OpenCode, "/workspace");
+        assert!(
+            !edit_change_committed(&controller, thread, None),
+            "opening the dialog must not close it"
+        );
+        assert!(edit_change_committed(
+            &controller,
+            thread,
+            Some(AgentId::OpenCode)
+        ));
+        assert!(
+            !edit_change_committed(&controller, thread, Some(AgentId::Codex)),
+            "a prepared CLI change closes only after the binding commits"
+        );
+    }
+
+    #[test]
+    fn auth_failures_are_actionable_and_env_is_not_reported() {
+        let config = AgentConfig {
+            id: "opencode".into(),
+            ..Default::default()
+        };
+        let (status, detail) = login_status(
+            &config,
+            "session/new failed: Authentication required (-32000)",
+        );
+        assert_eq!(status, "login-required");
+        assert!(detail.contains("opencode auth login"), "{detail}");
+        let (status, _) = login_status(&config, "fixture prompt failure");
+        assert_eq!(status, "failed");
+    }
+
+    #[test]
+    fn new_thread_agent_resolves_enabled_agents_by_stable_id() {
+        let mut controller = Controller::load(None, Arc::new(agents::launch_for));
+        let selected = controller.create_thread(AgentId::OpenCode, "/workspace");
+        let configs = VecModel::from(vec![
+            AgentConfig {
+                id: "opencode".into(),
+                name: "OpenCode".into(),
+                enabled: false,
+                ..Default::default()
+            },
+            AgentConfig {
+                id: "codex".into(),
+                name: "Codex".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(
+            new_thread_agent(&controller, &configs),
+            Some(AgentId::Codex)
+        );
+        assert_eq!(controller.selection(), Some(selected));
+    }
+
+    #[test]
+    fn diff_references_follow_the_displayed_snapshot() {
+        let lines = vec![
+            DiffLine {
+                kind: 3,
+                old_no: "".into(),
+                new_no: "".into(),
+                text: "@@ -10,3 +10,4 @@".into(),
+            },
+            DiffLine {
+                kind: 0,
+                old_no: "10".into(),
+                new_no: "10".into(),
+                text: "context".into(),
+            },
+            DiffLine {
+                kind: 2,
+                old_no: "11".into(),
+                new_no: "".into(),
+                text: "removed".into(),
+            },
+            DiffLine {
+                kind: 1,
+                old_no: "".into(),
+                new_no: "11".into(),
+                text: "added".into(),
+            },
+            DiffLine {
+                kind: 1,
+                old_no: "".into(),
+                new_no: "12".into(),
+                text: "added too".into(),
+            },
+        ];
+        let body = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let files = vec![DiffFile {
+            path: "src/snapshot.rs".into(),
+            added: 2,
+            removed: 1,
+            body: body.clone().into(),
+            lines: ModelRc::new(VecModel::from(lines)),
+        }];
+        assert_eq!(
+            diff_reference(&files, 0, 0, 0),
+            "src/snapshot.rs:10-12",
+            "whole-file references cover the displayed snapshot"
+        );
+        let start = body.find("added").expect("first added line");
+        let end = body.find("added too").expect("second added line") + "added too".len();
+        assert_eq!(
+            diff_reference(&files, 0, start as i32, end as i32),
+            "src/snapshot.rs:11-12"
+        );
+        assert_eq!(diff_reference(&files, 1, 0, 0), "");
+    }
+
+    #[test]
+    fn truncated_diffs_are_visible_with_files_and_without_them() {
+        let file = crate::git_diff::DiffFile {
+            path: "src/truncated.rs".into(),
+            added: 0,
+            removed: 0,
+            lines: Vec::new(),
+            body: String::new(),
+            binary: false,
+            truncated: false,
+        };
+        let snapshot = DiffSnapshot {
+            branch: "main".into(),
+            files: vec![file],
+            error: None,
+            truncated: true,
+            loading: false,
+            revision: 1,
+        };
+        assert_eq!(diff_status(Some(&snapshot)), "Changes truncated");
+        let snapshot = DiffSnapshot {
+            truncated: false,
+            ..snapshot
+        };
+        assert_eq!(diff_status(Some(&snapshot)), "");
+        let snapshot = DiffSnapshot {
+            files: Vec::new(),
+            truncated: true,
+            ..snapshot
+        };
+        assert_eq!(diff_status(Some(&snapshot)), "Changes truncated");
+    }
+
+    #[test]
+    fn autosave_persists_a_dirty_controller() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".tmp/akerflux-acp/03-live-chat");
+        std::fs::create_dir_all(&root).expect("test root");
+        let dir = tempfile::Builder::new()
+            .prefix("autosave-")
+            .tempdir_in(root)
+            .expect("temporary directory");
+        let store = Store::new(dir.path().join("state.json"));
+        let controller: Shared<Controller> = Rc::new(RefCell::new(Controller::load(
+            Some(store.clone()),
+            Arc::new(agents::launch_for),
+        )));
+        assert!(!save_if_dirty(&controller).expect("a clean controller is not saved"));
+        controller
+            .borrow_mut()
+            .create_thread(AgentId::OpenCode, dir.path());
+        assert!(controller.borrow().dirty());
+        assert!(save_if_dirty(&controller).expect("dirty controller saves"));
+        assert!(!controller.borrow().dirty());
+        let (state, error) = store.load_recovering();
+        assert!(error.is_none(), "saved state must load cleanly: {error:?}");
+        assert_eq!(state.threads.len(), 1);
+    }
+}

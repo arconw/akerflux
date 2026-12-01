@@ -1,4 +1,4 @@
-use crate::{AppWindow, Settings};
+use crate::ui::{AppWindow, Settings};
 use slint::platform::WindowEvent;
 use slint::winit_030::{
     EventResult, WinitWindowAccessor, winit::event::WindowEvent as NativeEvent,
