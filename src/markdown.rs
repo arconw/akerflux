@@ -24,6 +24,7 @@ pub struct TableRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
     Text(String),
+    ListItem(String),
     Heading {
         level: u8,
         text: String,
@@ -114,6 +115,8 @@ struct LinkState {
 struct Renderer {
     blocks: Vec<Block>,
     current: Option<Current>,
+    suspended_inline: Option<InlineBlock>,
+    quote_depth: usize,
     links: Vec<LinkState>,
 }
 
@@ -162,15 +165,36 @@ impl Renderer {
         let Some(Current::Inline(block)) = self.current.take() else {
             return;
         };
-        let text = block.text.trim_end().to_owned();
+        self.push_inline(block.root, &block.text);
+    }
+
+    fn push_inline(&mut self, root: Root, text: &str) {
+        let text = text.trim_end().to_owned();
         if text.is_empty() {
             return;
         }
-        self.blocks.push(match block.root {
-            Root::Paragraph | Root::List => Block::Text(text),
+        self.blocks.push(match root {
+            Root::Paragraph => Block::Text(text),
+            Root::List => Block::ListItem(text),
             Root::Heading(level) => Block::Heading { level, text },
             Root::Quote => Block::Quote(text),
         });
+    }
+
+    fn split_inline(&mut self) {
+        if let Some(Current::Inline(block)) = self.current.as_mut() {
+            let root = block.root;
+            let text = std::mem::take(&mut block.text);
+            self.push_inline(root, &text);
+        }
+    }
+
+    fn start_structured_block(&mut self, block: Current) {
+        self.split_inline();
+        if let Some(Current::Inline(inline)) = self.current.take() {
+            self.suspended_inline = Some(inline);
+        }
+        self.current = Some(block);
     }
 
     fn start_list(&mut self, first: Option<u64>) {
@@ -263,7 +287,10 @@ impl Renderer {
                 Tag::Heading { level, .. } => {
                     self.start_inline(Root::Heading(heading_level(level)))
                 }
-                Tag::BlockQuote(_) => self.start_inline(Root::Quote),
+                Tag::BlockQuote(_) => {
+                    self.quote_depth += 1;
+                    self.start_inline(Root::Quote);
+                }
                 Tag::List(first) => self.start_list(first),
                 Tag::Item => self.start_item(),
                 Tag::CodeBlock(kind) => {
@@ -271,13 +298,13 @@ impl Renderer {
                         CodeBlockKind::Fenced(language) => language.to_string(),
                         CodeBlockKind::Indented => String::new(),
                     };
-                    self.current = Some(Current::Code {
+                    self.start_structured_block(Current::Code {
                         language,
                         text: String::new(),
                     });
                 }
                 Tag::Table(alignments) => {
-                    self.current = Some(Current::Table(TableBuilder {
+                    self.start_structured_block(Current::Table(TableBuilder {
                         alignments: alignments.iter().copied().map(alignment).collect(),
                         ..TableBuilder::default()
                     }));
@@ -329,8 +356,20 @@ impl Renderer {
                         self.finish_inline(root);
                     }
                 }
-                TagEnd::BlockQuote(_) => self.finish_inline(Root::Quote),
+                TagEnd::BlockQuote(_) => {
+                    self.quote_depth -= 1;
+                    if self.quote_depth == 0 {
+                        self.finish_inline(Root::Quote);
+                    }
+                }
                 TagEnd::List(_) => self.end_list(),
+                TagEnd::Item => {
+                    if matches!(self.current.as_ref(), Some(Current::Inline(block))
+                        if block.root == Root::List && block.lists.len() == 1)
+                    {
+                        self.split_inline();
+                    }
+                }
                 TagEnd::CodeBlock => {
                     if let Some(Current::Code { language, text }) = self.current.take() {
                         self.blocks.push(Block::Code {
@@ -338,6 +377,7 @@ impl Renderer {
                             text: text.strip_suffix('\n').unwrap_or(&text).to_owned(),
                         });
                     }
+                    self.current = self.suspended_inline.take().map(Current::Inline);
                 }
                 TagEnd::TableHead => {
                     if let Some(Current::Table(table)) = self.current.as_mut() {
@@ -366,6 +406,7 @@ impl Renderer {
                             rows: table.rows,
                         });
                     }
+                    self.current = self.suspended_inline.take().map(Current::Inline);
                 }
                 TagEnd::Emphasis => self.append_inline("*"),
                 TagEnd::Strong => self.append_inline("**"),
@@ -383,7 +424,10 @@ impl Renderer {
             }
             Event::Code(code) => self.append_inline(&inline_code(&code)),
             Event::SoftBreak | Event::HardBreak => self.line_break(),
-            Event::Rule => self.blocks.push(Block::Rule),
+            Event::Rule => {
+                self.split_inline();
+                self.blocks.push(Block::Rule);
+            }
             Event::TaskListMarker(done) => {
                 self.append_inline(if done { "[x] " } else { "[ ] " });
             }
@@ -548,9 +592,11 @@ mod tests {
                 text: "fn main() {}".into()
             }
         );
-        assert_eq!(blocks[2], Block::Text("1. first\n2. second".into()));
-        assert_eq!(blocks[3], Block::Rule);
-        assert_eq!(blocks[4], Block::Text("- [x] done\n- [ ] next".into()));
+        assert_eq!(blocks[2], Block::ListItem("1. first".into()));
+        assert_eq!(blocks[3], Block::ListItem("2. second".into()));
+        assert_eq!(blocks[4], Block::Rule);
+        assert_eq!(blocks[5], Block::ListItem("- [x] done".into()));
+        assert_eq!(blocks[6], Block::ListItem("- [ ] next".into()));
     }
 
     #[test]
@@ -561,6 +607,27 @@ mod tests {
             [Block::Text(
                 "Literal \\*stars\\* and [diagram](https://example.com/a.png)".into()
             )]
+        );
+    }
+
+    #[test]
+    fn structured_blocks_do_not_drop_surrounding_quoted_text() {
+        let blocks = parse(concat!(
+            "> Before code.\n>\n",
+            "> ```rust\n> fn example() {}\n> ```\n>\n",
+            "> > Nested quote.\n>\n",
+            "> After code."
+        ));
+        assert_eq!(
+            blocks,
+            [
+                Block::Quote("Before code.".into()),
+                Block::Code {
+                    language: "rust".into(),
+                    text: "fn example() {}".into(),
+                },
+                Block::Quote("Nested quote.\n\nAfter code.".into()),
+            ]
         );
     }
 

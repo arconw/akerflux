@@ -1392,11 +1392,12 @@ fn fixture_with_list_cwd_marker(
 fn import_pages_deduplicate_and_materialize_sessions() {
     let dir = temp_dir();
     let list_cwd = workspace(&dir, "imported");
+    let marker = dir.path().join("import-pages-marker");
     let mut controller = Controller::load(
         Some(Store::new(dir.path().join("state.json"))),
-        fixture_with_list_cwd("list-pages", list_cwd.clone()),
+        fixture_with_list_cwd_marker("list-pages", list_cwd.clone(), marker.clone()),
     );
-    assert!(controller.start_import(AgentId::OpenCode));
+    assert!(controller.start_import_in(AgentId::OpenCode, Some(list_cwd.clone())));
     pump_until(&mut controller, TIMEOUT, |controller| {
         let state = controller.import_state();
         state.status() == "ready" && state.next_cursor.is_some() && state.sessions.len() == 2
@@ -1420,6 +1421,12 @@ fn import_pages_deduplicate_and_materialize_sessions() {
         let state = controller.import_state();
         state.next_cursor.is_none() && state.sessions.len() == 3
     });
+    let scoped_request = format!("session/list cwd:{}", list_cwd.display());
+    let log = std::fs::read_to_string(marker).unwrap();
+    assert_eq!(
+        log.lines().filter(|line| *line == scoped_request).count(),
+        2
+    );
     assert_eq!(
         controller
             .import_state()
@@ -1580,6 +1587,43 @@ fn imported_session_loads_history_without_a_prompt() {
             .completed_turns
             .is_empty()
     );
+    assert_eq!(
+        controller
+            .thread(thread)
+            .unwrap()
+            .updated_at
+            .unwrap()
+            .to_rfc3339(),
+        "2026-01-01T00:00:00+00:00"
+    );
+    let anchors = controller.fork_anchors(thread);
+    assert_eq!(anchors.len(), 1);
+    assert!(anchors[0].label.contains("history question"));
+    let history_anchor = anchors[0].id;
+    assert!(controller.send(thread, "later question"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle" && controller.fork_anchors(thread).len() == 2
+    });
+    let child = controller
+        .fork(thread, "Imported fork", AgentId::Codex, history_anchor)
+        .expect("fork from replayed history");
+    assert_eq!(
+        texts(&controller, child, MessageKind::User),
+        ["history question"]
+    );
+    assert_eq!(
+        texts(&controller, child, MessageKind::Agent),
+        ["history answer"]
+    );
+    let child_state = controller.thread(child).unwrap();
+    assert_eq!(child_state.branch.parent, Some(thread));
+    assert_eq!(child_state.branch.anchor, Some(history_anchor));
+    let handoff = child_state.handoff.as_ref().unwrap();
+    assert_eq!(handoff.source, child);
+    assert_eq!(
+        child_state.transcript_through(handoff.anchor),
+        child_state.messages
+    );
     controller.shutdown();
 }
 
@@ -1637,6 +1681,56 @@ fn imported_session_loads_history_before_the_live_turn() {
         .expect("replayed tool");
     assert_eq!(tool.title, "History tool");
     assert_eq!(tool.status, akerflux::domain::ToolStatus::Completed);
+    controller.shutdown();
+}
+
+#[test]
+fn picker_import_reopens_the_same_session_after_restart_without_a_local_turn() {
+    let dir = temp_dir();
+    let list_cwd = workspace(&dir, "import-restart");
+    let marker = dir.path().join("import-restart-marker");
+    let store = Store::new(dir.path().join("state.json"));
+    let load_controller = || {
+        Controller::load(
+            Some(store.clone()),
+            fixture_with_list_cwd_marker("list-load-resume", list_cwd.clone(), marker.clone()),
+        )
+    };
+    let mut controller = load_controller();
+    assert!(controller.start_import(AgentId::OpenCode));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.import_state().status() == "ready"
+            && !controller.import_state().sessions.is_empty()
+    });
+    let thread = controller.select_import(0).expect("import from picker");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller
+            .thread(thread)
+            .and_then(|thread| thread.current_segment())
+            .is_some_and(|segment| segment.history_known)
+            && joined(controller, thread, MessageKind::Agent).contains("history answer")
+    });
+    let imported = controller.thread(thread).expect("imported chat");
+    assert!(imported.completed_turns.is_empty());
+    let original = imported.current_segment().unwrap().session_id.clone();
+    assert!(original.is_some());
+    controller.save().expect("save import");
+    controller.shutdown();
+    std::fs::remove_file(&marker).expect("reset fixture marker");
+
+    let mut controller = load_controller();
+    assert_eq!(
+        controller
+            .thread(thread)
+            .unwrap()
+            .current_segment()
+            .unwrap()
+            .session_id,
+        original
+    );
+    controller.connect(thread).expect("reopen imported chat");
+    let log = wait_for_marker(&marker, "session/resume", TIMEOUT);
+    assert!(!log.contains("session/new"), "{log}");
     controller.shutdown();
 }
 

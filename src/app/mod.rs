@@ -2,6 +2,7 @@
 
 mod controller;
 pub mod handoff;
+mod opencode_sessions;
 
 pub use controller::{
     ConfigChoice, ConfigControl, ConfigOption, ConfigSelection, ContextUsage, Controller,

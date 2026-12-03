@@ -9,7 +9,8 @@ flowchart LR
     App <--> Chat[chat state and turn queue]
     App <--> Sessions[session lifecycle and handoff]
     App <--> Store[(thread and settings store)]
-    App <--> Git[workspace Git diff]
+    App <--> Diff[workspace diff snapshots]
+    UI <--> Git[Git panel jobs]
     Sessions <--> ACP[ACP client and stdio transport]
     ACP <--> CLIs[OpenCode, Codex, Claude Code]
 ```
@@ -25,6 +26,7 @@ flowchart LR
 | `src/managed/` | Pinned ACP distribution catalog, bounded verified downloads, staged installation, rollback and persisted managed selection. |
 | `src/store/` | Versioned local application state, atomic writes and restoration. ACP session IDs are scoped to agent identity and workspace. |
 | `src/git_diff.rs` | Read-only Git status and diff projection for an explicit workspace. |
+| `src/git_panel.rs`, `src/ui/git_panel.rs` | Repository status, history and explicit desktop Git actions. Workers keep Git I/O off the UI thread, and the bridge scopes results to the selected workspace. |
 | `src/ui_scale.rs` | Platform window scaling. The settings store owns the persisted scale value. |
 
 Module boundaries follow responsibility. Keep leaf helpers in their owning block and compose use cases in the controller.

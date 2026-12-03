@@ -7,7 +7,10 @@
 
 mod settings;
 
-pub use settings::{AgentSetting, AgentSettings, MAX_SCALE_PERCENT, MIN_SCALE_PERCENT, UiSettings};
+pub use settings::{
+    AgentSetting, AgentSettings, MAX_SCALE_PERCENT, MIN_SCALE_PERCENT, ThreadGroupBy,
+    ThreadListSettings, ThreadSortBy, UiSettings,
+};
 
 use crate::domain::{ChatState, IdGenerator, Thread, ThreadId};
 use crate::managed::ManagedSettings;

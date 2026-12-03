@@ -1,0 +1,1057 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme, DiffFile } from "theme.slint";
+import { Icon, IconButton, Badge, Button, Divider, Field, Check } from "widgets.slint";
+import { GitDiffCard } from "diff.slint";
+
+export struct GitFileRow {
+    key: string, name: string, directory: string, path: string, status: string,
+    added: int, removed: int, staged: bool,
+}
+export struct GitCommitRow {
+    id: string, short-id: string, title: string, author: string, date: string,
+    refs: string, head: bool, chosen: bool, graph: image,
+}
+struct GitMenuRow { label: string, action: string, enabled: bool, danger: bool }
+
+export global GitPanelModel {
+    in-out property <bool> available;
+    in-out property <bool> loading;
+    in-out property <bool> busy;
+    in-out property <bool> history-mode;
+    in-out property <bool> selection-mode;
+    in-out property <int> context-revision;
+    in-out property <string> branch;
+    in-out property <[string]> branches;
+    in-out property <bool> has-head;
+    in-out property <string> head-message;
+    in-out property <bool> has-upstream;
+    in-out property <bool> has-remote;
+    in-out property <bool> has-stash;
+    in-out property <int> ahead;
+    in-out property <int> behind;
+    in-out property <int> change-count;
+    in-out property <int> staged-count;
+    in-out property <string> operation;
+    in-out property <[GitFileRow]> staged;
+    in-out property <[GitFileRow]> unstaged;
+    in-out property <[GitCommitRow]> commits;
+    in-out property <[GitFileRow]> commit-files;
+    in-out property <int> chosen-count;
+    in-out property <string> selected-file;
+    in-out property <DiffFile> diff;
+    in-out property <string> diff-label;
+    in-out property <bool> detail-loading;
+    in-out property <string> detail-status;
+    in-out property <string> status: "Select a thread to open its repository.";
+    in-out property <string> notice;
+    in-out property <bool> notice-error;
+    in-out property <string> message;
+    in-out property <bool> amend;
+    in-out property <string> dialog-title;
+    in-out property <string> dialog-description;
+    in-out property <string> dialog-placeholder;
+    in-out property <string> dialog-input;
+    in-out property <string> dialog-error;
+    in-out property <bool> dialog-danger;
+    callback action(string, string);
+    callback filter-branches(string);
+    pure callback has-message(string) -> bool;
+    pure callback reference(int, int) -> string;
+}
+
+component GitLabel inherits Text {
+    font-size: 11px;
+    color: Theme.muted;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component GitActionIcon inherits IconButton {
+    in property <bool> enabled: true;
+    in property <string> label;
+    tooltip: root.label;
+    accessible-role: button;
+    accessible-label: root.label;
+    opacity: root.enabled ? 1 : 0.4;
+}
+
+component GitMenuLine inherits Rectangle {
+    in property <GitMenuRow> item;
+    callback selected;
+    height: 28px;
+    border-radius: 4px;
+    background: touch.has-hover && root.item.enabled ? Theme.hover : transparent;
+    opacity: root.item.enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.item.label;
+    accessible-action-default => { if root.item.enabled { root.selected(); } }
+    Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.item.label;
+        color: root.item.danger ? Theme.danger : Theme.text;
+        font-size: 11px;
+    }
+    touch := TouchArea {
+        enabled: root.item.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.selected(); }
+    }
+}
+
+component GitFileLine inherits FocusScope {
+    in property <GitFileRow> file;
+    in property <bool> historical;
+    callback open(string);
+    callback menu(string, Point);
+    height: 35px;
+    accessible-role: button;
+    accessible-label: root.file.path;
+    accessible-action-default => { root.open(root.file.key); }
+    key-pressed(event) => {
+        if event.text == Key.Return || event.text == " " {
+            root.open(root.file.key);
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        background: root.file.key == GitPanelModel.selected-file ? Theme.selected
+            : row-touch.has-hover || root.has-focus ? Theme.hover : transparent;
+    }
+
+    if root.file.key == GitPanelModel.selected-file: Rectangle {
+        width: 2px;
+        height: parent.height;
+        x: 0;
+        background: Theme.accent;
+    }
+    row-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.focus(); root.open(root.file.key); }
+    }
+
+    HorizontalLayout {
+        x: 0;
+        width: parent.width;
+        padding-left: 12px;
+        padding-right: 6px;
+        spacing: 5px;
+        Icon { y: (parent.height - self.height) / 2; source: @image-url("icons/file.svg"); size: 14px; }
+        Text {
+            text: root.file.name;
+            color: Theme.text;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if root.width >= 410px && root.file.directory != "": GitLabel {
+            text: root.file.directory;
+            max-width: 90px;
+        }
+        if root.width >= 330px: GitLabel { text: "+" + root.file.added; color: Theme.add-fg; }
+        if root.width >= 330px: GitLabel { text: "−" + root.file.removed; color: Theme.del-fg; }
+        Badge {
+            y: (parent.height - self.height) / 2;
+            text: root.file.status;
+            fg: root.file.status == "A" || root.file.status == "?" ? Theme.add-fg
+                : root.file.status == "D" ? Theme.del-fg : Theme.warning;
+            bg: self.fg.with-alpha(13%);
+        }
+        if !root.historical: GitActionIcon {
+            y: (parent.height - self.height) / 2;
+            size: 23px;
+            icon-size: 14px;
+            label: root.file.staged ? "Unstage file" : "Stage file";
+            icon: root.file.staged ? @image-url("icons/minus.svg") : @image-url("icons/plus.svg");
+            enabled: !GitPanelModel.busy;
+            clicked => {
+                if self.enabled { GitPanelModel.action(root.file.staged ? "unstage" : "stage", root.file.key); }
+            }
+        }
+        if !root.historical: GitActionIcon {
+            y: (parent.height - self.height) / 2;
+            size: 23px;
+            icon-size: 14px;
+            label: "File actions";
+            icon: @image-url("icons/more.svg");
+            clicked => {
+                root.menu(root.file.key, { x: self.absolute-position.x, y: self.absolute-position.y + self.height });
+            }
+        }
+    }
+}
+
+component GitGroup inherits VerticalLayout {
+    in property <[GitFileRow]> files;
+    in property <bool> staged;
+    in-out property <bool> collapsed;
+    callback menu(string, Point);
+    HorizontalLayout {
+        height: 33px;
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 3px;
+        GitActionIcon {
+            y: (parent.height - self.height) / 2;
+            size: 22px;
+            icon-size: 12px;
+            label: root.staged ? "Toggle staged changes" : "Toggle changes";
+            icon: root.collapsed ? @image-url("icons/chevron-right.svg") : @image-url("icons/chevron-down.svg");
+            clicked => { root.collapsed = !root.collapsed; }
+        }
+        GitLabel {
+            text: root.staged ? "STAGED CHANGES" : "CHANGES";
+            font-weight: 700;
+        }
+        Badge {
+            y: (parent.height - self.height) / 2;
+            text: root.staged ? "" + GitPanelModel.staged-count : "" + root.files.length;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if root.files.length > 0: stage-group-button := Button {
+            y: (parent.height - self.height) / 2;
+            text: root.staged ? "Unstage all" : "Stage all";
+            font-size: 11px;
+            height: 23px;
+            subtle: true;
+            enabled: !GitPanelModel.busy;
+            clicked => { GitPanelModel.action(root.staged ? "unstage-all" : "stage-all", ""); }
+        }
+    }
+    if !root.collapsed: VerticalLayout {
+        spacing: 0;
+        for file in root.files: GitFileLine {
+            file: file;
+            open(key) => { GitPanelModel.action("file", key); }
+            menu(key, point) => { root.menu(key, point); }
+        }
+    }
+}
+
+component GitViewTab inherits Rectangle {
+    in property <string> title;
+    in property <bool> active;
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <int> count: -1;
+    callback selected;
+    width: content.preferred-width;
+    height: 39px;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-action-default => { root.selected(); }
+    content := HorizontalLayout {
+        padding-left: 3px;
+        padding-right: 3px;
+        spacing: 5px;
+        if root.has-icon: Icon {
+            y: (parent.height - self.height) / 2;
+            size: 13px;
+            source: root.icon;
+        }
+        Text {
+            text: root.title;
+            color: root.active ? Theme.text : tab-touch.has-hover ? Theme.text : Theme.muted;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+        if root.count >= 0: Badge { text: "" + root.count; y: (parent.height - self.height) / 2; }
+    }
+    if root.active: Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        background: Theme.accent;
+    }
+    tab-touch := TouchArea { mouse-cursor: pointer; clicked => { root.selected(); } }
+}
+
+component GitHistoryLine inherits FocusScope {
+    in property <GitCommitRow> commit;
+    in property <bool> active;
+    in property <bool> selection-mode;
+    callback open;
+    callback menu(Point);
+    height: 48px;
+    accessible-role: button;
+    accessible-label: root.commit.title;
+    accessible-action-default => { root.open(); }
+
+    key-pressed(event) => {
+        if event.text == Key.Return || event.text == " " {
+            root.open();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        background: root.active || root.commit.chosen ? Theme.selected
+            : row-touch.has-hover || root.has-focus ? Theme.hover : transparent;
+    }
+    row-touch := TouchArea { mouse-cursor: pointer; clicked => { root.focus(); root.open(); } }
+    if root.active || root.commit.chosen: Rectangle { x: 0; width: 2px; height: parent.height; background: Theme.accent; }
+    HorizontalLayout {
+        x: 0;
+        width: parent.width;
+        padding-right: 5px;
+        spacing: 5px;
+        Image { width: 48px; height: 48px; source: root.commit.graph; image-fit: contain; }
+        if root.selection-mode: GitLabel { text: root.commit.chosen ? "☑" : "☐"; font-size: 15px; color: Theme.accent; }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text { text: root.commit.title; color: Theme.text; font-size: 12px; font-weight: 600; overflow: elide; }
+            GitLabel { text: root.commit.author + (root.commit.head ? " · HEAD" : "")
+                    + (root.commit.refs != "" ? " · " + root.commit.refs : ""); }
+        }
+        if root.width >= 365px: GitLabel { text: root.commit.date; }
+        GitLabel { text: root.commit.short-id; font-family: "Adwaita Mono"; color: Theme.info; }
+        GitActionIcon {
+            y: (parent.height - self.height) / 2;
+            label: "Commit actions";
+            size: 24px;
+            icon-size: 14px;
+            icon: @image-url("icons/more.svg");
+            clicked => { root.menu({ x: self.absolute-position.x, y: self.absolute-position.y + self.height }); }
+        }
+    }
+}
+
+component GitPreview inherits VerticalLayout {
+    callback ask(string);
+    padding-left: 8px;
+    padding-right: 8px;
+    padding-top: GitPanelModel.diff.path == "" ? 0px : 6px;
+    padding-bottom: GitPanelModel.diff.path == "" ? 0px : 9px;
+    if GitPanelModel.detail-loading || GitPanelModel.detail-status != "": GitLabel {
+        height: 25px;
+        text: GitPanelModel.detail-loading ? "Loading changes…" : GitPanelModel.detail-status;
+        horizontal-alignment: center;
+    }
+    if GitPanelModel.diff.path != "": GitDiffCard {
+        file: GitPanelModel.diff;
+        label: GitPanelModel.diff-label;
+        ask(from, to) => { root.ask(GitPanelModel.reference(from, to)); }
+        close => { GitPanelModel.action("close-diff", ""); }
+    }
+}
+
+export component GitPane inherits Rectangle {
+    callback ask(string);
+    background: Theme.panel;
+    clip: true;
+    property <bool> history: GitPanelModel.history-mode;
+    property <bool> selecting <=> GitPanelModel.selection-mode;
+    property <bool> staged-collapsed;
+    property <bool> unstaged-collapsed;
+    property <string> menu-target;
+    property <[GitMenuRow]> menu-items;
+    property <length> menu-x;
+    property <length> menu-y;
+    property <string> branch-query;
+    property <string> commit-id;
+    property <GitCommitRow> selected-commit;
+    property <bool> commit-detail-open;
+    property <int> context-revision: GitPanelModel.context-revision;
+    property <int> commit-count: GitPanelModel.staged-count > 0 ? GitPanelModel.staged-count : GitPanelModel.change-count;
+    property <bool> can-commit: !GitPanelModel.busy
+        && (GitPanelModel.amend ? GitPanelModel.has-head : root.commit-count > 0)
+        && GitPanelModel.has-message(GitPanelModel.message);
+
+    changed context-revision => {
+        menu-popup.close();
+        branches-popup.close();
+        root.commit-id = "";
+        root.selected-commit = {};
+        root.commit-detail-open = false;
+        root.selecting = false;
+        root.staged-collapsed = false;
+        root.unstaged-collapsed = false;
+    }
+
+    function choose-commit(commit: GitCommitRow) {
+        if root.selecting {
+            GitPanelModel.action("pick", commit.id);
+        } else {
+            root.commit-id = commit.id;
+            root.selected-commit = commit;
+            root.commit-detail-open = false;
+            GitPanelModel.action("close-diff", "");
+        }
+    }
+
+    function toggle-selection() {
+        root.selecting = !root.selecting;
+        root.commit-detail-open = false;
+        GitPanelModel.action("clear-picks", "");
+    }
+
+    function menu(items: [GitMenuRow], target: string, point: Point) {
+        root.menu-items = items;
+        root.menu-target = target;
+        root.menu-x = clamp(point.x - root.absolute-position.x, 3px, max(3px, root.width - 211px));
+        let relative-y = point.y - root.absolute-position.y;
+        let menu-height = 8px + items.length * 28px;
+        root.menu-y = relative-y + menu-height <= root.height ? relative-y : max(3px, relative-y - menu-height - 26px);
+        menu-popup.show();
+    }
+
+    function dispatch(action: string, target: string) {
+        if action == "select-commits" {
+            root.toggle-selection();
+        } else if action == "commit-diff" {
+            root.commit-detail-open = true;
+            GitPanelModel.action(action, target);
+        } else {
+            GitPanelModel.action(action, target);
+        }
+    }
+
+    menu-popup := PopupWindow {
+        x: root.menu-x;
+        y: root.menu-y;
+        width: 206px;
+        height: 8px + root.menu-items.length * 28px;
+        Rectangle {
+            border-radius: 7px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.elevated;
+            VerticalLayout {
+                padding: 4px;
+                for item in root.menu-items: GitMenuLine {
+                    item: item;
+                    selected => {
+                        menu-popup.close();
+                        root.dispatch(item.action, root.menu-target);
+                    }
+                }
+            }
+        }
+    }
+
+    branches-popup := PopupWindow {
+        x: 8px;
+        y: 45px;
+        width: 232px;
+        height: 76px + min(210px, GitPanelModel.branches.length * 28px);
+        Rectangle {
+            border-radius: 7px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.elevated;
+            VerticalLayout {
+                padding: 6px;
+                spacing: 3px;
+                Field {
+                    text <=> root.branch-query;
+                    placeholder: "Search branches…";
+                    edited(value) => { GitPanelModel.filter-branches(value); }
+                    init => { self.focus-field(); }
+                }
+                if GitPanelModel.branches.length == 0: GitLabel { height: 25px; text: "No matching local branches."; }
+                if GitPanelModel.branches.length > 0: ScrollView {
+                    min-height: 0px;
+                    VerticalLayout {
+                        for branch in GitPanelModel.branches: Button {
+                            height: 28px;
+                            text: (branch == GitPanelModel.branch ? "✓  " : "") + branch;
+                            subtle: true;
+                            enabled: !GitPanelModel.busy && branch != GitPanelModel.branch;
+                            clicked => { branches-popup.close(); GitPanelModel.action("checkout", branch); }
+                        }
+                    }
+                }
+                Button {
+                    height: 25px;
+                    text: "Create new branch";
+                    subtle: true;
+                    enabled: !GitPanelModel.busy;
+                    clicked => { branches-popup.close(); GitPanelModel.action("new-branch", ""); }
+                }
+            }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 0;
+        if GitPanelModel.available: VerticalLayout {
+            spacing: 0;
+            HorizontalLayout {
+                height: 46px;
+                padding-left: 8px;
+                padding-right: 6px;
+                spacing: 5px;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 29px;
+                    horizontal-stretch: 1;
+                    border-color: Theme.border;
+                    border-width: 1px;
+                    border-radius: 5px;
+                    background: branch-touch.has-hover ? Theme.hover : Theme.surface;
+                    accessible-role: button;
+                    accessible-label: "Switch branch";
+                    HorizontalLayout {
+                        padding-left: 5px;
+                        padding-right: 4px;
+                        spacing: 4px;
+                        Icon {
+                            y: (parent.height - self.height) / 2; size: 14px;
+                            source: @image-url("icons/branch.svg");
+                        }
+                        Text {
+                            text: GitPanelModel.branch;
+                            color: Theme.text;
+                            font-size: 12px;
+                            font-weight: 600;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Icon {
+                            y: (parent.height - self.height) / 2; size: 11px;
+                            source: @image-url("icons/chevron-down.svg");
+                        }
+                    }
+                    branch-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        enabled: !GitPanelModel.busy;
+                        clicked => {
+                            root.branch-query = "";
+                            GitPanelModel.filter-branches("");
+                            branches-popup.show();
+                        }
+                    }
+                }
+                if root.width >= 355px: Button {
+                    y: (parent.height - self.height) / 2;
+                    text: "New branch";
+                    height: 28px;
+                    subtle: true;
+                    has-icon: true;
+                    icon: @image-url("icons/plus.svg");
+                    enabled: !GitPanelModel.busy;
+                    clicked => { GitPanelModel.action("new-branch", ""); }
+                }
+                if root.width < 355px: GitActionIcon {
+                    y: (parent.height - self.height) / 2;
+                    label: "New branch";
+                    icon: @image-url("icons/plus.svg");
+                    enabled: !GitPanelModel.busy;
+                    clicked => { if self.enabled { GitPanelModel.action("new-branch", ""); } }
+                }
+                if root.width >= 390px: GitLabel { text: "↓" + GitPanelModel.behind + "  ↑" + GitPanelModel.ahead; }
+                Button {
+                    text: "Sync";
+                    y: (parent.height - self.height) / 2;
+                    height: 28px;
+                    font-size: 11px;
+                    has-icon: root.width >= 265px;
+                    icon: @image-url("icons/refresh.svg");
+                    enabled: !GitPanelModel.busy && GitPanelModel.has-remote;
+                    clicked => { GitPanelModel.action("sync", ""); }
+                }
+                GitActionIcon {
+                    y: (parent.height - self.height) / 2;
+                    size: 23px;
+                    label: "More Git actions";
+                    icon: @image-url("icons/more.svg");
+                    clicked => {
+                        root.menu([
+                            { label: "Refresh", action: "refresh", enabled: true },
+                            { label: "Fetch", action: "fetch", enabled: GitPanelModel.has-remote && !GitPanelModel.busy },
+                            { label: "Pull", action: "pull", enabled: GitPanelModel.has-upstream && !GitPanelModel.busy },
+                            { label: "Push", action: "push", enabled: GitPanelModel.has-remote && !GitPanelModel.busy },
+                            { label: "Stash changes", action: "stash", enabled: GitPanelModel.has-head && GitPanelModel.change-count > 0 && !GitPanelModel.busy },
+                            { label: "Apply latest stash", action: "apply-stash", enabled: GitPanelModel.has-stash && !GitPanelModel.busy },
+                            { label: "Merge branch…", action: "merge", enabled: GitPanelModel.has-head && !GitPanelModel.busy },
+                            { label: "Rebase onto…", action: "rebase", enabled: GitPanelModel.has-head && !GitPanelModel.busy, danger: true },
+                        ], "", { x: self.absolute-position.x, y: self.absolute-position.y + self.height });
+                    }
+                }
+            }
+            Divider { }
+
+            VerticalLayout {
+                padding: 9px;
+                spacing: 6px;
+                HorizontalLayout {
+                    height: 17px;
+                    spacing: 4px;
+                    Text {
+                        text: "Commit message";
+                        color: Theme.text;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.width >= 245px: GitLabel {
+                        text: GitPanelModel.staged-count + " staged / " + GitPanelModel.change-count + " changed";
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 5px;
+                    Rectangle {
+                        height: 60px;
+                        horizontal-stretch: 1;
+                        border-width: 1px;
+                        border-radius: 5px;
+                        border-color: message-input.has-focus ? Theme.accent : Theme.border-strong;
+                        background: Theme.bg;
+                        clip: true;
+                        Flickable {
+                            x: 6px;
+                            y: 5px;
+                            width: parent.width - 12px;
+                            height: parent.height - 10px;
+                            mouse-drag-pan-enabled: false;
+                            content-height: message-input.height;
+                            message-input := TextInput {
+                                text <=> GitPanelModel.message;
+                                width: parent.width;
+                                height: max(parent.height, self.preferred-height);
+                                single-line: false;
+                                enabled: !GitPanelModel.busy;
+                                wrap: word-wrap;
+                                font-size: 12px;
+                                color: Theme.text;
+                                selection-background-color: Theme.selection-bg;
+                                selection-foreground-color: Theme.selection-fg;
+                                accessible-label: "Commit message";
+                                key-pressed(event) => {
+                                    if event.text == Key.Return && (event.modifiers.control || event.modifiers.meta) {
+                                        if root.can-commit { GitPanelModel.action("commit", ""); }
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
+                        }
+                        if GitPanelModel.message == "": Text {
+                            x: 6px;
+                            y: 5px;
+                            width: parent.width - 12px;
+                            text: "Describe your changes…";
+                            font-size: 12px;
+                            color: Theme.faint;
+                            overflow: elide;
+                            vertical-alignment: top;
+                        }
+                    }
+                    if root.width >= 280px: ask-agent-button := Button {
+                        y: 0;
+                        text: "Ask Agent";
+                        has-icon: root.width >= 325px;
+                        icon: @image-url("icons/sparkle.svg");
+                        enabled: GitPanelModel.change-count > 0 && !GitPanelModel.busy;
+                        clicked => { GitPanelModel.action("suggest", ""); }
+                    }
+                    if root.width < 280px: ask-agent-icon := GitActionIcon {
+                        y: 0;
+                        label: "Ask Agent";
+                        icon: @image-url("icons/sparkle.svg");
+                        enabled: GitPanelModel.change-count > 0 && !GitPanelModel.busy;
+                        clicked => { if self.enabled { GitPanelModel.action("suggest", ""); } }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    commit-button := Button {
+                        text: GitPanelModel.amend ? (root.width < 245px ? "Amend" : "Amend commit")
+                            : root.commit-count > 0 ? "Commit (" + root.commit-count + ")" : "Commit";
+                        primary: true;
+                        has-icon: root.width >= 275px;
+                        icon: @image-url("icons/check.svg");
+                        enabled: root.can-commit;
+                        accessible-role: button;
+                        accessible-action-default => { if root.can-commit { GitPanelModel.action("commit", ""); } }
+                        clicked => { GitPanelModel.action("commit", ""); }
+                    }
+                    GitActionIcon {
+                        label: "Commit options";
+                        icon: @image-url("icons/chevron-down.svg");
+                        icon-size: 13px;
+                        clicked => {
+                            root.menu([
+                                { label: "Commit and push", action: "commit-push", enabled: root.can-commit && GitPanelModel.has-remote },
+                                { label: "Commit all changes", action: "commit-all", enabled: GitPanelModel.change-count > 0 && !GitPanelModel.busy },
+                                { label: "Amend last commit", action: "amend", enabled: GitPanelModel.has-head && !GitPanelModel.busy },
+                            ], "", { x: self.absolute-position.x, y: self.absolute-position.y + self.height });
+                        }
+                    }
+                    if root.width >= 220px: Check {
+                        y: (parent.height - self.height) / 2;
+                        checked: GitPanelModel.amend;
+                        enabled: GitPanelModel.has-head && !GitPanelModel.busy;
+                        toggled(_) => { GitPanelModel.action("amend", ""); }
+                    }
+                    if root.width >= 220px: GitLabel { text: "Amend"; }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.width >= 390px: GitLabel { text: "Ctrl / ⌘ + Enter"; }
+                }
+            }
+            Divider { }
+
+            HorizontalLayout {
+                height: 39px;
+                padding-left: 10px;
+                padding-right: 8px;
+                spacing: 10px;
+                GitViewTab {
+                    title: "Changes";
+                    count: root.width >= 230px ? GitPanelModel.change-count : -1;
+                    active: !root.history;
+                    selected => { GitPanelModel.action("show-changes", ""); }
+                }
+                GitViewTab {
+                    title: "History";
+                    active: root.history;
+                    has-icon: root.width >= 225px;
+                    icon: @image-url("icons/history.svg");
+                    selected => {
+                        root.commit-detail-open = false;
+                        GitPanelModel.action("show-history", "");
+                        if root.commit-id == "" && GitPanelModel.commits.length > 0 {
+                            root.choose-commit(GitPanelModel.commits[0]);
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.width >= 305px: GitLabel { text: root.history ? "Commit graph" : "Working tree"; }
+            }
+            Divider { }
+        }
+
+        if GitPanelModel.operation != "" && GitPanelModel.available: HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 6px;
+            height: 32px;
+            spacing: 3px;
+            GitLabel { text: GitPanelModel.operation + " in progress"; horizontal-stretch: 1; color: Theme.warning; }
+            Button { text: "Continue"; height: 25px; enabled: !GitPanelModel.busy; clicked => { GitPanelModel.action("continue", ""); } }
+            Button { text: "Abort"; height: 25px; subtle: true; enabled: !GitPanelModel.busy; clicked => { GitPanelModel.action("abort", ""); } }
+        }
+
+        if GitPanelModel.notice != "": Rectangle {
+            height: min(81px, max(23px, notice-text.preferred-height + 8px));
+            clip: true;
+            background: (GitPanelModel.notice-error ? Theme.danger : Theme.info).with-alpha(12%);
+            notice-text := TextInput {
+                x: 8px;
+                y: 4px;
+                width: parent.width - 16px;
+                height: self.preferred-height;
+                read-only: true;
+                single-line: false;
+                wrap: word-wrap;
+                text: GitPanelModel.notice;
+                font-size: 11px;
+                color: GitPanelModel.notice-error ? Theme.danger : Theme.info;
+                selection-background-color: Theme.selection-bg;
+                selection-foreground-color: Theme.selection-fg;
+            }
+        }
+
+        if !GitPanelModel.available: VerticalLayout {
+            vertical-stretch: 1;
+            alignment: center;
+            padding: 12px;
+            spacing: 8px;
+            Text {
+                text: GitPanelModel.loading ? "Loading repository…" : GitPanelModel.status;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+            }
+            Button {
+                text: "Refresh";
+                subtle: true;
+                enabled: !GitPanelModel.loading;
+                clicked => { GitPanelModel.action("refresh", ""); }
+            }
+        }
+
+        if GitPanelModel.available && !root.history: ScrollView {
+            min-height: 0px;
+            min-width: 0px;
+            vertical-stretch: 1;
+            mouse-drag-pan-enabled: false;
+            content-width: self.visible-width;
+            VerticalLayout {
+                spacing: 0;
+                alignment: start;
+                ScrollView {
+                    min-width: 0px;
+                    height: min(282px, 79px
+                        + (root.staged-collapsed ? 0 : GitPanelModel.staged.length) * 35px
+                        + (root.unstaged-collapsed ? 0 : GitPanelModel.unstaged.length) * 35px);
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        alignment: start;
+                        GitGroup {
+                            files: GitPanelModel.staged;
+                            staged: true;
+                            collapsed <=> root.staged-collapsed;
+                            menu(key, point) => { root.file-menu(key, point); }
+                        }
+                        Divider { }
+                        GitGroup {
+                            files: GitPanelModel.unstaged;
+                            collapsed <=> root.unstaged-collapsed;
+                            menu(key, point) => { root.file-menu(key, point); }
+                        }
+                    }
+                }
+                if GitPanelModel.change-count == 0: GitLabel {
+                    height: 58px;
+                    text: "Working tree is clean.";
+                    horizontal-alignment: center;
+                }
+                if GitPanelModel.status != "": GitLabel {
+                    height: 24px;
+                    text: GitPanelModel.status;
+                    horizontal-alignment: center;
+                }
+                GitPreview {
+                    ask(reference) => { root.ask(reference); }
+                }
+            }
+        }
+
+        if GitPanelModel.available && root.history: ScrollView {
+            min-height: 0px;
+            min-width: 0px;
+            vertical-stretch: 1;
+            mouse-drag-pan-enabled: false;
+            content-width: self.visible-width;
+            VerticalLayout {
+                spacing: 0;
+                alignment: start;
+                HorizontalLayout {
+                    height: 36px;
+                    padding-left: 9px;
+                    padding-right: 5px;
+                    spacing: 4px;
+                    GitLabel {
+                        text: GitPanelModel.branch + (root.width >= 330px ? " · " + GitPanelModel.commits.length + " commits" : "");
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        y: (parent.height - self.height) / 2;
+                        height: 25px;
+                        font-size: 11px;
+                        text: root.selecting ? "Cancel" : root.width < 265px ? "Select" : "Select commits";
+                        clicked => { root.toggle-selection(); }
+                    }
+                    GitActionIcon {
+                        y: (parent.height - self.height) / 2;
+                        label: "History actions";
+                        size: 24px;
+                        icon: @image-url("icons/more.svg");
+                        clicked => {
+                            root.menu([
+                                { label: "Select commits to squash", action: "select-commits", enabled: true },
+                                { label: "Refresh history", action: "refresh", enabled: true },
+                            ], "", { x: self.absolute-position.x, y: self.absolute-position.y + self.height });
+                        }
+                    }
+                }
+                Divider { }
+                if root.selecting: HorizontalLayout {
+                    height: 34px;
+                    padding-left: 9px;
+                    padding-right: 6px;
+                    GitLabel { text: GitPanelModel.chosen-count + " selected"; horizontal-stretch: 1; }
+                    Button {
+                        y: (parent.height - self.height) / 2;
+                        height: 25px;
+                        text: "Squash";
+                        enabled: GitPanelModel.chosen-count >= 2 && !GitPanelModel.busy;
+                        clicked => { GitPanelModel.action("squash", ""); }
+                    }
+                }
+                if GitPanelModel.commits.length == 0: GitLabel {
+                    height: 50px;
+                    text: "No commits yet.";
+                    horizontal-alignment: center;
+                }
+                if GitPanelModel.commits.length > 0: ListView {
+                    min-width: 0px;
+                    height: min(275px, GitPanelModel.commits.length * 48px + 12px);
+                    for commit in GitPanelModel.commits: GitHistoryLine {
+                        commit: commit;
+                        selection-mode: root.selecting;
+                        active: !root.selecting && root.commit-id == commit.id;
+                        open => { root.choose-commit(commit); }
+                        menu(point) => { root.commit-menu(commit, point); }
+                    }
+                }
+                if root.commit-id != "" && !root.selecting: VerticalLayout {
+                    padding: 9px;
+                    spacing: 4px;
+                    Text {
+                        text: root.selected-commit.title;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                    GitLabel { height: 17px; text: root.selected-commit.short-id + " · " + root.selected-commit.author + " · " + root.selected-commit.date; }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        view-commit-button := Button {
+                            text: "View changes";
+                            font-size: 11px;
+                            height: 25px;
+                            clicked => { root.dispatch("commit-diff", root.commit-id); }
+                        }
+                        if root.width >= 310px: Button {
+                            text: "Revert";
+                            subtle: true;
+                            font-size: 11px;
+                            height: 25px;
+                            enabled: !GitPanelModel.busy;
+                            clicked => { GitPanelModel.action("revert", root.commit-id); }
+                        }
+                        if root.width >= 310px: Button {
+                            text: "Cherry-pick";
+                            subtle: true;
+                            font-size: 11px;
+                            height: 25px;
+                            enabled: !GitPanelModel.busy;
+                            clicked => { GitPanelModel.action("cherry", root.commit-id); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        GitActionIcon {
+                            label: "Copy commit hash";
+                            icon: @image-url("icons/copy.svg");
+                            size: 25px;
+                            clicked => { GitPanelModel.action("copy", root.commit-id); }
+                        }
+                    }
+                }
+                if root.commit-detail-open: VerticalLayout {
+                    if GitPanelModel.commit-files.length > 0: ListView {
+                        min-width: 0px;
+                        height: min(125px, GitPanelModel.commit-files.length * 35px + 12px);
+                        for file in GitPanelModel.commit-files: GitFileLine {
+                            file: file;
+                            historical: true;
+                            open(key) => { GitPanelModel.action("commit-file", key); }
+                        }
+                    }
+                    GitPreview { ask(reference) => { root.ask(reference); } }
+                }
+            }
+        }
+
+        if GitPanelModel.available: VerticalLayout {
+            Divider { }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 8px;
+                spacing: 5px;
+                height: 26px;
+                Rectangle {
+                    width: 6px; height: 6px; border-radius: 3px;
+                    y: (parent.height - self.height) / 2;
+                    background: GitPanelModel.busy || GitPanelModel.loading ? Theme.warning : Theme.success;
+                }
+                GitLabel { text: GitPanelModel.busy ? "Running…" : GitPanelModel.loading ? "Refreshing…" : "Local repository"; }
+                Rectangle { horizontal-stretch: 1; }
+                if root.width >= 245px: GitActionIcon {
+                    y: (parent.height - self.height) / 2;
+                    size: 21px;
+                    icon-size: 12px;
+                    label: "Refresh Git";
+                    icon: @image-url("icons/refresh.svg");
+                    clicked => { GitPanelModel.action("refresh", ""); }
+                }
+            }
+        }
+    }
+
+    function file-menu(key: string, point: Point) {
+        root.menu([
+            { label: "View diff", action: "file", enabled: true },
+            { label: "Discard changes…", action: "discard", enabled: !GitPanelModel.busy, danger: true },
+        ], key, point);
+    }
+
+    function commit-menu(commit: GitCommitRow, point: Point) {
+        root.commit-id = commit.id;
+        root.selected-commit = commit;
+        root.menu([
+            { label: "View changes", action: "commit-diff", enabled: true },
+            { label: "Copy hash", action: "copy", enabled: true },
+            { label: "Cherry-pick…", action: "cherry", enabled: !GitPanelModel.busy },
+            { label: "Revert commit…", action: "revert", enabled: !GitPanelModel.busy },
+            { label: "Create branch here…", action: "branch-at", enabled: !GitPanelModel.busy },
+            { label: "Reset to commit…", action: "reset", enabled: !GitPanelModel.busy, danger: true },
+        ], commit.id, point);
+    }
+}
+
+export component GitConfirmation inherits Rectangle {
+    background: Theme.scrim;
+    TouchArea { clicked => { GitPanelModel.action("cancel", ""); } }
+    FocusScope {
+        width: min(parent.width - 32px, 405px);
+        height: content.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        init => { self.focus(); }
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape {
+                GitPanelModel.action("cancel", "");
+                return accept;
+            }
+            if event.text == Key.Return {
+                GitPanelModel.action("confirm", "");
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            background: Theme.elevated;
+            border-radius: 9px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000066;
+            TouchArea { }
+            content := VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Text { text: GitPanelModel.dialog-title; color: Theme.text; font-size: 16px; font-weight: 700; }
+                Text { text: GitPanelModel.dialog-description; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+                if GitPanelModel.dialog-placeholder != "": Field {
+                    text <=> GitPanelModel.dialog-input;
+                    placeholder: GitPanelModel.dialog-placeholder;
+                    init => { self.focus-field(); }
+                }
+                if GitPanelModel.dialog-error != "": Text {
+                    text: GitPanelModel.dialog-error;
+                    font-size: 11px;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "Cancel"; subtle: true; clicked => { GitPanelModel.action("cancel", ""); } }
+                    Button { text: "Confirm"; primary: !GitPanelModel.dialog-danger; clicked => { GitPanelModel.action("confirm", ""); } }
+                }
+            }
+        }
+    }
+}

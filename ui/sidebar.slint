@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Thread, Logic } from "theme.slint";
-import { Icon, IconButton, Divider } from "widgets.slint";
+import { Theme, Thread, ThreadGroup, Settings, Logic } from "theme.slint";
+import { Icon, IconButton, Divider, Segmented } from "widgets.slint";
 
 export global AgentColors {
     public pure function of(agent: string) -> color {
@@ -105,18 +105,65 @@ component ThreadRow inherits Rectangle {
     }
 }
 
+component ListOption inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    callback chosen;
+
+    height: 26px;
+    border-radius: 5px;
+    background: option-ta.has-hover ? Theme.hover : transparent;
+    accessible-role: radio-button;
+    accessible-label: root.text;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.chosen(); }
+
+    HorizontalLayout {
+        padding-left: 5px;
+        spacing: 8px;
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 13px;
+            height: 13px;
+            border-radius: 7px;
+            border-width: 1px;
+            border-color: root.checked ? Theme.accent : Theme.faint;
+            if root.checked: Rectangle {
+                width: 5px;
+                height: 5px;
+                border-radius: 3px;
+                background: Theme.accent;
+            }
+        }
+        Text {
+            text: root.text;
+            font-size: 12px;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+    }
+
+    option-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.chosen(); }
+    }
+}
+
 export component Sidebar inherits Rectangle {
     in property <[Thread]> threads;
+    in property <[ThreadGroup]> groups;
     in-out property <int> current;
     in property <[string]> import-sources;
     callback select(int);
     callback edit(int);
     callback remove(int);
+    callback group-collapsed(string, bool);
     callback new-thread;
     callback import-from(int);
     callback open-settings;
 
-    property <string> query;
+    in-out property <string> query;
+    changed query => { thread-scroll.content-y = 0px; }
 
     background: Theme.panel;
 
@@ -148,11 +195,15 @@ export component Sidebar inherits Rectangle {
         }
 
         // Search
-        Rectangle {
+        HorizontalLayout {
             height: 40px;
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 4px;
             Rectangle {
-                x: 10px;
-                width: parent.width - 20px;
+                y: (parent.height - self.height) / 2;
+                min-width: 0px;
+                horizontal-stretch: 1;
                 height: 30px;
                 border-radius: 7px;
                 background: Theme.bg;
@@ -170,18 +221,24 @@ export component Sidebar inherits Rectangle {
                         colorize: Theme.faint;
                     }
                     Rectangle {
+                        min-width: 0px;
+                        clip: true;
                         horizontal-stretch: 1;
                         search := TextInput {
                             width: 100%;
                             height: 100%;
                             font-size: 12px;
                             color: Theme.text;
+                            selection-background-color: Theme.selection-bg;
+                            selection-foreground-color: Theme.selection-fg;
                             vertical-alignment: center;
                             single-line: true;
                             edited => { root.query = self.text; }
                         }
                         if search.text == "": Text {
                             x: 0;
+                            width: parent.width;
+                            overflow: elide;
                             text: "Search threads";
                             font-size: 12px;
                             color: Theme.faint;
@@ -190,25 +247,85 @@ export component Sidebar inherits Rectangle {
                     }
                 }
             }
+            organize-button := IconButton {
+                y: (parent.height - self.height) / 2;
+                icon: @image-url("icons/more.svg");
+                active: organize-menu.is-open || Settings.thread-group-by != 0
+                    || Settings.thread-sort-by != 1 || Settings.thread-sort-ascending;
+                accessible-role: button;
+                accessible-label: "Group and sort chats";
+                accessible-action-default => { organize-menu.show(); }
+                clicked => { organize-menu.show(); }
+            }
         }
 
-        ScrollView {
+        thread-scroll := ScrollView {
             vertical-stretch: 1;
-            VerticalLayout {
+            content-width: self.visible-width;
+            content-height: thread-list.preferred-height;
+            property <length> min-offset: min(0px, self.visible-height - self.content-height);
+            changed min-offset => { self.content-y = clamp(self.content-y, self.min-offset, 0px); }
+            thread-list := VerticalLayout {
+                x: 0;
+                y: 0;
+                width: thread-scroll.visible-width;
+                height: self.preferred-height;
+                alignment: start;
                 padding-left: 6px;
                 padding-right: 6px;
                 padding-top: 2px;
                 padding-bottom: 8px;
-                for t[i] in root.threads: VerticalLayout {
-                    if Logic.matches(t.title + " " + t.agent, root.query): ThreadRow {
-                        thread: t;
-                        selected: i == root.current;
-                        select => {
-                            root.current = i;
-                            root.select(i);
+                for group in root.groups: VerticalLayout {
+                    alignment: start;
+                    if group.title != "": group-header := Rectangle {
+                        height: group.path == "" ? 28px : 40px;
+                        border-radius: 6px;
+                        background: group-ta.has-hover ? Theme.hover : transparent;
+                        accessible-role: button;
+                        accessible-label: group.title;
+                        accessible-expanded: !group.collapsed;
+                        accessible-action-default => { root.group-collapsed(group.key, !group.collapsed); }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 6px;
+                            spacing: 6px;
+                            Icon {
+                                y: (parent.height - self.height) / 2;
+                                size: 12px;
+                                source: group.collapsed ? @image-url("icons/chevron-right.svg") : @image-url("icons/chevron-down.svg");
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: group.title;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: Theme.muted;
+                                    overflow: elide;
+                                }
+                                if group.path != "": Text {
+                                    text: group.path;
+                                    font-size: 10px;
+                                    color: Theme.faint;
+                                    overflow: elide;
+                                }
+                            }
                         }
-                        edit => { root.edit(i); }
-                        remove => { root.remove(i); }
+                        group-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.group-collapsed(group.key, !group.collapsed); }
+                        }
+                    }
+                    for index in (group.collapsed ? [] : group.rows): ThreadRow {
+                        thread: root.threads[index];
+                        selected: index == root.current;
+                        select => {
+                            root.current = index;
+                            root.select(index);
+                        }
+                        edit => { root.edit(index); }
+                        remove => { root.remove(index); }
                     }
                 }
             }
@@ -244,6 +361,64 @@ export component Sidebar inherits Rectangle {
                 settings-ta := TouchArea {
                     mouse-cursor: pointer;
                     clicked => { root.open-settings(); }
+                }
+            }
+        }
+    }
+
+    organize-menu := PopupWindow {
+        x: max(0px, root.width - self.width - 10px);
+        y: 80px;
+        width: 218px;
+        height: 228px;
+        close-policy: close-on-click-outside;
+
+        Rectangle {
+            background: Theme.elevated;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+
+            VerticalLayout {
+                padding: 6px;
+                padding-left: 8px;
+                padding-right: 8px;
+                alignment: start;
+                Text {
+                    height: 24px;
+                    text: "Group By";
+                    font-size: 11px;
+                    font-weight: 700;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+                for name[i] in ["None", "Folder", "Date", "Harness"]: ListOption {
+                    text: name;
+                    checked: Settings.thread-group-by == i;
+                    chosen => { Settings.thread-group-by = i; }
+                }
+                Divider { }
+                HorizontalLayout {
+                    height: 35px;
+                    Text {
+                        text: "Sort By";
+                        font-size: 11px;
+                        font-weight: 700;
+                        color: Theme.faint;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    sort-direction := Segmented {
+                        y: (parent.height - self.height) / 2;
+                        options: ["ASC", "DESC"];
+                        index: Settings.thread-sort-ascending ? 0 : 1;
+                        selected(index) => { Settings.thread-sort-ascending = index == 0; }
+                    }
+                }
+                for name[i] in ["Chat Name", "Date"]: ListOption {
+                    text: name;
+                    checked: Settings.thread-sort-by == i;
+                    chosen => { Settings.thread-sort-by = i; }
                 }
             }
         }

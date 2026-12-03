@@ -1,0 +1,143 @@
+use super::{AppWindow, ThreadGroup};
+use crate::agents::AgentId;
+use crate::domain::{Thread, ThreadId};
+use crate::store::{ThreadGroupBy, ThreadListSettings, ThreadSortBy, UiSettings};
+use chrono::{DateTime, Local, NaiveDate, Utc};
+use slint::{ModelRc, VecModel};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+#[derive(PartialEq, Eq)]
+struct Entry {
+    id: ThreadId,
+    title: String,
+    folder: PathBuf,
+    agent: AgentId,
+    updated_at: Option<DateTime<Utc>>,
+}
+
+impl From<&Thread> for Entry {
+    fn from(thread: &Thread) -> Self {
+        Self {
+            id: thread.id,
+            title: thread.title.clone(),
+            folder: thread.workspace.clone(),
+            agent: thread.agent,
+            updated_at: thread.updated_at,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    All,
+    Folder(PathBuf),
+    Day(Reverse<NaiveDate>),
+    UnknownDate,
+    Harness(&'static str),
+}
+
+#[derive(Default)]
+pub(super) struct ThreadList {
+    entries: Vec<Entry>,
+    settings: ThreadListSettings,
+    collapsed: BTreeSet<String>,
+    query: String,
+}
+
+impl ThreadList {
+    pub(super) fn sync(&mut self, ui: &AppWindow, threads: &[Thread], ui_settings: &UiSettings) {
+        let settings = ui_settings.thread_list;
+        let collapsed = &ui_settings.collapsed_thread_groups;
+        let entries = threads.iter().map(Entry::from).collect::<Vec<_>>();
+        let query = ui.get_thread_query().trim().to_lowercase();
+        if self.entries == entries
+            && self.settings == settings
+            && self.query == query
+            && &self.collapsed == collapsed
+        {
+            return;
+        }
+        let mut groups = BTreeMap::<Group, Vec<(usize, String)>>::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let title = entry.title.to_lowercase();
+            let harness = entry.agent.display_name();
+            if !query.is_empty() && !format!("{title} {}", harness.to_lowercase()).contains(&query)
+            {
+                continue;
+            }
+            let group = match settings.group_by {
+                ThreadGroupBy::None => Group::All,
+                ThreadGroupBy::Folder => Group::Folder(entry.folder.clone()),
+                ThreadGroupBy::Date => entry.updated_at.map_or(Group::UnknownDate, |date| {
+                    Group::Day(Reverse(date.with_timezone(&Local).date_naive()))
+                }),
+                ThreadGroupBy::Harness => Group::Harness(harness),
+            };
+            groups.entry(group).or_default().push((index, title));
+        }
+        let groups = groups
+            .into_iter()
+            .map(|(group, mut rows)| {
+                rows.sort_by(|(left, left_title), (right, right_title)| {
+                    let order = match settings.sort_by {
+                        ThreadSortBy::ChatName => left_title.cmp(right_title),
+                        ThreadSortBy::Date => {
+                            match (entries[*left].updated_at, entries[*right].updated_at) {
+                                (Some(left), Some(right)) => left.cmp(&right),
+                                (None, Some(_)) => return Ordering::Greater,
+                                (Some(_), None) => return Ordering::Less,
+                                (None, None) => Ordering::Equal,
+                            }
+                        }
+                    };
+                    let order = if settings.ascending {
+                        order
+                    } else {
+                        order.reverse()
+                    };
+                    order.then_with(|| left.cmp(right))
+                });
+                let (key, title, path) = match group {
+                    Group::All => (String::new(), String::new(), String::new()),
+                    Group::Folder(folder) => {
+                        let path = folder.display().to_string();
+                        let title = folder
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.clone());
+                        let key = format!("folder:{path}");
+                        let path = if title == path { String::new() } else { path };
+                        (key, title, path)
+                    }
+                    Group::Day(Reverse(date)) => {
+                        (format!("date:{date}"), date.to_string(), String::new())
+                    }
+                    Group::UnknownDate => {
+                        ("date:unknown".into(), "Unknown date".into(), String::new())
+                    }
+                    Group::Harness(harness) => {
+                        (format!("harness:{harness}"), harness.into(), String::new())
+                    }
+                };
+                ThreadGroup {
+                    collapsed: collapsed.contains(&key),
+                    key: key.into(),
+                    title: title.into(),
+                    path: path.into(),
+                    rows: ModelRc::new(VecModel::from(
+                        rows.into_iter()
+                            .map(|(index, _)| index as i32)
+                            .collect::<Vec<_>>(),
+                    )),
+                }
+            })
+            .collect::<Vec<_>>();
+        ui.set_thread_groups(ModelRc::new(VecModel::from(groups)));
+        self.entries = entries;
+        self.settings = settings;
+        self.collapsed.clone_from(collapsed);
+        self.query = query;
+    }
+}

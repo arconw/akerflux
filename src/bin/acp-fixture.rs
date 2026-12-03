@@ -197,6 +197,9 @@ fn main() {
             }
             "session/list" => {
                 mark(marker, "session/list");
+                if let Some(cwd) = message.pointer("/params/cwd").and_then(Value::as_str) {
+                    mark(marker, &format!("session/list cwd:{cwd}"));
+                }
                 let cursor = message
                     .pointer("/params/cursor")
                     .and_then(Value::as_str)
@@ -364,6 +367,26 @@ fn main() {
                             &mut writer,
                             &active_session,
                             &format!("load-interleaved-reply:{prompt}"),
+                        );
+                    }
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
+                if mode == "bulk" {
+                    for index in 0..400 {
+                        let text = if index % 20 < 10 {
+                            format!("transcript row {index}")
+                        } else {
+                            format!(
+                                "transcript row {index}\n\n{}",
+                                "Wrapped text. ".repeat(index % 30)
+                            )
+                        };
+                        send_update_with_id(
+                            &mut writer,
+                            &active_session,
+                            &format!("bulk-{index}"),
+                            &text,
                         );
                     }
                     respond(&mut writer, id, json!({ "stopReason": "end_turn" }));

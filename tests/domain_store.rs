@@ -562,13 +562,21 @@ fn ui_settings_restore_panels_theme_fonts_and_expansion() {
         scale_percent: 125,
         theme: "ember".into(),
         sidebar_width: 311.0,
+        collapsed_thread_groups: ["folder:/project".to_owned()].into(),
+        thread_list: akerflux::store::ThreadListSettings {
+            group_by: akerflux::store::ThreadGroupBy::Folder,
+            sort_by: akerflux::store::ThreadSortBy::ChatName,
+            ascending: true,
+        },
         right_visible: false,
         right_tab: 0,
         right_width: 377.0,
+        git_manager_enabled: true,
         chat_font_size: 12.0,
         input_font_size: 15.0,
         agent_font_size: 16.0,
         user_font_size: 17.0,
+        text_spacing_percent: 135,
         thinking_expanded: true,
         tool_expanded: true,
         thinking_lines: 5,
@@ -580,6 +588,19 @@ fn ui_settings_restore_panels_theme_fonts_and_expansion() {
     let state = PersistedState::empty(ui.clone());
     store.save(&state).expect("save UI settings");
     assert_eq!(store.load().expect("load UI settings").ui, ui);
+
+    let mut legacy = serde_json::to_value(&ui).expect("serialize UI settings");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("git_manager_enabled");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("text_spacing_percent");
+    let loaded: UiSettings = serde_json::from_value(legacy).expect("load older UI settings");
+    assert!(!loaded.git_manager_enabled);
+    assert_eq!(loaded.text_spacing_percent, 120);
 
     let mut invalid = ui;
     invalid.chat_font_size = 0.0;
@@ -598,18 +619,30 @@ fn interleaved_replay_chunks_merge_into_one_message() {
             .iter_mut()
             .find(|thread| thread.id == thread_id)
             .expect("thread");
-        assert!(thread.append_stream(ids, first, MessageKind::Agent, Some("answer"), "Hello "));
-        assert!(thread.apply_tool(
-            ids,
-            first,
-            "tool-a",
-            ToolUpdate {
-                title: Some("Read".into()),
-                status: Some(ToolStatus::Completed),
-                ..ToolUpdate::default()
-            }
-        ));
-        assert!(thread.append_stream(ids, first, MessageKind::Agent, Some("answer"), "world"));
+        assert!(
+            thread
+                .append_stream(ids, first, MessageKind::Agent, Some("answer"), "Hello ")
+                .is_some()
+        );
+        assert!(
+            thread
+                .apply_tool(
+                    ids,
+                    first,
+                    "tool-a",
+                    ToolUpdate {
+                        title: Some("Read".into()),
+                        status: Some(ToolStatus::Completed),
+                        ..ToolUpdate::default()
+                    }
+                )
+                .is_some()
+        );
+        assert!(
+            thread
+                .append_stream(ids, first, MessageKind::Agent, Some("answer"), "world")
+                .is_some()
+        );
     }
     assert_eq!(
         applied(chat.finish_turn(thread_id, first, TurnOutcome::Completed))

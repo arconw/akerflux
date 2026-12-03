@@ -1,6 +1,11 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
+export global NativePicker {
+    callback folder(string) -> string;
+    callback archive(string) -> string;
+}
+
 export component Icon inherits Image {
     in property <length> size: 16px;
     width: size;
@@ -84,6 +89,48 @@ export component Button inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
+    }
+}
+
+export component PathPicker inherits HorizontalLayout {
+    in-out property <string> path;
+    in property <string> initial-directory;
+    in property <bool> package;
+    callback picked(string);
+
+    height: 30px;
+    spacing: 6px;
+    Text {
+        min-width: 0px;
+        horizontal-stretch: 1;
+        font-family: "Adwaita Mono";
+        font-size: 11px;
+        color: Theme.muted;
+        vertical-alignment: center;
+        overflow: elide;
+        text: root.path != "" ? root.path : root.package ? "No package selected" : "No folder selected";
+    }
+    choose-folder := Button {
+        y: (parent.height - self.height) / 2;
+        text: root.package ? "Folder…" : "Browse…";
+        clicked => {
+            let path = NativePicker.folder(root.path != "" ? root.path : root.initial-directory);
+            if path != "" {
+                root.path = path;
+                root.picked(path);
+            }
+        }
+    }
+    if root.package: Button {
+        y: (parent.height - self.height) / 2;
+        text: "Archive…";
+        clicked => {
+            let path = NativePicker.archive(root.path != "" ? root.path : root.initial-directory);
+            if path != "" {
+                root.path = path;
+                root.picked(path);
+            }
+        }
     }
 }
 
@@ -318,6 +365,62 @@ export component Divider inherits Rectangle {
     background: Theme.border;
 }
 
+export component VerticalScrollbar inherits Rectangle {
+    in property <length> content-height;
+    in property <length> offset;
+    out property <bool> dragging: track.pressed;
+    callback scroll-to(float);
+    callback wheel(length);
+
+    width: 10px;
+    visible: root.content-height > root.height || track.pressed;
+
+    property <length> thumb-height: min(root.height, max(24px, root.height * root.height / max(1px, root.content-height)));
+    property <length> drag-height;
+    property <length> grab-offset;
+    property <float> drag-position;
+    property <float> position: clamp(-root.offset / max(1px, root.content-height - root.height), 0, 1);
+
+    thumb := Rectangle {
+        x: 1px;
+        width: parent.width - 2px;
+        height: track.pressed ? root.drag-height : root.thumb-height;
+        y: (parent.height - self.height) * (track.pressed ? root.drag-position : root.position);
+        border-radius: self.width / 2;
+        background: track.has-hover || track.pressed ? Theme.muted : Theme.border-strong;
+    }
+
+    track := TouchArea {
+        function seek() {
+            root.drag-position = clamp((self.mouse-y - root.grab-offset) / max(1px, root.height - root.drag-height), 0, 1);
+            root.scroll-to(root.drag-position);
+        }
+
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                root.drag-height = root.thumb-height;
+                let top = (root.height - root.drag-height) * root.position;
+                let within-thumb = self.mouse-y - top;
+                root.drag-position = root.position;
+                if within-thumb >= 0px && within-thumb <= root.drag-height {
+                    root.grab-offset = within-thumb;
+                } else {
+                    root.grab-offset = root.drag-height / 2;
+                    self.seek();
+                }
+            }
+        }
+        moved => {
+            if self.pressed { self.seek(); }
+        }
+        scroll-event(event) => {
+            if event.delta-y == 0px { return reject; }
+            root.wheel(event.delta-y);
+            return accept;
+        }
+    }
+}
+
 export component Switch inherits Rectangle {
     in-out property <bool> checked;
     callback toggled(bool);
@@ -390,6 +493,7 @@ export component Field inherits Rectangle {
     in property <string> placeholder;
     in property <bool> mono;
     callback edited(string);
+    public function focus-field() { input.focus(); }
 
     height: 30px;
     border-radius: 6px;

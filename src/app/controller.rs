@@ -6,6 +6,7 @@
 //! one place. Stale workers, stale tickets and mismatched sessions are dropped.
 
 use super::handoff::{self, HandoffPrompt};
+use super::opencode_sessions::SessionServer;
 use crate::acp::wire::{
     AvailableCommandsUpdate, CompactionStatus, CompactionUpdate, ConfigOptionUpdate,
     CurrentModeUpdate, LegacySessionModelState, SessionConfigKind, SessionConfigOption,
@@ -162,6 +163,12 @@ pub struct ImportSession {
     pub workspace: PathBuf,
     pub title: Option<String>,
     pub updated_at: Option<String>,
+}
+
+fn activity_date(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|date| date.to_utc())
 }
 
 impl ImportSession {
@@ -460,6 +467,8 @@ struct WorkerHandle {
     tx: Sender<WorkerCommand>,
     stop: Arc<AtomicBool>,
     state: RuntimeState,
+    // A live worker can queue commands before its session is ready.
+    setting_up: bool,
     join: Option<JoinHandle<()>>,
 }
 
@@ -508,6 +517,8 @@ pub struct Controller {
     compactions: HashMap<ThreadId, CompactRun>,
     diffs: HashMap<ThreadId, DiffSnapshot>,
     diff_requests: HashMap<ThreadId, DiffRequest>,
+    transcript_revisions: HashMap<ThreadId, HashMap<crate::domain::MessageId, u64>>,
+    transcript_revision_seq: u64,
     diff_tx: Sender<DiffEvent>,
     diff_rx: Receiver<DiffEvent>,
     next_diff: u64,
@@ -609,6 +620,8 @@ impl Controller {
             compactions: HashMap::new(),
             diffs: HashMap::new(),
             diff_requests: HashMap::new(),
+            transcript_revisions: HashMap::new(),
+            transcript_revision_seq: 1,
             diff_tx,
             diff_rx,
             next_diff: 1,
@@ -846,6 +859,85 @@ impl Controller {
         self.revision
     }
 
+    /// UI-only content revision for one transcript row. Rows start at zero and
+    /// advance whenever a streamed, tool or compaction update changes them.
+    /// This derived map is never persisted.
+    #[must_use]
+    pub fn transcript_revision(&self, thread: ThreadId, message: crate::domain::MessageId) -> u64 {
+        self.transcript_revisions
+            .get(&thread)
+            .and_then(|rows| rows.get(&message))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn note_transcript_change(&mut self, thread: ThreadId, message: crate::domain::MessageId) {
+        self.transcript_revision_seq = self.transcript_revision_seq.wrapping_add(1);
+        self.transcript_revisions
+            .entry(thread)
+            .or_default()
+            .insert(message, self.transcript_revision_seq);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_seed_transcript(
+        &mut self,
+        thread: ThreadId,
+        messages: Vec<crate::domain::Message>,
+    ) {
+        if let Some(thread) = self.chat.thread_mut(thread) {
+            thread.messages = messages;
+        }
+        self.transcript_revisions.remove(&thread);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_insert_transcript(
+        &mut self,
+        thread: ThreadId,
+        index: usize,
+        messages: Vec<crate::domain::Message>,
+    ) {
+        if let Some(thread) = self.chat.thread_mut(thread) {
+            let index = index.min(thread.messages.len());
+            thread.messages.splice(index..index, messages);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_edit_transcript(
+        &mut self,
+        thread: ThreadId,
+        message: crate::domain::MessageId,
+        text: impl Into<String>,
+    ) {
+        let text = text.into();
+        if let Some(thread) = self.chat.thread_mut(thread)
+            && let Some(entry) = thread.messages.iter_mut().find(|entry| entry.id == message)
+        {
+            entry.text = text;
+        }
+        self.note_transcript_change(thread, message);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_edit_transcript_kind(
+        &mut self,
+        thread: ThreadId,
+        message: crate::domain::MessageId,
+        kind: crate::domain::MessageKind,
+        text: impl Into<String>,
+    ) {
+        let text = text.into();
+        if let Some(thread) = self.chat.thread_mut(thread)
+            && let Some(entry) = thread.messages.iter_mut().find(|entry| entry.id == message)
+        {
+            entry.kind = kind;
+            entry.text = text;
+        }
+        self.note_transcript_change(thread, message);
+    }
+
     #[must_use]
     pub fn startup_error(&self) -> Option<&str> {
         self.startup_error.as_deref()
@@ -892,6 +984,29 @@ impl Controller {
     #[must_use]
     pub fn can_compact(&self, id: ThreadId) -> bool {
         self.compact_error(id).is_none()
+    }
+
+    pub(crate) fn chat_activity(&self, id: ThreadId) -> &'static str {
+        if self.compactions.contains_key(&id) {
+            return "Compacting context…";
+        }
+        let Some(segment) = self.chat.thread(id).and_then(Thread::current_segment) else {
+            return "";
+        };
+        if !self
+            .workers
+            .get(&segment.id)
+            .is_some_and(|worker| worker.state == RuntimeState::Alive && worker.setting_up)
+        {
+            return "";
+        }
+        if segment.session_id.is_none() {
+            "Connecting to agent…"
+        } else if segment.imported && !segment.history_known {
+            "Importing session…"
+        } else {
+            "Resuming session…"
+        }
     }
 
     /// Runs the explicitly advertised compact command through the ACP prompt
@@ -1027,6 +1142,10 @@ impl Controller {
     #[must_use]
     pub fn diff_snapshot(&self, id: ThreadId) -> Option<&DiffSnapshot> {
         self.diffs.get(&id)
+    }
+
+    pub(crate) fn agent_launch_provider(&self) -> LaunchProvider {
+        self.launch.clone()
     }
 
     /// Updates a chat's absolute workspace. Relative paths are rejected because
@@ -1346,6 +1465,15 @@ impl Controller {
                     },
                 );
                 let result = result.map(|install| {
+                    let _ = tx.send(ManagedEvent {
+                        agent,
+                        job,
+                        kind: ManagedEventKind::Progress {
+                            state: Phase::Checking.as_str().to_owned(),
+                            progress: 100,
+                            detail: "Running the ACP initialize check.".into(),
+                        },
+                    });
                     let login_hint = managed::login_hint(agent, &install);
                     let launch =
                         agents::launch_from_fields(&install.command, &install.args, &install.env)
@@ -1362,15 +1490,6 @@ impl Controller {
                         }
                         Err(error) => managed::check_status_with_login(Err(error), &login_hint),
                     };
-                    let _ = tx.send(ManagedEvent {
-                        agent,
-                        job,
-                        kind: ManagedEventKind::Progress {
-                            state: Phase::Checking.as_str().to_owned(),
-                            progress: 100,
-                            detail: "Running the ACP initialize check.".into(),
-                        },
-                    });
                     ManagedOutcome { install, check }
                 });
                 let _ = tx.send(ManagedEvent {
@@ -1742,14 +1861,6 @@ impl Controller {
         let agent = thread.agent;
         let workspace = thread.workspace.clone();
         let active = thread.active_segment;
-        let has_turn = |segment| {
-            self.chat.thread(id).is_some_and(|thread| {
-                thread
-                    .completed_turns
-                    .iter()
-                    .any(|turn| turn.segment == segment)
-            })
-        };
         let segment = if let Some(segment) = active {
             if self
                 .workers
@@ -1758,14 +1869,7 @@ impl Controller {
             {
                 return Ok(());
             }
-            let imported = thread
-                .segment(segment)
-                .is_some_and(|segment| !segment.history_known);
-            if (has_turn(segment) || imported)
-                && thread
-                    .segment(segment)
-                    .is_some_and(|segment| segment.session_id.is_some())
-            {
+            if thread.should_reopen_session(segment) {
                 self.reconnect(id)?;
                 return Ok(());
             }
@@ -1892,24 +1996,35 @@ impl Controller {
         self.mcp_servers = servers;
     }
 
-    /// Finished turns that can anchor a fork, oldest first.
+    /// Finished local and replayed exchanges that can anchor a fork, oldest first.
     #[must_use]
     pub fn fork_anchors(&self, id: ThreadId) -> Vec<ForkAnchor> {
         let Some(thread) = self.chat.thread(id) else {
             return Vec::new();
         };
-        thread
-            .completed_turns
-            .iter()
-            .filter(|turn| turn.outcome == TurnOutcome::Completed)
+        let mut points = thread
+            .history_fork_points()
+            .map(|(id, index, _)| (index, id))
+            .collect::<Vec<_>>();
+        points.extend(
+            thread
+                .completed_turns
+                .iter()
+                .filter(|turn| turn.outcome == TurnOutcome::Completed)
+                .filter_map(|turn| {
+                    thread
+                        .messages
+                        .iter()
+                        .position(|message| message.id == turn.prompt)
+                        .map(|index| (index, turn.id))
+                }),
+        );
+        points.sort_unstable_by_key(|(index, _)| *index);
+        points
+            .into_iter()
             .enumerate()
-            .map(|(index, turn)| {
-                let prompt = thread
-                    .messages
-                    .iter()
-                    .find(|message| message.id == turn.prompt)
-                    .map(|message| message.text.trim())
-                    .unwrap_or("");
+            .map(|(index, (prompt_index, id))| {
+                let prompt = thread.messages[prompt_index].text.trim();
                 let first_line = prompt.lines().next().unwrap_or("").trim();
                 let excerpt = if first_line.chars().count() > 64 {
                     format!("{}…", first_line.chars().take(64).collect::<String>())
@@ -1917,7 +2032,7 @@ impl Controller {
                     first_line.to_owned()
                 };
                 ForkAnchor {
-                    id: turn.id,
+                    id,
                     label: if excerpt.is_empty() {
                         format!("Turn {}", index + 1)
                     } else {
@@ -1985,6 +2100,7 @@ impl Controller {
         self.compactions.remove(&id);
         self.diffs.remove(&id);
         self.diff_requests.remove(&id);
+        self.transcript_revisions.remove(&id);
         if let Some(selected) = self.chat.selection {
             self.refresh_diff(selected);
         }
@@ -2104,6 +2220,10 @@ impl Controller {
     /// Starts listing sessions from an enabled adapter. The previous listing
     /// generation is stopped, and late results are fenced by generation.
     pub fn start_import(&mut self, agent: AgentId) -> bool {
+        self.start_import_in(agent, None)
+    }
+
+    pub fn start_import_in(&mut self, agent: AgentId, workspace: Option<PathBuf>) -> bool {
         self.stop_import_worker();
         if self
             .agents
@@ -2128,7 +2248,7 @@ impl Controller {
         let launch = self.launch.clone();
         let join = thread::Builder::new()
             .name(format!("akerflux-import-{}", agent.as_str()))
-            .spawn(move || import_main(agent, generation, launch, rx, events));
+            .spawn(move || import_main(agent, workspace, generation, launch, rx, events));
         match join {
             Ok(join) => {
                 self.import_worker = Some(ImportHandle { generation, tx });
@@ -2169,7 +2289,7 @@ impl Controller {
 
     /// Materializes one listed session. A session is identified by agent,
     /// opaque session ID and workspace; repeated imports select the existing
-    /// chat without replacing its local title or transcript.
+    /// chat and refresh its adapter metadata while keeping local edits and history.
     pub fn import_session(&mut self, index: usize) -> Result<ThreadId, String> {
         let session = self
             .import
@@ -2197,7 +2317,8 @@ impl Controller {
                 session.agent.display_name()
             ));
         }
-        if let Some(existing) = self.chat.threads.iter().find(|thread| {
+        let updated_at = session.updated_at.as_deref().and_then(activity_date);
+        if let Some(existing) = self.chat.threads.iter_mut().find(|thread| {
             thread.workspace == session.workspace
                 && thread.segments.iter().any(|segment| {
                     segment.agent == session.agent
@@ -2205,6 +2326,15 @@ impl Controller {
                 })
         }) {
             let id = existing.id;
+            if existing.current_segment().is_some_and(|segment| {
+                segment.agent == session.agent
+                    && segment.session_id.as_deref() == Some(&session.session_id)
+            }) {
+                existing.updated_at = existing.updated_at.max(updated_at);
+                if let Some(title) = &session.title {
+                    existing.apply_adapter_title(title);
+                }
+            }
             self.chat.select(id);
             self.refresh_diff(id);
             self.touch();
@@ -2218,6 +2348,7 @@ impl Controller {
             &session.workspace,
             session.agent,
         );
+        thread.updated_at = updated_at;
         let segment = thread.add_segment(ids, session.agent);
         thread.bind_imported_session(segment, session.session_id);
         threads.insert(0, thread);
@@ -2447,15 +2578,10 @@ impl Controller {
             return;
         }
 
-        let keep_binding = self.chat.thread(thread_id).is_some_and(|thread| {
-            thread
-                .completed_turns
-                .iter()
-                .any(|turn| turn.segment == ticket.segment)
-                || thread
-                    .segment(ticket.segment)
-                    .is_some_and(|segment| !segment.history_known)
-        });
+        let keep_binding = self
+            .chat
+            .thread(thread_id)
+            .is_some_and(|thread| thread.should_reopen_session(ticket.segment));
         if !keep_binding && let Some(thread) = self.chat.thread_mut(thread_id) {
             thread.unbind_session(ticket.segment);
         }
@@ -2588,6 +2714,7 @@ impl Controller {
                         tx,
                         stop,
                         state: RuntimeState::Alive,
+                        setting_up: true,
                         join: Some(join),
                     },
                 );
@@ -2601,6 +2728,7 @@ impl Controller {
                         tx,
                         stop,
                         state: RuntimeState::Failed,
+                        setting_up: false,
                         join: None,
                     },
                 );
@@ -2714,6 +2842,7 @@ impl Controller {
                 }
                 if let Some(worker) = self.workers.get_mut(&event.segment) {
                     worker.state = RuntimeState::Alive;
+                    worker.setting_up = false;
                 }
                 let state = config_state_from(config_options, modes, models);
                 let tracking = state
@@ -2834,7 +2963,7 @@ impl Controller {
                         self.apply_available_commands(thread_id, event.segment, &update)
                     }
                     SessionUpdate::SessionInfoUpdate(info) => {
-                        self.apply_session_info(thread_id, &info)
+                        self.apply_session_info(thread_id, event.segment, &info)
                     }
                     SessionUpdate::CompactionUpdate(update) => ticket.is_some_and(|ticket| {
                         self.apply_compaction_update(thread_id, ticket, &update)
@@ -2851,12 +2980,19 @@ impl Controller {
                         if !current {
                             return false;
                         }
-                        let ChatState { threads, ids, .. } = &mut self.chat;
-                        let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id)
-                        else {
-                            return false;
+                        let changed = {
+                            let ChatState { threads, ids, .. } = &mut self.chat;
+                            let Some(thread) =
+                                threads.iter_mut().find(|thread| thread.id == thread_id)
+                            else {
+                                return false;
+                            };
+                            apply_update(thread, ids, ticket, update)
                         };
-                        apply_update(thread, ids, ticket, update)
+                        if let Some(message) = changed {
+                            self.note_transcript_change(thread_id, message);
+                        }
+                        changed.is_some()
                     }
                 }
             }
@@ -2877,7 +3013,8 @@ impl Controller {
                                 self.apply_available_commands(thread_id, event.segment, update);
                         }
                         SessionUpdate::SessionInfoUpdate(info) => {
-                            titles_changed |= self.apply_session_info(thread_id, info);
+                            titles_changed |=
+                                self.apply_session_info(thread_id, event.segment, info);
                         }
                         _ => {}
                     }
@@ -3196,9 +3333,11 @@ impl Controller {
         let settled = self
             .chat
             .thread_mut(thread_id)
-            .and_then(|thread| thread.settle_compaction(kind, text.clone()))
-            .is_some();
-        if !settled {
+            .and_then(|thread| thread.settle_compaction(kind, text.clone()));
+        if let Some(message) = settled {
+            self.note_transcript_change(thread_id, message);
+        }
+        if settled.is_none() {
             self.push_notice(thread_id, kind, text);
         }
         match self.chat.finish_turn(thread_id, ticket, outcome) {
@@ -3228,12 +3367,16 @@ impl Controller {
             handoff::remove(&file);
         }
         let settled = compaction
-            && self
-                .chat
-                .thread_mut(thread_id)
-                .and_then(|thread| thread.settle_compaction(MessageKind::Error, message.clone()))
-                .is_some();
-        if !settled {
+            .then(|| {
+                self.chat.thread_mut(thread_id).and_then(|thread| {
+                    thread.settle_compaction(MessageKind::Error, message.clone())
+                })
+            })
+            .flatten();
+        if let Some(message) = settled {
+            self.note_transcript_change(thread_id, message);
+        }
+        if settled.is_none() {
             self.push_notice(thread_id, MessageKind::Error, message);
         }
         match self
@@ -3316,9 +3459,12 @@ impl Controller {
             return was_alive;
         };
         if compaction == Some(ticket) {
-            self.chat.thread_mut(thread_id).and_then(|thread| {
+            let settled = self.chat.thread_mut(thread_id).and_then(|thread| {
                 thread.settle_compaction(MessageKind::Notice, "Compaction interrupted.")
             });
+            if let Some(message) = settled {
+                self.note_transcript_change(thread_id, message);
+            }
         }
         if let Some(file) = self.chat.thread_mut(thread_id).and_then(|thread| {
             thread.settle_handoff(
@@ -3349,14 +3495,24 @@ impl Controller {
     fn apply_session_info(
         &mut self,
         thread_id: ThreadId,
+        segment: SegmentId,
         info: &acp::wire::SessionInfoUpdate,
     ) -> bool {
-        let Some(title) = info.title.value() else {
+        let Some(thread) = self
+            .chat
+            .thread_mut(thread_id)
+            .filter(|thread| thread.active_segment == Some(segment))
+        else {
             return false;
         };
-        self.chat
-            .thread_mut(thread_id)
-            .is_some_and(|thread| thread.apply_adapter_title(title))
+        let title_changed = info
+            .title
+            .value()
+            .is_some_and(|title| thread.apply_adapter_title(title));
+        let updated_at = info.updated_at.value().and_then(|date| activity_date(date));
+        let previous = thread.updated_at;
+        thread.updated_at = previous.max(updated_at);
+        title_changed || previous != thread.updated_at
     }
 
     fn apply_available_commands(
@@ -3957,12 +4113,10 @@ fn apply_update(
     ids: &mut IdGenerator,
     ticket: TurnTicket,
     update: SessionUpdate,
-) -> bool {
+) -> Option<crate::domain::MessageId> {
     match update {
         SessionUpdate::AgentMessageChunk(chunk) => {
-            let Some(text) = content_text(&chunk.content) else {
-                return false;
-            };
+            let text = content_text(&chunk.content)?;
             thread.append_stream(
                 ids,
                 ticket,
@@ -3976,9 +4130,7 @@ fn apply_update(
             )
         }
         SessionUpdate::AgentThoughtChunk(chunk) => {
-            let Some(text) = content_text(&chunk.content) else {
-                return false;
-            };
+            let text = content_text(&chunk.content)?;
             thread.append_stream(
                 ids,
                 ticket,
@@ -4033,10 +4185,10 @@ fn apply_update(
             acp::wire::PlanUpdateContent::Items(items) => {
                 thread.set_plan(ids, ticket, plan_text(&items.entries))
             }
-            _ => false,
+            _ => None,
         },
-        SessionUpdate::UserMessageChunk(_) => false,
-        _ => false,
+        SessionUpdate::UserMessageChunk(_) => None,
+        _ => None,
     }
 }
 
@@ -4310,6 +4462,7 @@ struct ImportProblem {
 
 fn import_main(
     agent: AgentId,
+    workspace: Option<PathBuf>,
     generation: u64,
     launch: LaunchProvider,
     commands: Receiver<ImportCommand>,
@@ -4321,7 +4474,7 @@ fn import_main(
             unsupported: false,
         })?;
         let launch_command = launch.command.clone();
-        let connection = Connection::spawn(launch).map_err(|error| ImportProblem {
+        let connection = Connection::spawn(launch.clone()).map_err(|error| ImportProblem {
             message: error.to_string(),
             unsupported: false,
         })?;
@@ -4335,6 +4488,25 @@ fn import_main(
                 });
             }
         };
+        // OpenCode 1.x scopes ACP session/list to the process project even without cwd.
+        if workspace.is_none()
+            && agent == AgentId::OpenCode
+            && launch.args.first().is_some_and(|arg| arg == "acp")
+            && initialized.agent_info.as_ref().is_some_and(|info| {
+                info.name.eq_ignore_ascii_case("opencode")
+                    && semver::Version::parse(&info.version).is_ok_and(|version| version.major == 1)
+            })
+        {
+            let _ = connection.shutdown();
+            let problem = |message| ImportProblem {
+                message: format!("Could not list OpenCode sessions across folders: {message}"),
+                unsupported: false,
+            };
+            let server = SessionServer::start(&launch, IMPORT_TIMEOUT).map_err(problem)?;
+            return import_pages(&commands, &events, generation, |cursor| {
+                server.page(cursor).map_err(problem)
+            });
+        }
         if initialized
             .agent_capabilities
             .session_capabilities
@@ -4350,44 +4522,17 @@ fn import_main(
                 unsupported: true,
             });
         }
-        let mut cursor: Option<String> = None;
-        loop {
-            match import_page(&connection, agent, &launch_command, cursor.as_deref()) {
-                Ok((sessions, next_cursor)) => {
-                    cursor = next_cursor.clone();
-                    if events
-                        .send(ImportEvent {
-                            generation,
-                            kind: ImportEventKind::Page {
-                                sessions,
-                                next_cursor,
-                            },
-                        })
-                        .is_err()
-                    {
-                        let _ = connection.shutdown();
-                        return Ok(());
-                    }
-                }
-                Err(problem) => {
-                    let _ = connection.shutdown();
-                    let _ = events.send(ImportEvent {
-                        generation,
-                        kind: ImportEventKind::Problem {
-                            message: problem.message,
-                            unsupported: problem.unsupported,
-                        },
-                    });
-                    return Ok(());
-                }
-            }
-            match commands.recv() {
-                Ok(ImportCommand::Next) => {}
-                Ok(ImportCommand::Shutdown) | Err(_) => break,
-            }
-        }
+        let result = import_pages(&commands, &events, generation, |cursor| {
+            import_page(
+                &connection,
+                agent,
+                &launch_command,
+                workspace.as_deref(),
+                cursor,
+            )
+        });
         let _ = connection.shutdown();
-        Ok(())
+        result
     })();
     if let Err(problem) = result {
         let _ = events.send(ImportEvent {
@@ -4400,14 +4545,42 @@ fn import_main(
     }
 }
 
+fn import_pages(
+    commands: &Receiver<ImportCommand>,
+    events: &Sender<ImportEvent>,
+    generation: u64,
+    mut page: impl FnMut(Option<&str>) -> Result<(Vec<ImportSession>, Option<String>), ImportProblem>,
+) -> Result<(), ImportProblem> {
+    let mut cursor = None;
+    loop {
+        let (sessions, next_cursor) = page(cursor.as_deref())?;
+        cursor = next_cursor.clone();
+        if events
+            .send(ImportEvent {
+                generation,
+                kind: ImportEventKind::Page {
+                    sessions,
+                    next_cursor,
+                },
+            })
+            .is_err()
+            || cursor.is_none()
+            || !matches!(commands.recv(), Ok(ImportCommand::Next))
+        {
+            return Ok(());
+        }
+    }
+}
+
 fn import_page(
     connection: &Connection,
     agent: AgentId,
     command: &Path,
+    workspace: Option<&Path>,
     cursor: Option<&str>,
 ) -> Result<(Vec<ImportSession>, Option<String>), ImportProblem> {
     let response = connection
-        .list_sessions(None, cursor, IMPORT_TIMEOUT)
+        .list_sessions(workspace, cursor, IMPORT_TIMEOUT)
         .map_err(|error| {
             let unsupported = rpc_code(&error) == Some(-32601);
             let message = if unsupported {
@@ -4423,9 +4596,21 @@ fn import_page(
                 unsupported,
             }
         })?;
+    let canonical_workspace = workspace.and_then(|path| path.canonicalize().ok());
     let sessions = response
         .sessions
         .into_iter()
+        .filter(|session| {
+            workspace.is_none_or(|path| {
+                session.cwd == path
+                    || canonical_workspace.as_ref().is_some_and(|canonical| {
+                        session
+                            .cwd
+                            .canonicalize()
+                            .is_ok_and(|reported| *canonical == reported)
+                    })
+            })
+        })
         .map(|session| import_session_from(agent, session))
         .collect::<Result<Vec<_>, _>>()?;
     Ok((sessions, response.next_cursor))

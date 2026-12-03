@@ -3,10 +3,36 @@
 
 use crate::agents::AgentId;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub const MIN_SCALE_PERCENT: i32 = 75;
 pub const MAX_SCALE_PERCENT: i32 = 150;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadGroupBy {
+    #[default]
+    None,
+    Folder,
+    Date,
+    Harness,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadSortBy {
+    ChatName,
+    #[default]
+    Date,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThreadListSettings {
+    pub group_by: ThreadGroupBy,
+    pub sort_by: ThreadSortBy,
+    pub ascending: bool,
+}
 
 /// Interface settings owned by the settings task. The prototype's `ui-scale`
 /// file is the only pre-store value and is migrated on first load.
@@ -17,13 +43,17 @@ pub struct UiSettings {
     pub scale_percent: i32,
     pub theme: String,
     pub sidebar_width: f32,
+    pub thread_list: ThreadListSettings,
+    pub collapsed_thread_groups: BTreeSet<String>,
     pub right_visible: bool,
     pub right_tab: i32,
     pub right_width: f32,
+    pub git_manager_enabled: bool,
     pub chat_font_size: f32,
     pub input_font_size: f32,
     pub agent_font_size: f32,
     pub user_font_size: f32,
+    pub text_spacing_percent: i32,
     pub thinking_expanded: bool,
     pub tool_expanded: bool,
     pub thinking_lines: usize,
@@ -37,13 +67,17 @@ impl Default for UiSettings {
             scale_percent: 100,
             theme: "midnight".into(),
             sidebar_width: 272.0,
+            thread_list: ThreadListSettings::default(),
+            collapsed_thread_groups: BTreeSet::new(),
             right_visible: true,
             right_tab: 1,
             right_width: 420.0,
+            git_manager_enabled: false,
             chat_font_size: 13.0,
             input_font_size: 14.0,
             agent_font_size: 14.0,
             user_font_size: 14.0,
+            text_spacing_percent: 120,
             thinking_expanded: false,
             tool_expanded: false,
             thinking_lines: 3,
@@ -84,6 +118,9 @@ impl UiSettings {
                 "scale {} must be {MIN_SCALE_PERCENT}..={MAX_SCALE_PERCENT} in steps of 5",
                 self.scale_percent
             ));
+        }
+        if !(100..=160).contains(&self.text_spacing_percent) || self.text_spacing_percent % 5 != 0 {
+            return Err("text spacing must be 100..=160 in steps of 5".into());
         }
         for (name, value) in [
             ("sidebar width", self.sidebar_width),

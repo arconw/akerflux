@@ -1,10 +1,13 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme, Logic, ImportRow } from "theme.slint";
-import { Icon, IconButton, Button, Badge, Divider } from "widgets.slint";
+import { Icon, IconButton, Button, Badge, Divider, PathPicker, Segmented } from "widgets.slint";
 
 export component ImportDialog inherits Rectangle {
     in property <string> agent;
-    // "loading" | "loading-more" | "ready" | "empty" | "error" | "unsupported"
+    in-out property <int> scope;
+    in-out property <string> folder;
+    in property <string> current-folder;
+    // "choose-folder" | "loading" | "loading-more" | "ready" | "empty" | "error" | "unsupported"
     in property <string> status;
     in property <string> error;
     in property <bool> can-more;
@@ -13,6 +16,7 @@ export component ImportDialog inherits Rectangle {
     callback more;
     callback select(int);
     callback retry;
+    callback scope-changed;
 
     background: Theme.scrim;
 
@@ -86,6 +90,23 @@ export component ImportDialog inherits Rectangle {
                 padding: 20px;
                 spacing: 12px;
 
+                folder-scope := Segmented {
+                    options: ["Current folder", "Choose folder", "All"];
+                    index <=> root.scope;
+                    selected(index) => { root.scope-changed(); }
+                }
+                if root.scope == 0: Text {
+                    text: root.current-folder;
+                    font-size: 11px;
+                    color: Theme.muted;
+                    overflow: elide;
+                }
+                if root.scope == 1: PathPicker {
+                    path <=> root.folder;
+                    initial-directory: root.current-folder;
+                    picked(path) => { root.scope-changed(); }
+                }
+
                 if root.status == "loading": Text {
                     text: "Loading sessions…";
                     font-size: 13px;
@@ -94,7 +115,9 @@ export component ImportDialog inherits Rectangle {
                 }
 
                 if root.status == "empty": Text {
-                    text: "This adapter reported no sessions for import.";
+                    text: root.can-more ? "No matching sessions on this page."
+                        : root.scope == 2 ? "This adapter reported no sessions for import."
+                        : "No sessions found in this folder.";
                     font-size: 13px;
                     color: Theme.muted;
                     wrap: word-wrap;

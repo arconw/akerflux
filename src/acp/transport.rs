@@ -1301,7 +1301,6 @@ impl Connection {
         )
     }
 
-    /// Sets one advertised session configuration option by its stable ID.
     /// Sets a session title through the unstable `session/set_title` method.
     /// Only call this after the agent advertised `sessionCapabilities.title`.
     pub fn set_session_title(
@@ -1318,6 +1317,7 @@ impl Connection {
         self.start_request(method, &params)
     }
 
+    /// Sets one advertised session configuration option by its stable ID.
     pub fn set_session_config_option(
         &self,
         session_id: &crate::acp::wire::SessionId,

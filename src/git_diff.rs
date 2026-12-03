@@ -162,15 +162,15 @@ fn branch(workspace: &Path, head: bool) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct StatusEntry {
-    path: Vec<u8>,
-    original: Option<Vec<u8>>,
-    index: u8,
-    worktree: u8,
-    untracked: bool,
+pub(crate) struct StatusEntry {
+    pub path: Vec<u8>,
+    pub original: Option<Vec<u8>>,
+    pub index: u8,
+    pub worktree: u8,
+    pub untracked: bool,
 }
 
-fn status(root: &Path) -> Result<(Vec<StatusEntry>, bool), String> {
+pub(crate) fn status(root: &Path) -> Result<(Vec<StatusEntry>, bool), String> {
     let args = vec![
         OsString::from("-C"),
         root.as_os_str().to_owned(),
@@ -376,7 +376,7 @@ fn has_hunks(file: &DiffFile) -> bool {
     })
 }
 
-fn diff_for_paths(
+pub(crate) fn diff_for_paths(
     args: &[OsString],
     path: String,
     renamed: Option<&str>,
@@ -597,7 +597,7 @@ fn hunk_start(header: &str) -> Option<(u32, u32)> {
     Some((old, new))
 }
 
-fn untracked_diff(
+pub(crate) fn untracked_diff(
     path: &Path,
     shown: String,
     remaining_lines: usize,
@@ -757,7 +757,7 @@ fn run_diff(args: &[OsString]) -> Result<(Vec<u8>, bool), String> {
     run_bounded(args, MAX_DIFF_BYTES)
 }
 
-fn run_bounded(args: &[OsString], limit: usize) -> Result<(Vec<u8>, bool), String> {
+pub(crate) fn run_bounded(args: &[OsString], limit: usize) -> Result<(Vec<u8>, bool), String> {
     let mut command = Command::new("git");
     command
         .args(args)
@@ -807,7 +807,7 @@ fn run_bounded(args: &[OsString], limit: usize) -> Result<(Vec<u8>, bool), Strin
     Ok((bytes, cut_off))
 }
 
-fn command(workspace: &Path) -> Command {
+pub(crate) fn command(workspace: &Path) -> Command {
     let mut command = Command::new("git");
     command.arg("-C").arg(workspace);
     sanitize_environment(&mut command);
@@ -821,9 +821,24 @@ fn sanitize_environment(command: &mut Command) {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_EXTERNAL_DIFF")
         .env_remove("GIT_DIFF_OPTS");
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        command.env_remove(name);
+    }
 }
 
-fn display_path(path: &[u8]) -> String {
+pub(crate) fn display_path(path: &[u8]) -> String {
     String::from_utf8_lossy(path).into_owned()
 }
 
@@ -831,7 +846,7 @@ fn display_path(path: &[u8]) -> String {
 /// repository top level, so glob or magic characters are never interpreted and
 /// the meaning does not depend on the command's working directory.
 #[cfg(unix)]
-fn literal_pathspec(path: &[u8]) -> OsString {
+pub(crate) fn literal_pathspec(path: &[u8]) -> OsString {
     use std::os::unix::ffi::OsStrExt;
     let mut spec = b":(top,literal)".to_vec();
     spec.extend_from_slice(path);
@@ -839,30 +854,30 @@ fn literal_pathspec(path: &[u8]) -> OsString {
 }
 
 #[cfg(not(unix))]
-fn literal_pathspec(path: &[u8]) -> OsString {
+pub(crate) fn literal_pathspec(path: &[u8]) -> OsString {
     OsString::from(format!(":(top,literal){}", display_path(path)))
 }
 
 #[cfg(unix)]
-fn path_os(path: &[u8]) -> OsString {
+pub(crate) fn path_os(path: &[u8]) -> OsString {
     use std::os::unix::ffi::OsStrExt;
     OsStr::from_bytes(path).to_owned()
 }
 
 #[cfg(not(unix))]
-fn path_os(path: &[u8]) -> OsString {
+pub(crate) fn path_os(path: &[u8]) -> OsString {
     OsString::from(display_path(path))
 }
 
 #[cfg(unix)]
-fn output_path(bytes: &[u8]) -> Option<PathBuf> {
+pub(crate) fn output_path(bytes: &[u8]) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     (!bytes.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(bytes)))
 }
 
 #[cfg(not(unix))]
-fn output_path(bytes: &[u8]) -> Option<PathBuf> {
+pub(crate) fn output_path(bytes: &[u8]) -> Option<PathBuf> {
     let text = String::from_utf8_lossy(bytes);
     let text = text.trim_end_matches(['\r', '\n']);
     (!text.is_empty()).then(|| PathBuf::from(text))

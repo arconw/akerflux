@@ -43,6 +43,8 @@ pub struct Segment {
     pub session_id: Option<String>,
     #[serde(default)]
     pub history_known: bool,
+    #[serde(default)]
+    pub imported: bool,
     pub generation: u64,
 }
 
@@ -54,6 +56,7 @@ impl Segment {
             agent,
             session_id: None,
             history_known: false,
+            imported: false,
             generation: 1,
         }
     }
@@ -68,6 +71,7 @@ impl Segment {
     pub fn bind_imported_session(&mut self, session_id: impl Into<String>) {
         self.session_id = Some(session_id.into());
         self.history_known = false;
+        self.imported = true;
     }
 
     /// Invalidates work started against the previous session binding. Callers
@@ -227,6 +231,8 @@ pub struct Thread {
     pub title_edited: bool,
     pub workspace: PathBuf,
     pub agent: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub segments: Vec<Segment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,6 +270,7 @@ impl Thread {
             title_edited: false,
             workspace: workspace.into(),
             agent,
+            updated_at: Some(chrono::Utc::now()),
             segments: Vec::new(),
             active_segment: None,
             messages: Vec::new(),
@@ -394,14 +401,45 @@ impl Thread {
         let Some(anchor) = anchor else {
             return &self.messages;
         };
-        match self
+        let end = self
             .messages
             .iter()
             .rposition(|message| message.turn == Some(anchor))
-        {
-            Some(index) => &self.messages[..=index],
-            None => &[],
-        }
+            .map(|index| index + 1)
+            .or_else(|| {
+                self.history_fork_points()
+                    .find(|(id, _, _)| *id == anchor)
+                    .map(|(_, _, end)| end)
+            });
+        end.map_or(&[], |end| &self.messages[..end])
+    }
+
+    /// ACP history carries messages without local turn IDs. A replayed prompt
+    /// followed by an answer can use its message ID as a stable fork anchor;
+    /// message and turn IDs come from the same allocator.
+    pub(crate) fn history_fork_points(&self) -> impl Iterator<Item = (TurnId, usize, usize)> + '_ {
+        self.messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, prompt)| {
+                if prompt.turn.is_some() || prompt.kind != MessageKind::User {
+                    return None;
+                }
+                let start = index + 1;
+                let end = start
+                    + self.messages[start..]
+                        .iter()
+                        .take_while(|message| {
+                            message.turn.is_none() && message.kind != MessageKind::User
+                        })
+                        .count();
+                self.messages[start..end]
+                    .iter()
+                    .any(|message| {
+                        message.kind == MessageKind::Agent && !message.text.trim().is_empty()
+                    })
+                    .then_some((TurnId::new(prompt.id.get()), index, end))
+            })
     }
 
     /// Creates an independent thread whose transcript and anchors end at the
@@ -416,24 +454,27 @@ impl Thread {
         anchor: TurnId,
         agent: AgentId,
     ) -> Option<Self> {
-        let anchor_index = source
-            .messages
-            .iter()
-            .rposition(|message| message.turn == Some(anchor))?;
-        let anchor_turn = source
-            .completed_turns
-            .iter()
-            .find(|turn| turn.id == anchor)?;
-        if anchor_turn.outcome != TurnOutcome::Completed {
-            return None;
-        }
+        let anchor_turn = source.completed_turns.iter().find(|turn| turn.id == anchor);
+        let end = match anchor_turn {
+            Some(turn) if turn.outcome == TurnOutcome::Completed => source
+                .messages
+                .iter()
+                .rposition(|message| message.turn == Some(anchor))
+                .map(|index| index + 1),
+            Some(_) => None,
+            None => source
+                .history_fork_points()
+                .find(|(id, _, _)| *id == anchor)
+                .map(|(_, _, end)| end),
+        }?;
+        let transcript = &source.messages[..end];
         let mut thread = Self::new(id, title, source.workspace.clone(), agent);
         thread.branch = Branch {
             parent: Some(source.id),
             anchor: Some(anchor),
         };
         let mut ids_by_message = HashMap::new();
-        for message in &source.messages[..=anchor_index] {
+        for message in transcript {
             let mut copy = message.clone();
             copy.id = ids.message();
             ids_by_message.insert(message.id, copy.id);
@@ -453,20 +494,27 @@ impl Thread {
                 break;
             }
         }
-        if !thread.completed_turns.iter().any(|turn| turn.id == anchor) {
+        if anchor_turn.is_some() && !thread.completed_turns.iter().any(|turn| turn.id == anchor) {
             return None;
         }
-        if !source
-            .transcript_through(Some(anchor))
-            .iter()
-            .any(|message| {
-                matches!(message.kind, MessageKind::User | MessageKind::Agent)
-                    && !message.text.trim().is_empty()
-            })
-        {
+        if !transcript.iter().any(|message| {
+            matches!(message.kind, MessageKind::User | MessageKind::Agent)
+                && !message.text.trim().is_empty()
+        }) {
             return Some(thread);
         }
-        thread.handoff = Some(ContextHandoff::pending(source.id, Some(anchor)));
+        let (handoff_source, handoff_anchor) = if anchor_turn.is_some() {
+            (source.id, anchor)
+        } else {
+            // Replayed prompts get new message IDs in the child. Keep the
+            // handoff tied to its copied prefix even if the parent is deleted.
+            let prompt = ids_by_message.get(&MessageId::new(anchor.get()))?;
+            (id, TurnId::new(prompt.get()))
+        };
+        thread.handoff = Some(ContextHandoff::pending(
+            handoff_source,
+            Some(handoff_anchor),
+        ));
         Some(thread)
     }
 
@@ -554,7 +602,17 @@ impl Thread {
         self.segment_mut(segment).is_some_and(|segment| {
             segment.session_id = None;
             segment.history_known = false;
+            segment.imported = false;
             true
+        })
+    }
+
+    pub(crate) fn should_reopen_session(&self, id: SegmentId) -> bool {
+        self.segment(id).is_some_and(|segment| {
+            segment.session_id.is_some()
+                && (segment.imported
+                    || !segment.history_known
+                    || self.completed_turns.iter().any(|turn| turn.segment == id))
         })
     }
 
@@ -656,6 +714,7 @@ impl Thread {
     /// Starts a prompt or queues it when the thread is busy. The queue accepts
     /// work while cancelling as well, so nothing is lost during send-now.
     pub fn send(&mut self, ids: &mut IdGenerator, text: impl Into<String>) -> SendOutcome {
+        self.updated_at = Some(chrono::Utc::now());
         let text = text.into();
         if self.status == ThreadStatus::Idle {
             SendOutcome::Started(self.begin_turn(ids, text))
@@ -827,9 +886,9 @@ impl Thread {
         kind: MessageKind,
         stream_id: Option<&str>,
         text: &str,
-    ) -> bool {
+    ) -> Option<MessageId> {
         if !self.is_current(ticket) || !matches!(kind, MessageKind::Agent | MessageKind::Thinking) {
-            return false;
+            return None;
         }
         let existing = self.messages.iter_mut().rev().find(|message| {
             message.turn == Some(ticket.turn)
@@ -842,18 +901,24 @@ impl Thread {
         });
         if let Some(message) = existing {
             message.text.push_str(text);
-            return true;
+            return Some(message.id);
         }
         let mut message = Message::new(ids.message(), Some(ticket.turn), kind, text.to_owned());
         message.stream_id = stream_id.map(ToOwned::to_owned);
+        let id = message.id;
         self.messages.push(message);
-        true
+        Some(id)
     }
 
     /// Replaces the active turn's plan with the adapter's full checklist.
-    pub fn set_plan(&mut self, ids: &mut IdGenerator, ticket: TurnTicket, text: String) -> bool {
+    pub fn set_plan(
+        &mut self,
+        ids: &mut IdGenerator,
+        ticket: TurnTicket,
+        text: String,
+    ) -> Option<MessageId> {
         if !self.is_current(ticket) {
-            return false;
+            return None;
         }
         if let Some(message) =
             self.messages.iter_mut().rev().find(|message| {
@@ -861,12 +926,13 @@ impl Thread {
             })
         {
             message.text = text;
-            return true;
+            return Some(message.id);
         }
         let mut message = Message::new(ids.message(), Some(ticket.turn), MessageKind::Plan, text);
         message.stream_id = Some("plan".into());
+        let id = message.id;
         self.messages.push(message);
-        true
+        Some(id)
     }
 
     /// Creates or updates a tool entry by its adapter tool-call ID. Updates are
@@ -877,7 +943,7 @@ impl Thread {
         ticket: TurnTicket,
         tool_call_id: &str,
         update: ToolUpdate,
-    ) -> bool {
+    ) -> Option<MessageId> {
         let ToolUpdate {
             title,
             status,
@@ -886,7 +952,7 @@ impl Thread {
             raw_output,
         } = update;
         if !self.is_current(ticket) {
-            return false;
+            return None;
         }
         if let Some(message) = self.messages.iter_mut().rev().find(|message| {
             message.turn == Some(ticket.turn)
@@ -940,7 +1006,7 @@ impl Thread {
             if let Some(text) = text {
                 message.text = text;
             }
-            return true;
+            return Some(message.id);
         }
         let mut message = Message::new(
             ids.message(),
@@ -955,8 +1021,9 @@ impl Thread {
             raw_input,
             raw_output,
         });
+        let id = message.id;
         self.messages.push(message);
-        true
+        Some(id)
     }
 
     /// Adds a local error, notice or stop entry. It is attached to the active
@@ -996,15 +1063,27 @@ impl Thread {
     /// Drops session bindings that never produced a turn. Adapters such as
     /// Codex do not persist a thread until its first turn, so such an ID cannot
     /// be resumed and carries no remote context to preserve. Imported sessions
-    /// (`history_known == false`) keep their binding even before a local turn.
+    /// keep their binding even before a local turn.
     pub fn discard_unturned_sessions(&mut self) {
         let turned = self
             .completed_turns
             .iter()
             .map(|turn| turn.segment)
             .collect::<HashSet<_>>();
+        // Older stores identify an untouched, already replayed import by its
+        // turnless transcript and single session.
+        let replayed_import = self.branch.parent.is_none()
+            && self.segments.len() == 1
+            && turned.is_empty()
+            && self.messages.iter().any(|message| {
+                message.turn.is_none()
+                    && matches!(message.kind, MessageKind::User | MessageKind::Agent)
+            });
         for segment in &mut self.segments {
-            if segment.history_known && !turned.contains(&segment.id) {
+            if replayed_import && segment.session_id.is_some() {
+                segment.imported = true;
+            }
+            if segment.history_known && !segment.imported && !turned.contains(&segment.id) {
                 segment.session_id = None;
                 segment.history_known = false;
             }

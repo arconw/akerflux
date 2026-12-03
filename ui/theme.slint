@@ -13,7 +13,7 @@ export struct MarkdownRow {
 }
 
 export struct MarkdownBlock {
-    // "paragraph" | "heading" | "quote" | "code" | "table" | "rule"
+    // "paragraph" | "list-item" | "heading" | "quote" | "code" | "table" | "rule"
     kind: string,
     // Raw code contents; other blocks use rich-text.
     text: string,
@@ -24,6 +24,8 @@ export struct MarkdownBlock {
 }
 
 export struct ChatItem {
+    // Stable MessageId; expansion overrides are keyed by it.
+    id: string,
     kind: ItemKind,
     text: string,
     blocks: [MarkdownBlock],
@@ -35,6 +37,12 @@ export struct ChatItem {
     status: string,
     // short trailing info: duration, exit code, …
     meta: string,
+    // Per-row expansion overrides. Without an override the delegate uses
+    // Settings.thinking-expanded or Settings.tool-expanded.
+    thinking-expanded: bool,
+    thinking-overridden: bool,
+    tool-expanded: bool,
+    tool-overridden: bool,
 }
 
 export struct Thread {
@@ -48,6 +56,15 @@ export struct Thread {
     workspace-editable: bool,
     // "idle" | "running" | "cancelling" | "failed" | "disconnected"
     state: string,
+}
+
+// Indices into the canonical thread model, independent of sidebar order.
+export struct ThreadGroup {
+    key: string,
+    title: string,
+    path: string,
+    collapsed: bool,
+    rows: [int],
 }
 
 // `id` is the stable QueueEntryId; editing state must survive model updates.
@@ -66,7 +83,10 @@ export struct ImportRow {
 export struct DiffLine { kind: int, old-no: string, new-no: string, text: string }
 
 // body: all line texts joined with "\n" (selectable layer)
-export struct DiffFile { path: string, added: int, removed: int, lines: [DiffLine], body: string }
+export struct DiffFile {
+    path: string, added: int, removed: int, lines: [DiffLine], body: string,
+    collapsed: bool,
+}
 
 // One selectable value in adapter-advertised session configuration.
 export struct ConfigChoice {
@@ -223,10 +243,16 @@ export global Theme {
 
 export global Settings {
     in-out property <int> scale-percent: 100;
+    in-out property <bool> git-manager-enabled: false;
+    in-out property <int> thread-group-by: 0;
+    in-out property <int> thread-sort-by: 1;
+    in-out property <bool> thread-sort-ascending: false;
     in-out property <length> chat-font: 13px;
     in-out property <length> input-font: 14px;
     in-out property <length> agent-font: 14px;
     in-out property <length> user-font: 14px;
+    in-out property <int> text-spacing-percent: 120;
+    out property <float> text-spacing: text-spacing-percent / 100;
     in-out property <bool> thinking-expanded: false;
     in-out property <int> thinking-lines: 3;
     in-out property <bool> tool-expanded: false;
@@ -235,10 +261,15 @@ export global Settings {
     callback settings-changed;
 
     changed scale-percent => { settings-changed(); }
+    changed git-manager-enabled => { settings-changed(); }
+    changed thread-group-by => { settings-changed(); }
+    changed thread-sort-by => { settings-changed(); }
+    changed thread-sort-ascending => { settings-changed(); }
     changed chat-font => { settings-changed(); }
     changed input-font => { settings-changed(); }
     changed agent-font => { settings-changed(); }
     changed user-font => { settings-changed(); }
+    changed text-spacing-percent => { settings-changed(); }
     changed thinking-expanded => { settings-changed(); }
     changed thinking-lines => { settings-changed(); }
     changed tool-expanded => { settings-changed(); }
@@ -250,8 +281,6 @@ export global Logic {
     // First `n` lines of `text`.
     pure callback head-lines(string, int) -> string;
     pure callback line-count(string) -> int;
-    // Case-insensitive substring match.
-    pure callback matches(string, string) -> bool;
     // First letter, uppercased.
     pure callback initial(string) -> string;
 }

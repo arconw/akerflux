@@ -1,18 +1,22 @@
 import "fonts/AdwaitaSans-Regular.ttf";
 import "fonts/AdwaitaMono-Regular.ttf";
 import { Palette } from "std-widgets.slint";
-import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
+import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, ThreadGroup, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
 import { AgentPane } from "agent.slint";
 import { Sidebar } from "sidebar.slint";
-import { ChatPane } from "chat.slint";
+import { ChatPane, MarkdownSelection } from "chat.slint";
+import { GitPane, GitConfirmation, GitPanelModel, GitFileRow, GitCommitRow } from "git.slint";
 import { DiffPane } from "diff.slint";
 import { SettingsDialog } from "settings.slint";
 import { ImportDialog } from "import.slint";
 import { NewThreadDialog, ThreadDialog, ForkDialog } from "edit.slint";
 import { PluginViewDialog } from "plugin_view.slint";
-import { Divider, Segmented } from "widgets.slint";
+import { Divider, NativePicker, Segmented } from "widgets.slint";
 
 export { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow }
+export { MarkdownSelection }
+export { NativePicker }
+export { GitPanelModel, GitFileRow, GitCommitRow }
 
 // Draggable vertical divider; reports horizontal drag deltas.
 component Splitter inherits Rectangle {
@@ -36,6 +40,7 @@ component Splitter inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "Akerflux";
+    icon: @image-url("icons/akerflux.svg");
     preferred-width: 1480px;
     preferred-height: 900px;
     min-width: 960px;
@@ -44,13 +49,19 @@ export component AppWindow inherits Window {
     background: Theme.bg;
 
     in property <[Thread]> threads;
+    in property <[ThreadGroup]> thread-groups;
+    in-out property <string> thread-query;
+    changed thread-query => { root.thread-search-changed(); }
+    callback thread-search-changed;
+    callback thread-group-collapsed(string, bool);
     in-out property <int> current-thread;
     in-out property <bool> new-thread-open;
     in-out property <int> new-thread-agent-index;
     in property <int> new-thread-default-index: -1;
     in-out property <string> new-thread-default-agent;
     in-out property <string> new-thread-workspace;
-    in property <string> new-thread-error;
+    changed new-thread-workspace => { root.new-thread-error = ""; }
+    in-out property <string> new-thread-error;
     in property <[ChatItem]> items;
     in property <[Queued]> queue;
     in property <[DiffFile]> diff-files;
@@ -84,6 +95,7 @@ export component AppWindow inherits Window {
 
     in property <[ConfigOption]> config-options;
     in property <string> context-usage;
+    in property <string> chat-activity;
     in property <string> workspace;
     in property <string> workspace-error;
     in property <bool> permission-open;
@@ -93,6 +105,9 @@ export component AppWindow inherits Window {
     // Stable QueueEntryId being edited, or "".
     in-out property <string> editing-queue;
     in-out property <bool> import-open;
+    in-out property <int> import-scope: 2;
+    in-out property <string> import-folder;
+    in property <string> import-current-folder;
     in property <string> import-agent;
     // "loading" | "loading-more" | "ready" | "empty" | "error" | "unsupported"
     in property <string> import-status;
@@ -133,6 +148,7 @@ export component AppWindow inherits Window {
     callback import-more;
     callback import-select(int);
     callback import-retry;
+    callback import-scope-changed;
     callback send(string) -> bool;
     callback stop;
     callback fork;
@@ -147,7 +163,9 @@ export component AppWindow inherits Window {
     callback workspace-updated(string);
     callback permission-choice(int);
     callback permission-cancel;
+    callback transcript-toggle-expanded(int, string, bool);
     callback refresh-diff;
+    callback diff-set-collapsed(int, bool);
     // "path:from-to" for file index + selection byte range (whole file when empty).
     pure callback diff-reference(int, int, int) -> string;
     callback agent-edited(int, string, string);
@@ -184,7 +202,7 @@ export component AppWindow inherits Window {
     changed right-width => { root.layout-changed(); }
     changed sidebar-width => { root.layout-changed(); }
     // Keep both side panes reachable at high zoom in a small window.
-    property <length> compact-inset: max(0px, 810px - root.width) / 2;
+    property <length> compact-inset: max(0px, root.chat-min + 470px - root.width) / 2;
     property <length> right-min: max(170px, 260px - compact-inset);
     property <length> sidebar-min: max(114px, 200px - compact-inset);
     // The chat keeps enough room for its header and composer even when both
@@ -214,6 +232,9 @@ export component AppWindow inherits Window {
         Sidebar {
             width: root.sidebar-actual;
             threads: root.threads;
+            groups: root.thread-groups;
+            group-collapsed(key, collapsed) => { root.thread-group-collapsed(key, collapsed); }
+            query <=> root.thread-query;
             current <=> root.current-thread;
             import-sources: root.agents;
             select(i) => { root.select-thread(i); }
@@ -230,13 +251,16 @@ export component AppWindow inherits Window {
             }
         }
         chat := ChatPane {
-            horizontal-stretch: 1;
+            width: max(0px, root.width - root.sidebar-actual
+                - (root.right-visible ? root.right-actual + 10px : 5px));
+            clip: true;
             thread: root.active-thread;
             items: root.items;
             queue: root.queue;
             right-visible: root.right-visible;
             config-options: root.config-options;
             context-usage: root.context-usage;
+            activity: root.chat-activity;
             workspace: root.workspace;
             workspace-error: root.workspace-error;
             permission-open: root.permission-open;
@@ -258,6 +282,9 @@ export component AppWindow inherits Window {
             workspace-updated(path) => { root.workspace-updated(path); }
             permission-choice(i) => { root.permission-choice(i); }
             permission-cancel => { root.permission-cancel(); }
+            toggle-expanded(row, kind, expanded) => {
+                root.transcript-toggle-expanded(row, kind, expanded);
+            }
         }
         if root.right-visible: Splitter {
             dragged(dx) => { root.right-width = clamp(root.right-actual - dx, root.right-min, max(root.right-min, root.side-space - root.sidebar-actual)); }
@@ -271,9 +298,10 @@ export component AppWindow inherits Window {
                     height: 44px;
                     padding-left: 10px;
                     padding-right: 10px;
-                    Segmented {
+                    right-tabs := Segmented {
                         y: (parent.height - self.height) / 2;
-                        options: ["Agent", "File Diff"];
+                        options: ["Agent", !Settings.git-manager-enabled ? "File Diff"
+                            : GitPanelModel.change-count > 0 ? "Git  " + GitPanelModel.change-count : "Git"];
                         index <=> root.right-tab;
                     }
                 }
@@ -288,7 +316,15 @@ export component AppWindow inherits Window {
                         configs: root.agent-configs;
                         config: root.config-options;
                     }
-                    DiffPane {
+                    if Settings.git-manager-enabled: GitPane {
+                        visible: root.right-tab == 1;
+                        width: parent.width;
+                        height: parent.height;
+                        ask(reference) => {
+                            if reference != "" { chat.append-draft(reference); }
+                        }
+                    }
+                    if !Settings.git-manager-enabled: DiffPane {
                         visible: root.right-tab == 1;
                         width: parent.width;
                         height: parent.height;
@@ -296,11 +332,20 @@ export component AppWindow inherits Window {
                         branch: root.branch;
                         status: root.diff-status;
                         refresh => { root.refresh-diff(); }
-                        ask(file, from, to) => { chat.append-draft(root.diff-reference(file, from, to)); }
+                        set-collapsed(file, collapsed) => { root.diff-set-collapsed(file, collapsed); }
+                        ask(file, from, to) => {
+                            let reference = root.diff-reference(file, from, to);
+                            if reference != "" { chat.append-draft(reference); }
+                        }
                     }
                 }
             }
         }
+    }
+
+    if Settings.git-manager-enabled && GitPanelModel.dialog-title != "": GitConfirmation {
+        width: 100%;
+        height: 100%;
     }
 
     if root.settings-open: SettingsDialog {
@@ -361,6 +406,9 @@ export component AppWindow inherits Window {
         width: 100%;
         height: 100%;
         agent: root.import-agent;
+        scope <=> root.import-scope;
+        folder <=> root.import-folder;
+        current-folder: root.import-current-folder;
         status: root.import-status;
         error: root.import-error;
         can-more: root.import-can-more;
@@ -369,6 +417,7 @@ export component AppWindow inherits Window {
         more => { root.import-more(); }
         select(i) => { root.import-select(i); }
         retry => { root.import-retry(); }
+        scope-changed => { root.import-scope-changed(); }
     }
 
     if root.new-thread-open: NewThreadDialog {

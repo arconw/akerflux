@@ -5,15 +5,16 @@ Native desktop client for coding agents (Codex, Claude Code, OpenCode, …), Zed
 ## Layout
 
 Threads list (left) · Agent chat (center) · Agent and File Diff tabs (right).
+Git Manager in General settings switches File Diff to the full Git panel.
 
 ## Features
 
-- **Threads:** import from agent CLIs, add as chats, rename, fork, compact.
+- **Threads:** import from agent CLIs, rename, fork from local or imported history, and compact. The sidebar can group chats by folder, activity date, or harness and sort within each group by name or date.
 - **Thinking:** first 3 lines shown, rest collapsed; expand/collapse.
 - **Tool calls:** first 2 lines shown, rest collapsed; expand/collapse.
 - **Queue:** input sent while the agent is running is queued (like CLIs). Each item: send now, edit, cancel.
 - **Composer controls:** permission mode (manual, accept, plan, bypass), fast mode, reasoning, model.
-- **Settings:** theme, interface scale, font sizes, and expansion defaults for thinking and tool calls.
+- **Settings → Appearance:** theme, interface scale, font sizes, text spacing, and expansion defaults for thinking and tool calls.
 - **Agents (settings):** like Zed's agent servers: each agent is a local ACP server over stdio (`command`, `args`, `env`), detected from PATH (CLI + ACP adapter), can be enabled and tested. Fixed set: Claude Code, Codex, OpenCode. **Download & Install** stages a pinned official package under the Akerflux profile, verifies its published digest, selects the app-owned launcher and runs the bounded ACP check. Progress, cancellation, sign-in guidance and rollback keep the previous working connection on failure.
 - **Plugins (settings):** install, inspect, configure, enable, disable, update and uninstall local plugin packages, with live status, capabilities, contributed commands, panel views and external URL surfaces.
 - **Agent terminal permissions:** the collapsed “Akerflux Terminal Command Permissions” section in Settings lists catalog groups and actions with all/none/mixed checkboxes. The persisted policy is enforced server-side on every agent call and applies immediately to running callers.
@@ -127,9 +128,11 @@ the pinned Codex adapter are installed. Filter by any test name from
 
 Chat turns, streaming transcript, queue, permissions, persisted UI settings,
 adapter-supplied session configuration, import, fork and adapter-advertised
-compaction run over ACP. The File Diff panel reads the selected workspace's
-branch and working-tree changes with read-only Git plumbing. The normal Slint
-window starts, and its callbacks and models are exercised with the headless
+compaction run over ACP. The Git panel shows the selected repository's staged
+and working-tree changes, commit graph, and selectable diffs. It supports
+staging, commits, branches, remote sync, stash, and history actions. With an
+empty index, Commit stages the working-tree changes before writing the commit.
+The normal Slint window starts, and its callbacks and models are exercised with the headless
 Slint backend. Remaining work is covered by the later automation and plugin
 tasks.
 

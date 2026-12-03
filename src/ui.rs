@@ -6,19 +6,29 @@ use crate::app::{
     ConfigControl, ConfigSelection, Controller, DiffSnapshot, PermissionId, SessionConfigState,
     login_hint,
 };
-use crate::domain::{Message, MessageKind, ThreadId, ToolStatus, TurnId};
+use crate::domain::{Message, MessageId, MessageKind, ThreadId, ToolStatus, TurnId};
 use crate::managed::{self, ManagedStatus};
-use crate::store::{AgentSetting, Store, UiSettings};
-use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use crate::store::{
+    AgentSetting, Store, ThreadGroupBy, ThreadListSettings, ThreadSortBy, UiSettings,
+};
+use slint::{
+    ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, Timer, TimerMode,
+    VecModel,
+};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
-    rc::Rc,
+    collections::{HashMap, HashSet, VecDeque},
+    rc::{Rc, Weak},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 slint::include_modules!();
+
+mod git_panel;
+mod markdown_selection;
+pub(crate) mod shortcuts;
+mod thread_list;
 
 pub struct ViewState {
     ids: Vec<ThreadId>,
@@ -34,14 +44,17 @@ pub struct ViewState {
     config: SessionConfigState,
     workspace: Option<(ThreadId, std::path::PathBuf)>,
     import_open: bool,
+    import_agent: Option<AgentId>,
     edit_target: Option<ThreadId>,
     edit_desired_agent: Option<AgentId>,
     fork_parent: Option<ThreadId>,
     fork_anchor_ids: Vec<TurnId>,
     diff_key: Option<(ThreadId, u64)>,
-    diff_files: Rc<RefCell<Vec<DiffFile>>>,
+    diff_files: Rc<VecModel<DiffFile>>,
+    git: git_panel::GitPanel,
     threads: Rc<VecModel<Thread>>,
-    items: Rc<VecModel<ChatItem>>,
+    thread_list: thread_list::ThreadList,
+    transcript: Rc<TranscriptModel>,
     queue: Rc<VecModel<Queued>>,
     import_rows: Rc<VecModel<ImportRow>>,
     plugin_rows: Rc<VecModel<PluginRow>>,
@@ -101,7 +114,7 @@ enum PluginConfirm {
 }
 
 impl ViewState {
-    fn new() -> Self {
+    fn new(controller: &Shared<Controller>) -> Self {
         Self {
             ids: Vec::new(),
             current: None,
@@ -114,14 +127,17 @@ impl ViewState {
             config: SessionConfigState::default(),
             workspace: None,
             import_open: false,
+            import_agent: None,
             edit_target: None,
             edit_desired_agent: None,
             fork_parent: None,
             fork_anchor_ids: Vec::new(),
             diff_key: None,
-            diff_files: Rc::new(RefCell::new(Vec::new())),
+            diff_files: Rc::new(VecModel::default()),
+            git: git_panel::GitPanel::default(),
             threads: Rc::new(VecModel::default()),
-            items: Rc::new(VecModel::default()),
+            thread_list: thread_list::ThreadList::default(),
+            transcript: Rc::new(TranscriptModel::new(controller)),
             queue: Rc::new(VecModel::default()),
             import_rows: Rc::new(VecModel::default()),
             plugin_rows: Rc::new(VecModel::default()),
@@ -213,6 +229,7 @@ fn chat_item(message: &Message) -> ChatItem {
         MessageKind::Notice => (ItemKind::Notice, "", ""),
     };
     ChatItem {
+        id: message.id.to_string().into(),
         kind,
         text: message.text.clone().into(),
         blocks: if message.kind == MessageKind::Agent {
@@ -228,6 +245,319 @@ fn chat_item(message: &Message) -> ChatItem {
         title: title.into(),
         status: status.into(),
         meta: "".into(),
+        thinking_expanded: false,
+        thinking_overridden: false,
+        tool_expanded: false,
+        tool_overridden: false,
+    }
+}
+
+const TRANSCRIPT_CACHE_LIMIT: usize = 256;
+
+/// Lightweight row identity and UI-only revision. Message bodies stay in the
+/// controller and are materialized only for rows Slint asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TranscriptRow {
+    id: MessageId,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TranscriptExpansion {
+    thinking: Option<bool>,
+    tool: Option<bool>,
+}
+
+#[derive(Default)]
+struct TranscriptCache {
+    entries: HashMap<MessageId, (u64, ChatItem)>,
+    order: VecDeque<MessageId>,
+}
+
+impl TranscriptCache {
+    fn get(&mut self, id: MessageId) -> Option<(u64, ChatItem)> {
+        let item = self.entries.get(&id)?.clone();
+        self.touch(id);
+        Some(item)
+    }
+
+    fn insert(&mut self, row: TranscriptRow, item: ChatItem) {
+        let id = row.id;
+        if self.entries.insert(id, (row.revision, item)).is_none() {
+            self.order.push_back(id);
+        } else {
+            self.touch(id);
+        }
+        while self.entries.len() > TRANSCRIPT_CACHE_LIMIT {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn remove(&mut self, id: MessageId) {
+        if self.entries.remove(&id).is_some() {
+            self.order.retain(|candidate| *candidate != id);
+        }
+    }
+
+    fn touch(&mut self, id: MessageId) {
+        if let Some(index) = self.order.iter().position(|candidate| *candidate == id) {
+            self.order.remove(index);
+        }
+        self.order.push_back(id);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Lazy Slint model over the selected thread's transcript. Only row identity
+/// and revisions are indexed eagerly; each visible row is materialized on the
+/// first `row_data` call and kept in a bounded LRU.
+pub struct TranscriptModel {
+    notify: ModelNotify,
+    controller: Weak<RefCell<Controller>>,
+    thread: RefCell<Option<ThreadId>>,
+    rows: RefCell<Vec<TranscriptRow>>,
+    cache: RefCell<TranscriptCache>,
+    expansions: RefCell<HashMap<MessageId, TranscriptExpansion>>,
+    #[cfg(test)]
+    materializations: std::cell::Cell<u64>,
+}
+
+impl TranscriptModel {
+    fn new(controller: &Shared<Controller>) -> Self {
+        Self {
+            notify: ModelNotify::default(),
+            controller: Rc::downgrade(controller),
+            thread: RefCell::new(None),
+            rows: RefCell::new(Vec::new()),
+            cache: RefCell::new(TranscriptCache::default()),
+            expansions: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            materializations: std::cell::Cell::new(0),
+        }
+    }
+
+    fn indexed_rows(controller: &Controller, thread: ThreadId) -> Vec<TranscriptRow> {
+        controller.thread(thread).map_or_else(Vec::new, |thread| {
+            thread
+                .messages
+                .iter()
+                .map(|message| TranscriptRow {
+                    id: message.id,
+                    revision: controller.transcript_revision(thread.id, message.id),
+                })
+                .collect()
+        })
+    }
+
+    /// Reconciles the lightweight index with the selected thread. A thread
+    /// switch resets the model once; same-thread updates emit exact row
+    /// notifications without rebuilding offscreen content.
+    fn reconcile(&self, controller: &Controller, thread: Option<ThreadId>) {
+        if *self.thread.borrow() != thread {
+            *self.thread.borrow_mut() = thread;
+            self.cache.borrow_mut().clear();
+            let rows = thread.map_or_else(Vec::new, |id| Self::indexed_rows(controller, id));
+            *self.rows.borrow_mut() = rows;
+            self.notify.reset();
+            return;
+        }
+        let Some(thread) = thread else {
+            return;
+        };
+        let next = Self::indexed_rows(controller, thread);
+        self.reconcile_rows(next);
+    }
+
+    fn reconcile_rows(&self, next: Vec<TranscriptRow>) {
+        let current = {
+            let rows = self.rows.borrow();
+            if *rows == next {
+                return;
+            }
+            rows.clone()
+        };
+        let mut next_index = HashMap::with_capacity(next.len());
+        for (index, row) in next.iter().enumerate() {
+            next_index.insert(row.id, index);
+        }
+        let ordered = current
+            .iter()
+            .filter_map(|row| next_index.get(&row.id))
+            .try_fold(None, |last, position| match last {
+                Some(last) if last >= *position => None,
+                _ => Some(Some(*position)),
+            });
+        if ordered.is_none() {
+            self.cache.borrow_mut().clear();
+            *self.rows.borrow_mut() = next;
+            self.notify.reset();
+            return;
+        }
+        if current.len() == next.len()
+            && current
+                .iter()
+                .zip(&next)
+                .all(|(left, right)| left.id == right.id)
+        {
+            for (index, (left, right)) in current.iter().zip(&next).enumerate() {
+                if left.revision == right.revision {
+                    continue;
+                }
+                self.rows.borrow_mut()[index] = *right;
+                self.notify.row_changed(index);
+            }
+            return;
+        }
+
+        let mut end = current.len();
+        while end > 0 {
+            if next_index.contains_key(&current[end - 1].id) {
+                end -= 1;
+                continue;
+            }
+            let mut start = end - 1;
+            while start > 0 && !next_index.contains_key(&current[start - 1].id) {
+                start -= 1;
+            }
+            for row in &current[start..end] {
+                self.cache.borrow_mut().remove(row.id);
+            }
+            self.rows.borrow_mut().drain(start..end);
+            self.notify.row_removed(start, end - start);
+            end = start;
+        }
+
+        let existing = current
+            .iter()
+            .map(|row| row.id)
+            .filter(|id| next_index.contains_key(id))
+            .collect::<HashSet<_>>();
+        let mut cursor = 0;
+        while cursor < next.len() {
+            if existing.contains(&next[cursor].id) {
+                let changed = {
+                    let mut rows = self.rows.borrow_mut();
+                    if rows[cursor].revision == next[cursor].revision {
+                        false
+                    } else {
+                        rows[cursor].revision = next[cursor].revision;
+                        true
+                    }
+                };
+                if changed {
+                    self.notify.row_changed(cursor);
+                }
+                cursor += 1;
+                continue;
+            }
+            let start = cursor;
+            while cursor < next.len() && !existing.contains(&next[cursor].id) {
+                cursor += 1;
+            }
+            self.rows
+                .borrow_mut()
+                .splice(start..start, next[start..cursor].iter().copied());
+            self.notify.row_added(start, cursor - start);
+        }
+    }
+
+    /// Records a per-message expansion choice and refreshes that row. Without
+    /// an override the delegate keeps following the global setting.
+    fn toggle_expansion(&self, row: usize, kind: &str, expanded: bool) -> bool {
+        let Some(id) = self.rows.borrow().get(row).map(|row| row.id) else {
+            return false;
+        };
+        let mut expansions = self.expansions.borrow_mut();
+        let expansion = expansions.entry(id).or_default();
+        match kind {
+            "thinking" => expansion.thinking = Some(!expanded),
+            "tool" => expansion.tool = Some(!expanded),
+            _ => return false,
+        }
+        drop(expansions);
+        self.cache.borrow_mut().remove(id);
+        self.notify.row_changed(row);
+        true
+    }
+
+    #[cfg(test)]
+    fn cached_len(&self) -> usize {
+        self.cache.borrow().len()
+    }
+
+    #[cfg(test)]
+    fn materializations(&self) -> u64 {
+        self.materializations.get()
+    }
+}
+
+impl Model for TranscriptModel {
+    type Data = ChatItem;
+
+    fn row_count(&self) -> usize {
+        self.rows.borrow().len()
+    }
+
+    fn row_data(&self, row: usize) -> Option<Self::Data> {
+        let entry = *self.rows.borrow().get(row)?;
+        let cached = self.cache.borrow_mut().get(entry.id);
+        if let Some((revision, item)) = &cached
+            && *revision == entry.revision
+        {
+            return Some(item.clone());
+        }
+        let controller = self.controller.upgrade()?;
+        let controller = controller.try_borrow().ok()?;
+        let thread = (*self.thread.borrow())?;
+        let messages = &controller.thread(thread)?.messages;
+        // A notification can read rows while an insertion or removal is being
+        // reconciled. The UI index and the domain indices may briefly differ.
+        let message = messages
+            .get(row)
+            .filter(|message| message.id == entry.id)
+            .or_else(|| messages.iter().find(|message| message.id == entry.id))?;
+        let mut item = chat_item(message);
+        if let Some((_, previous)) = cached
+            && previous.kind == ItemKind::Agent
+            && item.kind == ItemKind::Agent
+            && item.text.starts_with(previous.text.as_str())
+        {
+            reuse_markdown_blocks(&mut item, previous);
+        }
+        #[cfg(test)]
+        self.materializations.set(self.materializations.get() + 1);
+        if let Some(expansion) = self.expansions.borrow().get(&entry.id).copied() {
+            if let Some(value) = expansion.thinking {
+                item.thinking_expanded = value;
+                item.thinking_overridden = true;
+            }
+            if let Some(value) = expansion.tool {
+                item.tool_expanded = value;
+                item.tool_overridden = true;
+            }
+        }
+        self.cache.borrow_mut().insert(entry, item.clone());
+        Some(item)
+    }
+
+    fn model_tracker(&self) -> &dyn ModelTracker {
+        &self.notify
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 
@@ -261,6 +591,7 @@ fn workspace_file(file: &crate::git_diff::DiffFile) -> DiffFile {
         removed: file.removed as i32,
         body: file.body.clone().into(),
         lines: ModelRc::new(VecModel::from(lines)),
+        collapsed: false,
     }
 }
 
@@ -324,6 +655,11 @@ fn markdown_block(block: crate::markdown::Block) -> MarkdownBlock {
     match block {
         crate::markdown::Block::Text(text) => MarkdownBlock {
             kind: "paragraph".into(),
+            rich_text: styled_text(&text),
+            ..Default::default()
+        },
+        crate::markdown::Block::ListItem(text) => MarkdownBlock {
+            kind: "list-item".into(),
             rich_text: styled_text(&text),
             ..Default::default()
         },
@@ -394,6 +730,28 @@ fn markdown_blocks(markdown: &str) -> ModelRc<MarkdownBlock> {
             .map(markdown_block)
             .collect::<Vec<_>>(),
     ))
+}
+
+fn reuse_markdown_blocks(item: &mut ChatItem, previous: ChatItem) {
+    let Some(blocks) = previous
+        .blocks
+        .as_any()
+        .downcast_ref::<VecModel<MarkdownBlock>>()
+    else {
+        return;
+    };
+    // Keep existing delegates alive as a streamed reply adds or extends blocks.
+    while blocks.row_count() > item.blocks.row_count() {
+        blocks.remove(blocks.row_count() - 1);
+    }
+    for (index, row) in item.blocks.iter().enumerate() {
+        match blocks.row_data(index) {
+            None => blocks.push(row),
+            Some(old) if old != row => blocks.set_row_data(index, row),
+            _ => {}
+        }
+    }
+    item.blocks = previous.blocks;
 }
 
 fn config_option(option: &crate::app::ConfigOption) -> ConfigOption {
@@ -487,39 +845,6 @@ where
     for (index, row) in rows.into_iter().enumerate() {
         if model.row_data(index).as_ref() != Some(&row) {
             model.set_row_data(index, row);
-        }
-    }
-}
-
-/// Appends or replaces transcript rows without replacing unchanged delegates.
-/// Expanded thinking and tool rows therefore survive streamed deltas. The
-/// transcript is append-only, so a shorter model is truncated from the end.
-fn sync_items(model: &VecModel<ChatItem>, rows: Vec<ChatItem>) {
-    fn same_content(current: &ChatItem, next: &ChatItem) -> bool {
-        current.kind == next.kind
-            && current.text == next.text
-            && current.title == next.title
-            && current.status == next.status
-            && current.meta == next.meta
-            && current.tool_details == next.tool_details
-    }
-
-    while model.row_count() > rows.len() {
-        let last = model.row_count() - 1;
-        model.remove(last);
-    }
-    for (index, row) in rows.into_iter().enumerate() {
-        if model
-            .row_data(index)
-            .as_ref()
-            .is_some_and(|current| same_content(current, &row))
-        {
-            continue;
-        }
-        if index < model.row_count() {
-            model.set_row_data(index, row);
-        } else {
-            model.push(row);
         }
     }
 }
@@ -916,6 +1241,7 @@ fn save_if_dirty(controller: &Shared<Controller>) -> Result<bool, crate::store::
 }
 
 fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
+    view.git.sync(ui, controller);
     let rows: Vec<Thread> = controller
         .threads()
         .iter()
@@ -927,8 +1253,15 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
         .map(|thread| thread.id)
         .collect();
     sync_rows(&view.threads, rows);
+    view.thread_list
+        .sync(ui, controller.threads(), controller.ui_settings());
     refresh_plugins(ui, controller, view);
     let selected = controller.selection();
+    ui.set_chat_activity(
+        selected
+            .map_or("", |id| controller.chat_activity(id))
+            .into(),
+    );
     if view.current != selected {
         ui.set_editing_queue("".into());
         ui.set_workspace_error("".into());
@@ -939,9 +1272,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     let Some(id) = view.current else {
         refresh_edit_dialog(ui, controller, view);
         view.shown_thread = None;
-        if view.items.row_count() > 0 {
-            view.items.set_vec(Vec::new());
-        }
+        view.transcript.reconcile(controller, None);
         if view.queue.row_count() > 0 {
             view.queue.set_vec(Vec::new());
         }
@@ -959,8 +1290,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
         ui.set_can_compact(false);
         if view.diff_key.is_some() {
             view.diff_key = None;
-            view.diff_files.borrow_mut().clear();
-            ui.set_diff_files(ModelRc::new(VecModel::<DiffFile>::default()));
+            view.diff_files.set_vec(Vec::new());
         }
         if view.shown_permission.take().is_some() || !view.permission_options.is_empty() {
             view.permission_options.clear();
@@ -979,12 +1309,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
         return;
     };
     let switched = view.shown_thread != Some(id);
-    let items = thread.messages.iter().map(chat_item).collect::<Vec<_>>();
-    if switched {
-        view.items.set_vec(items);
-    } else {
-        sync_items(&view.items, items);
-    }
+    view.transcript.reconcile(controller, Some(id));
     let queue = thread
         .queue
         .iter()
@@ -996,22 +1321,40 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     if switched || !queue_matches(&view.queue, &queue) {
         view.queue.set_vec(queue);
     }
-    if view
+    let workspace_changed = view
         .workspace
         .as_ref()
-        .is_none_or(|(thread_id, path)| *thread_id != id || *path != thread.workspace)
-    {
+        .is_none_or(|(thread_id, path)| *thread_id != id || *path != thread.workspace);
+    if workspace_changed {
         view.workspace = Some((id, thread.workspace.clone()));
         ui.set_workspace(thread.workspace.display().to_string().into());
     }
     let diff = controller.diff_snapshot(id);
     let diff_key = (id, diff.map_or(0, |snapshot| snapshot.revision));
-    if view.diff_key != Some(diff_key) {
+    if workspace_changed || view.diff_key != Some(diff_key) {
+        let collapsed: HashSet<_> = if workspace_changed {
+            HashSet::new()
+        } else {
+            view.diff_files
+                .iter()
+                .filter(|file| file.collapsed)
+                .map(|file| file.path)
+                .collect()
+        };
         let files: Vec<DiffFile> = diff
-            .map(|snapshot| snapshot.files.iter().map(workspace_file).collect())
+            .map(|snapshot| {
+                snapshot
+                    .files
+                    .iter()
+                    .map(|file| {
+                        let mut row = workspace_file(file);
+                        row.collapsed = collapsed.contains(&row.path);
+                        row
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
-        *view.diff_files.borrow_mut() = files.clone();
-        ui.set_diff_files(ModelRc::new(VecModel::from(files)));
+        view.diff_files.set_vec(files);
         view.diff_key = Some(diff_key);
     }
     ui.set_branch(
@@ -1066,13 +1409,19 @@ fn refresh_import(ui: &AppWindow, controller: &Controller, view: &mut ViewState)
     let state = controller.import_state();
     ui.set_import_open(view.import_open);
     ui.set_import_agent(
-        state
-            .agent
+        view.import_agent
+            .or(state.agent)
             .map(|agent| agent.display_name())
             .unwrap_or("")
             .into(),
     );
-    ui.set_import_status(state.status().into());
+    ui.set_import_status(
+        if ui.get_import_scope() == 1 && ui.get_import_folder().is_empty() {
+            "choose-folder".into()
+        } else {
+            state.status().into()
+        },
+    );
     ui.set_import_error(state.error.clone().unwrap_or_default().into());
     ui.set_import_can_more(state.can_load_more());
     let rows = state.sessions.iter().map(import_row).collect::<Vec<_>>();
@@ -1126,10 +1475,55 @@ fn new_thread_workspace(controller: &Controller) -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("/"))
 }
 
+fn restart_import(ui: &AppWindow, controller: &mut Controller, agent: AgentId) {
+    let workspace = match ui.get_import_scope() {
+        0 => Some(ui.get_import_current_folder()),
+        1 => Some(ui.get_import_folder()),
+        _ => None,
+    };
+    if workspace.as_ref().is_some_and(|path| path.is_empty()) {
+        controller.close_import();
+    } else {
+        controller.start_import_in(
+            agent,
+            workspace.map(|path| std::path::PathBuf::from(path.as_str())),
+        );
+    }
+}
+
+fn pick_native_path(ui: &AppWindow, initial: &str, archive: bool) -> SharedString {
+    let path = std::path::Path::new(initial);
+    let mut dialog = rfd::FileDialog::new()
+        .set_parent(&ui.window().window_handle())
+        .set_title(if archive {
+            "Select a package archive"
+        } else {
+            "Select a folder"
+        });
+    if let Some(directory) = if path.is_dir() {
+        Some(path)
+    } else {
+        path.parent().filter(|parent| parent.is_dir())
+    } {
+        dialog = dialog.set_directory(directory);
+    }
+    let result = if archive {
+        dialog
+            .add_filter("Package archives", &["gz", "tgz"])
+            .pick_file()
+    } else {
+        dialog.pick_folder()
+    };
+    result
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_default()
+        .into()
+}
+
 /// `path:a-b` for the lines touched by byte range `from..to` of the file body
 /// (the whole file when the range is empty). New line numbers win over old ones.
-fn diff_reference(files: &[DiffFile], file: i32, from: i32, to: i32) -> String {
-    let Some(f) = files.get(file as usize) else {
+fn diff_reference(file: Option<&DiffFile>, from: i32, to: i32) -> String {
+    let Some(f) = file else {
         return String::new();
     };
     let lines: Vec<DiffLine> = f.lines.iter().collect();
@@ -1432,10 +1826,15 @@ fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings) {
     ui.global::<Theme>().set_index(settings.theme_index());
     let ui_settings = ui.global::<Settings>();
     ui_settings.set_scale_percent(settings.scale_percent);
+    ui_settings.set_git_manager_enabled(settings.git_manager_enabled);
+    ui_settings.set_thread_group_by(settings.thread_list.group_by as i32);
+    ui_settings.set_thread_sort_by(settings.thread_list.sort_by as i32);
+    ui_settings.set_thread_sort_ascending(settings.thread_list.ascending);
     ui_settings.set_chat_font(settings.chat_font_size);
     ui_settings.set_input_font(settings.input_font_size);
     ui_settings.set_agent_font(settings.agent_font_size);
     ui_settings.set_user_font(settings.user_font_size);
+    ui_settings.set_text_spacing_percent(settings.text_spacing_percent);
     ui_settings.set_thinking_expanded(settings.thinking_expanded);
     ui_settings.set_thinking_lines(settings.thinking_lines as i32);
     ui_settings.set_tool_expanded(settings.tool_expanded);
@@ -1446,7 +1845,7 @@ fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings) {
     ui.set_right_width(settings.right_width);
 }
 
-fn current_ui_settings(ui: &AppWindow) -> UiSettings {
+fn current_ui_settings(ui: &AppWindow, previous: &UiSettings) -> UiSettings {
     let theme = ui.global::<Theme>().get_index();
     let settings = ui.global::<Settings>();
     UiSettings {
@@ -1454,13 +1853,30 @@ fn current_ui_settings(ui: &AppWindow) -> UiSettings {
         scale_percent: settings.get_scale_percent(),
         theme: UiSettings::theme_name(theme).into(),
         sidebar_width: ui.get_sidebar_width(),
+        collapsed_thread_groups: previous.collapsed_thread_groups.clone(),
+        thread_list: ThreadListSettings {
+            group_by: match settings.get_thread_group_by() {
+                1 => ThreadGroupBy::Folder,
+                2 => ThreadGroupBy::Date,
+                3 => ThreadGroupBy::Harness,
+                _ => ThreadGroupBy::None,
+            },
+            sort_by: if settings.get_thread_sort_by() == 0 {
+                ThreadSortBy::ChatName
+            } else {
+                ThreadSortBy::Date
+            },
+            ascending: settings.get_thread_sort_ascending(),
+        },
         right_visible: ui.get_right_visible(),
         right_tab: ui.get_right_tab(),
         right_width: ui.get_right_width(),
+        git_manager_enabled: settings.get_git_manager_enabled(),
         chat_font_size: settings.get_chat_font(),
         input_font_size: settings.get_input_font(),
         agent_font_size: settings.get_agent_font(),
         user_font_size: settings.get_user_font(),
+        text_spacing_percent: settings.get_text_spacing_percent(),
         thinking_expanded: settings.get_thinking_expanded(),
         thinking_lines: settings.get_thinking_lines().max(1) as usize,
         tool_expanded: settings.get_tool_expanded(),
@@ -1510,6 +1926,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
     #[cfg(not(unix))]
     let api: Option<ApiServer> = None;
     let ui = AppWindow::new()?;
+    #[cfg(target_os = "linux")]
+    i_slint_core::api::set_xdg_app_id("akerflux")?;
     let controller: Shared<Controller> = Rc::new(RefCell::new(Controller::production(Some(
         Store::new(profile.store_path()),
     ))));
@@ -1576,6 +1994,20 @@ impl AppBridge {
         agent_configs: Rc<VecModel<AgentConfig>>,
         api: Option<ApiServer>,
     ) -> Self {
+        markdown_selection::attach(ui);
+        for archive in [false, true] {
+            let weak = ui.as_weak();
+            let pick = move |initial: SharedString| {
+                weak.upgrade().map_or_else(SharedString::default, |ui| {
+                    pick_native_path(&ui, initial.as_str(), archive)
+                })
+            };
+            if archive {
+                ui.global::<NativePicker>().on_archive(pick);
+            } else {
+                ui.global::<NativePicker>().on_folder(pick);
+            }
+        }
         let api: Shared<Option<ApiServer>> = Rc::new(RefCell::new(api));
         let logic = ui.global::<Logic>();
         logic.on_head_lines(|text, n| {
@@ -1592,10 +2024,6 @@ impl AppBridge {
                 .map(|c| c.to_uppercase().collect::<String>())
                 .unwrap_or_default()
                 .into()
-        });
-        logic.on_matches(|text, query| {
-            let q = query.trim().to_lowercase();
-            q.is_empty() || text.to_lowercase().contains(&q)
         });
 
         let agent_checks = Rc::new(RefCell::new(HashMap::<usize, u64>::new()));
@@ -1668,18 +2096,31 @@ impl AppBridge {
         );
         }
 
-        let view: Shared<ViewState> = Rc::new(RefCell::new(ViewState::new()));
+        let selected = controller.borrow().selection();
+        let connect_error = selected.and_then(|id| controller.borrow_mut().connect(id).err());
+        let view: Shared<ViewState> = Rc::new(RefCell::new(ViewState::new(&controller)));
+        git_panel::attach(ui, &controller, &view);
         {
             ui.set_threads(ModelRc::from(view.borrow().threads.clone()));
-            ui.set_items(ModelRc::from(view.borrow().items.clone()));
+            ui.set_items(ModelRc::from(view.borrow().transcript.clone()));
             ui.set_queue(ModelRc::from(view.borrow().queue.clone()));
             ui.set_import_sessions(ModelRc::from(view.borrow().import_rows.clone()));
             ui.set_plugins(ModelRc::from(view.borrow().plugin_rows.clone()));
             ui.set_plugin_views(ModelRc::from(view.borrow().plugin_views.clone()));
             ui.set_plugin_commands(ModelRc::from(view.borrow().plugin_commands.clone()));
             let diff_files = view.borrow().diff_files.clone();
+            ui.set_diff_files(ModelRc::from(diff_files.clone()));
+            ui.on_diff_set_collapsed({
+                let diff_files = diff_files.clone();
+                move |index, collapsed| {
+                    if let Some(mut file) = diff_files.row_data(index as usize) {
+                        file.collapsed = collapsed;
+                        diff_files.set_row_data(index as usize, file);
+                    }
+                }
+            });
             ui.on_diff_reference(move |file, from, to| {
-                diff_reference(&diff_files.borrow(), file, from, to).into()
+                diff_reference(diff_files.row_data(file as usize).as_ref(), from, to).into()
             });
             let controller = controller.borrow();
             let mut view = view.borrow_mut();
@@ -1690,11 +2131,8 @@ impl AppBridge {
                 ui.set_startup_notice(error.into());
             }
         }
-        let selected = controller.borrow().selection();
-        if let Some(id) = selected {
-            if let Err(error) = controller.borrow_mut().connect(id) {
-                ui.set_startup_notice(error.into());
-            }
+        if let Some(error) = connect_error {
+            ui.set_startup_notice(error.into());
         }
 
         {
@@ -1932,12 +2370,12 @@ impl AppBridge {
                     );
                     return;
                 };
-                let workspace = ui.get_new_thread_workspace().trim().to_owned();
+                let workspace = ui.get_new_thread_workspace();
                 if workspace.is_empty() {
-                    ui.set_new_thread_error("Enter an absolute workspace path.".into());
+                    ui.set_new_thread_error("Choose a workspace folder.".into());
                     return;
                 }
-                let path = std::path::Path::new(&workspace);
+                let path = std::path::Path::new(workspace.as_str());
                 if !path.is_absolute() || !path.is_dir() {
                     ui.set_new_thread_error(
                         "Workspace must be an existing absolute directory.".into(),
@@ -1990,8 +2428,16 @@ impl AppBridge {
                     ui.set_startup_notice("Enable an agent in Settings before importing.".into());
                     return;
                 };
-                view.borrow_mut().import_open = true;
-                controller.borrow_mut().start_import(agent);
+                ui.set_import_scope(2);
+                ui.set_import_folder("".into());
+                let workspace = new_thread_workspace(&controller.borrow());
+                ui.set_import_current_folder(workspace.to_string_lossy().as_ref().into());
+                {
+                    let mut view = view.borrow_mut();
+                    view.import_open = true;
+                    view.import_agent = Some(agent);
+                }
+                restart_import(&ui, &mut controller.borrow_mut(), agent);
                 refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
             });
         }
@@ -2000,7 +2446,11 @@ impl AppBridge {
             let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
             ui.on_import_close(move || {
                 let Some(ui) = weak.upgrade() else { return };
-                view.borrow_mut().import_open = false;
+                {
+                    let mut view = view.borrow_mut();
+                    view.import_open = false;
+                    view.import_agent = None;
+                }
                 controller.borrow_mut().close_import();
                 refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
             });
@@ -2021,7 +2471,11 @@ impl AppBridge {
                 let Some(ui) = weak.upgrade() else { return };
                 let result = controller.borrow_mut().select_import(row.max(0) as usize);
                 match result {
-                    Ok(_) => view.borrow_mut().import_open = false,
+                    Ok(_) => {
+                        let mut view = view.borrow_mut();
+                        view.import_open = false;
+                        view.import_agent = None;
+                    }
                     Err(error) => ui.set_startup_notice(error.into()),
                 }
                 refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
@@ -2030,15 +2484,16 @@ impl AppBridge {
 
         {
             let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_import_retry(move || {
+            let reload = move || {
                 let Some(ui) = weak.upgrade() else { return };
-                let Some(agent) = controller.borrow().import_state().agent else {
+                let Some(agent) = view.borrow().import_agent else {
                     return;
                 };
-                view.borrow_mut().import_open = true;
-                controller.borrow_mut().start_import(agent);
+                restart_import(&ui, &mut controller.borrow_mut(), agent);
                 refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
-            });
+            };
+            ui.on_import_retry(reload.clone());
+            ui.on_import_scope_changed(reload);
         }
 
         {
@@ -2307,14 +2762,25 @@ impl AppBridge {
         }
 
         {
+            let view = view.clone();
+            ui.on_transcript_toggle_expanded(move |row, kind, expanded| {
+                view.borrow().transcript.toggle_expansion(
+                    row.max(0) as usize,
+                    kind.as_str(),
+                    expanded,
+                );
+            });
+        }
+
+        {
             let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
             ui.on_workspace_updated(move |path| {
                 let Some(ui) = weak.upgrade() else { return };
                 let id = current_thread(&ui, &view.borrow());
                 let Some(id) = id else { return };
-                let path = path.trim();
-                if path.is_empty() {
-                    ui.set_workspace_error("Enter an absolute workspace path".into());
+                let path = std::path::Path::new(path.as_str());
+                if !path.is_dir() {
+                    ui.set_workspace_error("Choose an existing workspace folder.".into());
                     return;
                 }
                 let result = controller.borrow_mut().set_workspace(id, path.to_owned());
@@ -2342,30 +2808,66 @@ impl AppBridge {
         }
 
         {
-            let (weak, controller) = (ui.as_weak(), controller.clone());
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
             ui.global::<Settings>().on_settings_changed(move || {
                 let Some(ui) = weak.upgrade() else { return };
-                controller
-                    .borrow_mut()
-                    .set_ui_settings(current_ui_settings(&ui));
+                let mut controller = controller.borrow_mut();
+                let settings = current_ui_settings(&ui, controller.ui_settings());
+                controller.set_ui_settings(settings);
+                view.borrow_mut().thread_list.sync(
+                    &ui,
+                    controller.threads(),
+                    controller.ui_settings(),
+                );
+            });
+        }
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_thread_search_changed(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let controller = controller.borrow();
+                view.borrow_mut().thread_list.sync(
+                    &ui,
+                    controller.threads(),
+                    controller.ui_settings(),
+                );
+            });
+        }
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_thread_group_collapsed(move |key, collapsed| {
+                let Some(ui) = weak.upgrade() else { return };
+                let mut controller = controller.borrow_mut();
+                let mut settings = controller.ui_settings().clone();
+                if collapsed {
+                    settings.collapsed_thread_groups.insert(key.to_string());
+                } else {
+                    settings.collapsed_thread_groups.remove(key.as_str());
+                }
+                controller.set_ui_settings(settings);
+                view.borrow_mut().thread_list.sync(
+                    &ui,
+                    controller.threads(),
+                    controller.ui_settings(),
+                );
             });
         }
         {
             let (weak, controller) = (ui.as_weak(), controller.clone());
             ui.on_layout_changed(move || {
                 let Some(ui) = weak.upgrade() else { return };
-                controller
-                    .borrow_mut()
-                    .set_ui_settings(current_ui_settings(&ui));
+                let mut controller = controller.borrow_mut();
+                let settings = current_ui_settings(&ui, controller.ui_settings());
+                controller.set_ui_settings(settings);
             });
         }
         {
             let (weak, controller) = (ui.as_weak(), controller.clone());
             ui.global::<Theme>().on_theme_changed(move || {
                 let Some(ui) = weak.upgrade() else { return };
-                controller
-                    .borrow_mut()
-                    .set_ui_settings(current_ui_settings(&ui));
+                let mut controller = controller.borrow_mut();
+                let settings = current_ui_settings(&ui, controller.ui_settings());
+                controller.set_ui_settings(settings);
             });
         }
 
@@ -2560,7 +3062,7 @@ impl AppBridge {
                 let Some(ui) = weak.upgrade() else { return };
                 if source.trim().is_empty() {
                     let mut view = view.borrow_mut();
-                    view.plugin_error = "Enter a package directory or archive first.".into();
+                    view.plugin_error = "Choose a package folder or archive first.".into();
                     refresh(&ui, &controller.borrow(), &mut view);
                     return;
                 }
@@ -2573,7 +3075,7 @@ impl AppBridge {
                 let Some(ui) = weak.upgrade() else { return };
                 if source.trim().is_empty() {
                     let mut view = view.borrow_mut();
-                    view.plugin_error = "Enter a package directory or archive first.".into();
+                    view.plugin_error = "Choose a package folder or archive first.".into();
                     refresh(&ui, &controller.borrow(), &mut view);
                     return;
                 }
@@ -2618,7 +3120,7 @@ impl AppBridge {
                 let Some(ui) = weak.upgrade() else { return };
                 if source.trim().is_empty() {
                     let mut view = view.borrow_mut();
-                    view.plugin_error = "Enter an update package path.".into();
+                    view.plugin_error = "Choose a folder or archive for the update.".into();
                     refresh(&ui, &controller.borrow(), &mut view);
                     return;
                 }
@@ -2771,7 +3273,10 @@ impl AppBridge {
                 (ui.as_weak(), controller.clone(), view.clone(), api.clone());
             let cfgs = agent_configs.clone();
             poll_timer.start(TimerMode::Repeated, Duration::from_millis(40), move || {
-                let mut changed = controller.borrow_mut().poll();
+                let mut changed = {
+                    let mut controller = controller.borrow_mut();
+                    view.borrow_mut().git.refresh_workspace(&mut controller) | controller.poll()
+                };
                 changed |= run_pending_plugin_action(&controller, &view);
                 let (api_changed, stopped) = service_api(&api, &controller);
                 changed |= api_changed;
@@ -2787,6 +3292,8 @@ impl AppBridge {
                     let mut view = view.borrow_mut();
                     if changed {
                         refresh(&ui, &controller, &mut view);
+                    } else {
+                        view.git.sync(&ui, &controller);
                     }
                     sync_terminal_policy(&ui, api.borrow().as_ref(), &mut view);
                 }
@@ -2817,7 +3324,14 @@ impl AppBridge {
 
     /// Applies pending controller events and refreshes the window models.
     pub fn pump(&self, ui: &AppWindow) -> bool {
-        let mut changed = self.controller.borrow_mut().poll();
+        let mut changed = {
+            let mut controller = self.controller.borrow_mut();
+            self.view
+                .borrow_mut()
+                .git
+                .refresh_workspace(&mut controller)
+                | controller.poll()
+        };
         changed |= run_pending_plugin_action(&self.controller, &self.view);
         let (api_changed, stopped) = service_api(&self.api, &self.controller);
         changed |= api_changed;
@@ -2831,6 +3345,8 @@ impl AppBridge {
         let mut view = self.view.borrow_mut();
         if changed {
             refresh(ui, &controller, &mut view);
+        } else {
+            view.git.sync(ui, &controller);
         }
         sync_terminal_policy(ui, self.api.borrow().as_ref(), &mut view);
         changed
@@ -2934,6 +3450,22 @@ mod tests {
     }
 
     #[test]
+    fn spaced_markdown_items_keep_numbering_and_nested_text() {
+        let blocks = markdown_blocks("5. **First**\n   - Nested\n6. Second");
+        let rendered: Vec<_> = blocks
+            .iter()
+            .map(|block| {
+                assert_eq!(block.kind, "list-item");
+                i_slint_core::styled_text::get_raw_text(&block.rich_text).into_owned()
+            })
+            .collect();
+        assert_eq!(rendered.len(), 2);
+        assert!(rendered[0].starts_with("5. First"));
+        assert!(rendered[0].contains("Nested"));
+        assert_eq!(rendered[1], "6. Second");
+    }
+
+    #[test]
     fn agent_messages_render_markdown_blocks_without_raw_markup() {
         let markdown = concat!(
             "**Текст**: текст.\n\n",
@@ -3000,42 +3532,6 @@ mod tests {
             "Input\n{\"command\":\"printf hello\"}\n\nRaw output\nraw output\nwithout truncation\n\nContent\nfirst line\nsecond line"
         );
         assert_eq!(item.title, "Run a command");
-    }
-
-    #[test]
-    fn transcript_snapshots_append_and_update_in_place() {
-        let first = ChatItem {
-            kind: ItemKind::Agent,
-            text: "first".into(),
-            title: "".into(),
-            status: "".into(),
-            meta: "".into(),
-            ..Default::default()
-        };
-        let second = ChatItem {
-            kind: ItemKind::Tool,
-            text: "running".into(),
-            title: "read".into(),
-            status: "running".into(),
-            meta: "".into(),
-            ..Default::default()
-        };
-        let model = VecModel::default();
-        sync_items(&model, vec![first.clone()]);
-        let mut streamed = first;
-        streamed.text = "first delta".into();
-        sync_items(&model, vec![streamed.clone(), second.clone()]);
-        assert_eq!(model.row_count(), 2);
-        assert_eq!(model.row_data(0), Some(streamed));
-        assert_eq!(model.row_data(1), Some(second.clone()));
-        let mut finished = second;
-        finished.status = "ok".into();
-        sync_items(
-            &model,
-            vec![model.row_data(0).expect("first"), finished.clone()],
-        );
-        assert_eq!(model.row_count(), 2);
-        assert_eq!(model.row_data(1), Some(finished));
     }
 
     #[test]
@@ -3232,25 +3728,26 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let files = vec![DiffFile {
+        let file = DiffFile {
             path: "src/snapshot.rs".into(),
             added: 2,
             removed: 1,
             body: body.clone().into(),
             lines: ModelRc::new(VecModel::from(lines)),
-        }];
+            collapsed: false,
+        };
         assert_eq!(
-            diff_reference(&files, 0, 0, 0),
+            diff_reference(Some(&file), 0, 0),
             "src/snapshot.rs:10-12",
             "whole-file references cover the displayed snapshot"
         );
         let start = body.find("added").expect("first added line");
         let end = body.find("added too").expect("second added line") + "added too".len();
         assert_eq!(
-            diff_reference(&files, 0, start as i32, end as i32),
+            diff_reference(Some(&file), start as i32, end as i32),
             "src/snapshot.rs:11-12"
         );
-        assert_eq!(diff_reference(&files, 1, 0, 0), "");
+        assert_eq!(diff_reference(None, 0, 0), "");
     }
 
     #[test]
@@ -3343,5 +3840,407 @@ mod tests {
         let (state, error) = store.load_recovering();
         assert!(error.is_none(), "saved state must load cleanly: {error:?}");
         assert_eq!(state.threads.len(), 1);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TranscriptEvent {
+        Changed(usize),
+        Added(usize, usize),
+        Removed(usize, usize),
+        Reset,
+    }
+
+    struct TranscriptRecorder(Rc<RefCell<Vec<TranscriptEvent>>>);
+
+    impl slint::private_unstable_api::re_exports::ModelChangeListener for TranscriptRecorder {
+        fn row_changed(self: std::pin::Pin<&Self>, row: usize) {
+            self.0.borrow_mut().push(TranscriptEvent::Changed(row));
+        }
+
+        fn row_added(self: std::pin::Pin<&Self>, index: usize, count: usize) {
+            self.0
+                .borrow_mut()
+                .push(TranscriptEvent::Added(index, count));
+        }
+
+        fn row_removed(self: std::pin::Pin<&Self>, index: usize, count: usize) {
+            self.0
+                .borrow_mut()
+                .push(TranscriptEvent::Removed(index, count));
+        }
+
+        fn reset(self: std::pin::Pin<&Self>) {
+            self.0.borrow_mut().push(TranscriptEvent::Reset);
+        }
+    }
+
+    fn transcript_controller() -> Shared<Controller> {
+        let launch: crate::app::LaunchProvider =
+            Arc::new(|_| Err(crate::agents::LaunchError::Disabled));
+        Rc::new(RefCell::new(Controller::load(None, launch)))
+    }
+
+    fn transcript_message(id: u64, kind: MessageKind, text: impl Into<String>) -> Message {
+        Message::new(MessageId::new(id), None, kind, text.into())
+    }
+
+    fn record_transcript(
+        model: &TranscriptModel,
+    ) -> (
+        Rc<RefCell<Vec<TranscriptEvent>>>,
+        slint::private_unstable_api::re_exports::ModelChangeListenerBox<TranscriptRecorder>,
+    ) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let listener = slint::private_unstable_api::re_exports::ModelChangeListenerBox::new(
+            TranscriptRecorder(events.clone()),
+        );
+        model
+            .model_tracker()
+            .attach_peer(listener.as_ref().model_peer());
+        (events, listener)
+    }
+
+    fn transcript_events(events: &Rc<RefCell<Vec<TranscriptEvent>>>) -> Vec<TranscriptEvent> {
+        std::mem::take(&mut *events.borrow_mut())
+    }
+
+    fn transcript_workspace() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    #[test]
+    fn transcript_model_emits_exact_lazy_row_changes() {
+        let controller = transcript_controller();
+        let thread = controller
+            .borrow_mut()
+            .create_thread(AgentId::OpenCode, transcript_workspace());
+        let model = TranscriptModel::new(&controller);
+        let (events, _listener) = record_transcript(&model);
+
+        controller.borrow_mut().test_seed_transcript(
+            thread,
+            vec![
+                transcript_message(100, MessageKind::User, "first"),
+                transcript_message(2, MessageKind::Agent, "**second**"),
+            ],
+        );
+        model.reconcile(&controller.borrow(), Some(thread));
+        assert_eq!(transcript_events(&events), [TranscriptEvent::Reset]);
+        assert_eq!(model.row_count(), 2);
+        assert_eq!(model.row_data(0).expect("first row").id, "message-100");
+        assert_eq!(model.row_data(1).expect("second row").id, "message-2");
+
+        controller.borrow_mut().test_insert_transcript(
+            thread,
+            2,
+            vec![transcript_message(7, MessageKind::Thinking, "tail")],
+        );
+        model.reconcile(&controller.borrow(), Some(thread));
+        assert_eq!(transcript_events(&events), [TranscriptEvent::Added(2, 1)]);
+        assert_eq!(model.row_count(), 3);
+
+        controller.borrow_mut().test_edit_transcript(
+            thread,
+            MessageId::new(2),
+            "**second streamed**",
+        );
+        model.reconcile(&controller.borrow(), Some(thread));
+        assert_eq!(transcript_events(&events), [TranscriptEvent::Changed(1)]);
+        assert_eq!(
+            model.row_data(1).expect("streamed row").text,
+            "**second streamed**"
+        );
+
+        controller.borrow_mut().test_insert_transcript(
+            thread,
+            0,
+            vec![transcript_message(999, MessageKind::Notice, "prefix")],
+        );
+        model.reconcile(&controller.borrow(), Some(thread));
+        assert_eq!(transcript_events(&events), [TranscriptEvent::Added(0, 1)]);
+        assert_eq!(
+            model
+                .iter()
+                .map(|item| item.id.to_string())
+                .collect::<Vec<_>>(),
+            ["message-999", "message-100", "message-2", "message-7"],
+            "numeric ID order must not replace transcript order"
+        );
+
+        controller.borrow_mut().test_insert_transcript(
+            thread,
+            2,
+            vec![transcript_message(4, MessageKind::Plan, "middle")],
+        );
+        model.reconcile(&controller.borrow(), Some(thread));
+        assert_eq!(transcript_events(&events), [TranscriptEvent::Added(2, 1)]);
+        assert_eq!(
+            model
+                .iter()
+                .map(|item| item.id.to_string())
+                .collect::<Vec<_>>(),
+            [
+                "message-999",
+                "message-100",
+                "message-4",
+                "message-2",
+                "message-7"
+            ]
+        );
+
+        controller.borrow_mut().test_edit_transcript_kind(
+            thread,
+            MessageId::new(7),
+            MessageKind::Compacted,
+            "Context compacted.",
+        );
+        model.reconcile(&controller.borrow(), Some(thread));
+        assert_eq!(transcript_events(&events), [TranscriptEvent::Changed(4)]);
+        assert_eq!(
+            model.row_data(4).expect("compaction row").kind,
+            ItemKind::Compacted
+        );
+    }
+
+    #[test]
+    fn transcript_model_removes_replay_rows_from_high_indices() {
+        let controller = transcript_controller();
+        let thread = controller
+            .borrow_mut()
+            .create_thread(AgentId::OpenCode, transcript_workspace());
+        let model = TranscriptModel::new(&controller);
+        let (events, _listener) = record_transcript(&model);
+        let rows = |ids: &[u64]| {
+            ids.iter()
+                .map(|id| transcript_message(*id, MessageKind::Agent, format!("body {id}")))
+                .collect::<Vec<_>>()
+        };
+        controller
+            .borrow_mut()
+            .test_seed_transcript(thread, rows(&[1, 2, 3, 4, 5]));
+        model.reconcile(&controller.borrow(), Some(thread));
+        transcript_events(&events);
+
+        controller
+            .borrow_mut()
+            .test_seed_transcript(thread, rows(&[1, 3, 5]));
+        model.reconcile(&controller.borrow(), Some(thread));
+        assert_eq!(
+            transcript_events(&events),
+            [
+                TranscriptEvent::Removed(3, 1),
+                TranscriptEvent::Removed(1, 1)
+            ]
+        );
+        assert_eq!(
+            model
+                .iter()
+                .map(|item| item.id.to_string())
+                .collect::<Vec<_>>(),
+            ["message-1", "message-3", "message-5"]
+        );
+    }
+
+    #[test]
+    fn transcript_model_resets_only_on_thread_switch() {
+        let controller = transcript_controller();
+        let first = controller
+            .borrow_mut()
+            .create_thread(AgentId::OpenCode, transcript_workspace());
+        let second = controller
+            .borrow_mut()
+            .create_thread(AgentId::OpenCode, transcript_workspace());
+        controller
+            .borrow_mut()
+            .test_seed_transcript(first, vec![transcript_message(1, MessageKind::User, "one")]);
+        controller.borrow_mut().test_seed_transcript(
+            second,
+            vec![transcript_message(2, MessageKind::User, "two")],
+        );
+        let model = TranscriptModel::new(&controller);
+        let (events, _listener) = record_transcript(&model);
+
+        model.reconcile(&controller.borrow(), Some(first));
+        assert_eq!(transcript_events(&events), [TranscriptEvent::Reset]);
+        controller
+            .borrow_mut()
+            .test_edit_transcript(first, MessageId::new(1), "one updated");
+        model.reconcile(&controller.borrow(), Some(first));
+        assert_eq!(transcript_events(&events), [TranscriptEvent::Changed(0)]);
+        model.reconcile(&controller.borrow(), Some(first));
+        assert!(transcript_events(&events).is_empty());
+
+        model.reconcile(&controller.borrow(), Some(second));
+        assert_eq!(transcript_events(&events), [TranscriptEvent::Reset]);
+        model.reconcile(&controller.borrow(), Some(first));
+        assert_eq!(transcript_events(&events), [TranscriptEvent::Reset]);
+
+        model.reconcile(&controller.borrow(), None);
+        assert_eq!(transcript_events(&events), [TranscriptEvent::Reset]);
+        model.reconcile(&controller.borrow(), None);
+        assert!(transcript_events(&events).is_empty());
+    }
+
+    #[test]
+    fn transcript_model_restores_expansion_overrides_after_cache_clear() {
+        let controller = transcript_controller();
+        let first = controller
+            .borrow_mut()
+            .create_thread(AgentId::OpenCode, transcript_workspace());
+        let second = controller
+            .borrow_mut()
+            .create_thread(AgentId::OpenCode, transcript_workspace());
+        controller.borrow_mut().test_seed_transcript(
+            first,
+            vec![
+                transcript_message(1, MessageKind::User, "one"),
+                transcript_message(2, MessageKind::Thinking, "reasoning"),
+            ],
+        );
+        controller.borrow_mut().test_seed_transcript(
+            second,
+            vec![transcript_message(3, MessageKind::User, "two")],
+        );
+        let model = TranscriptModel::new(&controller);
+        let (events, _listener) = record_transcript(&model);
+        model.reconcile(&controller.borrow(), Some(first));
+        transcript_events(&events);
+
+        assert!(model.toggle_expansion(1, "thinking", false));
+        assert_eq!(transcript_events(&events), [TranscriptEvent::Changed(1)]);
+        let item = model.row_data(1).expect("thinking row");
+        assert!(item.thinking_overridden);
+        assert!(item.thinking_expanded);
+
+        model.reconcile(&controller.borrow(), Some(second));
+        transcript_events(&events);
+        model.reconcile(&controller.borrow(), Some(first));
+        assert_eq!(transcript_events(&events), [TranscriptEvent::Reset]);
+        let restored = model.row_data(1).expect("restored thinking row");
+        assert!(restored.thinking_overridden);
+        assert!(restored.thinking_expanded);
+        assert!(!restored.tool_overridden);
+    }
+
+    #[test]
+    fn streamed_markdown_keeps_the_existing_block_model() {
+        let controller = transcript_controller();
+        let thread = controller
+            .borrow_mut()
+            .create_thread(AgentId::OpenCode, transcript_workspace());
+        controller.borrow_mut().test_seed_transcript(
+            thread,
+            vec![transcript_message(
+                1,
+                MessageKind::Agent,
+                "**First paragraph.**",
+            )],
+        );
+        let model = TranscriptModel::new(&controller);
+        model.reconcile(&controller.borrow(), Some(thread));
+        let before = model.row_data(0).expect("first projection");
+
+        controller.borrow_mut().test_edit_transcript(
+            thread,
+            MessageId::new(1),
+            "**First paragraph.**\n\nSecond paragraph.\n\n## Heading",
+        );
+        model.reconcile(&controller.borrow(), Some(thread));
+        let after = model.row_data(0).expect("updated projection");
+        assert_eq!(before.blocks, after.blocks);
+        assert_eq!(after.blocks.row_count(), 3);
+        assert_eq!(
+            after.blocks.row_data(0).unwrap().rich_text,
+            styled_text("**First paragraph.**")
+        );
+    }
+
+    #[test]
+    fn transcript_model_bounds_cached_items_for_large_mixed_history() {
+        let controller = transcript_controller();
+        let thread = controller
+            .borrow_mut()
+            .create_thread(AgentId::OpenCode, transcript_workspace());
+        let messages = (0..4000)
+            .map(|index| {
+                let id = index as u64 * 7 + 3;
+                match index % 3 {
+                    0 => transcript_message(
+                        id,
+                        MessageKind::Agent,
+                        format!(
+                            "**block {index}**\n\n- wrapped content that is long enough to parse"
+                        ),
+                    ),
+                    1 => transcript_message(
+                        id,
+                        MessageKind::Thinking,
+                        format!("reasoning {index}\nwith a second line"),
+                    ),
+                    _ => {
+                        let mut message = transcript_message(
+                            id,
+                            MessageKind::Tool,
+                            format!("tool output {index}"),
+                        );
+                        message.tool = Some(crate::domain::ToolState {
+                            title: format!("tool {index}"),
+                            status: ToolStatus::Completed,
+                            raw_input: Some(format!("{{\"index\":{index}}}")),
+                            raw_output: Some(format!("raw {index}")),
+                        });
+                        message
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        controller
+            .borrow_mut()
+            .test_seed_transcript(thread, messages);
+        let model = TranscriptModel::new(&controller);
+        let (events, _listener) = record_transcript(&model);
+        model.reconcile(&controller.borrow(), Some(thread));
+        assert_eq!(transcript_events(&events), [TranscriptEvent::Reset]);
+        assert_eq!(
+            controller.borrow().thread(thread).unwrap().messages.len(),
+            4000
+        );
+        assert_eq!(model.row_count(), 4000);
+
+        for (start, end) in [(0, 40), (1900, 1940), (3960, 4000)] {
+            for row in start..end {
+                let item = model.row_data(row).expect("visible row");
+                assert_eq!(item.id, format!("message-{}", row as u64 * 7 + 3));
+            }
+            assert!(
+                model.cached_len() <= TRANSCRIPT_CACHE_LIMIT,
+                "materialized rows stay bounded"
+            );
+        }
+
+        controller.borrow_mut().test_edit_transcript(
+            thread,
+            MessageId::new(1900 * 7 + 3),
+            "**edited block**",
+        );
+        model.reconcile(&controller.borrow(), Some(thread));
+        assert_eq!(
+            transcript_events(&events),
+            [TranscriptEvent::Changed(1900)],
+            "an unrelated delta reports only the changed row"
+        );
+        let baseline = model.materializations();
+        for row in 3960..4000 {
+            model.row_data(row).expect("still materialized");
+        }
+        assert_eq!(
+            model.materializations(),
+            baseline,
+            "cached rows are not rebuilt by unrelated updates"
+        );
+        assert!(
+            model.cached_len() <= TRANSCRIPT_CACHE_LIMIT,
+            "cache eviction keeps the working set bounded"
+        );
     }
 }

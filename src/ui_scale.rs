@@ -1,3 +1,4 @@
+use crate::ui::shortcuts::EditingShortcuts;
 use crate::ui::{AppWindow, Settings};
 use slint::platform::WindowEvent;
 use slint::winit_030::{
@@ -14,7 +15,12 @@ pub fn init(ui: &AppWindow, percent: i32) {
         .filter(|value| value.is_finite() && *value > 0.0);
 
     let weak = ui.as_weak();
+    let mut shortcuts = EditingShortcuts::default();
     ui.window().on_winit_window_event(move |window, event| {
+        if let Some(event) = shortcuts.translate(event) {
+            window.dispatch_event(event);
+            return EventResult::PreventDefault;
+        }
         if !matches!(
             event,
             NativeEvent::ScaleFactorChanged { .. } | NativeEvent::Resized(_)

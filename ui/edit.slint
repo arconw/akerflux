@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Button, Divider, Dropdown, Field, IconButton, Switch } from "widgets.slint";
+import { Button, Divider, Dropdown, Field, IconButton, PathPicker, Switch } from "widgets.slint";
 
 component DialogFrame inherits Rectangle {
     in property <string> heading;
@@ -129,9 +129,8 @@ export component NewThreadDialog inherits DialogFrame {
         font-weight: 600;
         color: Theme.faint;
     }
-    Field {
-        text <=> root.workspace;
-        placeholder: "/absolute/path/to/project";
+    PathPicker {
+        path <=> root.workspace;
     }
     if root.error != "": Text {
         text: root.error;

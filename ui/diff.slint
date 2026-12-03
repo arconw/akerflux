@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme, DiffFile, DiffLine } from "theme.slint";
-import { Icon, IconButton, Button, Divider } from "widgets.slint";
+import { Icon, IconButton, Button, Divider, VerticalScrollbar } from "widgets.slint";
 
 // Gutter + colored text for one line; the text itself is drawn here,
 // selection comes from a transparent TextInput layered on top.
@@ -51,27 +51,164 @@ component DiffRow inherits Rectangle {
     }
 }
 
+component DiffBody inherits Rectangle {
+    in property <DiffFile> file;
+    in property <bool> shown: true;
+    in property <length> visible-start;
+    in property <length> visible-end: self.height;
+    out property <length> code-width: root.text-x + text-input.preferred-width;
+    out property <bool> has-selection: text-input.has-selection;
+    out property <int> selection-start: min(text-input.anchor-position-byte-offset, text-input.cursor-position-byte-offset);
+    out property <int> selection-end: max(text-input.anchor-position-byte-offset, text-input.cursor-position-byte-offset);
+    property <length> text-x: 86px;
+    property <length> row-height: root.height / max(1, root.file.lines.length);
+    property <int> first-row: clamp(floor(root.visible-start / max(1px, root.row-height)), 0, root.file.lines.length);
+    property <int> row-count: root.shown ? max(0,
+        min(root.file.lines.length, ceil(root.visible-end / max(1px, root.row-height))) - root.first-row) : 0;
+
+    height: text-input.preferred-height;
+
+    for i in root.row-count: DiffRow {
+        y: (root.first-row + i) * root.row-height;
+        width: parent.width;
+        height: root.row-height;
+        line: root.file.lines[root.first-row + i];
+        text-x: root.text-x;
+    }
+    text-input := TextInput {
+        x: root.text-x;
+        y: 0;
+        width: max(0px, parent.width - root.text-x);
+        height: self.preferred-height;
+        text: root.shown ? root.file.body : "";
+        single-line: false;
+        read-only: true;
+        wrap: no-wrap;
+        font-family: "Adwaita Mono";
+        font-size: 12px;
+        color: transparent;
+        selection-foreground-color: transparent;
+        selection-background-color: Theme.accent.with-alpha(38%);
+    }
+}
+
+export component GitDiffCard inherits Rectangle {
+    in property <DiffFile> file;
+    in property <string> label;
+    callback ask(int, int);
+    callback close;
+
+    height: 36px + min(300px, max(32px, body.height + 14px));
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: 6px;
+    clip: true;
+
+    VerticalLayout {
+        Rectangle {
+            height: 35px;
+            background: Theme.surface;
+            HorizontalLayout {
+                x: 0;
+                width: parent.width;
+                padding-left: 9px;
+                padding-right: 4px;
+                spacing: 5px;
+                Icon { source: @image-url("icons/file.svg"); size: 14px; y: (parent.height - self.height) / 2; }
+                Text {
+                    text: root.file.path;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if root.width >= 300px: Text {
+                    text: root.label;
+                    font-size: 10px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+                if root.width >= 350px: Text {
+                    text: "+" + root.file.added;
+                    font-size: 10px;
+                    color: Theme.add-fg;
+                    vertical-alignment: center;
+                }
+                if root.width >= 350px: Text {
+                    text: "−" + root.file.removed;
+                    font-size: 10px;
+                    color: Theme.del-fg;
+                    vertical-alignment: center;
+                }
+                Button {
+                    y: (parent.height - self.height) / 2;
+                    height: 24px;
+                    subtle: true;
+                    has-icon: true;
+                    icon: @image-url("icons/sparkle.svg");
+                    text: body.has-selection && root.width >= 345px ? "Ask selection" : "Ask";
+                    font-size: 11px;
+                    clicked => {
+                        root.ask(body.selection-start, body.selection-end);
+                    }
+                }
+                IconButton {
+                    size: 24px;
+                    icon-size: 13px;
+                    y: (parent.height - self.height) / 2;
+                    icon: @image-url("icons/close.svg");
+                    accessible-role: button;
+                    accessible-label: "Close diff";
+                    clicked => { root.close(); }
+                }
+            }
+        }
+        Divider { }
+        scroll := ScrollView {
+            min-height: 0px;
+            min-width: 0px;
+            vertical-stretch: 1;
+            mouse-drag-pan-enabled: false;
+            content-width: max(self.visible-width, body.code-width + 8px);
+            content-height: body.height + 4px;
+            body := DiffBody {
+                x: 0;
+                y: 0;
+                width: scroll.content-width;
+                file: root.file;
+            }
+        }
+    }
+}
+
 component FileSection inherits VerticalLayout {
     in property <DiffFile> file;
-    // Returns "path:from-to" for the given byte range of `file.body`.
+    in property <length> view-top;
+    in property <length> view-bottom;
+    // UTF-8 byte offsets within the displayed file body.
     callback ask(int, int);
-    property <bool> expanded: true;
-    property <length> text-x: 86px;
+    callback set-collapsed(bool);
+    property <bool> expanded: !root.file.collapsed;
 
     // Wrapping TouchArea only tracks hover; children still get the events.
     hover := TouchArea {
         VerticalLayout {
-            Rectangle {
+            header := Rectangle {
                 height: 34px;
                 background: header-ta.has-hover ? Theme.hover : transparent;
                 header-ta := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => { root.expanded = !root.expanded; }
+                    clicked => { root.set-collapsed(root.expanded); }
                 }
                 HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 12px;
-                    spacing: 7px;
+                    x: 0;
+                    width: parent.width;
+                    padding-left: 9px;
+                    padding-right: 8px;
+                    spacing: 5px;
                     Icon {
                         y: (parent.height - self.height) / 2;
                         source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
@@ -85,6 +222,7 @@ component FileSection inherits VerticalLayout {
                     }
                     Text {
                         text: root.file.path;
+                        min-width: 0px;
                         font-size: 12px;
                         font-weight: 500;
                         color: Theme.text;
@@ -92,26 +230,25 @@ component FileSection inherits VerticalLayout {
                         overflow: elide;
                         horizontal-stretch: 1;
                     }
-                    if hover.has-hover: Button {
+                    if hover.has-hover: ask-button := Button {
                         y: (parent.height - self.height) / 2;
                         height: 24px;
                         has-icon: true;
                         icon: @image-url("icons/chat.svg");
-                        text: body.has-selection ? "Ask selection" : "Ask";
+                        text: body.has-selection && root.width >= 300px ? "Ask selection" : "Ask";
                         font-size: 11px;
                         clicked => {
-                            root.ask(min(body.anchor-position-byte-offset, body.cursor-position-byte-offset),
-                                     max(body.anchor-position-byte-offset, body.cursor-position-byte-offset));
+                            root.ask(body.selection-start, body.selection-end);
                         }
                     }
-                    Text {
+                    if root.width >= 275px: Text {
                         text: "+" + root.file.added;
                         font-family: "Adwaita Mono";
                         font-size: 11px;
                         color: Theme.add-fg;
                         vertical-alignment: center;
                     }
-                    Text {
+                    if root.width >= 275px: Text {
                         text: "−" + root.file.removed;
                         font-family: "Adwaita Mono";
                         font-size: 11px;
@@ -123,33 +260,14 @@ component FileSection inherits VerticalLayout {
 
             Rectangle {
                 visible: root.expanded;
-                height: root.expanded ? body.preferred-height + 6px : 0;
+                height: root.expanded ? body.height + 6px : 0px;
                 clip: true;
-                property <length> row-h: body.preferred-height / max(1, root.file.lines.length);
-
-                for l[i] in root.file.lines: DiffRow {
-                    y: i * parent.row-h;
+                body := DiffBody {
                     width: parent.width;
-                    height: parent.row-h;
-                    line: l;
-                    text-x: root.text-x;
-                }
-
-                body := TextInput {
-                    x: root.text-x;
-                    y: 0;
-                    width: parent.width - root.text-x;
-                    height: self.preferred-height;
-                    text: root.file.body;
-                    read-only: true;
-                    single-line: false;
-                    wrap: no-wrap;
-                    font-family: "Adwaita Mono";
-                    font-size: 12px;
-                    // Glyphs come from DiffRow; this layer only shows the selection.
-                    color: transparent;
-                    selection-foreground-color: transparent;
-                    selection-background-color: Theme.accent.with-alpha(35%);
+                    file: root.file;
+                    shown: root.expanded;
+                    visible-start: root.view-top - root.y - header.height - 60px;
+                    visible-end: root.view-bottom - root.y - header.height + 60px;
                 }
             }
             Divider { }
@@ -164,9 +282,7 @@ export component DiffPane inherits Rectangle {
     callback refresh;
     // file index, selection start/end byte offsets in its body
     callback ask(int, int, int);
-
-    property <int> added;
-    property <int> removed;
+    callback set-collapsed(int, bool);
 
     background: Theme.panel;
 
@@ -174,6 +290,8 @@ export component DiffPane inherits Rectangle {
         Rectangle {
             height: 44px;
             HorizontalLayout {
+                x: 0;
+                width: parent.width;
                 padding-left: 14px;
                 padding-right: 8px;
                 spacing: 8px;
@@ -184,7 +302,7 @@ export component DiffPane inherits Rectangle {
                     color: Theme.text;
                     vertical-alignment: center;
                 }
-                Text {
+                if root.width >= 220px: Text {
                     text: root.files.length + (root.files.length == 1 ? " file" : " files");
                     font-size: 11px;
                     color: Theme.faint;
@@ -192,6 +310,7 @@ export component DiffPane inherits Rectangle {
                 }
                 Text {
                     text: root.branch;
+                    min-width: 0px;
                     font-family: "Adwaita Mono";
                     font-size: 11px;
                     color: Theme.muted;
@@ -200,7 +319,7 @@ export component DiffPane inherits Rectangle {
                     horizontal-stretch: 1;
                     overflow: elide;
                 }
-                IconButton {
+                refresh-button := IconButton {
                     y: (parent.height - self.height) / 2;
                     icon: @image-url("icons/refresh.svg");
                     icon-size: 14px;
@@ -210,29 +329,55 @@ export component DiffPane inherits Rectangle {
             Divider { y: parent.height - 1px; width: parent.width; }
         }
 
-        ScrollView {
+        if root.status != "" || root.files.length == 0: Text {
+            text: root.status == "" ? "Working tree clean" : root.status;
+            font-size: root.files.length > 0 ? 11px : 12px;
+            color: Theme.faint;
+            height: root.files.length > 0 ? 24px : 80px;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        if root.files.length > 0: Rectangle {
+            min-width: 0px;
+            min-height: 0px;
             vertical-stretch: 1;
-            VerticalLayout {
-                alignment: start;
-                if root.files.length > 0 && root.status != "": Text {
-                    text: root.status;
-                    font-size: 11px;
-                    color: Theme.faint;
-                    height: 24px;
-                    vertical-alignment: center;
-                    horizontal-alignment: center;
+            property <length> min-offset: min(0px, file-list.height - file-list.content-height);
+            changed min-offset => {
+                file-list.content-y = clamp(file-list.content-y, self.min-offset, 0px);
+            }
+
+            file-list := Flickable {
+                width: max(0px, parent.width - file-scrollbar.width);
+                height: parent.height;
+                content-width: self.width;
+                // Every section contributes its height, even when its rows are offscreen.
+                content-height: sections.height;
+                mouse-drag-pan-enabled: false;
+
+                sections := VerticalLayout {
+                    x: 0;
+                    y: 0;
+                    width: file-list.width;
+                    height: self.preferred-height;
+                    for f[i] in root.files: FileSection {
+                        file: f;
+                        view-top: -file-list.content-y;
+                        view-bottom: self.view-top + file-list.height;
+                        ask(from, to) => { root.ask(i, from, to); }
+                        set-collapsed(collapsed) => { root.set-collapsed(i, collapsed); }
+                    }
                 }
-                for f[i] in root.files: FileSection {
-                    file: f;
-                    ask(from, to) => { root.ask(i, from, to); }
-                }
-                if root.files.length == 0: Text {
-                    text: root.status == "" ? "Working tree clean" : root.status;
-                    font-size: 12px;
-                    color: Theme.faint;
-                    horizontal-alignment: center;
-                    height: 80px;
-                    vertical-alignment: center;
+            }
+
+            file-scrollbar := VerticalScrollbar {
+                x: parent.width - self.width;
+                height: parent.height;
+                content-height: file-list.content-height;
+                offset: file-list.content-y;
+                scroll-to(position) => { file-list.content-y = position * parent.min-offset; }
+                wheel(delta) => {
+                    file-list.content-y = clamp(file-list.content-y + delta, parent.min-offset, 0px);
                 }
             }
         }
