@@ -81,6 +81,13 @@ impl AgentId {
         matches!(self, Self::Connector { .. })
     }
 
+    pub const fn builtin_template(self) -> Option<Self> {
+        match self {
+            Self::Connector { template, .. } => template.builtin(),
+            builtin => Some(builtin),
+        }
+    }
+
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {

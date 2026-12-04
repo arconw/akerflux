@@ -219,7 +219,7 @@ fn synthetic_claude_install_selects_persists_and_reloads() {
     );
     assert!(controller.save().expect("save"));
 
-    let reloaded = Controller::load(Some(store), fixture_launch());
+    let mut reloaded = Controller::load(Some(store), fixture_launch());
     let record = reloaded
         .managed_settings()
         .get("claude-code")
@@ -228,6 +228,32 @@ fn synthetic_claude_install_selects_persists_and_reloads() {
     let status = reloaded.managed_status(AgentId::ClaudeCode);
     assert!(status.installed);
     assert!(status.selected);
+
+    let team = reloaded
+        .create_connector(
+            akerflux::agents::ConnectorTemplate::ClaudeCode,
+            "Claude Team".into(),
+        )
+        .unwrap();
+    let mut setting = reloaded.agent_setting(team).unwrap();
+    assert_eq!(setting.command, plan.command.display().to_string());
+    setting.env = "CLAUDE_CONFIG_DIR=/workspace/claude-team".into();
+    reloaded.upsert_agent_setting(setting.clone());
+    reloaded
+        .start_managed_install(team)
+        .expect("reuse package for the named connector");
+    pump_controller(&mut reloaded, TIMEOUT, |controller| {
+        !managed_running(controller, team)
+    });
+    assert!(reloaded.managed_status(team).selected);
+    assert_eq!(reloaded.agent_setting(team).unwrap(), setting);
+    assert!(
+        reloaded
+            .agent_setting(AgentId::ClaudeCode)
+            .unwrap()
+            .env
+            .is_empty()
+    );
 }
 
 #[test]
@@ -429,6 +455,7 @@ fn slint_install_callback_reuses_the_installed_package() {
         command: FIXTURE.into(),
         args: "--mode basic".into(),
         enabled: true,
+        can_install: true,
         ..Default::default()
     }]));
     ui.set_agent_configs(ModelRc::from(configs.clone()));
@@ -561,6 +588,7 @@ fn seed_reusable_opencode(profile: &Path) {
             env: String::new(),
             ..Default::default()
         }],
+        ..Default::default()
     };
     state.managed = ManagedSettings {
         installs: vec![ManagedInstall {
@@ -623,13 +651,14 @@ fn cli_catalog_install_status_and_permissions() {
     let check = cli_json(&profile, None, &["agents", "check", "opencode"]);
     assert_eq!(check["available"], true, "{check}");
     let listed = cli_json(&profile, None, &["agents", "list"]);
-    assert_eq!(listed["agents"][2]["managed"]["state"], "installed");
+    assert_eq!(listed["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["agents"][0]["managed"]["state"], "installed");
 
     drop(host);
     let restarted = Host::start(&profile);
     let listed = cli_json(&profile, None, &["agents", "list"]);
-    assert_eq!(listed["agents"][2]["managed"]["installed"], true);
-    assert_eq!(listed["agents"][2]["managed"]["selected"], true);
+    assert_eq!(listed["agents"][0]["managed"]["installed"], true);
+    assert_eq!(listed["agents"][0]["managed"]["selected"], true);
     drop(restarted);
 }
 

@@ -656,6 +656,7 @@ fn production_launch_uses_saved_agent_fields() {
             env: "AKERFLUX_FIXTURE_MARKER=saved-env".into(),
             ..Default::default()
         }],
+        ..Default::default()
     };
     store.save(&state).expect("save agent settings");
     let mut controller = Controller::production(Some(store));
@@ -677,6 +678,7 @@ fn named_connectors_keep_separate_launch_settings_and_thread_bindings() {
     let dir = temp_dir();
     let store = Store::new(dir.path().join("state.json"));
     let mut controller = Controller::production(Some(store.clone()));
+    assert_eq!(controller.agent_settings().ids().count(), 0);
     let mut profiles = Vec::new();
     for label in ["Private", "Teams"] {
         let agent = controller
@@ -710,20 +712,16 @@ fn named_connectors_keep_separate_launch_settings_and_thread_bindings() {
                 .agent,
             agent
         );
-        assert!(
-            !controller.remove_connector(agent),
-            "a bound connector can only be archived"
-        );
     }
     let (agent, thread, _) = profiles[1];
     let mut settings = controller.agent_setting(agent).unwrap();
     settings.name = "Claude Code Work".into();
+    settings.enabled = false;
     controller.upsert_agent_setting(settings);
-    assert!(controller.archive_connector(agent, true));
     controller.save().expect("persist connectors and chat");
     controller.shutdown();
 
-    let mut controller = Controller::production(Some(store));
+    let mut controller = Controller::production(Some(store.clone()));
     assert_eq!(controller.agent_settings().name(agent), "Claude Code Work");
     assert!(!controller.agent_settings().available_for_new(agent));
     assert_eq!(controller.thread(thread).unwrap().agent, agent);
@@ -734,13 +732,77 @@ fn named_connectors_keep_separate_launch_settings_and_thread_bindings() {
         .expect("completed turn");
     let fork = controller
         .fork(thread, "Work fork", agent, anchor)
-        .expect("reuse archived connector");
+        .expect("retain the fork's original connector");
     assert_eq!(controller.thread(fork).unwrap().agent, agent);
-    assert!(controller.send(fork, "verify archived launch"));
+    let turns_before = outcomes(&controller, fork).len();
+    let mut settings = controller.agent_setting(agent).unwrap();
+    settings.enabled = true;
+    controller.upsert_agent_setting(settings);
+    assert!(controller.send(fork, "verify launch after re-enabling"));
     pump_until(&mut controller, TIMEOUT, |controller| {
-        joined(controller, fork, MessageKind::Agent).contains("launch:Teams-args:Teams-env")
+        outcomes(controller, fork).len() == turns_before + 1
     });
+    assert_eq!(
+        outcomes(&controller, fork).last(),
+        Some(&TurnOutcome::Completed)
+    );
+    assert_eq!(
+        joined(&controller, fork, MessageKind::Agent)
+            .matches("launch:Teams-args:Teams-env")
+            .count(),
+        2
+    );
+    assert!(controller.remove_connector(agent));
+    assert_eq!(controller.thread_state(fork), "disconnected");
+    assert!(
+        controller
+            .connect(fork)
+            .unwrap_err()
+            .contains("no longer configured")
+    );
+    assert!(!controller.send(fork, "a removed connector cannot send"));
+    assert_eq!(
+        controller.agent_settings().ids().collect::<Vec<_>>(),
+        [profiles[0].0]
+    );
+    assert!(joined(&controller, fork, MessageKind::Agent).contains("launch:Teams-args:Teams-env"));
+    controller.save().unwrap();
+    assert!(
+        store
+            .load()
+            .unwrap()
+            .threads
+            .iter()
+            .any(|thread| thread.id == fork)
+    );
     controller.shutdown();
+}
+
+#[test]
+fn legacy_connector_from_an_existing_chat_can_be_deleted() {
+    let dir = temp_dir();
+    let store = Store::new(dir.path().join("state.json"));
+    let mut controller = Controller::production(Some(store.clone()));
+    let agent = AgentId::OpenCode;
+    let thread = controller.create_thread(agent, workspace(&dir, "legacy"));
+    assert_eq!(controller.agent_settings().ids().count(), 0);
+    controller.save().unwrap();
+    controller.shutdown();
+
+    let mut controller = Controller::production(Some(store.clone()));
+    assert_eq!(
+        controller.agent_settings().ids().collect::<Vec<_>>(),
+        [agent]
+    );
+    assert!(controller.remove_connector(agent));
+    controller.save().unwrap();
+    controller.shutdown();
+
+    let controller = Controller::production(Some(store));
+    assert_eq!(controller.agent_settings().ids().count(), 0);
+    assert_eq!(controller.thread(thread).unwrap().agent, agent);
+    assert_eq!(controller.thread_state(thread), "disconnected");
+    assert!(!controller.agent_settings().available_for_new(agent));
 }
 
 #[test]

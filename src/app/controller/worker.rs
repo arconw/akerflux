@@ -21,6 +21,7 @@ struct Worker {
     permissions: HashMap<u64, ClientRequest>,
     pending_configs: HashMap<RequestId, PendingConfigRequest>,
     next_permission: u64,
+    mention_subagents: bool,
     events: Sender<WorkerEvent>,
 }
 
@@ -77,6 +78,10 @@ impl Worker {
             }
         }
         blocks.extend(screenshots.iter().map(image_block));
+        if self.mention_subagents {
+            blocks.push(ContentBlock::from("Akerflux supports subagents across connectors. Use them only when the user explicitly asks, and first run `\"$AKERFLUX_CLI\" skill show subagents`.".to_owned()));
+            self.mention_subagents = false;
+        }
         match self.connection.start_prompt(&self.session, blocks) {
             Ok(id) => {
                 self.current = Some((ticket, id));
@@ -330,6 +335,69 @@ fn permission_options(options: &[PermissionOption]) -> (Vec<String>, Vec<String>
         .unzip()
 }
 
+fn select_subagent_option(
+    connection: &Connection,
+    session: &SessionId,
+    category: &str,
+    value: &str,
+    options: &mut Vec<SessionConfigOption>,
+    models: &mut Option<Box<LegacySessionModelState>>,
+) -> Result<(), String> {
+    let config =
+        super::session_config::config_state_from(options.clone(), None, models.as_deref().cloned());
+    let label = if category == "model" {
+        "model"
+    } else {
+        "reasoning effort"
+    };
+    let option = config
+        .options
+        .iter()
+        .find(|option| option.category == category)
+        .ok_or_else(|| format!("The adapter did not advertise a {label} selector."))?;
+    let ConfigControl::Select { current, choices } = &option.control else {
+        return Err(format!("The adapter did not advertise {label} choices."));
+    };
+    if current == value {
+        return Ok(());
+    }
+    if !choices.iter().any(|choice| choice.value == value) {
+        return Err(format!(
+            "The adapter does not offer {label} {value}. Available IDs: {}",
+            choices
+                .iter()
+                .map(|choice| choice.value.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if option.legacy_model {
+        connection
+            .set_legacy_session_model(session, value, Duration::from_secs(8))
+            .map_err(|error| error.to_string())?;
+        if let Some(models) = models {
+            models.current_model_id = value.to_owned();
+        }
+    } else {
+        let response = connection
+            .set_session_config_option(
+                session,
+                option.id.clone(),
+                SessionConfigOptionValue::value_id(value.to_owned()),
+                Duration::from_secs(8),
+            )
+            .map_err(|error| error.to_string())?;
+        *options = response.config_options;
+        let updated = super::session_config::config_state_from(options.clone(), None, None);
+        if !updated.options.iter().any(|updated| {
+            updated.id == option.id && matches!(&updated.control, ConfigControl::Select { current, .. } if current == value)
+        }) {
+            return Err(format!("The adapter did not confirm {label} {value}."));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn worker_main(
     setup: WorkerSetup,
     launch: LaunchProvider,
@@ -345,6 +413,8 @@ pub(super) fn worker_main(
         initial,
         existing,
         extra_env,
+        subagent,
+        mention_subagents,
         mcp_servers,
         stop,
     } = setup;
@@ -376,9 +446,9 @@ pub(super) fn worker_main(
     let (
         connection,
         session,
-        config_options,
+        mut config_options,
         modes,
-        models,
+        mut models,
         prompt_capabilities,
         session_capabilities,
         replay,
@@ -425,6 +495,39 @@ pub(super) fn worker_main(
             return;
         }
     };
+    if let Some(subagent) = subagent
+        && let Err(message) = [
+            ("model", subagent.model),
+            ("thought_level", subagent.effort),
+        ]
+        .into_iter()
+        .try_for_each(|(category, value)| {
+            if let Some(value) = value {
+                select_subagent_option(
+                    &connection,
+                    &session,
+                    category,
+                    &value,
+                    &mut config_options,
+                    &mut models,
+                )?;
+            }
+            Ok::<_, String>(())
+        })
+    {
+        let _ = connection.shutdown();
+        let _ = send_worker_event(
+            &events,
+            worker,
+            segment,
+            generation,
+            WorkerEventKind::SetupFailed {
+                ticket: initial.as_ref().map(|prompt| prompt.ticket),
+                message,
+            },
+        );
+        return;
+    }
     let mut worker = Worker {
         worker,
         segment,
@@ -438,6 +541,7 @@ pub(super) fn worker_main(
         permissions: HashMap::new(),
         pending_configs: HashMap::new(),
         next_permission: 1,
+        mention_subagents,
         events,
     };
     let mut initial = initial;

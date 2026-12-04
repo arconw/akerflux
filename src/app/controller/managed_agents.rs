@@ -14,11 +14,12 @@ impl Controller {
 
     #[must_use]
     pub fn managed_status(&self, agent: AgentId) -> ManagedStatus {
-        let record = self.managed.get(&agent.as_str());
+        let record = agent
+            .builtin_template()
+            .and_then(|template| self.managed.get(template.template_key()));
         let selected = record.is_some_and(|record| {
-            self.agents.agents.iter().any(|setting| {
-                setting.id == agent.as_str()
-                    && setting.enabled
+            self.agents.get(agent).is_some_and(|setting| {
+                setting.is_enabled()
                     && setting.command == record.command
                     && setting.args == record.args
             })
@@ -63,22 +64,27 @@ impl Controller {
     pub fn managed_statuses(&self) -> Vec<ManagedStatus> {
         crate::agents::SPECS
             .iter()
-            .map(|spec| self.managed_status(spec.id))
+            .map(|spec| spec.id)
+            .chain(self.agents.ids().filter(|agent| agent.is_profile()))
+            .map(|agent| self.managed_status(agent))
             .collect()
     }
 
-    /// Starts the catalog installation for one built-in agent on a worker.
+    /// Installs or reuses the template package and selects it for this connector.
     pub fn start_managed_install(&mut self, agent: AgentId) -> Result<ManagedStatus, String> {
-        if agent.is_profile() {
-            return Err("Install the adapter from its built-in agent card.".into());
+        if self.agents.is_missing(agent) {
+            return Err(LaunchError::MissingConnector.to_string());
         }
+        let template = agent
+            .builtin_template()
+            .ok_or_else(|| "This connector has no managed package.".to_owned())?;
         let root = self
             .managed_root
             .as_ref()
             .ok_or_else(|| "managed installation needs an Akerflux profile".to_owned())?
             .join("agents")
             .join(agent.template_key())
-            .join(managed::catalog::entry(agent).version);
+            .join(managed::catalog::entry(template).version);
         let target = crate::managed::Target::current().ok_or_else(|| {
             format!(
                 "{} has no managed package for this host ({}).",
@@ -86,23 +92,34 @@ impl Controller {
                 managed::catalog::host_label()
             )
         })?;
-        let plan = Plan::new(agent, target, root).ok_or_else(|| {
+        let plan = Plan::new(template, target, root).ok_or_else(|| {
             format!(
                 "{} has no managed package for {}.",
                 agent.display_name(),
                 target
             )
         })?;
-        self.start_managed_plan(plan)
+        self.start_managed_plan_for(agent, plan)
     }
 
     /// Starts an explicit plan. Catalog installations use this internally;
     /// disposable tests provide local artifact sources with the same digests.
     #[doc(hidden)]
     pub fn start_managed_plan(&mut self, plan: Plan) -> Result<ManagedStatus, String> {
-        if let Some(job) = self.managed_jobs.get(&plan.agent)
-            && is_managed_running(&job.status.state)
-        {
+        self.start_managed_plan_for(plan.agent, plan)
+    }
+
+    fn start_managed_plan_for(
+        &mut self,
+        agent: AgentId,
+        plan: Plan,
+    ) -> Result<ManagedStatus, String> {
+        if self.agents.is_missing(agent) {
+            return Err(LaunchError::MissingConnector.to_string());
+        }
+        if self.managed_jobs.iter().any(|(other, job)| {
+            other.builtin_template() == Some(plan.agent) && is_managed_running(&job.status.state)
+        }) {
             return Err(format!(
                 "a managed installation for {} is already running",
                 plan.agent.display_name()
@@ -112,8 +129,9 @@ impl Controller {
         self.next_managed = self.next_managed.wrapping_add(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let existing = self.managed.get(&plan.agent.as_str()).cloned();
+        let connector = self.agents.get(agent).cloned().unwrap_or_default();
         let extra_env = self
-            .agent_launch_env(plan.agent)
+            .agent_launch_env(agent)
             .map(|(key, value)| {
                 (
                     key.to_string_lossy().into_owned(),
@@ -122,7 +140,7 @@ impl Controller {
             })
             .collect::<Vec<_>>();
         let status = ManagedStatus {
-            agent: plan.agent.as_str().into_owned(),
+            agent: agent.as_str().into_owned(),
             state: "downloading".into(),
             progress: 0,
             detail: format!("Preparing {} {}.", plan.agent.display_name(), plan.version),
@@ -133,7 +151,6 @@ impl Controller {
         };
         let tx = self.managed_tx.clone();
         let cancel_for_worker = Arc::clone(&cancel);
-        let agent = plan.agent;
         let join = match thread::Builder::new()
             .name(format!("akerflux-managed-{}", agent.as_str()))
             .spawn(move || {
@@ -164,10 +181,13 @@ impl Controller {
                             detail: "Running the ACP initialize check.".into(),
                         },
                     });
-                    let login_hint = managed::login_hint(agent, &install);
-                    let launch =
-                        agents::launch_from_fields(&install.command, &install.args, &install.env)
-                            .map_err(agents::CheckError::Launch);
+                    let login_hint = managed::login_hint(plan.agent, &install);
+                    let launch = agents::launch_from_fields(
+                        &install.command,
+                        &install.args,
+                        managed_env(&connector, &install),
+                    )
+                    .map_err(agents::CheckError::Launch);
                     let check = match launch {
                         Ok(mut launch) => {
                             for (key, value) in &extra_env {
@@ -254,7 +274,7 @@ impl Controller {
                 match *result {
                     Err(error) => {
                         let cancelled = cancelled || matches!(error, InstallError::Cancelled);
-                        let persisted = self.managed.get(&event.agent.as_str());
+                        let persisted = self.managed.get(event.agent.template_key());
                         job.status.state = if cancelled {
                             "cancelled".into()
                         } else {
@@ -285,11 +305,11 @@ impl Controller {
                             self.managed.upsert(record.clone());
                             let previous = self.agent_setting(event.agent).unwrap_or_default();
                             self.upsert_agent_setting(AgentSetting {
-                                id: record.agent.clone(),
+                                id: event.agent.as_str().into_owned(),
                                 enabled: true,
                                 command: record.command.clone(),
                                 args: record.args.clone(),
-                                env: record.env.clone(),
+                                env: managed_env(&previous, &record).to_owned(),
                                 ..previous
                             });
                             job.status.state = "installed".into();
@@ -321,6 +341,14 @@ impl Controller {
         self.managed_jobs.insert(event.agent, job);
         self.touch();
         true
+    }
+}
+
+fn managed_env<'a>(setting: &'a AgentSetting, install: &'a managed::ManagedInstall) -> &'a str {
+    if setting.env.is_empty() {
+        &install.env
+    } else {
+        &setting.env
     }
 }
 

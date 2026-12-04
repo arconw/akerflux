@@ -120,6 +120,7 @@ fn qt_native_chat_wheel_counts_full_and_fractional_detents() {
     let distance = Rc::new(Cell::new(0.0));
     let ready = Instant::now();
     let timer = Timer::default();
+    let expected_distance = 324.0;
     {
         let ui = ui.as_weak();
         let distance = distance.clone();
@@ -131,7 +132,7 @@ fn qt_native_chat_wheel_counts_full_and_fractional_detents() {
                 if (moved - distance.replace(moved)).abs() >= 1.0 {
                     println!("native wheel distance {moved}");
                 }
-                if moved >= 360.0 || ready.elapsed() > Duration::from_secs(12) {
+                if moved >= expected_distance || ready.elapsed() > Duration::from_secs(12) {
                     slint::quit_event_loop().unwrap();
                 }
             } else if !positioned.get() && ready.elapsed() >= Duration::from_millis(150) {
@@ -145,7 +146,7 @@ fn qt_native_chat_wheel_counts_full_and_fractional_detents() {
         });
     }
     slint::run_event_loop().unwrap();
-    assert!((distance.get() - 360.0_f32).abs() <= 1.0);
+    assert!((distance.get() - expected_distance).abs() <= 1.0);
 }
 
 #[test]
@@ -266,7 +267,7 @@ fn agent_messages_render_markdown_blocks_without_raw_markup() {
 }
 
 #[test]
-fn tool_details_include_complete_raw_input_output_and_content() {
+fn tool_details_show_the_full_command_once_and_keep_other_fields() {
     let mut message = Message::new(
         crate::domain::MessageId::new(2),
         None,
@@ -276,14 +277,15 @@ fn tool_details_include_complete_raw_input_output_and_content() {
     message.tool = Some(crate::domain::ToolState {
         title: "Run a command".into(),
         status: ToolStatus::Completed,
-        raw_input: Some("{\"command\":\"printf hello\"}".into()),
+        raw_input: Some(r#"{"command":"printf hello\nprintf world","cwd":"/workspace"}"#.into()),
         raw_output: Some("raw output\nwithout truncation".into()),
     });
     let item = chat_item(&message);
     assert_eq!(
         item.tool_details,
-        "Input\n{\"command\":\"printf hello\"}\n\nRaw output\nraw output\nwithout truncation\n\nContent\nfirst line\nsecond line"
+        "Input\n{\n  \"cwd\": \"/workspace\"\n}\n\nRaw output\nraw output\nwithout truncation\n\nContent\nfirst line\nsecond line"
     );
+    assert_eq!(item.tool_command, "printf hello\nprintf world");
     assert_eq!(item.title, "Run a command");
 }
 

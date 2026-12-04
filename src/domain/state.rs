@@ -212,6 +212,20 @@ impl ChatState {
             }
             thread.validate()?;
         }
+        for thread in threads {
+            if let Some(subagent) = &thread.subagent
+                && !threads.iter().any(|candidate| {
+                    candidate.id == subagent.parent
+                        && candidate.subagent.is_none()
+                        && !candidate.agent_created
+                })
+            {
+                return Err(format!(
+                    "subagent chat {} has no user-created parent",
+                    thread.id
+                ));
+            }
+        }
         if let Some(selection) = selection
             && !thread_ids.contains(&selection)
         {

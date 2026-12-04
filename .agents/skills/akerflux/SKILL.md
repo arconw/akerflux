@@ -6,6 +6,7 @@ description: Operate a running Akerflux desktop or headless host through the ake
 # Akerflux
 
 Akerflux exposes its typed application operations through the `akerflux` CLI.
+When explicitly asked to use subagents, run `akerflux skill show subagents` before creating any.
 An ACP-launched agent receives a scoped terminal grant in the environment.
 Use that inherited authority; never try to become the owner.
 

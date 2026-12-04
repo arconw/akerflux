@@ -9,10 +9,16 @@ impl Controller {
         let Some(thread) = self.chat.thread(id) else {
             return "idle";
         };
+        if thread.subagent.as_ref().is_some_and(|child| child.stopped) {
+            return "stopped";
+        }
         match thread.status {
             ThreadStatus::Running => "running",
             ThreadStatus::Cancelling => "cancelling",
             ThreadStatus::Idle => {
+                if self.agents.is_missing(thread.agent) {
+                    return "disconnected";
+                }
                 if let Some(segment) = thread.active_segment
                     && let Some(worker) = self.workers.get(&segment)
                 {
@@ -43,6 +49,75 @@ impl Controller {
         self.refresh_diff(id);
         self.touch();
         id
+    }
+
+    pub(crate) fn set_parent_grants(&mut self, grants: crate::api::grants::ParentGrants) {
+        self.parent_grants = Some(grants);
+    }
+
+    pub(crate) fn mark_agent_created(&mut self, id: ThreadId) {
+        if let Some(thread) = self.chat.thread_mut(id) {
+            thread.agent_created = true;
+        }
+    }
+
+    pub(crate) fn create_subagent(
+        &mut self,
+        parent: ThreadId,
+        agent: AgentId,
+        title: &str,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<ThreadId, String> {
+        let root = self
+            .thread(parent)
+            .filter(|thread| {
+                !thread.agent_created
+                    && thread.subagent.is_none()
+                    && thread.status != ThreadStatus::Cancelling
+            })
+            .ok_or_else(|| "The parent chat is unavailable.".to_owned())?;
+        if !self.agents.get(agent).is_some_and(AgentSetting::is_enabled) {
+            return Err("Choose an enabled connector from the subagent connector list.".into());
+        }
+        let workspace = root.workspace.clone();
+        let id = self.chat.ids.thread();
+        let mut thread = Thread::new(id, title, workspace, agent);
+        thread.title_edited = true;
+        thread.agent_created = true;
+        thread.subagent = Some(crate::domain::Subagent {
+            parent,
+            model,
+            effort,
+            stopped: false,
+        });
+        self.chat.threads.insert(0, thread);
+        if let Err(error) = self.connect(id) {
+            self.delete(id);
+            return Err(error);
+        }
+        self.touch();
+        Ok(id)
+    }
+
+    pub(super) fn stop_subagents(&mut self, parent: ThreadId) -> bool {
+        let mut stopped = Vec::new();
+        for thread in &mut self.chat.threads {
+            if let Some(child) = thread.subagent.as_mut()
+                && child.parent == parent
+                && !child.stopped
+            {
+                child.stopped = true;
+                thread.pending_send_now = None;
+                thread.dispatch_paused = true;
+                stopped.push(thread.active_segment);
+            }
+        }
+        for &segment in stopped.iter().flatten() {
+            self.handle_closed(segment, "the parent chat stopped".into());
+            self.stop_worker(segment);
+        }
+        !stopped.is_empty()
     }
 
     pub fn select(&mut self, id: ThreadId) -> bool {
@@ -154,12 +229,7 @@ impl Controller {
             self.cli_errors.remove(&id);
             return Ok(());
         }
-        if agent.is_profile() && !self.agents.available_for_new(agent)
-            || self
-                .agents
-                .get(agent)
-                .is_some_and(|setting| setting.archived)
-        {
+        if !self.agents.available_for_new(agent) {
             return Err("The ACP connector is unavailable for new sessions.".into());
         }
         if thread.status != ThreadStatus::Idle || thread.active_turn().is_some() {
@@ -198,6 +268,9 @@ impl Controller {
         if let Err(error) = self.launch_worker(segment, agent, workspace, generation, None, None) {
             if let Some(thread) = self.chat.thread_mut(id) {
                 thread.discard_segment(segment);
+                if let Some(grants) = &self.parent_grants {
+                    grants.keep_connector(id, thread.agent);
+                }
             }
             self.stop_worker(segment);
             self.pending_cli.remove(&id);
@@ -235,6 +308,12 @@ impl Controller {
         let Some(thread) = self.chat.thread(id) else {
             return Err("thread no longer exists".into());
         };
+        if thread.subagent.as_ref().is_some_and(|child| child.stopped) {
+            return Err("The subagent chat was stopped.".into());
+        }
+        if self.agents.is_missing(thread.agent) {
+            return Err(LaunchError::MissingConnector.to_string());
+        }
         if thread.status != ThreadStatus::Idle || thread.active_turn().is_some() {
             return Ok(());
         }
@@ -299,6 +378,9 @@ impl Controller {
                 .chat
                 .thread(id)
                 .ok_or_else(|| "thread no longer exists".to_owned())?;
+            if self.agents.is_missing(thread.agent) {
+                return Err(LaunchError::MissingConnector.to_string());
+            }
             if self.pending_cli.contains_key(&id) {
                 return Err("A CLI change is in progress.".into());
             }
@@ -465,7 +547,9 @@ impl Controller {
             .iter()
             .find(|thread| thread.id == parent)
             .ok_or_else(|| "the source thread no longer exists".to_owned())?;
-        if source.agent != agent && !self.agents.available_for_new(agent) {
+        if self.agents.is_missing(agent)
+            || source.agent != agent && !self.agents.available_for_new(agent)
+        {
             return Err("The ACP connector is unavailable for new sessions.".into());
         }
         let id = ids.thread();
@@ -480,9 +564,30 @@ impl Controller {
 
     /// Deletes a thread locally, stops its workers and drops its permissions.
     pub fn delete(&mut self, id: ThreadId) -> bool {
+        let selected = self.chat.selection == Some(id);
         let Some(removed) = self.chat.remove_thread(id) else {
             return false;
         };
+        if selected && let Some(child) = &removed.subagent {
+            self.chat.select(child.parent);
+        }
+        if let Some(grants) = &self.parent_grants {
+            grants.remove(id);
+        }
+        let children = self
+            .threads()
+            .iter()
+            .filter(|thread| {
+                thread
+                    .subagent
+                    .as_ref()
+                    .is_some_and(|child| child.parent == id)
+            })
+            .map(|thread| thread.id)
+            .collect::<Vec<_>>();
+        for child in children {
+            self.delete(child);
+        }
         for segment in &removed.segments {
             if let Some(worker) = self.workers.remove(&segment.id) {
                 worker.stop.store(true, Ordering::SeqCst);

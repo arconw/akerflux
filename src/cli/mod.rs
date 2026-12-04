@@ -172,6 +172,7 @@ fn execute(globals: &Globals, rest: &[String]) -> Result<i32, CliError> {
         "queue" => command_queue(globals, &rest[1..]),
         "workspace" => command_workspace(globals, &rest[1..]),
         "sessions" => command_sessions(globals, &rest[1..]),
+        "subagents" => command_subagents(globals, &rest[1..]),
         "agents" => command_agents(globals, &rest[1..]),
         "session" => command_session(globals, &rest[1..]),
         "preferences" => command_preferences(globals, &rest[1..]),
@@ -535,6 +536,60 @@ fn command_workspace(globals: &Globals, args: &[String]) -> Result<i32, CliError
         }
         other => return Err(CliError::Usage(format!("unknown workspace action {other}"))),
     }
+    Ok(0)
+}
+
+fn command_subagents(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err(CliError::Usage(
+            "subagents requires connectors, list, create, read, send, watch or delete".into(),
+        ));
+    };
+    let mut rest = args[1..].to_vec();
+    let params = match action {
+        "connectors" | "list" => {
+            ensure_positional(&rest, 0, "unexpected subagent arguments")?;
+            json!({})
+        }
+        "create" => {
+            let model = take_value(&mut rest, "--model")?;
+            let effort = take_value(&mut rest, "--effort")?;
+            let agent = take_positional(&mut rest, "connector ID")?;
+            let title = take_positional(&mut rest, "title")?;
+            ensure_positional(&rest, 0, "subagents create takes a connector ID and title")?;
+            let mut params = json!({"agent": agent, "title": title});
+            if let Some(model) = model {
+                params["model"] = json!(model);
+            }
+            if let Some(effort) = effort {
+                params["effort"] = json!(effort);
+            }
+            params
+        }
+        "read" | "delete" => {
+            let thread = parse_u64(&take_positional(&mut rest, "thread")?, "thread")?;
+            ensure_positional(&rest, 0, "unexpected subagent arguments")?;
+            json!({"thread": thread})
+        }
+        "send" => {
+            let thread = parse_u64(&take_positional(&mut rest, "thread")?, "thread")?;
+            let text = take_positional(&mut rest, "prompt")?;
+            ensure_positional(&rest, 0, "subagents send takes a thread and one prompt")?;
+            json!({"thread": thread, "text": text})
+        }
+        "watch" => {
+            let thread = parse_u64(&take_positional(&mut rest, "thread")?, "thread")?;
+            ensure_positional(&rest, 0, "subagents watch takes one thread")?;
+            return command_events(
+                globals,
+                &["watch".into(), "--scope".into(), format!("thread:{thread}")],
+            );
+        }
+        _ => return Err(CliError::Usage(format!("unknown subagent action {action}"))),
+    };
+    let operation = format!("subagents.{action}");
+    let value = call(globals, &operation, params)?;
+    print_value(globals, &operation, &value);
     Ok(0)
 }
 
@@ -1183,11 +1238,19 @@ fn command_skill(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
             install_skill(globals, &project, force)
         }
         "show" => {
-            ensure_positional(&rest, 0, "skill show takes no arguments")?;
+            let content = match rest.as_slice() {
+                [] => SKILL,
+                [topic] if topic == "subagents" => SUBAGENT_SKILL,
+                _ => {
+                    return Err(CliError::Usage(
+                        "skill show accepts the optional topic subagents".into(),
+                    ));
+                }
+            };
             if globals.json {
-                print_value(globals, "skill.show", &json!({ "content": SKILL }));
+                print_value(globals, "skill.show", &json!({ "content": content }));
             } else {
-                print!("{SKILL}");
+                print!("{content}");
                 let _ = std::io::stdout().flush();
             }
             Ok(0)
@@ -1660,6 +1723,7 @@ fn current_directory() -> String {
 }
 
 const SKILL: &str = include_str!("../../.agents/skills/akerflux/SKILL.md");
+const SUBAGENT_SKILL: &str = include_str!("../../.agents/skills/akerflux/subagents.md");
 
 const HELP: &str = "\
 Akerflux local application API and terminal
@@ -1691,6 +1755,8 @@ Commands:
   workspace set|diff                Workspace and diff operations
   sessions list|state|import|reconnect
                                     Adapter session import and reconnect
+  subagents connectors|list|create|read|send|watch|delete
+                                    Manage this chat's Akerflux subagents
   agents list|config|check          Adapter discovery, launch config and checks
   agents catalog                    Pinned managed packages for this platform
   agents install <agent> [--wait]   Download, verify and install a managed agent
@@ -1704,7 +1770,7 @@ Commands:
   terminal set [--all] [group|action ...]
                                     Replace the agent terminal command policy
   skill install [PROJECT] [--force] Install the agent skill in PROJECT/.agents/skills
-  skill show                        Print the bundled agent skill
+  skill show [subagents]            Print a bundled agent skill
   mcp serve                         Run the scoped MCP stdio bridge for this profile
   mcp policy                        Show the MCP tool/resource policy and its path
   plugins list                      List installed plugins and runtime state

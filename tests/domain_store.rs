@@ -390,6 +390,7 @@ fn store_round_trips_threads_selection_settings_and_queue() {
             env: "OPENCODE_CONFIG=/tmp/project".into(),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let ui = UiSettings {
         scale_percent: 125,

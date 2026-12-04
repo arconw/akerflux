@@ -251,6 +251,10 @@ pub struct Thread {
     #[serde(default)]
     pub branch: Branch,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<Subagent>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_created: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<ContextHandoff>,
     #[serde(default)]
     pub queue: Vec<QueueEntry>,
@@ -285,6 +289,8 @@ impl Thread {
             messages: Vec::new(),
             completed_turns: Vec::new(),
             branch: Branch::default(),
+            subagent: None,
+            agent_created: false,
             handoff: None,
             queue: Vec::new(),
             status: ThreadStatus::Idle,
@@ -1351,6 +1357,17 @@ impl Thread {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subagent {
+    pub parent: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub stopped: bool,
 }
 
 fn merge_history(entries: Vec<HistoryEntry>) -> Vec<HistoryEntry> {

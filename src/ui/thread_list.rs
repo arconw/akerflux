@@ -1,4 +1,4 @@
-use super::{AppWindow, ThreadGroup};
+use super::{AppWindow, ThreadChildren, ThreadGroup};
 use crate::agents::AgentId;
 use crate::app::Controller;
 use crate::domain::{Thread, ThreadId};
@@ -17,6 +17,7 @@ struct Entry {
     agent: AgentId,
     agent_name: String,
     updated_at: Option<DateTime<Utc>>,
+    parent: Option<ThreadId>,
 }
 
 impl From<&Thread> for Entry {
@@ -28,6 +29,7 @@ impl From<&Thread> for Entry {
             agent: thread.agent,
             agent_name: thread.agent.display_name().to_owned(),
             updated_at: thread.updated_at,
+            parent: thread.subagent.as_ref().map(|child| child.parent),
         }
     }
 }
@@ -71,20 +73,42 @@ impl ThreadList {
         {
             return;
         }
+        let matching = |entry: &Entry| {
+            query.is_empty()
+                || format!(
+                    "{} {} {}",
+                    entry.title,
+                    entry.agent_name,
+                    entry.agent.display_name()
+                )
+                .to_lowercase()
+                .contains(&query)
+        };
+        let mut children = BTreeMap::<ThreadId, Vec<i32>>::new();
+        for (index, entry) in entries.iter().enumerate().rev() {
+            if let Some(parent) = entry.parent {
+                children.entry(parent).or_default().push(index as i32);
+            }
+        }
+        let mut children_model = Vec::with_capacity(entries.len());
         let mut groups = BTreeMap::<Group, Vec<(usize, String)>>::new();
         for (index, entry) in entries.iter().enumerate() {
-            let title = entry.title.to_lowercase();
-            let harness = entry.agent.display_name();
-            if !query.is_empty()
-                && !format!(
-                    "{title} {} {}",
-                    entry.agent_name.to_lowercase(),
-                    harness.to_lowercase()
-                )
-                .contains(&query)
-            {
+            let matches = matching(entry);
+            let rows = children
+                .remove(&entry.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|child| matches || matching(&entries[*child as usize]))
+                .collect::<Vec<_>>();
+            let has_matching_children = !rows.is_empty();
+            children_model.push(ThreadChildren {
+                rows: ModelRc::new(VecModel::from(rows)),
+            });
+            if entry.parent.is_some() || !matches && !has_matching_children {
                 continue;
             }
+            let title = entry.title.to_lowercase();
+            let harness = entry.agent.display_name();
             let group = match settings.group_by {
                 ThreadGroupBy::None => Group::All,
                 ThreadGroupBy::Folder => Group::Folder(entry.folder.clone()),
@@ -153,6 +177,7 @@ impl ThreadList {
             })
             .collect::<Vec<_>>();
         ui.set_thread_groups(ModelRc::new(VecModel::from(groups)));
+        ui.set_thread_children(ModelRc::new(VecModel::from(children_model)));
         self.entries = entries;
         self.settings = settings;
         self.collapsed.clone_from(collapsed);

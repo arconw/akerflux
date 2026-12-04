@@ -73,6 +73,7 @@ pub fn login_hint(agent: AgentId, install: &ManagedInstall) -> String {
 /// Returns `None` when the command is not an absolute managed path.
 #[must_use]
 pub fn login_hint_for_command(agent: AgentId, command: &str) -> Option<String> {
+    let agent = agent.builtin_template()?;
     let path = Path::new(command);
     if !path.is_absolute() {
         return None;

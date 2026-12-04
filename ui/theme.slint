@@ -30,7 +30,8 @@ export struct ChatItem {
     text: string,
     blocks: [MarkdownBlock],
     screenshots: [image],
-    // Complete tool input/output, independent of the collapsed preview.
+    tool-command: string,
+    // Tool parameters and output, independent of the collapsed preview.
     tool-details: string,
     // tool: command line; thinking: label
     title: string,
@@ -66,6 +67,8 @@ export struct Thread {
     agent-template: string,
     time: string,
     running: bool,
+    subagent: bool,
+    has-active-subagents: bool,
     // False once the chat owns an ACP session; the workspace is fixed then.
     workspace-editable: bool,
     // "idle" | "running" | "cancelling" | "failed" | "disconnected"
@@ -78,6 +81,10 @@ export struct ThreadGroup {
     title: string,
     path: string,
     collapsed: bool,
+    rows: [int],
+}
+
+export struct ThreadChildren {
     rows: [int],
 }
 
@@ -191,9 +198,7 @@ export struct AgentConfig {
     name: string,
     name-entry: string,
     template: string,
-    custom: bool,
-    archived: bool,
-    removable: bool,
+    can-install: bool,
     cli: string,
     cli-path: string,
     command: string,

@@ -1,14 +1,107 @@
 //! Persisted, default-deny terminal grants for ACP-launched callers.
 
+use crate::agents::AgentId;
+use crate::domain::ThreadId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const GRANTS_VERSION: u32 = 1;
+
+#[derive(Clone, Default)]
+pub(crate) struct ParentGrants(Arc<Mutex<HashMap<ThreadId, Vec<ParentGrant>>>>);
+
+#[derive(Clone)]
+pub(crate) struct ParentGrant {
+    pub id: String,
+    pub agent: AgentId,
+    pub manual_token: Option<String>,
+    token: String,
+}
+
+impl ParentGrants {
+    pub fn token(
+        &self,
+        thread: ThreadId,
+        agent: AgentId,
+        manual_token: Option<String>,
+    ) -> Result<String, String> {
+        let mut grants = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let grants = grants.entry(thread).or_default();
+        if let Some(grant) = grants
+            .iter()
+            .find(|grant| grant.agent == agent && grant.manual_token == manual_token)
+        {
+            return Ok(grant.token.clone());
+        }
+        let grant = ParentGrant {
+            id: random_token(12, "parent grant ID")?,
+            agent,
+            manual_token,
+            token: random_token(32, "parent grant token")?,
+        };
+        let token = grant.token.clone();
+        grants.retain(|grant| grant.agent != agent);
+        grants.push(grant);
+        Ok(token)
+    }
+
+    pub fn authenticate(&self, token: &str) -> Option<(ThreadId, ParentGrant)> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .find_map(|(thread, grants)| {
+                grants
+                    .iter()
+                    .find(|grant| grant.token == token)
+                    .map(|grant| (*thread, grant.clone()))
+            })
+    }
+
+    pub fn get(&self, thread: ThreadId, id: &str) -> Option<ParentGrant> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&thread)
+            .and_then(|grants| grants.iter().find(|grant| grant.id == id))
+            .cloned()
+    }
+
+    pub fn remove(&self, thread: ThreadId) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&thread);
+    }
+
+    pub fn keep_connector(&self, thread: ThreadId, agent: AgentId) {
+        if let Some(grants) = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_mut(&thread)
+        {
+            grants.retain(|grant| grant.agent == agent);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cached_token(&self, thread: ThreadId) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&thread)
+            .and_then(|grants| grants.first())
+            .map(|grant| grant.token.clone())
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct GrantFile {

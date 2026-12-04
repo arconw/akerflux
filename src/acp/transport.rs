@@ -227,6 +227,17 @@ impl EventQueue {
         self.ready.notify_all();
     }
 
+    fn discard_config_updates(&self, session_id: &str) {
+        let current = |event: &Event| {
+            !matches!(event, Event::SessionUpdate(update)
+                if update.session_id.to_string() == session_id
+                    && matches!(update.update, crate::acp::wire::SessionUpdate::ConfigOptionUpdate(_)))
+        };
+        let mut state = lock(&self.state);
+        state.backlog.retain(current);
+        state.events.retain(current);
+    }
+
     /// Marks the stream closed and enqueues `event` as its final item. Returns
     /// `false` when another caller already closed the stream.
     fn close_with(&self, event: Event) -> bool {
@@ -324,7 +335,10 @@ enum PendingResult {
 }
 
 enum PendingCall {
-    Blocking(mpsc::Sender<PendingResult>),
+    Blocking {
+        sender: mpsc::Sender<PendingResult>,
+        config_session: Option<String>,
+    },
     Streaming,
 }
 
@@ -423,7 +437,18 @@ impl Shared {
 
     fn complete(&self, id: RequestId, result: PendingResult) {
         match lock(&self.pending).remove(&id) {
-            Some(PendingCall::Blocking(sender)) => {
+            Some(PendingCall::Blocking {
+                sender,
+                config_session,
+            }) => {
+                if let Some(session_id) = config_session
+                    && matches!(&result, PendingResult::Value(value)
+                        if value.get("configOptions").is_some_and(Value::is_array))
+                {
+                    // This response replaces earlier snapshots for the session.
+                    // The reader has not queued any notifications after it yet.
+                    self.events.discard_config_updates(&session_id);
+                }
                 let _ = sender.send(result);
             }
             Some(PendingCall::Streaming) => {
@@ -441,7 +466,7 @@ impl Shared {
     fn fail_pending(&self) {
         let pending = std::mem::take(&mut *lock(&self.pending));
         for (_, call) in pending {
-            if let PendingCall::Blocking(sender) = call {
+            if let PendingCall::Blocking { sender, .. } = call {
                 let _ = sender.send(PendingResult::Closed("adapter connection closed".into()));
             }
         }
@@ -620,6 +645,7 @@ impl Transport {
     fn spawn(launch: Launch) -> Result<Self> {
         let mut command = Command::new(&launch.command);
         command.args(&launch.args);
+        command.env_remove("AKERFLUX_GRANT");
         command.envs(launch.env.iter().map(|(key, value)| (key, value)));
         if let Some(cwd) = &launch.cwd {
             command.current_dir(cwd);
@@ -741,7 +767,22 @@ impl Transport {
         let deadline = Instant::now() + timeout;
         let id = RequestId::Number(self.shared.next_id.fetch_add(1, Ordering::SeqCst));
         let (sender, receiver) = mpsc::channel();
-        lock(&self.shared.pending).insert(id.clone(), PendingCall::Blocking(sender));
+        let config_session =
+            if method == crate::acp::wire::AGENT_METHOD_NAMES.session_set_config_option {
+                params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+        lock(&self.shared.pending).insert(
+            id.clone(),
+            PendingCall::Blocking {
+                sender,
+                config_session,
+            },
+        );
         let message = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -1344,6 +1385,19 @@ impl Connection {
         self.control_request_typed(
             crate::acp::wire::AGENT_METHOD_NAMES.session_set_config_option,
             &request,
+            timeout,
+        )
+    }
+
+    pub(crate) fn set_legacy_session_model(
+        &self,
+        session_id: &crate::acp::wire::SessionId,
+        model: &str,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        self.control_request_typed(
+            crate::acp::wire::LEGACY_SESSION_SET_MODEL_METHOD,
+            &serde_json::json!({"sessionId": session_id, "modelId": model}),
             timeout,
         )
     }

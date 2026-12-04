@@ -23,23 +23,22 @@ pub(super) fn agent_from_config(config: &AgentConfig) -> Option<AgentId> {
 
 fn config_for(controller: &Controller, id: AgentId) -> Option<AgentConfig> {
     let setting = controller.agent_setting(id)?;
+    let enabled = setting.is_enabled();
     let mut config = AgentConfig {
         id: setting.id.into(),
         name: controller.agent_settings().name(id).into(),
         name_entry: setting.name.into(),
         template: id.display_name().into(),
-        custom: id.is_profile(),
-        archived: setting.archived,
-        removable: controller.can_remove_connector(id),
+        can_install: id.builtin_template().is_some(),
         cli: id.cli().into(),
         command: setting.command.into(),
         args: setting.args.into(),
         env: setting.env.into(),
-        enabled: setting.enabled,
+        enabled,
         ..Default::default()
     };
     detect_agent(&mut config);
-    if !id.is_profile() {
+    if config.can_install {
         apply_managed_status(&mut config, &controller.managed_status(id));
     }
     Some(config)
@@ -54,7 +53,7 @@ pub(super) fn agent_defaults(controller: &Controller) -> Vec<AgentConfig> {
 }
 
 fn selectable(config: &AgentConfig) -> bool {
-    config.enabled && !config.archived && !config.name.is_empty()
+    config.enabled && !config.name.is_empty()
 }
 
 pub(super) fn choices(
@@ -133,23 +132,17 @@ pub(super) fn sync_configs(ui: &AppWindow, cfgs: &VecModel<AgentConfig>, control
                 }
                 row.name = controller.agent_settings().name(agent).into();
                 row.name_entry = setting.name.as_str().into();
-                row.enabled = setting.enabled;
-                row.archived = setting.archived;
-            } else if agent.is_profile() {
+                row.enabled = setting.is_enabled();
+            } else if controller.agent_settings().is_missing(agent) {
                 return None;
             }
-            row.removable = controller.can_remove_connector(agent);
-            if !agent.is_profile() {
+            if row.can_install {
                 apply_managed_status(&mut row, &controller.managed_status(agent));
             }
             Some(row)
         })
         .collect::<Vec<_>>();
-    for agent in controller
-        .agent_settings()
-        .ids()
-        .filter(|agent| agent.is_profile())
-    {
+    for agent in controller.agent_settings().ids() {
         if !rows.iter().any(|row| agent_from_config(row) == Some(agent))
             && let Some(row) = config_for(controller, agent)
         {
@@ -301,7 +294,10 @@ pub(super) fn bind(
             };
             match field.as_str() {
                 "name" => setting.name = value.to_string(),
-                "enabled" => setting.enabled = value == "1",
+                "enabled" => {
+                    setting.enabled = value == "1";
+                    setting.archived = false;
+                }
                 "command" => setting.command = value.to_string(),
                 "args" => setting.args = value.to_string(),
                 "env" => setting.env = value.to_string(),
@@ -368,7 +364,7 @@ pub(super) fn bind(
             let Some(mut config) = cfgs.row_data(i) else {
                 return;
             };
-            let Some(agent) = agent_from_config(&config).filter(|agent| !agent.is_profile()) else {
+            let Some(agent) = agent_from_config(&config) else {
                 config.install_status = "failed".into();
                 config.install_detail = "This agent has no managed package.".into();
                 cfgs.set_row_data(i, config);
@@ -429,28 +425,8 @@ pub(super) fn bind(
         });
     }
     {
-        let (weak, controller, cfgs) = (ui.as_weak(), controller.clone(), agent_configs.clone());
-        let view = view.clone();
-        ui.on_connector_archived(move |row, archived| {
-            let Some(ui) = weak.upgrade() else { return };
-            let Some(agent) = cfgs
-                .row_data(row as usize)
-                .and_then(|config| agent_from_config(&config))
-            else {
-                return;
-            };
-            let mut controller = controller.borrow_mut();
-            if controller.archive_connector(agent, archived) {
-                sync_configs(&ui, &cfgs, &controller);
-                if archived && view.borrow().import_agent == Some(agent) {
-                    view.borrow_mut().import_open = false;
-                }
-                refresh(&ui, &controller, &mut view.borrow_mut());
-            }
-        });
-    }
-    {
         let (weak, controller, cfgs) = (ui.as_weak(), controller, agent_configs);
+        let view = view.clone();
         ui.on_connector_removed(move |row| {
             let Some(ui) = weak.upgrade() else { return };
             let Some(agent) = cfgs
@@ -469,6 +445,11 @@ pub(super) fn bind(
                     .unwrap_or_default();
                 ui.set_new_thread_default_agent(default.as_ref().into());
                 sync_configs(&ui, &cfgs, &controller);
+                let mut view = view.borrow_mut();
+                if view.import_agent == Some(agent) {
+                    view.import_open = false;
+                }
+                refresh(&ui, &controller, &mut view);
             }
         });
     }

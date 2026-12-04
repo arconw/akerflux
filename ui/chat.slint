@@ -98,14 +98,14 @@ export component ChatPane inherits Rectangle {
 
     // Appends a reference to the draft without sending it.
     public function append-draft(text: string) {
-        if !root.has-thread { return; }
+        if !root.has-thread || root.thread.subagent { return; }
         input.text = input.text == "" ? text + " " : input.text + (input.text.ends-with(" ") ? "" : " ") + text + " ";
         input.focus();
         input.set-selection-offsets(input.text.character-count * 4, input.text.character-count * 4);
     }
 
     function submit() {
-        if root.has-thread && root.has-draft && root.send(input.text) {
+        if root.has-thread && !root.thread.subagent && root.has-draft && root.send(input.text) {
             input.text = "";
         }
     }
@@ -300,8 +300,14 @@ export component ChatPane inherits Rectangle {
                     fg: Theme.danger;
                     bg: Theme.danger.with-alpha(12%);
                 }
+                if root.thread.state == "stopped": Badge {
+                    y: (parent.height - self.height) / 2;
+                    text: "Stopped";
+                    fg: Theme.muted;
+                    bg: Theme.border;
+                }
                 Rectangle { horizontal-stretch: 1; }
-                Button {
+                if !root.thread.subagent: Button {
                     y: (parent.height - self.height) / 2;
                     subtle: true;
                     has-icon: true;
@@ -309,7 +315,7 @@ export component ChatPane inherits Rectangle {
                     text: "Fork";
                     clicked => { root.fork(); }
                 }
-                Button {
+                if !root.thread.subagent: Button {
                     y: (parent.height - self.height) / 2;
                     subtle: true;
                     has-icon: true;
@@ -320,6 +326,13 @@ export component ChatPane inherits Rectangle {
                         text: @markdown("\{root.can-compact ? "Compact the conversation context" : root.compact-disabled-reason}");
                     }
                     clicked => { root.compact(); }
+                }
+                if root.thread.has-active-subagents && !root.thread.running: IconButton {
+                    y: (parent.height - self.height) / 2;
+                    icon: @image-url("icons/stop.svg");
+                    accessible-role: button;
+                    accessible-label: "Stop subagents";
+                    clicked => { root.stop(); }
                 }
                 IconButton {
                     y: (parent.height - self.height) / 2;
@@ -363,6 +376,8 @@ export component ChatPane inherits Rectangle {
         messages := Rectangle {
             vertical-stretch: 1;
             VerticalLayout {
+                // Material's ListView reserves 8px for its horizontal scrollbar and 4px below the viewport.
+                height: parent.height + (root.item-count > 0 ? 12px : 0px);
                 spacing: 0;
 
                 if root.items.length == 0 && root.activity == "": empty-state := VerticalLayout {
@@ -388,6 +403,7 @@ export component ChatPane inherits Rectangle {
                 transcript := ListView {
                     visible: root.items.length > 0;
                     vertical-scrollbar-policy: always-off;
+                    horizontal-scrollbar-policy: always-off;
                     mouse-drag-pan-enabled: false;
                     min-height: root.items.length > 0 ? 50px : 0px;
                     vertical-stretch: root.items.length > 0 ? 1 : 0;
@@ -491,8 +507,8 @@ export component ChatPane inherits Rectangle {
 
         // Composer
         composer := VerticalLayout {
-            visible: root.has-thread;
-            height: root.has-thread ? self.preferred-height : 0px;
+            visible: root.has-thread && (!root.thread.subagent || root.permission-open);
+            height: self.visible ? self.preferred-height : 0px;
             vertical-stretch: 0;
             padding-left: 20px;
             padding-right: 20px;
@@ -533,7 +549,7 @@ export component ChatPane inherits Rectangle {
             }
 
             // Queue
-            if root.queue.length > 0: Rectangle {
+            if !root.thread.subagent && root.queue.length > 0: Rectangle {
                 min-width: 0px;
                 border-radius: 10px;
                 background: Theme.panel;
@@ -616,7 +632,7 @@ export component ChatPane inherits Rectangle {
                 }
             }
 
-            if root.context-usage != "": HorizontalLayout {
+            if !root.thread.subagent && root.context-usage != "": HorizontalLayout {
                 height: 16px;
                 padding-right: 6px;
                 alignment: end;
@@ -631,6 +647,8 @@ export component ChatPane inherits Rectangle {
 
             // Input box
             composer-box := Rectangle {
+                visible: !root.thread.subagent;
+                height: root.thread.subagent ? 0px : self.preferred-height;
                 border-radius: 12px;
                 background: Theme.surface;
                 border-width: 1px;
@@ -723,7 +741,7 @@ export component ChatPane inherits Rectangle {
                                         line-height-factor: Settings.text-spacing;
                                         page-height: input-scroll.height;
                                         single-line: false;
-                                        enabled: root.has-thread;
+                                        enabled: root.has-thread && !root.thread.subagent;
                                         accessible-label: "Message input";
                                         edited => { root.draft-edited(); }
                                         property <length> line-height: (self.font-metrics.ascent

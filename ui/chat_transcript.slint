@@ -340,8 +340,10 @@ component ToolCall inherits Rectangle {
     in property <ChatItem> item;
     in property <bool> expanded;
     callback toggled;
-    property <int> total: Logic.line-count(item.tool-details);
-    property <int> hidden: max(0, total - Settings.tool-lines);
+    property <string> command: item.tool-command != "" ? item.tool-command
+        : (title-text.preferred-width > title-text.width || Logic.line-count(item.title) > 1) ? item.title : "";
+    property <string> details: command == "" ? item.tool-details
+        : item.tool-details == "" ? command : command + "\n\n" + item.tool-details;
     property <color> status-color: item.status == "ok" ? Theme.success : item.status == "failed" ? Theme.danger : Theme.warning;
 
     border-radius: 9px;
@@ -374,7 +376,7 @@ component ToolCall inherits Rectangle {
                     source: @image-url("icons/terminal.svg");
                     size: 14px;
                 }
-                Text {
+                title-text := Text {
                     text: root.item.title;
                     font-family: Theme.font-mono;
                     font-size: Settings.chat-font - 1px;
@@ -397,42 +399,40 @@ component ToolCall inherits Rectangle {
                 }
             }
         }
-        if root.expanded || root.item.tool-details != "": Divider { }
-        if root.expanded || root.item.tool-details != "": VerticalLayout {
+        if root.expanded || root.details != "": Divider { }
+        if root.expanded || root.details != "": details-layout := VerticalLayout {
+            property <int> hidden: max(0, round(details-text.height / max(details-text.line-height, 1px)) - Settings.tool-lines);
             padding-left: 12px;
             padding-right: 12px;
             padding-top: 8px * Settings.text-spacing;
-            padding-bottom: (root.hidden > 0 ? 2px : 9px) * Settings.text-spacing;
+            padding-bottom: (self.hidden > 0 ? 2px : 9px) * Settings.text-spacing;
             spacing: 6px * Settings.text-spacing;
-            if root.expanded: VerticalLayout {
-                spacing: 3px * Settings.text-spacing;
-                Text {
-                    text: "Call";
-                    font-size: Theme.font-size-xs;
-                    font-weight: 600;
-                    color: Theme.faint;
-                }
-                TranscriptText {
-                    text: root.item.title;
+            details-preview := Rectangle {
+                visible: root.details != "";
+                height: root.details == "" ? 0px : root.expanded ? details-text.height
+                    : min(details-text.height, details-text.line-height * Settings.tool-lines);
+                clip: true;
+                details-text := TranscriptText {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: self.preferred-height;
+                    property <length> line-height: (self.font-metrics.ascent - self.font-metrics.descent) * self.line-height-factor;
+                    wrap: char-wrap;
+                    text: root.details;
                     font-family: Theme.font-mono;
                     font-size: Settings.chat-font - 1px;
-                    color: Theme.text;
+                    color: Theme.muted;
                 }
             }
-            if root.item.tool-details != "": TranscriptText {
-                text: root.expanded || root.hidden == 0 ? root.item.tool-details : Logic.head-lines(root.item.tool-details, Settings.tool-lines);
-                font-family: Theme.font-mono;
-                font-size: Settings.chat-font - 1px;
-                color: Theme.muted;
-            }
-            if root.expanded && root.item.tool-details == "": Text {
+            if root.expanded && root.details == "": Text {
                 text: "No input or output was provided.";
                 font-size: Theme.font-size-sm;
                 color: Theme.faint;
             }
-            if root.hidden > 0: ExpandToggle {
+            if details-layout.hidden > 0: ExpandToggle {
                 expanded: root.expanded;
-                hidden: root.hidden;
+                hidden: details-layout.hidden;
                 toggled => { root.toggled(); }
             }
         }

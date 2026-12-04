@@ -6,7 +6,7 @@ use slint::winit_030::winit::{
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
 };
 
-const PIXELS_PER_WHEEL_STEP: f32 = 120.0;
+const PIXELS_PER_WHEEL_STEP: f32 = 108.0;
 
 pub(super) fn scroll(ui: &AppWindow, x: f32, y: f32, steps: f32) -> bool {
     steps.is_finite()

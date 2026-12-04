@@ -16,6 +16,8 @@ pub(super) struct WorkerSetup {
     pub(super) initial: Option<WorkerPrompt>,
     pub(super) existing: Option<ExistingSession>,
     pub(super) extra_env: Vec<(OsString, OsString)>,
+    pub(super) subagent: Option<crate::domain::Subagent>,
+    pub(super) mention_subagents: bool,
     pub(super) mcp_servers: Vec<crate::acp::wire::McpServer>,
     pub(super) stop: Arc<AtomicBool>,
 }
@@ -53,9 +55,9 @@ pub(super) fn setup_connection(
             pending: Vec::new(),
         });
     }
-    let launch = launch(agent)
-        .map_err(|error| error.to_string())?
-        .envs(extra_env.iter().cloned());
+    let mut launch = launch(agent).map_err(|error| error.to_string())?;
+    launch.env.retain(|(key, _)| key != "AKERFLUX_GRANT");
+    let launch = launch.envs(extra_env.iter().cloned());
     let launch_command = launch.command.clone();
     let connection =
         Connection::spawn(launch.current_dir(workspace)).map_err(|error| error.to_string())?;

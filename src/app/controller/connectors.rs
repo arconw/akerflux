@@ -14,7 +14,13 @@ impl Controller {
         let agent = loop {
             let id = getrandom::u64().map_err(|error| error.to_string())?;
             let agent = AgentId::Connector { template, id };
-            if self.agents.get(agent).is_none() {
+            if self.agents.get(agent).is_none()
+                && !self.threads().iter().any(|thread| {
+                    thread.agent == agent
+                        || thread.segments.iter().any(|segment| segment.agent == agent)
+                })
+                && !self.managed_jobs.contains_key(&agent)
+            {
                 break agent;
             }
         };
@@ -34,6 +40,7 @@ impl Controller {
                 || agent.default_args().to_owned(),
                 |install| install.args.clone(),
             ),
+            env: managed.map_or_else(String::new, |install| install.env.clone()),
             enabled: true,
             ..Default::default()
         });
@@ -42,7 +49,7 @@ impl Controller {
 
     pub fn agent_setting(&self, agent: AgentId) -> Option<AgentSetting> {
         self.agents.get(agent).cloned().or_else(|| {
-            (!agent.is_profile()).then(|| AgentSetting {
+            (!self.agents.is_missing(agent)).then(|| AgentSetting {
                 id: agent.as_str().into_owned(),
                 command: agent.adapter().to_owned(),
                 args: agent.default_args().to_owned(),
@@ -53,7 +60,10 @@ impl Controller {
     }
 
     pub fn upsert_agent_setting(&mut self, setting: AgentSetting) {
-        if setting.id.trim().is_empty() {
+        if setting.id.trim().is_empty()
+            || AgentId::parse(&setting.id)
+                .is_some_and(|id| self.agents.removed_builtins.contains(&id))
+        {
             return;
         }
         match self
@@ -70,39 +80,37 @@ impl Controller {
         self.touch();
     }
 
-    pub fn archive_connector(&mut self, agent: AgentId, archived: bool) -> bool {
-        let Some(mut setting) = self.agent_setting(agent) else {
-            return false;
-        };
-        setting.archived = archived;
-        self.upsert_agent_setting(setting);
-        if archived && self.import.agent == Some(agent) {
-            self.close_import();
-        }
-        true
-    }
-
-    pub fn can_remove_connector(&self, agent: AgentId) -> bool {
-        agent.is_profile()
-            && self.agents.get(agent).is_some()
-            && self.import.agent != Some(agent)
-            && !self.threads().iter().any(|thread| {
-                thread.agent == agent
-                    || thread.segments.iter().any(|segment| segment.agent == agent)
-            })
-    }
-
     pub fn remove_connector(&mut self, agent: AgentId) -> bool {
-        if !self.can_remove_connector(agent) {
+        if self.agents.get(agent).is_none() {
             return false;
         }
         let id = agent.as_str();
         self.agents.agents.retain(|setting| setting.id != id);
+        if !agent.is_profile() {
+            self.agents.removed_builtins.push(agent);
+        }
         self.launch_env.remove(&agent);
         if self.ui.default_agent == Some(agent) {
             self.ui.default_agent = None;
         }
         self.sync_launch_settings();
+        if self.import.agent == Some(agent) {
+            self.close_import();
+        }
+        if let Some(job) = self.managed_jobs.get(&agent) {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+        let live_segments = self
+            .threads()
+            .iter()
+            .flat_map(|thread| &thread.segments)
+            .filter(|segment| segment.agent == agent && self.workers.contains_key(&segment.id))
+            .map(|segment| segment.id)
+            .collect::<Vec<_>>();
+        for segment in live_segments {
+            self.handle_closed(segment, "the ACP connector was deleted".into());
+            self.stop_worker(segment);
+        }
         self.touch();
         true
     }

@@ -76,26 +76,46 @@ impl Controller {
     /// opaque session ID and workspace; repeated imports select the existing
     /// chat and refresh its adapter metadata while keeping local edits and history.
     pub fn import_session(&mut self, index: usize) -> Result<ThreadId, String> {
+        self.import_session_with_origin(index, false)
+    }
+
+    fn import_session_with_origin(
+        &mut self,
+        index: usize,
+        agent_created: bool,
+    ) -> Result<ThreadId, String> {
         let session = self
             .import
             .sessions
             .get(index)
             .cloned()
             .ok_or_else(|| "the selected session is no longer listed".to_owned())?;
-        self.materialize_import(session)
+        self.materialize_import(session, agent_created)
     }
 
     /// Materializes the picker's selected session and closes the picker on
     /// success. UI actions call this once so the controller is not borrowed
     /// again while the first borrow is still alive.
     pub fn select_import(&mut self, index: usize) -> Result<ThreadId, String> {
-        let id = self.import_session(index)?;
+        self.select_import_with_origin(index, false)
+    }
+
+    pub(crate) fn select_import_with_origin(
+        &mut self,
+        index: usize,
+        agent_created: bool,
+    ) -> Result<ThreadId, String> {
+        let id = self.import_session_with_origin(index, agent_created)?;
         self.connect(id)?;
         self.close_import();
         Ok(id)
     }
 
-    fn materialize_import(&mut self, session: ImportSession) -> Result<ThreadId, String> {
+    fn materialize_import(
+        &mut self,
+        session: ImportSession,
+        agent_created: bool,
+    ) -> Result<ThreadId, String> {
         if !session.workspace.is_absolute() {
             return Err(format!(
                 "{} reported a relative workspace for this session.",
@@ -110,6 +130,9 @@ impl Controller {
                         && segment.session_id.as_deref() == Some(session.session_id.as_str())
                 })
         }) {
+            if existing.subagent.is_some() {
+                return Err("This session belongs to a read-only subagent chat.".into());
+            }
             let id = existing.id;
             if existing.current_segment().is_some_and(|segment| {
                 segment.agent == session.agent
@@ -134,6 +157,7 @@ impl Controller {
             session.agent,
         );
         thread.updated_at = updated_at;
+        thread.agent_created = agent_created;
         let segment = thread.add_segment(ids, session.agent);
         thread.bind_imported_session(segment, session.session_id);
         threads.insert(0, thread);

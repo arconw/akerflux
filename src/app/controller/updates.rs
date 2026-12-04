@@ -116,6 +116,9 @@ impl Controller {
                         true
                     });
                     if committed {
+                        if let Some(grants) = &self.parent_grants {
+                            grants.keep_connector(thread_id, agent);
+                        }
                         if let Some(title) = title {
                             self.rename(thread_id, title);
                         }
@@ -303,7 +306,9 @@ impl Controller {
                 }
                 self.apply_current_selection(thread_id, "model", &model_id)
             }
-            WorkerEventKind::Closed { reason } => self.handle_closed(event.segment, reason),
+            WorkerEventKind::Closed { reason } => {
+                self.handle_closed(event.segment, close_reason(&reason))
+            }
             WorkerEventKind::ConfigResult {
                 seq,
                 option_id,
@@ -325,6 +330,9 @@ impl Controller {
                     self.pending_cli.remove(&thread_id);
                     if let Some(thread) = self.chat.thread_mut(thread_id) {
                         thread.discard_segment(event.segment);
+                        if let Some(grants) = &self.parent_grants {
+                            grants.keep_connector(thread_id, thread.agent);
+                        }
                     }
                     self.stop_worker(event.segment);
                     self.cli_errors.insert(
@@ -612,7 +620,7 @@ impl Controller {
         }
     }
 
-    fn handle_closed(&mut self, segment: SegmentId, reason: CloseReason) -> bool {
+    pub(super) fn handle_closed(&mut self, segment: SegmentId, reason: String) -> bool {
         let was_alive = self
             .workers
             .get(&segment)
@@ -629,14 +637,16 @@ impl Controller {
             self.pending_cli.remove(&thread_id);
             if let Some(thread) = self.chat.thread_mut(thread_id) {
                 thread.discard_segment(segment);
+                if let Some(grants) = &self.parent_grants {
+                    grants.keep_connector(thread_id, thread.agent);
+                }
             }
             self.stop_worker(segment);
             self.cli_errors.insert(
                 thread_id,
                 format!(
-                    "Could not prepare {}; the previous CLI stays active: {}",
-                    agent.display_name(),
-                    close_reason(&reason)
+                    "Could not prepare {}; the previous CLI stays active: {reason}",
+                    agent.display_name()
                 ),
             );
             return true;
@@ -663,7 +673,7 @@ impl Controller {
             self.push_notice(
                 thread_id,
                 MessageKind::Error,
-                format!("Disconnected from {agent}: {}", close_reason(&reason)),
+                format!("Disconnected from {agent}: {reason}"),
             );
         }
         let ticket = self

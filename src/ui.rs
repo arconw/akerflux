@@ -154,7 +154,9 @@ fn thread_row(thread: &crate::domain::Thread, state: &str, agent_name: &str) -> 
         agent_template: thread.agent.display_name().into(),
         time: "".into(),
         running: matches!(state, "running" | "cancelling"),
-        workspace_editable: thread.active_segment.is_none(),
+        subagent: thread.subagent.is_some(),
+        has_active_subagents: false,
+        workspace_editable: thread.subagent.is_none() && thread.active_segment.is_none(),
         state: state.into(),
     }
 }
@@ -436,15 +438,28 @@ fn save_if_dirty(controller: &Shared<Controller>) -> Result<bool, crate::store::
 
 fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     view.git.sync(ui, controller);
+    let active_parents = controller
+        .threads()
+        .iter()
+        .filter_map(|thread| {
+            thread
+                .subagent
+                .as_ref()
+                .filter(|child| !child.stopped)
+                .map(|child| child.parent)
+        })
+        .collect::<HashSet<_>>();
     let rows: Vec<Thread> = controller
         .threads()
         .iter()
         .map(|thread| {
-            thread_row(
+            let mut row = thread_row(
                 thread,
                 controller.thread_state(thread.id),
                 controller.agent_settings().name(thread.agent),
-            )
+            );
+            row.has_active_subagents = active_parents.contains(&thread.id);
+            row
         })
         .collect();
     view.ids = controller
@@ -1046,7 +1061,14 @@ impl AppBridge {
                 .into()
         });
 
-        let selected = controller.borrow().selection();
+        let selected = {
+            let controller = controller.borrow();
+            controller.selection().filter(|id| {
+                controller
+                    .thread(*id)
+                    .is_some_and(|thread| thread.subagent.is_none())
+            })
+        };
         let connect_error = selected.and_then(|id| controller.borrow_mut().connect(id).err());
         let view: Shared<ViewState> = Rc::new(RefCell::new(ViewState::new(&controller)));
         git_panel::attach(ui, &controller, &view);
@@ -1100,7 +1122,14 @@ impl AppBridge {
                 let connected = {
                     let mut controller = controller.borrow_mut();
                     controller.select(id);
-                    controller.connect(id)
+                    if controller
+                        .thread(id)
+                        .is_some_and(|thread| thread.subagent.is_none())
+                    {
+                        controller.connect(id)
+                    } else {
+                        Ok(())
+                    }
                 };
                 if let Err(error) = connected {
                     ui.set_startup_notice(error.into());

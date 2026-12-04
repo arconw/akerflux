@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Thread, ThreadGroup, Settings, Logic } from "theme.slint";
+import { Theme, Thread, ThreadGroup, ThreadChildren, Settings, Logic } from "theme.slint";
 import { Icon, IconButton, Divider, Segmented, SingleLineInput } from "widgets.slint";
 
 export global AgentColors {
@@ -15,7 +15,7 @@ component ThreadRow inherits Rectangle {
     callback edit;
     callback remove;
 
-    height: 52px;
+    height: root.thread.subagent ? 36px : 52px;
     border-radius: 7px;
     background: selected ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
     animate background { duration: 90ms; }
@@ -73,7 +73,7 @@ component ThreadRow inherits Rectangle {
                 HorizontalLayout {
                     spacing: 6px;
                     Text {
-                        text: root.thread.running ? "Running…" : root.thread.agent;
+                        text: root.thread.running ? "Running…" : root.thread.state == "stopped" ? "Stopped" : root.thread.agent;
                         font-size: Theme.font-size-sm;
                         color: root.thread.running ? Theme.success : Theme.faint;
                         overflow: elide;
@@ -90,7 +90,7 @@ component ThreadRow inherits Rectangle {
             if ta.has-hover: HorizontalLayout {
                 alignment: center;
                 spacing: 0;
-                IconButton {
+                if !root.thread.subagent: IconButton {
                     size: 24px;
                     icon-size: 13px;
                     icon: @image-url("icons/pencil.svg");
@@ -154,6 +154,7 @@ component ListOption inherits Rectangle {
 export component Sidebar inherits Rectangle {
     in property <[Thread]> threads;
     in property <[ThreadGroup]> groups;
+    in property <[ThreadChildren]> children;
     in-out property <int> current;
     in property <[string]> import-sources;
     callback select(int);
@@ -313,15 +314,48 @@ export component Sidebar inherits Rectangle {
                             clicked => { root.group-collapsed(group.key, !group.collapsed); }
                         }
                     }
-                    for index in (group.collapsed ? [] : group.rows): ThreadRow {
-                        thread: root.threads[index];
-                        selected: index == root.current;
-                        select => {
-                            root.current = index;
-                            root.select(index);
+                    for index in (group.collapsed ? [] : group.rows): thread-family := VerticalLayout {
+                        property <bool> children-open: true;
+                        property <[int]> child-rows: index < root.children.length ? root.children[index].rows : [];
+                        ThreadRow {
+                            thread: root.threads[index];
+                            selected: index == root.current;
+                            select => {
+                                if root.current == index && thread-family.child-rows.length > 0 {
+                                    thread-family.children-open = !thread-family.children-open;
+                                } else {
+                                    thread-family.children-open = true;
+                                }
+                                root.current = index;
+                                root.select(index);
+                            }
+                            edit => { root.edit(index); }
+                            remove => { root.remove(index); }
                         }
-                        edit => { root.edit(index); }
-                        remove => { root.remove(index); }
+                        for child[position] in (thread-family.children-open ? thread-family.child-rows : []): Rectangle {
+                            height: 36px;
+                            Rectangle {
+                                x: 16px;
+                                width: 1px;
+                                height: position == thread-family.child-rows.length - 1 ? parent.height / 2 : parent.height;
+                                background: Theme.border-strong;
+                            }
+                            Rectangle {
+                                x: 16px;
+                                y: parent.height / 2;
+                                width: 9px;
+                                height: 1px;
+                                background: Theme.border-strong;
+                            }
+                            subagent-row := ThreadRow {
+                                x: 25px;
+                                width: parent.width - self.x;
+                                thread: root.threads[child];
+                                selected: child == root.current;
+                                select => { root.select(child); }
+                                remove => { root.remove(child); }
+                            }
+                        }
                     }
                 }
             }

@@ -62,8 +62,11 @@ fn main() {
     let mut writer = io::stdout().lock();
     let mut held = Vec::new();
     let mut pending_prompt: Option<Value> = None;
-    let mut config_model = "claude-sonnet".to_owned();
-    let mut config_thought = "medium".to_owned();
+    let (mut config_model, mut config_thought) = if mode == "subagent-child" {
+        ("gpt-5".to_owned(), "low".to_owned())
+    } else {
+        ("claude-sonnet".to_owned(), "medium".to_owned())
+    };
     let mut config_fast = false;
     let mut config_mode = "ask".to_owned();
     let mut config_verbosity = "normal".to_owned();
@@ -133,6 +136,7 @@ fn main() {
                         | "config-retry-fail-both"
                         | "config-held-success"
                         | "config-notify-fail"
+                        | "subagent-child"
                 ) {
                     result["configOptions"] = config_options(
                         &config_model,
@@ -496,15 +500,61 @@ fn main() {
                     respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
                     continue;
                 }
-                if mode == "launch-auth" {
+                if mode == "subagent-parent" {
+                    let child = fixture_subagent_command(&[
+                        "subagents",
+                        "create",
+                        "codex",
+                        "Review",
+                        "--model",
+                        "claude-sonnet",
+                        "--effort",
+                        "max",
+                    ])
+                    .and_then(|value| value["thread"]["id"].as_u64());
+                    let Some(child) = child else {
+                        respond_error(
+                            &mut writer,
+                            id,
+                            -32000,
+                            "fixture could not create the subagent",
+                        );
+                        continue;
+                    };
+                    if fixture_subagent_command(&[
+                        "subagents",
+                        "send",
+                        &child.to_string(),
+                        "Review this change",
+                    ])
+                    .is_none()
+                    {
+                        respond_error(
+                            &mut writer,
+                            id,
+                            -32000,
+                            "fixture could not send to the subagent",
+                        );
+                        continue;
+                    }
+                    send_update(&mut writer, &format!("subagent:{child}"));
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
+                if matches!(mode.as_str(), "launch-auth" | "subagent-child") {
                     let caller = std::env::var("AKERFLUX_CALLER").unwrap_or_default();
                     let grant = std::env::var_os("AKERFLUX_GRANT").is_some();
                     let endpoint = std::env::var_os("AKERFLUX_ENDPOINT").is_some();
                     let profile = std::env::var_os("AKERFLUX_PROFILE").is_some();
+                    let model = if mode == "subagent-child" {
+                        &config_model
+                    } else {
+                        &legacy_model
+                    };
                     send_update(
                         &mut writer,
                         &format!(
-                            "launch-auth:caller={caller}:grant={grant}:endpoint={endpoint}:profile={profile}"
+                            "launch-auth:caller={caller}:grant={grant}:endpoint={endpoint}:profile={profile}:model={model}:effort={config_thought}"
                         ),
                     );
                     respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
@@ -714,6 +764,9 @@ fn main() {
                     &config_mode,
                     &config_verbosity,
                 );
+                if mode == "subagent-child" && config_id == "model" {
+                    send_config_update(&mut writer, &options);
+                }
                 if mode == "config-held-success" {
                     send_config_update(&mut writer, &options);
                     respond(&mut writer, id, json!({ "configOptions": options }));
@@ -923,6 +976,18 @@ fn mark(path: Option<&str>, line: &str) {
         let _ = writeln!(file, "{line}");
         let _ = file.flush();
     }
+}
+
+fn fixture_subagent_command(args: &[&str]) -> Option<Value> {
+    let output = std::process::Command::new(std::env::var_os("AKERFLUX_CLI")?)
+        .arg("--json")
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
 }
 
 fn prompt_text(message: &Value) -> String {

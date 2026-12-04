@@ -8,11 +8,32 @@ use std::{
     rc::{Rc, Weak},
 };
 
-fn tool_details(message: &Message) -> String {
+fn tool_details(message: &Message) -> (String, String) {
+    let mut command = String::new();
     let mut sections = Vec::new();
     if let Some(tool) = &message.tool {
         if let Some(input) = tool.raw_input.as_ref().filter(|input| !input.is_empty()) {
-            sections.push(format!("Input\n{input}"));
+            if let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(input)
+                && let Some(key) = ["command", "cmd"].into_iter().find(|key| {
+                    fields
+                        .get(*key)
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|text| !text.is_empty())
+                })
+                && let Some(serde_json::Value::String(value)) = fields.remove(key)
+            {
+                command = value;
+                if !fields.is_empty() {
+                    let params = serde_json::Value::Object(fields);
+                    let params = serde_json::to_string_pretty(&params)
+                        .unwrap_or_else(|_| params.to_string());
+                    sections.push(format!("Input\n{params}"));
+                }
+            } else if input == &tool.title {
+                command.clone_from(input);
+            } else {
+                sections.push(format!("Input\n{input}"));
+            }
         }
         if let Some(output) = tool.raw_output.as_ref().filter(|output| !output.is_empty()) {
             sections.push(format!("Raw output\n{output}"));
@@ -25,7 +46,7 @@ fn tool_details(message: &Message) -> String {
             format!("Content\n{}", message.text)
         });
     }
-    sections.join("\n\n")
+    (command, sections.join("\n\n"))
 }
 
 pub(super) fn chat_item(message: &Message) -> ChatItem {
@@ -51,6 +72,11 @@ pub(super) fn chat_item(message: &Message) -> ChatItem {
         MessageKind::Error => (ItemKind::Error, "Error", ""),
         MessageKind::Notice => (ItemKind::Notice, "", ""),
     };
+    let (tool_command, tool_details) = if message.kind == MessageKind::Tool {
+        tool_details(message)
+    } else {
+        (String::new(), String::new())
+    };
     ChatItem {
         id: message.id.to_string().into(),
         kind,
@@ -66,11 +92,8 @@ pub(super) fn chat_item(message: &Message) -> ChatItem {
                 .filter_map(screenshots::preview)
                 .collect::<Vec<_>>(),
         )),
-        tool_details: if message.kind == MessageKind::Tool {
-            tool_details(message).into()
-        } else {
-            "".into()
-        },
+        tool_command: tool_command.into(),
+        tool_details: tool_details.into(),
         title: title.into(),
         status: status.into(),
         meta: "".into(),

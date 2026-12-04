@@ -17,6 +17,6 @@ pub use message::{
 pub use state::ChatState;
 pub use thread::{
     ActiveTurn, Branch, CompletedTurn, ContextHandoff, FinishOutcome, FinishedTurn, QueueEntry,
-    Segment, SendNowOutcome, SendOutcome, StopOutcome, Thread, ThreadStatus, TurnEffect,
+    Segment, SendNowOutcome, SendOutcome, StopOutcome, Subagent, Thread, ThreadStatus, TurnEffect,
     TurnOutcome, TurnTicket,
 };

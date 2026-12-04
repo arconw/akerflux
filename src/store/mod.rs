@@ -83,6 +83,32 @@ impl PersistedState {
         ChatState::from_parts(self.threads, self.selection, self.ids)
     }
 
+    /// Older profiles could start chats using a discovered adapter before
+    /// saving a connector. Keep those existing bindings configurable.
+    pub(crate) fn restore_legacy_connectors(&mut self) {
+        for spec in crate::agents::SPECS {
+            if self.agents.get(spec.id).is_none()
+                && !self.agents.is_missing(spec.id)
+                && (self.ui.default_agent == Some(spec.id)
+                    || self.threads.iter().any(|thread| {
+                        thread.agent == spec.id
+                            || thread
+                                .segments
+                                .iter()
+                                .any(|segment| segment.agent == spec.id)
+                    }))
+            {
+                self.agents.agents.push(AgentSetting {
+                    id: spec.id.as_str().into_owned(),
+                    enabled: true,
+                    command: spec.command.into(),
+                    args: spec.args.into(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.version != CURRENT_VERSION {
             return Err(format!(

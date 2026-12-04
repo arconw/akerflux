@@ -353,14 +353,13 @@ component AgentCard inherits Rectangle {
     callback edited(string, string);
     callback test;
     callback install;
-    callback archive(bool);
     callback remove;
 
     property <bool> open;
     property <color> status-color: agent.status == "connected" || agent.status == "ready" ? Theme.success
         : agent.status == "no-adapter" || agent.status == "checking" || agent.status == "login-required" ? Theme.warning
         : Theme.danger;
-    property <string> status-text: agent.archived ? "Archived" : agent.status == "connected" ? "Connected"
+    property <string> status-text: agent.status == "connected" ? "Connected"
         : agent.status == "ready" ? "Detected"
         : agent.status == "no-adapter" ? "ACP adapter missing"
         : agent.status == "checking" ? "Checking..."
@@ -413,28 +412,23 @@ component AgentCard inherits Rectangle {
                 fg: root.status-color;
                 bg: root.status-color.with-alpha(14%);
             }
-            if !root.agent.archived: Button {
+            Button {
                 y: (parent.height - self.height) / 2;
                 subtle: true;
                 text: "Test";
                 enabled: !root.installing;
                 clicked => { root.test(); }
             }
-            if !root.agent.custom && !root.agent.archived: Button {
+            if root.agent.can-install: Button {
                 y: (parent.height - self.height) / 2;
                 subtle: !root.installing;
                 text: root.install-button;
                 clicked => { root.install(); }
             }
-            if root.agent.removable: delete-connector := Button {
+            delete-connector := Button {
                 subtle: true;
                 text: "Delete connector";
                 clicked => { root.remove(); }
-            }
-            if root.agent.custom && (!root.agent.removable || root.agent.archived): Button {
-                subtle: true;
-                text: root.agent.archived ? "Restore connector" : "Archive connector";
-                clicked => { root.archive(!root.agent.archived); }
             }
             IconButton {
                 y: (parent.height - self.height) / 2;
@@ -442,7 +436,7 @@ component AgentCard inherits Rectangle {
                 icon-size: 14px;
                 clicked => { root.open = !root.open; }
             }
-            if !root.agent.archived: Switch {
+            enabled-switch := Switch {
                 y: (parent.height - self.height) / 2;
                 checked: root.agent.enabled;
                 toggled(on) => { root.edited("enabled", on ? "1" : "0"); }
@@ -516,16 +510,6 @@ component AgentCard inherits Rectangle {
                 placeholder: "KEY=value KEY2=value";
                 edited(v) => { root.edited("env", v); }
             }
-            if !root.agent.custom || (root.agent.removable && !root.agent.archived): HorizontalLayout {
-                spacing: 8px;
-                Rectangle { horizontal-stretch: 1; }
-                Button {
-                    subtle: true;
-                    text: root.agent.archived ? "Restore connector" : "Archive connector";
-                    enabled: !root.installing;
-                    clicked => { root.archive(!root.agent.archived); }
-                }
-            }
         }
     }
 }
@@ -537,7 +521,6 @@ component AgentsPage inherits VerticalLayout {
     callback install(int);
     callback rescan;
     callback add(string, string) -> bool;
-    callback archive(int, bool);
     callback remove(int);
 
     property <bool> adding;
@@ -588,7 +571,6 @@ component AgentsPage inherits VerticalLayout {
         edited(field, v) => { root.edited(i, field, v); }
         test => { root.test(i); }
         install => { root.install(i); }
-        archive(archived) => { root.archive(i, archived); }
         remove => { root.remove(i); }
     }
 }
@@ -935,7 +917,6 @@ export component SettingsDialog inherits Rectangle {
     callback close;
     callback agent-edited(int, string, string);
     callback connector-added(string, string) -> bool;
-    callback connector-archived(int, bool);
     callback connector-removed(int);
     callback agent-test(int);
     callback agent-install(int);
@@ -1080,7 +1061,6 @@ export component SettingsDialog inherits Rectangle {
                             agents: root.agents;
                             edited(i, f, v) => { root.agent-edited(i, f, v); }
                             add(template, name) => { return root.connector-added(template, name); }
-                            archive(i, archived) => { root.connector-archived(i, archived); }
                             remove(i) => { root.connector-removed(i); }
                             test(i) => { root.agent-test(i); }
                             install(i) => { root.agent-install(i); }

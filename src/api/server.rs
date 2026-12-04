@@ -2,7 +2,7 @@
 
 use super::catalog::{self, OperationSpec};
 use super::error::ApiError;
-use super::grants::{GrantStore, random_token, set_owner_token, unix_now};
+use super::grants::{GrantStore, ParentGrants, random_token, set_owner_token, unix_now};
 use super::profile::Profile;
 use crate::agents::{self, AgentId};
 use crate::app::{ConfigControl, ConfigSelection, Controller, PermissionView, SendRejection};
@@ -30,6 +30,8 @@ const MAX_EVENT_QUEUE_BYTES: usize = 512 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * crate::git_diff::MAX_DIFF_BYTES;
 const EVENT_RETENTION: usize = 256;
 const MAX_SCOPES: usize = 64;
+
+mod subagents;
 
 #[derive(Debug)]
 pub enum HostStartError {
@@ -67,6 +69,10 @@ pub enum Caller {
         grant: String,
         agent: Option<String>,
     },
+    Parent {
+        thread: ThreadId,
+        grant: String,
+    },
 }
 
 impl Caller {
@@ -91,6 +97,7 @@ struct Peer {
     events: Vec<u8>,
     caller: Option<Caller>,
     subscriptions: BTreeSet<String>,
+    parent_scoped_events: bool,
     last_seq: u64,
     resync_pending: bool,
     closed: bool,
@@ -106,6 +113,7 @@ impl Peer {
             events: Vec::new(),
             caller: None,
             subscriptions: BTreeSet::new(),
+            parent_scoped_events: false,
             last_seq: 0,
             resync_pending: false,
             closed: false,
@@ -396,6 +404,7 @@ pub struct ApiServer {
     started_at: u64,
     owner_token: String,
     grants: GrantStore,
+    parent_grants: ParentGrants,
     peers: Vec<Peer>,
     next_peer_id: u64,
     next_seq: u64,
@@ -470,6 +479,7 @@ impl ApiServer {
             started_at,
             owner_token,
             grants,
+            parent_grants: ParentGrants::default(),
             peers: Vec::new(),
             next_peer_id: 1,
             next_seq: 0,
@@ -523,7 +533,14 @@ impl ApiServer {
     /// falls back to ambient owner-token discovery; a caller without a grant
     /// gets no token and therefore only default-deny access.
     pub fn apply_launch_environment(&self, controller: &mut Controller) {
+        controller.set_parent_grants(self.parent_grants.clone());
         controller.set_default_agent_launch_env(vec![
+            (
+                "AKERFLUX_CLI".to_owned(),
+                std::env::current_exe()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|_| "akerflux".into()),
+            ),
             ("AKERFLUX_ENDPOINT".to_owned(), self.endpoint.clone()),
             ("AKERFLUX_CALLER".to_owned(), "agent".to_owned()),
             (
@@ -531,7 +548,16 @@ impl ApiServer {
                 self.profile.dir().display().to_string(),
             ),
         ]);
-        let ids = controller.agent_settings().ids().collect::<Vec<_>>();
+        let settings = controller.agent_settings();
+        let ids = settings
+            .ids()
+            .chain(
+                agents::SPECS
+                    .iter()
+                    .map(|spec| spec.id)
+                    .filter(|agent| settings.get(*agent).is_none() && !settings.is_missing(*agent)),
+            )
+            .collect::<Vec<_>>();
         for agent in ids {
             if let Some(grant) = self.grants.active_injected_for_agent(&agent.as_str()) {
                 controller.set_agent_launch_env(
@@ -686,7 +712,16 @@ impl ApiServer {
                 continue;
             }
             if !self.peers[index].resync_pending {
-                self.peers[index].queue_notification("event", params.clone());
+                let mut event = params.clone();
+                if self.peers[index].parent_scoped_events {
+                    event["scopes"] = json!(
+                        scopes
+                            .iter()
+                            .filter(|scope| self.peers[index].subscriptions.contains(*scope))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                self.peers[index].queue_notification("event", event);
                 self.peers[index].last_seq = seq;
             }
         }
@@ -956,6 +991,11 @@ impl ApiServer {
                 grant: grant.id.clone(),
                 agent: grant.agent.clone(),
             }
+        } else if let Some((thread, grant)) = self.parent_grants.authenticate(token) {
+            Caller::Parent {
+                thread,
+                grant: grant.id,
+            }
         } else {
             return (None, Some(ApiError::permission_denied()));
         };
@@ -983,6 +1023,22 @@ impl ApiServer {
         for scope in &scopes {
             validate_scope(scope)?;
         }
+        let parent_scope = if let Some(Caller::Parent { thread, grant }) =
+            self.peers[index].caller.as_ref()
+            && !self.parent_manual_allows(*thread, grant, spec)
+        {
+            for scope in &scopes {
+                let id = scope
+                    .strip_prefix("thread:")
+                    .and_then(|id| id.parse().ok())
+                    .map(ThreadId::new)
+                    .ok_or_else(ApiError::permission_denied)?;
+                subagents::owned_child(controller, *thread, id)?;
+            }
+            true
+        } else {
+            false
+        };
         let last_seq = params.optional_u64("last_seq")?;
         let requested_instance = params.optional_str("instance")?;
         let min_retained = self
@@ -1004,11 +1060,24 @@ impl ApiServer {
                 .filter(|event| {
                     event.seq > last_seq && matches_scopes(&subscription, &event.scopes)
                 })
-                .map(|event| event.params.clone())
+                .map(|event| {
+                    let mut params = event.params.clone();
+                    if parent_scope {
+                        params["scopes"] = json!(
+                            event
+                                .scopes
+                                .iter()
+                                .filter(|scope| subscription.contains(*scope))
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                    params
+                })
                 .collect();
         }
         if let Some(peer) = self.peers.get_mut(index) {
             peer.subscriptions = subscription.clone();
+            peer.parent_scoped_events = parent_scope;
             peer.last_seq = self.next_seq;
         }
         Ok(json!({
@@ -1120,6 +1189,16 @@ impl ApiServer {
 
     fn authorize(&self, caller: &Caller, operation: &str) -> Result<OperationSpec, ApiError> {
         let spec = catalog::operation(operation).ok_or_else(ApiError::method_not_found)?;
+        if let Caller::Parent { thread, grant } = caller {
+            if self.parent_grants.get(*thread, grant).is_none()
+                || !self.grants.policy_allows(spec.id)
+                || !(subagents::parent_operation(&spec)
+                    || self.parent_manual_allows(*thread, grant, &spec))
+            {
+                return Err(ApiError::permission_denied());
+            }
+            return Ok(spec);
+        }
         if !caller.is_owner() {
             let Caller::Agent { grant, .. } = caller else {
                 return Err(ApiError::permission_denied());
@@ -1140,6 +1219,14 @@ impl ApiServer {
         Ok(spec)
     }
 
+    fn parent_manual_allows(&self, thread: ThreadId, id: &str, spec: &OperationSpec) -> bool {
+        self.parent_grants
+            .get(thread, id)
+            .and_then(|grant| grant.manual_token)
+            .and_then(|token| self.grants.by_token(&token))
+            .is_some_and(|grant| grant.allows(spec.id, spec.group, spec.owner_only, unix_now()))
+    }
+
     fn peer_may_receive_events(&self, index: usize) -> bool {
         let Some(peer) = self.peers.get(index) else {
             return false;
@@ -1147,7 +1234,13 @@ impl ApiServer {
         let Some(caller) = peer.caller.as_ref() else {
             return false;
         };
-        self.authorize(caller, "events.subscribe").is_ok()
+        let Ok(spec) = self.authorize(caller, "events.subscribe") else {
+            return false;
+        };
+        if let Caller::Parent { thread, grant } = caller {
+            return peer.parent_scoped_events || self.parent_manual_allows(*thread, grant, &spec);
+        }
+        true
     }
 
     fn revoke_peer_grants(&mut self, grant_id: &str) {
@@ -1182,6 +1275,32 @@ impl ApiServer {
         let spec = self.authorize(caller, method)?;
         let params = Params::new(params)?;
         params.validate(&spec)?;
+        if spec.group == "subagents" {
+            let Caller::Parent { thread, .. } = caller else {
+                return Err(ApiError::permission_denied());
+            };
+            return subagents::dispatch(controller, *thread, spec.id, &params);
+        }
+        if let Some(id) = params
+            .get("thread")
+            .and_then(Value::as_u64)
+            .map(ThreadId::new)
+            && controller
+                .thread(id)
+                .is_some_and(|thread| thread.subagent.is_some())
+            && !matches!(
+                spec.id,
+                "threads.read"
+                    | "threads.select"
+                    | "queue.list"
+                    | "workspace.diff"
+                    | "session.options"
+                    | "permissions.list"
+            )
+            && !(caller.is_owner() && matches!(spec.id, "threads.delete" | "permissions.resolve"))
+        {
+            return Err(ApiError::permission_denied());
+        }
         match spec.id {
             "system.version" => Ok(json!({
                 "app_version": env!("CARGO_PKG_VERSION"),
@@ -1230,12 +1349,8 @@ impl ApiServer {
             }
             "threads.create" => {
                 let agent = parse_agent(params.required_str("agent")?)?;
-                if agent.is_profile() && !controller.agent_settings().available_for_new(agent)
-                    || controller
-                        .agent_settings()
-                        .get(agent)
-                        .is_some_and(|setting| setting.archived)
-                {
+                let settings = controller.agent_settings();
+                if !settings.available_for_new(agent) {
                     return Err(ApiError::invalid_state(
                         "ACP connector is unavailable for new threads",
                     ));
@@ -1248,6 +1363,9 @@ impl ApiServer {
                     ));
                 }
                 let id = controller.create_thread(agent, workspace);
+                if !caller.is_owner() {
+                    controller.mark_agent_created(id);
+                }
                 Ok(json!({ "thread": thread_summary(controller, expect_thread(controller, id)?) }))
             }
             "threads.select" => {
@@ -1321,6 +1439,9 @@ impl ApiServer {
                 let forked = controller
                     .fork(id, title, agent, anchor)
                     .map_err(ApiError::from_controller)?;
+                if !caller.is_owner() {
+                    controller.mark_agent_created(forked);
+                }
                 Ok(
                     json!({ "thread": thread_summary(controller, expect_thread(controller, forked)?) }),
                 )
@@ -1352,6 +1473,9 @@ impl ApiServer {
                     }
                     Err(SendRejection::ScreenshotUnavailable(message)) => {
                         return Err(ApiError::invalid_state(message));
+                    }
+                    Err(error @ SendRejection::MissingConnector) => {
+                        return Err(ApiError::invalid_state(error.to_string()));
                     }
                     Err(SendRejection::HookDenied {
                         plugin,
@@ -1484,7 +1608,7 @@ impl ApiServer {
                 let index = usize::try_from(params.required_u64("index")?)
                     .map_err(|_| ApiError::invalid_params("index is too large"))?;
                 let id = controller
-                    .select_import(index)
+                    .select_import_with_origin(index, !caller.is_owner())
                     .map_err(ApiError::from_controller)?;
                 Ok(json!({
                     "thread": thread_summary(controller, expect_thread(controller, id)?),
@@ -1539,6 +1663,7 @@ impl ApiServer {
                 }
                 if let Some(enabled) = params.optional_bool("enabled")? {
                     setting.enabled = enabled;
+                    setting.archived = false;
                 }
                 if let Some(command) = params.optional_str("command")? {
                     if command.trim().is_empty() {
@@ -1803,7 +1928,7 @@ impl ApiServer {
                 let agent = params.optional_str("agent")?.map(ToOwned::to_owned);
                 if let Some(agent) = &agent {
                     let id = parse_agent(agent)?;
-                    if id.is_profile() && controller.agent_settings().get(id).is_none() {
+                    if controller.agent_settings().is_missing(id) {
                         return Err(ApiError::not_found("ACP connector does not exist"));
                     }
                 }
@@ -2310,6 +2435,7 @@ fn thread_summary(controller: &Controller, thread: &Thread) -> Value {
         "active_segment": thread.active_segment.map(|id| id.get()),
         "session_id": thread.current_segment().and_then(|segment| segment.session_id.clone()),
         "branch": thread.branch,
+        "subagent": thread.subagent,
         "handoff": thread.handoff,
         "cli_change_pending": controller.cli_change_pending(thread.id),
         "cli_change_error": controller.cli_change_error(thread.id)
@@ -2482,7 +2608,7 @@ fn agent_rows(controller: &Controller) -> Vec<Value> {
                 "command": setting.command,
                 "args": setting.args,
                 "env": setting.env,
-                "enabled": setting.enabled,
+                "enabled": setting.is_enabled(),
                 "available": command_path.is_some(),
                 "status": status,
                 "detail": detail,
@@ -2599,6 +2725,107 @@ mod tests {
             before.changes(&after),
             vec![format!("thread:{}", id.get()), "threads".to_owned()]
         );
+    }
+
+    #[test]
+    fn parent_grants_are_automatic_and_scope_child_lifecycle() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("subagents-")
+            .tempdir_in(root)
+            .unwrap();
+        let mut server = ApiServer::start(&Profile::new(directory.path())).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let parent = controller.create_thread(AgentId::OpenCode, directory.path());
+        let other = controller.create_thread(AgentId::OpenCode, directory.path());
+        controller.connect(parent).unwrap();
+        controller.connect(other).unwrap();
+        let authenticate = |server: &mut ApiServer, id| {
+            let token = server
+                .parent_grants
+                .cached_token(id)
+                .expect("automatic grant");
+            let (stream, _client) = UnixStream::pair().unwrap();
+            let index = server.peers.len();
+            server.peers.push(Peer::new(index as u64, stream));
+            assert!(
+                server
+                    .authenticate(index, json!({"token":token}))
+                    .0
+                    .is_some()
+            );
+            server.peers[index].caller.clone().unwrap()
+        };
+        let caller = authenticate(&mut server, parent);
+        let outsider = authenticate(&mut server, other);
+        let agent = controller
+            .create_connector(agents::ConnectorTemplate::Codex, "Reviewer".into())
+            .unwrap();
+        let result = server
+            .dispatch(
+                &caller,
+                "subagents.create",
+                json!({"agent":agent, "title":"Review", "model":"reviewer-model"}),
+                &mut controller,
+            )
+            .unwrap();
+        let child = ThreadId::new(result["thread"]["id"].as_u64().unwrap());
+        assert_eq!(controller.selection(), Some(other));
+        assert_eq!(controller.thread(child).unwrap().agent, agent);
+        assert!(server.parent_grants.cached_token(child).is_none());
+        let id = json!({"thread":child.get()});
+        assert!(
+            server
+                .dispatch(&caller, "subagents.read", id.clone(), &mut controller)
+                .is_ok()
+        );
+        assert!(
+            server
+                .dispatch(&outsider, "subagents.read", id.clone(), &mut controller)
+                .is_err()
+        );
+        assert!(
+            server
+                .dispatch(&caller, "threads.list", json!({}), &mut controller)
+                .is_err()
+        );
+        let owner = Caller::Owner {
+            client: "test".into(),
+        };
+        assert!(
+            server
+                .dispatch(
+                    &owner,
+                    "threads.send",
+                    json!({"thread":child.get(), "text":"blocked"}),
+                    &mut controller
+                )
+                .is_err()
+        );
+        assert!(controller.stop(parent));
+        assert_eq!(controller.thread_state(child), "stopped");
+        assert!(
+            server
+                .dispatch(
+                    &caller,
+                    "subagents.send",
+                    json!({"thread":child.get(), "text":"blocked"}),
+                    &mut controller
+                )
+                .is_err()
+        );
+        assert!(
+            server
+                .dispatch(&owner, "threads.delete", id, &mut controller)
+                .is_ok()
+        );
+        assert!(controller.delete(parent));
+        assert!(server.authorize(&caller, "subagents.list").is_err());
     }
 
     #[test]

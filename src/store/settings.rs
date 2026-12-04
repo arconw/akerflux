@@ -152,6 +152,7 @@ pub struct AgentSetting {
     pub id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
+    /// Kept for profiles archived in older app versions.
     pub archived: bool,
     pub enabled: bool,
     pub command: String,
@@ -159,11 +160,20 @@ pub struct AgentSetting {
     pub env: String,
 }
 
+impl AgentSetting {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled && !self.archived
+    }
+}
+
 /// All configurable adapters, keyed by stable ID in `id`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentSettings {
     pub agents: Vec<AgentSetting>,
+    // Prevent legacy IDs from falling back to PATH after explicit deletion.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_builtins: Vec<AgentId>,
 }
 
 impl AgentSettings {
@@ -173,11 +183,17 @@ impl AgentSettings {
     }
 
     pub fn ids(&self) -> impl Iterator<Item = AgentId> + '_ {
-        crate::agents::SPECS.iter().map(|spec| spec.id).chain(
-            self.agents.iter().filter_map(|setting| {
-                AgentId::parse(&setting.id).filter(|agent| agent.is_profile())
-            }),
-        )
+        self.agents
+            .iter()
+            .filter_map(|setting| AgentId::parse(&setting.id))
+    }
+
+    pub fn is_missing(&self, agent: AgentId) -> bool {
+        if agent.is_profile() {
+            self.get(agent).is_none()
+        } else {
+            self.removed_builtins.contains(&agent)
+        }
     }
 
     pub fn name(&self, agent: AgentId) -> &str {
@@ -188,10 +204,8 @@ impl AgentSettings {
     }
 
     pub fn available_for_new(&self, agent: AgentId) -> bool {
-        self.get(agent).map_or_else(
-            || !agent.is_profile(),
-            |setting| setting.enabled && !setting.archived,
-        )
+        self.get(agent)
+            .map_or_else(|| !self.is_missing(agent), AgentSetting::is_enabled)
     }
 
     pub fn validate(&self) -> Result<(), String> {

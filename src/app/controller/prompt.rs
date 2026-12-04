@@ -18,7 +18,7 @@ impl Controller {
         text: String,
         screenshots: Vec<Screenshot>,
     ) -> Result<bool, SendRejection> {
-        self.send_prompt(id, text, screenshots, Vec::new())
+        self.send_prompt(id, text, screenshots, Vec::new(), false)
     }
 
     pub(crate) fn send_with_attachments(
@@ -29,7 +29,15 @@ impl Controller {
     ) -> Result<bool, SendRejection> {
         attachments.retain(|item| item.is_in(&text));
         attachments.sort_by_key(|item| text.find(&item.marker));
-        self.send_prompt(id, text, Vec::new(), attachments)
+        self.send_prompt(id, text, Vec::new(), attachments, false)
+    }
+
+    pub(crate) fn send_subagent(
+        &mut self,
+        id: ThreadId,
+        text: String,
+    ) -> Result<bool, SendRejection> {
+        self.send_prompt(id, text, Vec::new(), Vec::new(), true)
     }
 
     fn send_prompt(
@@ -38,6 +46,7 @@ impl Controller {
         text: String,
         screenshots: Vec<Screenshot>,
         attachments: Vec<Attachment>,
+        from_parent: bool,
     ) -> Result<bool, SendRejection> {
         if (text.trim().is_empty() && screenshots.is_empty()) || self.pending_cli.contains_key(&id)
         {
@@ -71,6 +80,14 @@ impl Controller {
         }
         let hook_input = {
             let thread = self.chat.thread(id).ok_or(SendRejection::Rejected)?;
+            if let Some(child) = &thread.subagent
+                && (!from_parent || child.stopped)
+            {
+                return Err(SendRejection::Rejected);
+            }
+            if self.agents.is_missing(thread.agent) {
+                return Err(SendRejection::MissingConnector);
+            }
             let hook_text = if attachments.is_empty() {
                 std::borrow::Cow::Borrowed(text.as_str())
             } else {
@@ -127,15 +144,27 @@ impl Controller {
     }
 
     pub fn stop(&mut self, id: ThreadId) -> bool {
-        let Some(StopOutcome::Cancel(effect)) = self.chat.stop(id) else {
-            return false;
+        let children = self.stop_subagents(id);
+        let stopped = if let Some(StopOutcome::Cancel(effect)) = self.chat.stop(id) {
+            self.dispatch(effect);
+            true
+        } else {
+            false
         };
-        self.dispatch(effect);
-        self.touch();
-        true
+        if stopped || children {
+            self.touch();
+        }
+        stopped || children
     }
 
     pub fn send_now(&mut self, id: ThreadId, entry: QueueEntryId) -> bool {
+        if self
+            .chat
+            .thread(id)
+            .is_some_and(|thread| self.agents.is_missing(thread.agent))
+        {
+            return false;
+        }
         let Some(outcome) = self.chat.send_now(id, entry) else {
             return false;
         };
@@ -211,6 +240,10 @@ impl Controller {
         else {
             return;
         };
+        if self.agents.is_missing(agent) {
+            self.fail_turn(thread_id, ticket, LaunchError::MissingConnector.to_string());
+            return;
+        }
 
         let handoff = match self.handoff_prompt(thread_id, ticket) {
             Ok(handoff) => handoff,

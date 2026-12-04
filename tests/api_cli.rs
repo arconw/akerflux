@@ -233,6 +233,7 @@ fn save_agent_state_with_args(profile: &Path, mode: &str, extra: &str) {
             env: String::new(),
             ..Default::default()
         }],
+        ..Default::default()
     };
     Store::new(profile.join("state.json"))
         .save(&state)
@@ -712,6 +713,72 @@ fn acp_launch_marks_agent_identity_and_injects_a_grant() {
         transcript.contains("launch-auth:caller=agent:grant=true:endpoint=true:profile=true"),
         "the ACP launch must carry the agent marker and injected grant: {transcript}"
     );
+}
+
+#[test]
+fn parent_adapter_can_run_a_child_on_another_connector_without_inheriting_its_grant() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let workspace = workspace(scratch.path(), "workspace");
+    let mut state = PersistedState::empty(UiSettings::default());
+    for (id, mode) in [("opencode", "subagent-parent"), ("codex", "subagent-child")] {
+        state.agents.agents.push(AgentSetting {
+            id: id.into(),
+            enabled: true,
+            command: FIXTURE.into(),
+            args: format!("--mode {mode}"),
+            ..Default::default()
+        });
+    }
+    Store::new(profile.join("state.json")).save(&state).unwrap();
+    let _host = Host::start(&profile);
+    let parent = thread_id(&cli_json(
+        &profile,
+        None,
+        &["threads", "create", "opencode", workspace.to_str().unwrap()],
+    ));
+    cli_json(
+        &profile,
+        None,
+        &["threads", "send", &parent.to_string(), "Ask a reviewer"],
+    );
+    let listed = wait_for(
+        &profile,
+        |value| {
+            value["threads"]
+                .as_array()
+                .is_some_and(|threads| threads.len() == 2)
+        },
+        &["threads", "list"],
+    );
+    let child = listed["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|thread| thread["subagent"]["parent"] == parent)
+        .unwrap();
+    assert_eq!(child["agent"], "codex");
+    let child_id = child["id"].as_u64().unwrap().to_string();
+    let read = wait_for(
+        &profile,
+        |value| value["thread"]["completed_turns"][0]["outcome"] == "completed",
+        &["threads", "read", &child_id],
+    );
+    assert!(read["thread"]["messages"].as_array().unwrap().iter().any(|message| {
+        message["text"].as_str().is_some_and(|text| text == "launch-auth:caller=agent:grant=false:endpoint=true:profile=true:model=claude-sonnet:effort=max")
+    }));
+    assert!(
+        read["config"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|option| {
+                option["category"] == "thought_level" && option["control"]["current"] == "max"
+            })
+    );
+    cli_json(&profile, None, &["threads", "stop", &parent.to_string()]);
+    let read = cli_json(&profile, None, &["threads", "read", &child_id]);
+    assert_eq!(read["state"], "stopped");
 }
 
 #[test]

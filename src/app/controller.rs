@@ -104,6 +104,7 @@ pub enum SendRejection {
         message: String,
     },
     Rejected,
+    MissingConnector,
     ScreenshotUnavailable(&'static str),
 }
 
@@ -119,6 +120,7 @@ impl std::fmt::Display for SendRejection {
                 "Plugin {plugin} hook {hook} denied the message: {message}"
             ),
             Self::Rejected => formatter.write_str("The thread cannot accept a prompt now"),
+            Self::MissingConnector => LaunchError::MissingConnector.fmt(formatter),
             Self::ScreenshotUnavailable(message) => formatter.write_str(message),
         }
     }
@@ -546,6 +548,7 @@ pub struct Controller {
     launch_settings: Option<Arc<Mutex<AgentSettings>>>,
     launch_env_defaults: Vec<(OsString, OsString)>,
     launch_env: HashMap<AgentId, Vec<(OsString, OsString)>>,
+    parent_grants: Option<crate::api::grants::ParentGrants>,
     mcp_servers: Vec<crate::acp::wire::McpServer>,
     workers: HashMap<SegmentId, WorkerHandle>,
     events_tx: Sender<WorkerEvent>,
@@ -619,6 +622,7 @@ impl Controller {
         let (diff_tx, diff_rx) = mpsc::channel();
         let (managed_tx, managed_rx) = mpsc::channel();
         let ui = state.ui.clone();
+        state.restore_legacy_connectors();
         let agents = state.agents.clone();
         let managed = state.managed.clone();
         let managed_root = store
@@ -651,6 +655,7 @@ impl Controller {
             launch_settings: None,
             launch_env_defaults: Vec::new(),
             launch_env: HashMap::new(),
+            parent_grants: None,
             mcp_servers: Vec::new(),
             workers: HashMap::new(),
             events_tx,
@@ -708,11 +713,13 @@ impl Controller {
                     crate::agents::launch_from_fields(&setting.command, &setting.args, &setting.env)
                 }
                 Some(_) => Err(LaunchError::Disabled),
+                None if settings.is_missing(agent) => Err(LaunchError::MissingConnector),
                 None => crate::agents::launch_for(agent),
             }
         });
         let mut controller = Self::new(store, state, error, launch);
         controller.launch_settings = Some(settings);
+        controller.sync_launch_settings();
         if let Some(directory) = controller
             .store
             .as_ref()
@@ -1268,9 +1275,30 @@ impl Controller {
     ) -> Result<(), String> {
         // Command advertisements belong to the current connection, including
         // when a stored session is reopened under the same segment.
-        if let Some(thread) = self.thread_for_segment(segment) {
+        let thread_id = self.thread_for_segment(segment);
+        if let Some(thread) = thread_id {
             self.commands.remove(&(thread, segment));
         }
+        let thread = thread_id.and_then(|id| self.chat.thread(id));
+        let mut extra_env = self.agent_launch_env(agent).collect::<Vec<_>>();
+        let manual_token = extra_env
+            .iter()
+            .find(|(key, _)| key == "AKERFLUX_GRANT")
+            .map(|(_, value)| value.to_string_lossy().into_owned());
+        extra_env.retain(|(key, _)| key != "AKERFLUX_GRANT");
+        let mut mention_subagents = false;
+        if let Some(thread) =
+            thread.filter(|thread| !thread.agent_created && thread.subagent.is_none())
+        {
+            if let Some(grants) = &self.parent_grants {
+                let token = grants.token(thread.id, agent, manual_token)?;
+                extra_env.push(("AKERFLUX_GRANT".into(), token.into()));
+                mention_subagents = true;
+            } else if let Some(token) = manual_token {
+                extra_env.push(("AKERFLUX_GRANT".into(), token.into()));
+            }
+        }
+        let subagent = thread.and_then(|thread| thread.subagent.clone());
         if let Some(previous) = self.workers.remove(&segment) {
             previous.stop.store(true, Ordering::SeqCst);
             let _ = previous.tx.send(WorkerCommand::Shutdown);
@@ -1289,7 +1317,9 @@ impl Controller {
             generation,
             initial,
             existing,
-            extra_env: self.agent_launch_env(agent).collect(),
+            extra_env,
+            subagent,
+            mention_subagents,
             mcp_servers: self.mcp_servers.clone(),
             stop: Arc::clone(&stop),
         };

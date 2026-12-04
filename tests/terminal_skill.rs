@@ -232,7 +232,7 @@ fn host_cli_terminal_policy_controls_live_agents_and_persists() {
     assert!(
         cli_json(&profile, Some(&token), &["agents", "list"])["agents"]
             .as_array()
-            .is_some_and(|items| !items.is_empty())
+            .is_some_and(Vec::is_empty)
     );
     assert!(cli_json(&profile, Some(&token), &["plugins", "list"])["plugins"].is_array());
     cli_json(

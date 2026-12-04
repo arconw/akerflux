@@ -8,7 +8,7 @@ use akerflux::acp::Launch;
 use akerflux::agents::AgentId;
 use akerflux::app::{Controller, LaunchProvider};
 use akerflux::domain::{MessageKind, ThreadId, TurnOutcome};
-use akerflux::store::Store;
+use akerflux::store::{AgentSetting, PersistedState, Store, UiSettings};
 use akerflux::ui::{
     AgentConfig, AppBridge, AppWindow, ChatItem, ConfigOption, DiffFile, DiffLine, GitPanelModel,
     ItemKind, MarkdownBlock, NativePicker, Settings, Thread,
@@ -175,6 +175,8 @@ fn slint_callbacks_cover_persistence_queue_edit_handoff_fork_and_diff() {
     }
 
     working_badge_overlays_transcript();
+    multiline_tool_preview_respects_settings();
+    subagent_chat_is_nested_and_read_only();
     file_drop_uses_the_draft_insertion_point();
     new_chat_picker_filters_agents_and_remembers_default();
     named_connectors_in_the_chat_picker();
@@ -204,23 +206,39 @@ fn slint_callbacks_cover_persistence_queue_edit_handoff_fork_and_diff() {
 
 fn named_connectors_in_the_chat_picker() {
     let dir = scratch();
-    let (ui, bridge) = window(Controller::load(None, fixture()));
+    let store = Store::new(dir.path().join("state.json"));
+    let mut state = PersistedState::empty(UiSettings::default());
+    state.agents.agents.push(AgentSetting {
+        id: AgentId::Codex.as_str().into_owned(),
+        command: AgentId::Codex.adapter().into(),
+        enabled: true,
+        archived: true,
+        ..Default::default()
+    });
+    store.save(&state).unwrap();
+    let (ui, bridge) = window_with_configs(
+        Controller::load(Some(store.clone()), fixture()),
+        Rc::new(VecModel::default()),
+    );
     assert!(ui.invoke_connector_added("claude-code".into(), "Claude Code Private".into()));
     assert!(ui.invoke_connector_added("claude-code".into(), "Claude Code Teams".into()));
     let rows = ui.get_agent_configs();
-    let private = rows.row_data(2).unwrap();
-    let teams = rows.row_data(3).unwrap();
+    let private = rows.row_data(1).unwrap();
+    let teams = rows.row_data(2).unwrap();
     assert_eq!(private.command, "claude-agent-acp");
     assert_eq!(teams.command, private.command);
     assert_ne!(private.id, teams.id);
-    assert!(
-        ui.get_agents()
-            .iter()
-            .any(|name| name == "Claude Code Teams")
-    );
+    assert!(!rows.row_data(0).unwrap().enabled);
+    assert!(private.can_install && teams.can_install);
+    assert!(!ui.get_agents().iter().any(|name| name == "Codex"));
+    let teams_index = ui
+        .get_agents()
+        .iter()
+        .position(|name| name == "Claude Code Teams")
+        .unwrap() as i32;
 
     ui.invoke_new_thread();
-    ui.set_new_thread_agent_index(3);
+    ui.set_new_thread_agent_index(teams_index);
     ui.set_new_thread_workspace(dir.path().to_str().unwrap().into());
     ui.invoke_new_thread_submit();
     let thread = bridge.controller.borrow().selection().unwrap();
@@ -235,12 +253,10 @@ fn named_connectors_in_the_chat_picker() {
         teams.id.as_str()
     );
 
-    ui.invoke_agent_edited(3, "name".into(), "Work".into());
+    ui.invoke_agent_edited(2, "name".into(), "Work".into());
     assert_eq!(ui.get_threads().row_data(0).unwrap().agent, "Work");
-    ui.invoke_connector_archived(3, true);
+    ui.invoke_agent_edited(2, "enabled".into(), "0".into());
     assert!(!ui.get_agents().iter().any(|name| name == "Work"));
-    ui.invoke_connector_removed(3);
-    assert_eq!(rows.row_count(), 4, "a thread still uses this connector");
 
     ui.window().set_size(LogicalSize::new(1360.0, 980.0));
     ElementHandle::find_by_element_id(&ui, "Sidebar::settings-ta")
@@ -285,16 +301,32 @@ fn named_connectors_in_the_chat_picker() {
     assert!((input.absolute_position().x - home_x).abs() <= 1.0);
     add.mock_single_click(PointerEventButton::Left);
 
-    let mut delete_controls = ElementHandle::find_by_element_id(&ui, "AgentCard::delete-connector");
-    let delete = delete_controls
+    ElementHandle::find_by_element_id(&ui, "AgentCard::enabled-switch")
         .next()
-        .expect("Delete connector on the unused card");
-    assert!(delete_controls.next().is_none());
-    delete.mock_single_click(PointerEventButton::Left);
-    assert_eq!(rows.row_count(), 3, "an unused connector can be removed");
-    ui.invoke_connector_archived(2, false);
-    assert!(ui.get_agents().iter().any(|name| name == "Work"));
-    bridge.controller.borrow_mut().shutdown();
+        .expect("switch on the previously archived card")
+        .mock_single_click(PointerEventButton::Left);
+    assert!(ui.get_agents().iter().any(|name| name == "Codex"));
+
+    ElementHandle::find_by_element_id(&ui, "AgentCard::delete-connector")
+        .nth(2)
+        .expect("Delete connector on the card with a thread")
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(rows.row_count(), 2);
+    assert_eq!(ui.get_threads().row_count(), 1);
+    assert_eq!(ui.get_threads().row_data(0).unwrap().state, "disconnected");
+    ElementHandle::find_by_element_id(&ui, "AgentCard::delete-connector")
+        .next()
+        .expect("Delete connector on the legacy card")
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(rows.row_count(), 1);
+    assert_eq!(ui.get_agents().iter().collect::<Vec<_>>(), [private.name]);
+    let mut controller = bridge.controller.borrow_mut();
+    controller.save().unwrap();
+    let saved = store.load().unwrap();
+    assert_eq!(saved.agents.agents[0].id, private.id.as_str());
+    assert!(saved.agents.is_missing(AgentId::Codex));
+    assert_eq!(saved.threads[0].id, thread);
+    controller.shutdown();
 }
 
 fn new_chat_picker_filters_agents_and_remembers_default() {
@@ -809,12 +841,17 @@ fn working_badge_overlays_transcript() {
         ..Default::default()
     };
     ui.set_threads(ModelRc::new(VecModel::from(vec![row.clone()])));
-    ui.set_items(ModelRc::new(VecModel::from(vec![ChatItem {
-        kind: ItemKind::User,
-        text: "A message in the transcript".into(),
-        ..Default::default()
-    }])));
-    let transcript = transcript_viewport(&ui);
+    ui.set_items(ModelRc::new(VecModel::from(vec![
+        ChatItem {
+            kind: ItemKind::User,
+            text: "A message in the transcript".into(),
+            ..Default::default()
+        };
+        30
+    ])));
+    let transcript = ElementHandle::find_by_element_id(&ui, "ChatPane::transcript-scrollbar")
+        .next()
+        .expect("scrollbar sized to the visible transcript");
     let transcript_height = transcript.size().height;
     row.running = true;
     row.state = "running".into();
@@ -828,7 +865,87 @@ fn working_badge_overlays_transcript() {
     let bottom = transcript.absolute_position().y + transcript.size().height;
     assert_eq!(transcript.size().height, transcript_height);
     assert!(badge.absolute_position().y + badge.size().height <= bottom);
-    assert!(bottom <= usage.absolute_position().y);
+    assert!((0.0..=4.5).contains(&(usage.absolute_position().y - bottom)));
+}
+
+fn multiline_tool_preview_respects_settings() {
+    let ui = AppWindow::new().expect("headless Slint window");
+    ui.window().set_size(LogicalSize::new(1360.0, 900.0));
+    let settings = ui.global::<Settings>();
+    settings.set_tool_expanded(false);
+    settings.set_tool_lines(2);
+    ui.set_items(ModelRc::new(VecModel::from(vec![ChatItem {
+        kind: ItemKind::Tool,
+        title: "Run a command".into(),
+        tool_command: format!("printf first\n{}\nprintf last", "x".repeat(900)).into(),
+        ..Default::default()
+    }])));
+    let preview = ElementHandle::find_by_element_id(&ui, "ToolCall::details-preview")
+        .next()
+        .expect("tool command preview");
+    let details = ElementHandle::find_by_element_id(&ui, "ToolCall::details-text")
+        .next()
+        .expect("full tool command");
+    let two_lines = preview.size().height;
+    assert!(two_lines > 0.0 && details.size().height > two_lines);
+    settings.set_tool_lines(4);
+    assert!((preview.size().height - 2.0 * two_lines).abs() <= 2.0);
+    settings.set_tool_expanded(true);
+    assert!((preview.size().height - details.size().height).abs() <= 1.0);
+}
+
+fn subagent_chat_is_nested_and_read_only() {
+    use akerflux::domain::{ChatState, Subagent};
+
+    let dir = scratch();
+    let store = Store::new(dir.path().join("subagents.json"));
+    let mut chat = ChatState::default();
+    let parent = chat.create_thread("Parent", dir.path(), AgentId::OpenCode);
+    let child = chat.create_thread("Review", dir.path(), AgentId::Codex);
+    let thread = chat.thread_mut(child).unwrap();
+    thread.agent_created = true;
+    thread.subagent = Some(Subagent {
+        parent,
+        model: None,
+        effort: None,
+        stopped: false,
+    });
+    chat.select(parent);
+    store
+        .save(&PersistedState::from_chat(
+            &chat,
+            Default::default(),
+            Default::default(),
+        ))
+        .unwrap();
+
+    let (ui, bridge) = window(Controller::load(Some(store), fixture()));
+    ui.window().set_size(LogicalSize::new(1360.0, 900.0));
+    let row = ElementHandle::find_by_element_id(&ui, "Sidebar::subagent-row")
+        .next()
+        .expect("nested subagent row");
+    row.mock_single_click(PointerEventButton::Left);
+    assert_eq!(bridge.controller.borrow().selection(), Some(child));
+    assert!(
+        ElementHandle::find_by_element_id(&ui, "ChatPane::input")
+            .next()
+            .is_none()
+    );
+    assert!(!ui.invoke_send("must not reach the subagent".into()));
+    assert!(
+        bridge
+            .controller
+            .borrow()
+            .thread(child)
+            .unwrap()
+            .messages
+            .is_empty()
+    );
+
+    ui.invoke_delete_thread(ui.get_current_thread());
+    assert!(bridge.controller.borrow().thread(child).is_none());
+    assert_eq!(bridge.controller.borrow().selection(), Some(parent));
+    bridge.controller.borrow_mut().shutdown();
 }
 
 fn file_drop_uses_the_draft_insertion_point() {
