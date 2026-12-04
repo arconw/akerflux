@@ -1,6 +1,6 @@
 //! Local IPC is currently implemented for Unix-domain sockets only.
 
-use super::Profile;
+use super::{ClientError, Profile, RpcFailure};
 use crate::app::Controller;
 use serde_json::{Value, json};
 use std::fmt;
@@ -38,35 +38,6 @@ pub enum Caller {
         grant: String,
         agent: Option<String>,
     },
-}
-
-#[derive(Debug)]
-pub enum ClientError {
-    Unavailable { endpoint: String, message: String },
-    Io(String),
-    Protocol(String),
-}
-
-impl fmt::Display for ClientError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unavailable { endpoint, message } => write!(
-                formatter,
-                "Akerflux host is not available at {endpoint}: {message}"
-            ),
-            Self::Io(message) | Self::Protocol(message) => formatter.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for ClientError {}
-
-#[derive(Clone, Debug)]
-pub struct RpcFailure {
-    pub code: i32,
-    pub message: String,
-    pub machine: Option<String>,
-    pub data: Option<Box<Value>>,
 }
 
 pub struct ApiServer;

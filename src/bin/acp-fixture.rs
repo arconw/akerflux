@@ -214,6 +214,12 @@ fn main() {
                     continue;
                 }
                 let result = match mode.as_str() {
+                    "list-title" if prompt_count > 0 => json!({
+                        "sessions": [
+                            { "sessionId": "other", "cwd": cwd, "title": "Another session" },
+                            { "sessionId": active_session, "cwd": cwd, "title": "Listed title" }
+                        ]
+                    }),
                     "list-pages"
                     | "list-load"
                     | "list-load-resume"
@@ -979,6 +985,22 @@ fn mark_prompt_blocks(message: &Value, marker: Option<&str>) {
                         serde_json::to_string(text).unwrap_or_default()
                     ),
                 );
+            }
+            "image" => {
+                if let Some(mime) = block.get("mimeType").and_then(Value::as_str)
+                    && block
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .is_some_and(|data| !data.is_empty())
+                {
+                    mark(marker, &format!("prompt-image:{mime}"));
+                }
+            }
+            "resource_link" => {
+                if let Some(uri) = block.get("uri").and_then(Value::as_str) {
+                    let mime = block.get("mimeType").and_then(Value::as_str).unwrap_or("");
+                    mark(marker, &format!("prompt-link:{uri}:{mime}"));
+                }
             }
             _ => {}
         }
@@ -1789,7 +1811,7 @@ fn initialize(
                 "no-reconnect" => (false, false, false),
                 "list-load" | "list-load-tools" | "list-load-compact" => (true, true, false),
                 "list-load-resume" | "list-load-resume-exit-after-turn" => (true, true, true),
-                "list-pages" | "list-empty" | "list-error" => (false, true, false),
+                "list-pages" | "list-empty" | "list-error" | "list-title" => (false, true, false),
                 "list-unsupported" => (false, false, false),
                 _ => (false, false, true),
             };
@@ -1807,7 +1829,7 @@ fn initialize(
                 "protocolVersion": 1,
                 "agentCapabilities": {
                     "loadSession": load_session,
-                    "promptCapabilities": { "image": true, "embeddedContext": embedded },
+                    "promptCapabilities": { "image": mode != "no-images", "embeddedContext": embedded },
                     "sessionCapabilities": Value::Object(session_capabilities)
                 },
                 "authMethods": [

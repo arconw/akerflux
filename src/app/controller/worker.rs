@@ -1,0 +1,623 @@
+use super::connection::{SetupOutcome, setup_connection};
+use super::prompt::{attachment_blocks, image_block};
+use super::*;
+
+enum PendingConfigRequest {
+    Option { seq: u64, option_id: String },
+    Mode { seq: u64, option_id: String },
+    Model { seq: u64, option_id: String },
+}
+
+struct Worker {
+    worker: u64,
+    segment: SegmentId,
+    generation: u64,
+    session: SessionId,
+    connection: Connection,
+    prompt_capabilities: acp::wire::PromptCapabilities,
+    session_capabilities: acp::wire::SessionCapabilities,
+    pending_title: Option<RequestId>,
+    current: Option<(TurnTicket, RequestId)>,
+    permissions: HashMap<u64, ClientRequest>,
+    pending_configs: HashMap<RequestId, PendingConfigRequest>,
+    next_permission: u64,
+    events: Sender<WorkerEvent>,
+}
+
+impl Worker {
+    fn send(&self, kind: WorkerEventKind) -> bool {
+        send_worker_event(
+            &self.events,
+            self.worker,
+            self.segment,
+            self.generation,
+            kind,
+        )
+    }
+
+    fn prompt(&mut self, prompt: WorkerPrompt) {
+        let WorkerPrompt {
+            ticket,
+            text,
+            screenshots,
+            attachments,
+            handoff,
+        } = prompt;
+        if self.current.is_some() {
+            self.send(WorkerEventKind::PromptFinished {
+                ticket,
+                result: Err("the agent is still processing the previous prompt".into()),
+            });
+            return;
+        }
+        if (!screenshots.is_empty() || attachments.iter().any(|item| item.image().is_some()))
+            && !self.prompt_capabilities.image
+        {
+            self.send(WorkerEventKind::PromptFinished {
+                ticket,
+                result: Err("This agent does not accept images.".into()),
+            });
+            return;
+        }
+        let body = (!attachments.is_empty()).then(|| attachment_blocks(&text, &attachments));
+        let mut blocks = match &handoff {
+            Some(handoff) => {
+                handoff::prompt_blocks(&text, handoff, self.prompt_capabilities.embedded_context)
+            }
+            None if body.is_some() || (text.trim().is_empty() && !screenshots.is_empty()) => {
+                Vec::new()
+            }
+            None => vec![ContentBlock::from(text)],
+        };
+        if let Some(body) = body {
+            if handoff.is_some() {
+                blocks.splice(1..2, body);
+            } else {
+                blocks = body;
+            }
+        }
+        blocks.extend(screenshots.iter().map(image_block));
+        match self.connection.start_prompt(&self.session, blocks) {
+            Ok(id) => {
+                self.current = Some((ticket, id));
+                self.send(WorkerEventKind::PromptStarted { ticket });
+            }
+            Err(error) => {
+                self.send(WorkerEventKind::PromptFinished {
+                    ticket,
+                    result: Err(error.to_string()),
+                });
+            }
+        }
+    }
+
+    fn cancel(&mut self) {
+        if self.current.is_some() {
+            let _ = self.connection.cancel(&self.session);
+        }
+        self.dismiss_permissions();
+    }
+
+    fn dismiss_permissions(&mut self) {
+        for (_, request) in self.permissions.drain() {
+            let _ = request.respond_permission(acp::RequestPermissionOutcome::Cancelled);
+        }
+    }
+
+    fn handle_client_request(&mut self, request: ClientRequest) {
+        if request.method() != acp::wire::CLIENT_METHOD_NAMES.session_request_permission {
+            let _ = request.respond_method_not_found();
+            return;
+        }
+        if self.current.is_none() {
+            let _ = request.respond_permission(acp::RequestPermissionOutcome::Cancelled);
+            return;
+        }
+        let Ok(permission) = request.permission_request() else {
+            let _ = request.respond_error(RpcError::invalid_params());
+            return;
+        };
+        if permission.session_id != self.session {
+            let _ = request.respond_permission(acp::RequestPermissionOutcome::Cancelled);
+            return;
+        }
+        let local_id = self.next_permission;
+        self.next_permission = self.next_permission.wrapping_add(1);
+        let title = permission
+            .tool_call
+            .fields
+            .title
+            .clone()
+            .unwrap_or_else(|| "Permission requested".into());
+        let (option_ids, labels) = permission_options(&permission.options);
+        self.permissions.insert(local_id, request);
+        self.send(WorkerEventKind::Permission {
+            session: permission.session_id.clone(),
+            ticket: self
+                .current
+                .as_ref()
+                .map(|(ticket, _)| *ticket)
+                .expect("checked above"),
+            local_id,
+            title,
+            option_ids,
+            labels,
+        });
+    }
+
+    fn handle_response(
+        &mut self,
+        id: RequestId,
+        result: Result<serde_json::Value, RpcError>,
+    ) -> bool {
+        if self.pending_title.as_ref() == Some(&id) {
+            self.pending_title = None;
+            if let Some(title) = result
+                .ok()
+                .and_then(|value| {
+                    serde_json::from_value::<acp::wire::ListSessionsResponse>(value).ok()
+                })
+                .and_then(|page| {
+                    page.sessions
+                        .into_iter()
+                        .find(|row| row.session_id == self.session)
+                })
+                .and_then(|row| row.title)
+            {
+                self.send(WorkerEventKind::ListedTitle {
+                    session: self.session.clone(),
+                    title,
+                });
+            }
+            return false;
+        }
+        if let Some(pending) = self.pending_configs.remove(&id) {
+            self.send_config_result(pending, result);
+            return false;
+        }
+        let Some((ticket, current)) = self.current.take() else {
+            return false;
+        };
+        if current != id {
+            self.current = Some((ticket, current));
+            return false;
+        }
+        self.dismiss_permissions();
+        let result = match result {
+            Ok(value) => match serde_json::from_value::<acp::PromptResponse>(value) {
+                Ok(response) => Ok(response.stop_reason),
+                Err(_) => Err("invalid session/prompt response".into()),
+            },
+            Err(error) => Err(error.to_string()),
+        };
+        self.send(WorkerEventKind::PromptFinished { ticket, result });
+        true
+    }
+
+    fn send_config_result(
+        &self,
+        pending: PendingConfigRequest,
+        result: Result<serde_json::Value, RpcError>,
+    ) {
+        let (seq, option_id, options) = match pending {
+            PendingConfigRequest::Option { seq, option_id } => (seq, option_id, true),
+            PendingConfigRequest::Mode { seq, option_id } => (seq, option_id, false),
+            PendingConfigRequest::Model { seq, option_id } => (seq, option_id, false),
+        };
+        let result = match result {
+            Ok(value) if options => {
+                serde_json::from_value::<acp::wire::SetSessionConfigOptionResponse>(value)
+                    .map(|response| Some(response.config_options))
+                    .map_err(|_| "invalid session/set_config_option response".to_owned())
+            }
+            Ok(_) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        };
+        self.send(WorkerEventKind::ConfigResult {
+            seq,
+            option_id,
+            result,
+        });
+    }
+
+    fn set_title(&mut self, title: String) {
+        if self.session_capabilities.title.is_none() || title.trim().is_empty() {
+            return;
+        }
+        let _ = self.connection.set_session_title(&self.session, &title);
+    }
+
+    fn read_title(&mut self, workspace: &Path) {
+        if self.session_capabilities.list.is_some() && self.pending_title.is_none() {
+            self.pending_title = self.connection.start_list_sessions(workspace).ok();
+        }
+    }
+
+    fn set_config(&mut self, seq: u64, option_id: String, value: SessionConfigOptionValue) {
+        let request = acp::wire::SetSessionConfigOptionRequest::new(
+            self.session.clone(),
+            option_id.clone(),
+            value,
+        );
+        self.start_config_request(
+            seq,
+            option_id,
+            request,
+            acp::wire::AGENT_METHOD_NAMES.session_set_config_option,
+        );
+    }
+
+    fn set_mode(&mut self, seq: u64, option_id: String, mode_id: String) {
+        let request = acp::wire::SetSessionModeRequest::new(self.session.clone(), mode_id);
+        self.start_config_request(
+            seq,
+            option_id,
+            request,
+            acp::wire::AGENT_METHOD_NAMES.session_set_mode,
+        );
+    }
+
+    fn set_model(&mut self, seq: u64, option_id: String, model_id: String) {
+        let request = serde_json::json!({
+            "sessionId": self.session,
+            "modelId": model_id,
+        });
+        self.start_config_request(
+            seq,
+            option_id,
+            request,
+            acp::wire::LEGACY_SESSION_SET_MODEL_METHOD,
+        );
+    }
+
+    fn start_config_request<T: Serialize>(
+        &mut self,
+        seq: u64,
+        option_id: String,
+        request: T,
+        method: &str,
+    ) {
+        let params = match serde_json::to_value(request) {
+            Ok(params) => params,
+            Err(error) => {
+                self.send(WorkerEventKind::ConfigResult {
+                    seq,
+                    option_id,
+                    result: Err(format!("could not encode {method} params: {error}")),
+                });
+                return;
+            }
+        };
+        match self.connection.start_request(method, &params) {
+            Ok(id) => {
+                let pending = if method == acp::wire::AGENT_METHOD_NAMES.session_set_mode {
+                    PendingConfigRequest::Mode { seq, option_id }
+                } else if method == acp::wire::LEGACY_SESSION_SET_MODEL_METHOD {
+                    PendingConfigRequest::Model { seq, option_id }
+                } else {
+                    PendingConfigRequest::Option { seq, option_id }
+                };
+                self.pending_configs.insert(id, pending);
+            }
+            Err(error) => {
+                self.send(WorkerEventKind::ConfigResult {
+                    seq,
+                    option_id,
+                    result: Err(error.to_string()),
+                });
+            }
+        }
+    }
+
+    fn handle_permission_decision(&mut self, local_id: u64, decision: PermissionDecision) {
+        let Some(request) = self.permissions.remove(&local_id) else {
+            return;
+        };
+        let outcome = match decision {
+            PermissionDecision::Selected(option) => {
+                acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(option))
+            }
+            PermissionDecision::Cancelled => acp::RequestPermissionOutcome::Cancelled,
+        };
+        let _ = request.respond_permission(outcome);
+    }
+}
+
+fn permission_options(options: &[PermissionOption]) -> (Vec<String>, Vec<String>) {
+    options
+        .iter()
+        .map(|option| (option.option_id.to_string(), option.name.clone()))
+        .unzip()
+}
+
+pub(super) fn worker_main(
+    setup: WorkerSetup,
+    launch: LaunchProvider,
+    commands: Receiver<WorkerCommand>,
+    events: Sender<WorkerEvent>,
+) {
+    let WorkerSetup {
+        worker,
+        segment,
+        agent,
+        workspace,
+        generation,
+        initial,
+        existing,
+        extra_env,
+        mcp_servers,
+        stop,
+    } = setup;
+    let outcome = match setup_connection(
+        agent,
+        &workspace,
+        existing.as_ref(),
+        &launch,
+        &extra_env,
+        &mcp_servers,
+        &stop,
+        &commands,
+    ) {
+        Ok(outcome) => outcome,
+        Err(message) => {
+            let _ = send_worker_event(
+                &events,
+                worker,
+                segment,
+                generation,
+                WorkerEventKind::SetupFailed {
+                    ticket: initial.as_ref().map(|prompt| prompt.ticket),
+                    message,
+                },
+            );
+            return;
+        }
+    };
+    let (
+        connection,
+        session,
+        config_options,
+        modes,
+        models,
+        prompt_capabilities,
+        session_capabilities,
+        replay,
+        mut pending,
+    ) = match outcome {
+        SetupOutcome::Ready {
+            connection,
+            session,
+            config_options,
+            modes,
+            models,
+            prompt_capabilities,
+            session_capabilities,
+            replay,
+            pending,
+        } => (
+            connection,
+            session,
+            config_options,
+            modes,
+            models,
+            prompt_capabilities,
+            session_capabilities,
+            replay,
+            pending,
+        ),
+        SetupOutcome::Stopped { pending } => {
+            if let Some(prompt) = initial.as_ref()
+                && pending
+                    .iter()
+                    .any(|command| matches!(command, WorkerCommand::Cancel))
+            {
+                let _ = send_worker_event(
+                    &events,
+                    worker,
+                    segment,
+                    generation,
+                    WorkerEventKind::PromptFinished {
+                        ticket: prompt.ticket,
+                        result: Ok(StopReason::Cancelled),
+                    },
+                );
+            }
+            return;
+        }
+    };
+    let mut worker = Worker {
+        worker,
+        segment,
+        generation,
+        session: session.clone(),
+        connection,
+        prompt_capabilities,
+        session_capabilities,
+        pending_title: None,
+        current: None,
+        permissions: HashMap::new(),
+        pending_configs: HashMap::new(),
+        next_permission: 1,
+        events,
+    };
+    let mut initial = initial;
+    let mut deferred = Vec::<WorkerPrompt>::new();
+    let mut stopped = stop.load(Ordering::SeqCst);
+    loop {
+        let command = if pending.is_empty() {
+            match commands.try_recv() {
+                Ok(command) => Some(command),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    stopped = true;
+                    None
+                }
+            }
+        } else {
+            Some(pending.remove(0))
+        };
+        let Some(command) = command else {
+            break;
+        };
+        match command {
+            WorkerCommand::Shutdown => {
+                stopped = true;
+                break;
+            }
+            WorkerCommand::Cancel => {
+                if let Some(prompt) = initial.take() {
+                    worker.cancel();
+                    let _ = worker.send(WorkerEventKind::PromptFinished {
+                        ticket: prompt.ticket,
+                        result: Ok(StopReason::Cancelled),
+                    });
+                } else if deferred.is_empty() {
+                    worker.cancel();
+                } else {
+                    // A prompt queued during setup was cancelled before it
+                    // reached the adapter. Finish it locally so the queue can
+                    // advance instead of losing the cancellation.
+                    for prompt in deferred.drain(..) {
+                        let _ = worker.send(WorkerEventKind::PromptFinished {
+                            ticket: prompt.ticket,
+                            result: Ok(StopReason::Cancelled),
+                        });
+                    }
+                }
+            }
+            WorkerCommand::Prompt(prompt) => deferred.push(prompt),
+            WorkerCommand::Permission { local_id, decision } => {
+                worker.handle_permission_decision(local_id, decision);
+            }
+            WorkerCommand::SetConfig {
+                seq,
+                option_id,
+                value,
+            } => worker.set_config(seq, option_id, value),
+            WorkerCommand::SetMode {
+                seq,
+                option_id,
+                mode_id,
+            } => worker.set_mode(seq, option_id, mode_id),
+            WorkerCommand::SetModel {
+                seq,
+                option_id,
+                model_id,
+            } => worker.set_model(seq, option_id, model_id),
+            WorkerCommand::SetTitle { title } => worker.set_title(title),
+            WorkerCommand::ReadTitle { workspace } => worker.read_title(&workspace),
+        }
+    }
+    if stopped || stop.load(Ordering::SeqCst) {
+        worker.dismiss_permissions();
+        let _ = worker.connection.shutdown();
+        return;
+    }
+    if !worker.send(WorkerEventKind::Ready {
+        session,
+        config_options,
+        modes: modes.map(|modes| *modes),
+        models: models.map(|models| *models),
+        replay,
+        supports_images: worker.prompt_capabilities.image,
+    }) {
+        return;
+    }
+    if stop.load(Ordering::SeqCst) {
+        worker.dismiss_permissions();
+        let _ = worker.connection.shutdown();
+        return;
+    }
+    for prompt in deferred {
+        worker.prompt(prompt);
+    }
+    if let Some(prompt) = initial {
+        worker.prompt(prompt);
+    }
+
+    loop {
+        loop {
+            match commands.try_recv() {
+                Ok(WorkerCommand::Prompt(prompt)) => worker.prompt(prompt),
+                Ok(WorkerCommand::Cancel) => worker.cancel(),
+                Ok(WorkerCommand::Permission { local_id, decision }) => {
+                    worker.handle_permission_decision(local_id, decision);
+                }
+                Ok(WorkerCommand::SetConfig {
+                    seq,
+                    option_id,
+                    value,
+                }) => worker.set_config(seq, option_id, value),
+                Ok(WorkerCommand::SetMode {
+                    seq,
+                    option_id,
+                    mode_id,
+                }) => worker.set_mode(seq, option_id, mode_id),
+                Ok(WorkerCommand::SetModel {
+                    seq,
+                    option_id,
+                    model_id,
+                }) => worker.set_model(seq, option_id, model_id),
+                Ok(WorkerCommand::SetTitle { title }) => worker.set_title(title),
+                Ok(WorkerCommand::ReadTitle { workspace }) => worker.read_title(&workspace),
+                Ok(WorkerCommand::Shutdown) => {
+                    worker.dismiss_permissions();
+                    let _ = worker.connection.shutdown();
+                    return;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    worker.dismiss_permissions();
+                    let _ = worker.connection.shutdown();
+                    return;
+                }
+            }
+        }
+
+        match worker.connection.recv_event(EVENT_POLL) {
+            Ok(Event::SessionUpdate(notification)) => {
+                let ticket = worker.current.as_ref().map(|(ticket, _)| *ticket);
+                let session = notification.session_id.clone();
+                let update = notification.update;
+                if !worker.send(WorkerEventKind::Update {
+                    session,
+                    ticket,
+                    update: Box::new(update),
+                }) {
+                    return;
+                }
+            }
+            Ok(Event::LegacyCurrentModelUpdate(update)) => {
+                if !worker.send(WorkerEventKind::LegacyModelUpdate {
+                    session: update.session_id.clone(),
+                    model_id: update.model_id.clone(),
+                }) {
+                    return;
+                }
+            }
+            Ok(Event::ClientRequest(request)) => worker.handle_client_request(request),
+            Ok(Event::Response(response)) => {
+                worker.handle_response(response.id, response.result);
+            }
+            Ok(Event::ProtocolError(error)) => {
+                worker.send(WorkerEventKind::Notice {
+                    message: format!("Agent protocol error: {}", error.message),
+                });
+            }
+            Ok(Event::Closed(reason)) => {
+                worker.dismiss_permissions();
+                worker.send(WorkerEventKind::Closed { reason });
+                let _ = worker.connection.shutdown();
+                return;
+            }
+            Err(acp::EventRecvError::Timeout) => {}
+            Err(acp::EventRecvError::Closed) => {
+                worker.dismiss_permissions();
+                worker.send(WorkerEventKind::Closed {
+                    reason: CloseReason::Eof,
+                });
+                return;
+            }
+        }
+    }
+}

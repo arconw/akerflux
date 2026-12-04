@@ -150,6 +150,9 @@ impl UiSettings {
 #[serde(default)]
 pub struct AgentSetting {
     pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub archived: bool,
     pub enabled: bool,
     pub command: String,
     pub args: String,
@@ -164,6 +167,33 @@ pub struct AgentSettings {
 }
 
 impl AgentSettings {
+    pub fn get(&self, agent: AgentId) -> Option<&AgentSetting> {
+        let id = agent.as_str();
+        self.agents.iter().find(|setting| setting.id == id)
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = AgentId> + '_ {
+        crate::agents::SPECS.iter().map(|spec| spec.id).chain(
+            self.agents.iter().filter_map(|setting| {
+                AgentId::parse(&setting.id).filter(|agent| agent.is_profile())
+            }),
+        )
+    }
+
+    pub fn name(&self, agent: AgentId) -> &str {
+        self.get(agent)
+            .map(|setting| setting.name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| agent.display_name())
+    }
+
+    pub fn available_for_new(&self, agent: AgentId) -> bool {
+        self.get(agent).map_or_else(
+            || !agent.is_profile(),
+            |setting| setting.enabled && !setting.archived,
+        )
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let mut ids = HashSet::new();
         for agent in &self.agents {

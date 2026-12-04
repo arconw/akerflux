@@ -1,12 +1,72 @@
 use crate::ui::shortcuts::EditingShortcuts;
+use crate::ui::wheel::WinitWheel;
 use crate::ui::{AppWindow, Settings};
 use slint::platform::WindowEvent;
 use slint::winit_030::{
     EventResult, WinitWindowAccessor, winit::event::WindowEvent as NativeEvent,
 };
-use slint::{ComponentHandle, Window};
+use slint::{ComponentHandle, DataTransfer, SharedString, Timer, TimerMode, Window};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 
-pub fn init(ui: &AppWindow, percent: i32) {
+pub(crate) fn select_desktop_backend() -> Result<bool, slint::PlatformError> {
+    #[cfg(all(target_os = "linux", feature = "wayland-file-drop"))]
+    {
+        if let Some(backend) = std::env::var_os("SLINT_BACKEND") {
+            return Ok(backend.to_string_lossy().eq_ignore_ascii_case("qt"));
+        }
+        let wayland = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+            .into_iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+        // Slint's Qt backend handles native Wayland drops with Winit 0.30 still pinned.
+        let backend = if wayland { "qt" } else { "winit" };
+        slint::BackendSelector::new()
+            .backend_name(backend.to_owned())
+            .select()?;
+        Ok(wayland)
+    }
+    #[cfg(not(all(target_os = "linux", feature = "wayland-file-drop")))]
+    Ok(false)
+}
+
+#[derive(Default)]
+struct PendingFileDrop {
+    paths: Rc<RefCell<Vec<PathBuf>>>,
+    thread: SharedString,
+    timer: Timer,
+}
+
+impl PendingFileDrop {
+    fn attach(&mut self, ui: &AppWindow, path: PathBuf) {
+        let thread = ui.get_file_drop_target();
+        if self.thread != thread {
+            self.paths.borrow_mut().clear();
+            self.thread = thread.clone();
+        }
+        if thread.is_empty() {
+            return;
+        }
+        self.paths.borrow_mut().push(path);
+
+        // Winit 0.30 emits one event per file for a single drop.
+        let (weak, paths) = (ui.as_weak(), self.paths.clone());
+        self.timer.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(12),
+            move || {
+                let paths = std::mem::take(&mut *paths.borrow_mut());
+                if let Some(ui) = weak.upgrade()
+                    && ui.get_file_drop_target() == thread
+                {
+                    let mut data = DataTransfer::default();
+                    data.set_file_paths(paths);
+                    ui.invoke_receive_file_drop(data);
+                }
+            },
+        );
+    }
+}
+
+pub(crate) fn init(ui: &AppWindow, percent: i32, qt: bool) {
     ui.global::<Settings>().set_scale_percent(percent);
 
     let base_override = std::env::var("SLINT_SCALE_FACTOR")
@@ -14,16 +74,43 @@ pub fn init(ui: &AppWindow, percent: i32) {
         .and_then(|value| value.parse::<f32>().ok())
         .filter(|value| value.is_finite() && *value > 0.0);
 
+    if qt {
+        #[cfg(akerflux_qt_wheel)]
+        crate::ui::wheel::install_qt_filter(ui);
+        // Qt paints in device-independent units. Changing Slint's window scale
+        // here makes text measurement and painting disagree about line geometry.
+        let base = base_override.unwrap_or(1.0);
+        let settings = ui.global::<Settings>();
+        settings.set_content_zoom(base * (percent as f32 / 100.0));
+        let weak = ui.as_weak();
+        ui.on_scale_changed(move |percent| {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<Settings>()
+                    .set_content_zoom(base * (percent as f32 / 100.0));
+            }
+        });
+        return;
+    }
+
     let weak = ui.as_weak();
     let mut shortcuts = EditingShortcuts::default();
+    let mut file_drop = PendingFileDrop::default();
+    let mut wheel = WinitWheel::default();
     ui.window().on_winit_window_event(move |window, event| {
         if let Some(event) = shortcuts.translate(event) {
             window.dispatch_event(event);
             return EventResult::PreventDefault;
         }
+        if wheel.handle(&weak, window, event) {
+            return EventResult::PreventDefault;
+        }
         if !matches!(
             event,
-            NativeEvent::ScaleFactorChanged { .. } | NativeEvent::Resized(_)
+            NativeEvent::ScaleFactorChanged { .. }
+                | NativeEvent::Resized(_)
+                | NativeEvent::HoveredFile(_)
+                | NativeEvent::HoveredFileCancelled
+                | NativeEvent::DroppedFile(_)
         ) {
             return EventResult::Propagate;
         }
@@ -32,6 +119,19 @@ pub fn init(ui: &AppWindow, percent: i32) {
         };
         let zoom = ui.global::<Settings>().get_scale_percent() as f32 / 100.0;
         match event {
+            NativeEvent::HoveredFile(_) => {
+                ui.set_native_file_hover(true);
+                return EventResult::PreventDefault;
+            }
+            NativeEvent::HoveredFileCancelled => {
+                ui.set_native_file_hover(false);
+                return EventResult::PreventDefault;
+            }
+            NativeEvent::DroppedFile(path) => {
+                ui.set_native_file_hover(false);
+                file_drop.attach(&ui, path.clone());
+                return EventResult::PreventDefault;
+            }
             NativeEvent::ScaleFactorChanged { scale_factor, .. } if zoom != 1.0 => {
                 apply_scale(window, base_override.unwrap_or(*scale_factor as f32) * zoom);
                 return EventResult::PreventDefault;

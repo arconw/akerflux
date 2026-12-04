@@ -58,7 +58,7 @@ export component PluginViewDialog inherits Rectangle {
                     horizontal-stretch: 1;
                     Text {
                         text: root.view-title;
-                        font-size: 15px;
+                        font-size: Theme.font-size-2xl;
                         font-weight: 700;
                         color: Theme.text;
                         vertical-alignment: center;
@@ -66,7 +66,7 @@ export component PluginViewDialog inherits Rectangle {
                     }
                     Text {
                         text: root.view-kind + (root.view-url != "" ? " · " + root.view-url : "");
-                        font-size: 11px;
+                        font-size: Theme.font-size-sm;
                         color: Theme.muted;
                         vertical-alignment: center;
                         overflow: elide;
@@ -88,7 +88,7 @@ export component PluginViewDialog inherits Rectangle {
                     spacing: 8px;
                     Text {
                         text: "This URL surface opens in your external browser. External pages have no privileged Akerflux bridge.";
-                        font-size: 11px;
+                        font-size: Theme.font-size-sm;
                         color: Theme.muted;
                         wrap: word-wrap;
                         horizontal-stretch: 1;
@@ -105,8 +105,8 @@ export component PluginViewDialog inherits Rectangle {
                     vertical-stretch: 1;
                     Text {
                         text: root.view-content;
-                        font-family: "Adwaita Mono";
-                        font-size: 11px;
+                        font-family: Theme.font-mono;
+                        font-size: Theme.font-size-sm;
                         color: Theme.text;
                         wrap: word-wrap;
                     }
@@ -114,8 +114,8 @@ export component PluginViewDialog inherits Rectangle {
 
                 if root.view-schema != "": Text {
                     text: "Schema: " + root.view-schema;
-                    font-family: "Adwaita Mono";
-                    font-size: 10px;
+                    font-family: Theme.font-mono;
+                    font-size: Theme.font-size-xs;
                     color: Theme.faint;
                     wrap: word-wrap;
                 }
@@ -138,12 +138,12 @@ export component PluginViewDialog inherits Rectangle {
 
                 if root.view-busy: Text {
                     text: "Waiting for the plugin...";
-                    font-size: 11px;
+                    font-size: Theme.font-size-sm;
                     color: Theme.warning;
                 }
                 if root.view-error != "": Text {
                     text: root.view-error;
-                    font-size: 11px;
+                    font-size: Theme.font-size-sm;
                     color: Theme.danger;
                     wrap: word-wrap;
                 }

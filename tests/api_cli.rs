@@ -231,6 +231,7 @@ fn save_agent_state_with_args(profile: &Path, mode: &str, extra: &str) {
             command: FIXTURE.into(),
             args: format!("--mode {mode}{extra}"),
             env: String::new(),
+            ..Default::default()
         }],
     };
     Store::new(profile.join("state.json"))

@@ -1232,6 +1232,17 @@ impl Connection {
         )
     }
 
+    /// Fetches the workspace's recent session metadata without blocking the
+    /// worker's prompt and notification loop.
+    pub fn start_list_sessions(&self, cwd: &std::path::Path) -> Result<RequestId> {
+        let request = crate::acp::wire::ListSessionsRequest::new().cwd(cwd.to_path_buf());
+        let method = crate::acp::wire::AGENT_METHOD_NAMES.session_list;
+        let params = serde_json::to_value(request).map_err(|error| Error::InvalidArgument {
+            message: format!("could not encode {method} params: {error}"),
+        })?;
+        self.start_request(method, &params)
+    }
+
     /// Starts a `session/load` request. The adapter replays the session's
     /// history as ordinary session updates before its terminal response, so the
     /// caller reads both from the ordered event stream.

@@ -66,14 +66,14 @@ export component ImportDialog inherits Rectangle {
                     horizontal-stretch: 1;
                     Text {
                         text: "Import from " + root.agent;
-                        font-size: 15px;
+                        font-size: Theme.font-size-2xl;
                         font-weight: 700;
                         color: Theme.text;
                         vertical-alignment: center;
                     }
                     Text {
                         text: "Choose an adapter session to reopen.";
-                        font-size: 11px;
+                        font-size: Theme.font-size-sm;
                         color: Theme.muted;
                         vertical-alignment: center;
                     }
@@ -97,7 +97,7 @@ export component ImportDialog inherits Rectangle {
                 }
                 if root.scope == 0: Text {
                     text: root.current-folder;
-                    font-size: 11px;
+                    font-size: Theme.font-size-sm;
                     color: Theme.muted;
                     overflow: elide;
                 }
@@ -109,7 +109,7 @@ export component ImportDialog inherits Rectangle {
 
                 if root.status == "loading": Text {
                     text: "Loading sessions…";
-                    font-size: 13px;
+                    font-size: Theme.font-size-lg;
                     color: Theme.muted;
                     wrap: word-wrap;
                 }
@@ -118,7 +118,7 @@ export component ImportDialog inherits Rectangle {
                     text: root.can-more ? "No matching sessions on this page."
                         : root.scope == 2 ? "This adapter reported no sessions for import."
                         : "No sessions found in this folder.";
-                    font-size: 13px;
+                    font-size: Theme.font-size-lg;
                     color: Theme.muted;
                     wrap: word-wrap;
                 }
@@ -127,7 +127,7 @@ export component ImportDialog inherits Rectangle {
                     spacing: 12px;
                     Text {
                         text: root.error;
-                        font-size: 13px;
+                        font-size: Theme.font-size-lg;
                         color: Theme.danger;
                         wrap: word-wrap;
                     }
@@ -161,7 +161,7 @@ export component ImportDialog inherits Rectangle {
                                     background: Theme.accent-soft;
                                     Text {
                                         text: Logic.initial(row.agent);
-                                        font-size: 12px;
+                                        font-size: Theme.font-size-md;
                                         font-weight: 700;
                                         color: Theme.accent;
                                     }
@@ -172,14 +172,14 @@ export component ImportDialog inherits Rectangle {
                                     horizontal-stretch: 1;
                                     Text {
                                         text: row.title;
-                                        font-size: 13px;
+                                        font-size: Theme.font-size-lg;
                                         font-weight: 600;
                                         color: Theme.text;
                                         overflow: elide;
                                     }
                                     Text {
                                         text: row.workspace;
-                                        font-size: 11px;
+                                        font-size: Theme.font-size-sm;
                                         color: Theme.muted;
                                         overflow: elide;
                                     }
@@ -201,7 +201,7 @@ export component ImportDialog inherits Rectangle {
 
                 if root.status == "loading-more": Text {
                     text: "Loading more sessions…";
-                    font-size: 12px;
+                    font-size: Theme.font-size-md;
                     color: Theme.muted;
                 }
 

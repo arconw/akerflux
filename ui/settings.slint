@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme, Settings, AgentConfig, Logic, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
-import { Icon, IconButton, Button, Badge, Segmented, Stepper, Switch, Field, Divider, Check, PathPicker } from "widgets.slint";
+import { Icon, IconButton, Button, Badge, Dropdown, Segmented, Stepper, Switch, Field, Divider, Check, PathPicker } from "widgets.slint";
 import { AgentColors } from "sidebar.slint";
 
 component Row inherits HorizontalLayout {
@@ -12,14 +12,14 @@ component Row inherits HorizontalLayout {
         alignment: center;
         spacing: 2px;
         horizontal-stretch: 1;
-        Text { text: root.label; font-size: 13px; color: Theme.text; }
-        if root.hint != "": Text { text: root.hint; font-size: 11px; color: Theme.faint; }
+        Text { text: root.label; font-size: Theme.font-size-lg; color: Theme.text; }
+        if root.hint != "": Text { text: root.hint; font-size: Theme.font-size-sm; color: Theme.faint; }
     }
     @children
 }
 
 component Section inherits Text {
-    font-size: 11px;
+    font-size: Theme.font-size-sm;
     font-weight: 700;
     color: Theme.faint;
     height: 30px;
@@ -62,7 +62,7 @@ component TerminalGroup inherits Rectangle {
             }
             Text {
                 text: root.group.label;
-                font-size: 12px;
+                font-size: Theme.font-size-md;
                 font-weight: 600;
                 color: Theme.text;
                 vertical-alignment: center;
@@ -72,7 +72,7 @@ component TerminalGroup inherits Rectangle {
             Text {
                 text: root.group.mixed ? "Mixed · " + root.group.allowed + "/" + root.group.total
                     : root.group.allowed + "/" + root.group.total;
-                font-size: 10px;
+                font-size: Theme.font-size-xs;
                 color: Theme.faint;
                 vertical-alignment: center;
             }
@@ -101,14 +101,14 @@ component TerminalGroup inherits Rectangle {
                     horizontal-stretch: 1;
                     Text {
                         text: a.id;
-                        font-family: "Adwaita Mono";
-                        font-size: 11px;
+                        font-family: Theme.font-mono;
+                        font-size: Theme.font-size-sm;
                         color: Theme.text;
                         overflow: elide;
                     }
                     Text {
                         text: a.summary;
-                        font-size: 10px;
+                        font-size: Theme.font-size-xs;
                         color: Theme.faint;
                         overflow: elide;
                     }
@@ -248,7 +248,7 @@ component GeneralPage inherits VerticalLayout {
             spacing: 8px;
             Text {
                 text: "Akerflux Terminal Command Permissions";
-                font-size: 12px;
+                font-size: Theme.font-size-md;
                 font-weight: 600;
                 color: Theme.text;
                 vertical-alignment: center;
@@ -268,19 +268,19 @@ component GeneralPage inherits VerticalLayout {
     }
     if root.terminal-open: Text {
         text: "Controls Akerflux CLI actions available to agent callers. Each caller's grant still scopes it; owner-only grants, approvals and plugin lifecycle stay with the owner.";
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         color: Theme.faint;
         wrap: word-wrap;
     }
     if root.terminal-open && root.terminal-error != "": Text {
         text: root.terminal-error;
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         color: Theme.danger;
         wrap: word-wrap;
     }
     if root.terminal-open && root.terminal-groups.length == 0: Text {
         text: "The local host is not running, so the terminal policy cannot be loaded.";
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         color: Theme.faint;
         wrap: word-wrap;
     }
@@ -304,7 +304,7 @@ component PathLine inherits HorizontalLayout {
     Text {
         width: 30px;
         text: root.label;
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         color: Theme.faint;
         vertical-alignment: center;
     }
@@ -317,8 +317,8 @@ component PathLine inherits HorizontalLayout {
     }
     Text {
         text: root.path != "" ? root.path : root.missing;
-        font-family: "Adwaita Mono";
-        font-size: 11px;
+        font-family: Theme.font-mono;
+        font-size: Theme.font-size-sm;
         color: root.path != "" ? Theme.muted : Theme.danger;
         vertical-alignment: center;
         overflow: elide;
@@ -336,7 +336,7 @@ component LabeledField inherits HorizontalLayout {
     Text {
         width: 70px;
         text: root.label;
-        font-size: 12px;
+        font-size: Theme.font-size-md;
         color: Theme.muted;
         vertical-alignment: center;
     }
@@ -350,16 +350,17 @@ component LabeledField inherits HorizontalLayout {
 
 component AgentCard inherits Rectangle {
     in property <AgentConfig> agent;
-    // field: "enabled" | "command" | "args" | "env"
     callback edited(string, string);
     callback test;
     callback install;
+    callback archive(bool);
+    callback remove;
 
     property <bool> open;
     property <color> status-color: agent.status == "connected" || agent.status == "ready" ? Theme.success
         : agent.status == "no-adapter" || agent.status == "checking" || agent.status == "login-required" ? Theme.warning
         : Theme.danger;
-    property <string> status-text: agent.status == "connected" ? "Connected"
+    property <string> status-text: agent.archived ? "Archived" : agent.status == "connected" ? "Connected"
         : agent.status == "ready" ? "Detected"
         : agent.status == "no-adapter" ? "ACP adapter missing"
         : agent.status == "checking" ? "Checking..."
@@ -389,20 +390,22 @@ component AgentCard inherits Rectangle {
                 width: 26px;
                 height: 26px;
                 border-radius: 7px;
-                background: AgentColors.of(root.agent.name).with-alpha(18%);
+                background: AgentColors.of(root.agent.template).with-alpha(18%);
                 Text {
                     text: Logic.initial(root.agent.name);
-                    font-size: 12px;
+                    font-size: Theme.font-size-md;
                     font-weight: 700;
-                    color: AgentColors.of(root.agent.name);
+                    color: AgentColors.of(root.agent.template);
                 }
             }
             Text {
                 text: root.agent.name;
-                font-size: 14px;
+                font-size: Theme.font-size-xl;
                 font-weight: 600;
                 color: Theme.text;
                 vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
             }
             Badge {
                 y: (parent.height - self.height) / 2;
@@ -410,19 +413,28 @@ component AgentCard inherits Rectangle {
                 fg: root.status-color;
                 bg: root.status-color.with-alpha(14%);
             }
-            Rectangle { horizontal-stretch: 1; }
-            Button {
+            if !root.agent.archived: Button {
                 y: (parent.height - self.height) / 2;
                 subtle: true;
                 text: "Test";
                 enabled: !root.installing;
                 clicked => { root.test(); }
             }
-            Button {
+            if !root.agent.custom && !root.agent.archived: Button {
                 y: (parent.height - self.height) / 2;
                 subtle: !root.installing;
                 text: root.install-button;
                 clicked => { root.install(); }
+            }
+            if root.agent.removable: delete-connector := Button {
+                subtle: true;
+                text: "Delete connector";
+                clicked => { root.remove(); }
+            }
+            if root.agent.custom && (!root.agent.removable || root.agent.archived): Button {
+                subtle: true;
+                text: root.agent.archived ? "Restore connector" : "Archive connector";
+                clicked => { root.archive(!root.agent.archived); }
             }
             IconButton {
                 y: (parent.height - self.height) / 2;
@@ -430,7 +442,7 @@ component AgentCard inherits Rectangle {
                 icon-size: 14px;
                 clicked => { root.open = !root.open; }
             }
-            Switch {
+            if !root.agent.archived: Switch {
                 y: (parent.height - self.height) / 2;
                 checked: root.agent.enabled;
                 toggled(on) => { root.edited("enabled", on ? "1" : "0"); }
@@ -448,7 +460,7 @@ component AgentCard inherits Rectangle {
             }
             if root.agent.detail != "": Text {
                 text: root.agent.detail;
-                font-size: 11px;
+                font-size: Theme.font-size-sm;
                 color: root.status-color;
                 wrap: word-wrap;
             }
@@ -466,7 +478,7 @@ component AgentCard inherits Rectangle {
             }
             if root.agent.install-detail != "": Text {
                 text: root.agent.install-detail;
-                font-size: 11px;
+                font-size: Theme.font-size-sm;
                 color: root.agent.install-status == "failed" ? Theme.danger
                     : root.agent.install-status == "installed" ? Theme.success
                     : Theme.muted;
@@ -479,6 +491,13 @@ component AgentCard inherits Rectangle {
             padding-top: 4px;
             spacing: 8px;
 
+            LabeledField {
+                label: "Name";
+                value: root.agent.name-entry;
+                mono: false;
+                placeholder: root.agent.template;
+                edited(v) => { root.edited("name", v); }
+            }
             LabeledField {
                 label: "Command";
                 value: root.agent.command;
@@ -497,6 +516,16 @@ component AgentCard inherits Rectangle {
                 placeholder: "KEY=value KEY2=value";
                 edited(v) => { root.edited("env", v); }
             }
+            if !root.agent.custom || (root.agent.removable && !root.agent.archived): HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    subtle: true;
+                    text: root.agent.archived ? "Restore connector" : "Archive connector";
+                    enabled: !root.installing;
+                    clicked => { root.archive(!root.agent.archived); }
+                }
+            }
         }
     }
 }
@@ -507,25 +536,50 @@ component AgentsPage inherits VerticalLayout {
     callback test(int);
     callback install(int);
     callback rescan;
+    callback add(string, string) -> bool;
+    callback archive(int, bool);
+    callback remove(int);
+
+    property <bool> adding;
+    property <int> template-index;
+    property <[string]> template-names: ["Claude Code", "Codex", "OpenCode", "Custom ACP"];
+    property <[string]> template-keys: ["claude-code", "codex", "opencode", "custom"];
 
     spacing: 10px;
 
     HorizontalLayout {
         padding-top: 14px;
         spacing: 10px;
-        Text {
-            text: "Agents run as local ACP servers over stdio, like in Zed. Commands are resolved from PATH on this machine.";
-            font-size: 12px;
-            color: Theme.muted;
-            wrap: word-wrap;
-            horizontal-stretch: 1;
+        Rectangle { horizontal-stretch: 1; }
+        add-connector := Button {
+            text: root.adding ? "Cancel" : "Add connector";
+            clicked => { root.adding = !root.adding; }
         }
-        Button {
-            y: (parent.height - self.height) / 2;
+        rescan-agents := Button {
             has-icon: true;
             icon: @image-url("icons/refresh.svg");
             text: "Rescan";
             clicked => { root.rescan(); }
+        }
+    }
+
+    if root.adding: HorizontalLayout {
+        spacing: 8px;
+        Dropdown {
+            y: (parent.height - self.height) / 2;
+            options: root.template-names;
+            index <=> root.template-index;
+        }
+        connector-name := Field {
+            placeholder: "Connector name";
+        }
+        Button {
+            y: (parent.height - self.height) / 2;
+            text: "Add";
+            clicked => {
+                let name = connector-name.text == "" ? root.template-names[root.template-index] : connector-name.text;
+                if root.add(root.template-keys[root.template-index], name) { root.adding = false; }
+            }
         }
     }
 
@@ -534,6 +588,8 @@ component AgentsPage inherits VerticalLayout {
         edited(field, v) => { root.edited(i, field, v); }
         test => { root.test(i); }
         install => { root.install(i); }
+        archive(archived) => { root.archive(i, archived); }
+        remove => { root.remove(i); }
     }
 }
 
@@ -578,14 +634,14 @@ component PluginCard inherits Rectangle {
                 horizontal-stretch: 1;
                 Text {
                     text: plugin.name + "  " + plugin.version;
-                    font-size: 14px;
+                    font-size: Theme.font-size-xl;
                     font-weight: 600;
                     color: Theme.text;
                 }
                 Text {
                     text: plugin.id;
-                    font-family: "Adwaita Mono";
-                    font-size: 10px;
+                    font-family: Theme.font-mono;
+                    font-size: Theme.font-size-xs;
                     color: Theme.faint;
                 }
             }
@@ -618,19 +674,19 @@ component PluginCard inherits Rectangle {
 
         if plugin.capabilities != "": Text {
             text: "Capabilities: " + plugin.capabilities;
-            font-size: 11px;
+            font-size: Theme.font-size-sm;
             color: Theme.muted;
             wrap: word-wrap;
         }
         if plugin.review: Text {
             text: "Some declared capabilities are not granted; enable will ask for review.";
-            font-size: 11px;
+            font-size: Theme.font-size-sm;
             color: Theme.warning;
             wrap: word-wrap;
         }
         if plugin.error != "": Text {
             text: plugin.error;
-            font-size: 11px;
+            font-size: Theme.font-size-sm;
             color: Theme.danger;
             wrap: word-wrap;
         }
@@ -638,7 +694,7 @@ component PluginCard inherits Rectangle {
         if root.open: VerticalLayout {
             padding-top: 4px;
             spacing: 8px;
-            Text { text: "Configuration (typed JSON settings)"; font-size: 11px; font-weight: 600; color: Theme.faint; }
+            Text { text: "Configuration (typed JSON settings)"; font-size: Theme.font-size-sm; font-weight: 600; color: Theme.faint; }
             HorizontalLayout {
                 spacing: 8px;
                 Field {
@@ -654,7 +710,7 @@ component PluginCard inherits Rectangle {
                     clicked => { root.configure(root.settings-text); }
                 }
             }
-            Text { text: "Update package"; font-size: 11px; font-weight: 600; color: Theme.faint; }
+            Text { text: "Update package"; font-size: Theme.font-size-sm; font-weight: 600; color: Theme.faint; }
             HorizontalLayout {
                 spacing: 8px;
                 PathPicker {
@@ -711,7 +767,7 @@ component PluginsPage inherits VerticalLayout {
         spacing: 10px;
         Text {
             text: "Plugins are native packages installed by the operator. Lifecycle changes update this list without restarting Akerflux.";
-            font-size: 12px;
+            font-size: Theme.font-size-md;
             color: Theme.muted;
             wrap: word-wrap;
             horizontal-stretch: 1;
@@ -750,18 +806,18 @@ component PluginsPage inherits VerticalLayout {
 
     if root.busy: Text {
         text: "Working... lifecycle changes run on the application state owner.";
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         color: Theme.warning;
     }
     if root.notice != "": Text {
         text: root.notice;
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         color: Theme.success;
         wrap: word-wrap;
     }
     if root.error != "": Text {
         text: root.error;
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         color: Theme.danger;
         wrap: word-wrap;
     }
@@ -774,8 +830,8 @@ component PluginsPage inherits VerticalLayout {
         VerticalLayout {
             padding: 10px;
             spacing: 8px;
-            Text { text: root.confirm-title; font-size: 12px; font-weight: 600; color: Theme.text; }
-            Text { text: root.confirm-detail; font-size: 11px; color: Theme.muted; wrap: word-wrap; }
+            Text { text: root.confirm-title; font-size: Theme.font-size-md; font-weight: 600; color: Theme.text; }
+            Text { text: root.confirm-detail; font-size: Theme.font-size-sm; color: Theme.muted; wrap: word-wrap; }
             HorizontalLayout {
                 spacing: 8px;
                 Rectangle { horizontal-stretch: 1; }
@@ -797,14 +853,14 @@ component PluginsPage inherits VerticalLayout {
     }
     if root.plugins.length == 0: Text {
         text: "No plugins installed.";
-        font-size: 12px;
+        font-size: Theme.font-size-md;
         color: Theme.faint;
     }
 
     Section { text: "CONTRIBUTED VIEWS"; }
     if root.views.length == 0: Text {
         text: "No live views. Enable a plugin that declares a UI surface.";
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         color: Theme.faint;
     }
     for v in root.views: Rectangle {
@@ -820,8 +876,8 @@ component PluginsPage inherits VerticalLayout {
             VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 1;
-                Text { text: v.title; font-size: 12px; font-weight: 600; color: Theme.text; }
-                Text { text: v.plugin + " · " + v.kind + (v.url != "" ? " · " + v.url : ""); font-size: 10px; color: Theme.faint; overflow: elide; }
+                Text { text: v.title; font-size: Theme.font-size-md; font-weight: 600; color: Theme.text; }
+                Text { text: v.plugin + " · " + v.kind + (v.url != "" ? " · " + v.url : ""); font-size: Theme.font-size-xs; color: Theme.faint; overflow: elide; }
             }
             Button {
                 y: (parent.height - self.height) / 2;
@@ -835,7 +891,7 @@ component PluginsPage inherits VerticalLayout {
     Section { text: "CONTRIBUTED COMMANDS"; }
     if root.commands.length == 0: Text {
         text: "No live commands.";
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         color: Theme.faint;
     }
     for c in root.commands: Rectangle {
@@ -848,8 +904,8 @@ component PluginsPage inherits VerticalLayout {
             padding-left: 10px;
             padding-right: 10px;
             spacing: 8px;
-            Text { text: c.title; font-size: 12px; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-            Text { text: c.plugin; font-size: 10px; color: Theme.faint; vertical-alignment: center; }
+            Text { text: c.title; font-size: Theme.font-size-md; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+            Text { text: c.plugin; font-size: Theme.font-size-xs; color: Theme.faint; vertical-alignment: center; }
             Button {
                 y: (parent.height - self.height) / 2;
                 text: "Run";
@@ -878,6 +934,9 @@ export component SettingsDialog inherits Rectangle {
     changed page => { page-scroll.content-y = 0px; }
     callback close;
     callback agent-edited(int, string, string);
+    callback connector-added(string, string) -> bool;
+    callback connector-archived(int, bool);
+    callback connector-removed(int);
     callback agent-test(int);
     callback agent-install(int);
     callback agents-rescan;
@@ -941,7 +1000,7 @@ export component SettingsDialog inherits Rectangle {
                         padding-left: 8px;
                         Text {
                             text: "Settings";
-                            font-size: 16px;
+                            font-size: Theme.font-size-3xl;
                             font-weight: 700;
                             color: Theme.text;
                             vertical-alignment: center;
@@ -965,7 +1024,7 @@ export component SettingsDialog inherits Rectangle {
                             }
                             Text {
                                 text: name;
-                                font-size: 13px;
+                                font-size: Theme.font-size-lg;
                                 font-weight: i == root.page ? 600 : 400;
                                 color: i == root.page ? Theme.text : Theme.muted;
                                 vertical-alignment: center;
@@ -989,7 +1048,7 @@ export component SettingsDialog inherits Rectangle {
                     padding-right: 12px;
                     Text {
                         text: root.pages[root.page];
-                        font-size: 15px;
+                        font-size: Theme.font-size-2xl;
                         font-weight: 700;
                         color: Theme.text;
                         vertical-alignment: center;
@@ -1020,6 +1079,9 @@ export component SettingsDialog inherits Rectangle {
                         if root.page == 2: AgentsPage {
                             agents: root.agents;
                             edited(i, f, v) => { root.agent-edited(i, f, v); }
+                            add(template, name) => { return root.connector-added(template, name); }
+                            archive(i, archived) => { root.connector-archived(i, archived); }
+                            remove(i) => { root.connector-removed(i); }
                             test(i) => { root.agent-test(i); }
                             install(i) => { root.agent-install(i); }
                             rescan => { root.agents-rescan(); }

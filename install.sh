@@ -14,7 +14,13 @@ bin_dir="$HOME/.local/bin"
 icon="$repo_dir/ui/icons/akerflux.png"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-"$repo_dir/target"}"
 mkdir -p "$repo_dir/.tmp"
-TMPDIR="$repo_dir/.tmp" cargo build --locked --release --bin akerflux
+set --
+if [ "$platform" = Linux ] && [ -z "${SLINT_NO_QT+x}" ] &&
+    command -v qmake6 >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 &&
+    pkg-config --exists Qt6Widgets Qt6WaylandClient; then
+    set -- --features wayland-file-drop
+fi
+TMPDIR="$repo_dir/.tmp" cargo build --locked --release --bin akerflux "$@"
 binary="$CARGO_TARGET_DIR/release/akerflux"
 
 install_linux() {

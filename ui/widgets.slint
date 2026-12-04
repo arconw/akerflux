@@ -50,7 +50,7 @@ export component Button inherits Rectangle {
     in property <bool> primary;
     in property <bool> subtle;
     in property <bool> enabled: true;
-    in property <length> font-size: 12px;
+    in property <length> font-size: Theme.font-size-md;
     callback clicked;
 
     height: 28px;
@@ -103,8 +103,8 @@ export component PathPicker inherits HorizontalLayout {
     Text {
         min-width: 0px;
         horizontal-stretch: 1;
-        font-family: "Adwaita Mono";
-        font-size: 11px;
+        font-family: Theme.font-mono;
+        font-size: Theme.font-size-sm;
         color: Theme.muted;
         vertical-alignment: center;
         overflow: elide;
@@ -166,13 +166,13 @@ export component Dropdown inherits Rectangle {
         }
         if root.label != "": Text {
             text: root.label;
-            font-size: 12px;
-            color: Theme.faint;
+            font-size: Theme.font-size-md;
+            color: Theme.muted;
             vertical-alignment: center;
         }
         Text {
             text: root.index >= 0 && root.index < root.options.length ? root.options[root.index] : "—";
-            font-size: 12px;
+            font-size: Theme.font-size-md;
             font-weight: 500;
             color: Theme.text;
             vertical-alignment: center;
@@ -216,7 +216,7 @@ export component Dropdown inherits Rectangle {
                         Text {
                             x: 10px;
                             text: root.groups[i];
-                            font-size: 10px;
+                            font-size: Theme.font-size-xs;
                             font-weight: 700;
                             color: Theme.faint;
                             vertical-alignment: center;
@@ -233,7 +233,7 @@ export component Dropdown inherits Rectangle {
                             spacing: 8px;
                             Text {
                                 text: opt;
-                                font-size: 13px;
+                                font-size: Theme.font-size-lg;
                                 color: Theme.text;
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
@@ -283,7 +283,7 @@ export component Segmented inherits Rectangle {
 
             t := Text {
                 text: opt;
-                font-size: 12px;
+                font-size: Theme.font-size-md;
                 font-weight: i == root.index ? 600 : 400;
                 color: i == root.index ? Theme.text : Theme.muted;
             }
@@ -324,7 +324,7 @@ export component Stepper inherits Rectangle {
         }
         Text {
             text: root.value + root.suffix;
-            font-size: 12px;
+            font-size: Theme.font-size-md;
             font-weight: 600;
             color: Theme.text;
             horizontal-alignment: center;
@@ -354,7 +354,7 @@ export component Badge inherits Rectangle {
 
     t := Text {
         text: root.text;
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         font-weight: 600;
         color: root.fg;
     }
@@ -367,15 +367,30 @@ export component Divider inherits Rectangle {
 
 export component VerticalScrollbar inherits Rectangle {
     in property <length> content-height;
-    in property <length> offset;
+    in property <length> thumb-extent: root.content-height;
+    in-out property <length> offset;
+    out property <length> minimum-offset: min(0px, root.height - root.content-height);
     out property <bool> dragging: track.pressed;
-    callback scroll-to(float);
-    callback wheel(length);
+    callback scrolled;
+
+    public function scroll-by(delta: length) {
+        root.offset = clamp(root.offset + delta, root.minimum-offset, 0px);
+        root.scrolled();
+    }
+
+    public function reveal(top: length, bottom: length) {
+        let visible-top = -root.offset;
+        if top < visible-top {
+            root.offset = clamp(-top, root.minimum-offset, 0px);
+        } else if bottom > visible-top + root.height {
+            root.offset = clamp(root.height - bottom, root.minimum-offset, 0px);
+        }
+    }
 
     width: 10px;
-    visible: root.content-height > root.height || track.pressed;
+    visible: root.minimum-offset < 0px || track.pressed;
 
-    property <length> thumb-height: min(root.height, max(24px, root.height * root.height / max(1px, root.content-height)));
+    property <length> thumb-height: min(root.height, max(24px, root.height * root.height / max(1px, root.thumb-extent)));
     property <length> drag-height;
     property <length> grab-offset;
     property <float> drag-position;
@@ -393,7 +408,8 @@ export component VerticalScrollbar inherits Rectangle {
     track := TouchArea {
         function seek() {
             root.drag-position = clamp((self.mouse-y - root.grab-offset) / max(1px, root.height - root.drag-height), 0, 1);
-            root.scroll-to(root.drag-position);
+            root.offset = root.drag-position * root.minimum-offset;
+            root.scrolled();
         }
 
         pointer-event(event) => {
@@ -414,8 +430,8 @@ export component VerticalScrollbar inherits Rectangle {
             if self.pressed { self.seek(); }
         }
         scroll-event(event) => {
-            if event.delta-y == 0px { return reject; }
-            root.wheel(event.delta-y);
+            if event.delta-y == 0px || root.minimum-offset == 0px { return reject; }
+            root.scroll-by(event.delta-y);
             return accept;
         }
     }
@@ -487,6 +503,39 @@ export component Check inherits Rectangle {
     }
 }
 
+// The native TextInput reveals its caret through its Flickable ancestors.
+export component SingleLineInput inherits Flickable {
+    in-out property <string> text <=> input.text;
+    in property <string> font-family <=> input.font-family;
+    in property <length> font-size <=> input.font-size;
+    in property <bool> enabled <=> input.enabled;
+    out property <bool> has-focus: input.has-focus;
+    callback edited;
+    callback accepted;
+    callback key-pressed(KeyEvent) -> EventResult;
+    forward-focus: input;
+
+    public function select-all() { input.select-all(); }
+
+    content-width: max(self.width, input.preferred-width + input.text-cursor-width);
+    content-height: self.height;
+    interactive: false;
+
+    input := TextInput {
+        width: root.content-width;
+        height: root.height;
+        font-size: Theme.font-size-md;
+        color: Theme.text;
+        selection-background-color: Theme.selection-bg;
+        selection-foreground-color: Theme.selection-fg;
+        vertical-alignment: center;
+        single-line: true;
+        edited => { root.edited(); }
+        accepted => { root.accepted(); }
+        key-pressed(event) => { return root.key-pressed(event); }
+    }
+}
+
 // Boxed single-line text field with placeholder.
 export component Field inherits Rectangle {
     in-out property <string> text;
@@ -501,25 +550,21 @@ export component Field inherits Rectangle {
     border-width: 1px;
     border-color: input.has-focus ? Theme.accent : Theme.border;
 
-    input := TextInput {
+    input := SingleLineInput {
         x: 9px;
         width: parent.width - 18px;
         height: 100%;
         text <=> root.text;
-        font-family: root.mono ? "Adwaita Mono" : "Adwaita Sans";
-        font-size: 12px;
-        color: Theme.text;
-        selection-background-color: Theme.selection-bg;
-        selection-foreground-color: Theme.selection-fg;
-        vertical-alignment: center;
-        single-line: true;
+        font-family: root.mono ? Theme.font-mono : Theme.font-sans;
         edited => { root.edited(self.text); }
     }
     if root.text == "": Text {
         x: 9px;
+        width: parent.width - 18px;
+        overflow: elide;
         text: root.placeholder;
-        font-family: root.mono ? "Adwaita Mono" : "Adwaita Sans";
-        font-size: 12px;
+        font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+        font-size: Theme.font-size-md;
         color: Theme.faint;
         vertical-alignment: center;
     }

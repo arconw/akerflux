@@ -1,7 +1,44 @@
 //! Transcript messages kept independently of Slint and ACP wire types.
 
-use super::ids::{MessageId, TurnId};
+use super::{
+    Attachment,
+    ids::{MessageId, TurnId},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// A PNG screenshot kept with its prompt through queuing and persistence.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Screenshot(Arc<str>);
+
+impl Screenshot {
+    // Leave room for base64 expansion, prompt text and ACP framing.
+    pub(crate) const MAX_TOTAL_ENCODED_LEN: usize = 6 * 1024 * 1024;
+    pub(crate) const MAX_ENCODED_LEN: usize = 4 * 1024 * 1024;
+
+    pub fn from_png(bytes: &[u8]) -> Self {
+        Self(STANDARD.encode(bytes).into())
+    }
+
+    pub(crate) fn from_base64(data: String) -> Self {
+        Self(data.into())
+    }
+
+    pub(crate) fn base64(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Screenshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Screenshot")
+            .field("encoded_len", &self.0.len())
+            .finish()
+    }
+}
 
 /// What a transcript entry represents. Streaming updates in later tasks merge
 /// into an entry through its stable [`MessageId`].
@@ -60,6 +97,10 @@ pub struct Message {
     pub kind: MessageKind,
     #[serde(default)]
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<Screenshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<ToolState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +117,7 @@ pub enum HistoryEntry {
         kind: MessageKind,
         stream_id: Option<String>,
         text: String,
+        screenshots: Vec<Screenshot>,
     },
     Tool {
         stream_id: String,
@@ -94,6 +136,7 @@ impl HistoryEntry {
             kind,
             stream_id,
             text: text.into(),
+            screenshots: Vec::new(),
         }
     }
 
@@ -111,6 +154,17 @@ impl HistoryEntry {
 }
 
 impl Message {
+    pub(crate) fn images(&self) -> impl Iterator<Item = &Screenshot> {
+        self.attachments
+            .iter()
+            .filter_map(Attachment::image)
+            .chain(&self.screenshots)
+    }
+
+    pub(crate) fn has_content(&self) -> bool {
+        !self.text.trim().is_empty() || !self.screenshots.is_empty()
+    }
+
     #[must_use]
     pub fn new(id: MessageId, turn: Option<TurnId>, kind: MessageKind, text: String) -> Self {
         Self {
@@ -118,6 +172,8 @@ impl Message {
             turn,
             kind,
             text,
+            screenshots: Vec::new(),
+            attachments: Vec::new(),
             tool: None,
             stream_id: None,
         }

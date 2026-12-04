@@ -2,6 +2,7 @@ import "fonts/AdwaitaSans-Regular.ttf";
 import "fonts/AdwaitaMono-Regular.ttf";
 import { Palette } from "std-widgets.slint";
 import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, ThreadGroup, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
+import { DraftAttachment, DraftSelection } from "theme.slint";
 import { AgentPane } from "agent.slint";
 import { Sidebar } from "sidebar.slint";
 import { ChatPane, MarkdownSelection } from "chat.slint";
@@ -45,7 +46,7 @@ export component AppWindow inherits Window {
     preferred-height: 900px;
     min-width: 960px;
     min-height: 560px;
-    default-font-family: "Adwaita Sans";
+    default-font-family: Theme.font-sans;
     background: Theme.bg;
 
     in property <[Thread]> threads;
@@ -68,6 +69,14 @@ export component AppWindow inherits Window {
     in property <string> branch;
     in property <string> diff-status;
     in property <bool> can-compact;
+    in property <bool> queue-paused;
+    in property <[DraftAttachment]> draft-attachments;
+    in-out property <string> draft-text;
+    in property <bool> native-file-hover;
+    out property <string> file-drop-target: root.settings-open || root.import-open || root.new-thread-open
+        || root.edit-open || root.fork-open || root.plugin-view-open
+        || (Settings.git-manager-enabled && GitPanelModel.dialog-title != "") ? "" : root.active-thread.id;
+    in property <string> compact-disabled-reason;
     // Names of enabled agents.
     in property <[string]> agents;
     in property <[AgentConfig]> agent-configs;
@@ -150,6 +159,12 @@ export component AppWindow inherits Window {
     callback import-retry;
     callback import-scope-changed;
     callback send(string) -> bool;
+    callback paste-attachment(int, int) -> int;
+    callback attach-files(int, int) -> int;
+    pure callback has-dropped-files(data-transfer) -> bool;
+    callback drop-files(data-transfer, DraftSelection) -> int;
+    callback remove-draft-attachment(string, DraftSelection) -> DraftSelection;
+    callback draft-edited;
     callback stop;
     callback fork;
     callback fork-close;
@@ -169,6 +184,9 @@ export component AppWindow inherits Window {
     // "path:from-to" for file index + selection byte range (whole file when empty).
     pure callback diff-reference(int, int, int) -> string;
     callback agent-edited(int, string, string);
+    callback connector-added(string, string) -> bool;
+    callback connector-archived(int, bool);
+    callback connector-removed(int);
     callback agent-test(int);
     callback agent-install(int);
     callback agents-rescan;
@@ -202,17 +220,31 @@ export component AppWindow inherits Window {
     changed right-width => { root.layout-changed(); }
     changed sidebar-width => { root.layout-changed(); }
     // Keep both side panes reachable at high zoom in a small window.
-    property <length> compact-inset: max(0px, root.chat-min + 470px - root.width) / 2;
+    property <length> compact-inset: max(0px, root.chat-min + 470px - content.width) / 2;
     property <length> right-min: max(170px, 260px - compact-inset);
     property <length> sidebar-min: max(114px, 200px - compact-inset);
     // The chat keeps enough room for its header and composer even when both
     // side panes are widened.
     property <length> chat-min: 530px;
-    property <length> side-space: root.width - root.chat-min - (root.right-visible ? 10px : 5px);
+    property <length> side-space: content.width - root.chat-min - (root.right-visible ? 10px : 5px);
     property <length> sidebar-actual: clamp(sidebar-width, sidebar-min,
         max(sidebar-min, side-space - (root.right-visible ? right-min : 0px)));
     property <length> right-actual: clamp(right-width, right-min, max(right-min, side-space - sidebar-actual));
     property <bool> settings-open;
+
+    public function receive-file-drop(data: data-transfer) -> bool {
+        if root.file-drop-target == "" { return false; }
+        return chat.receive-file-drop(data);
+    }
+
+    public function scroll-chat-wheel(x: length, y: length, delta: length) -> bool {
+        return root.file-drop-target != "" && chat.scroll-wheel(x, y, delta);
+    }
+
+    public function open-transcript-tail() {
+        chat.open-transcript-tail();
+    }
+
     property <int> scale-percent: Settings.scale-percent;
     changed scale-percent => { root.scale-changed(root.scale-percent); }
 
@@ -224,241 +256,272 @@ export component AppWindow inherits Window {
     init => { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
 
-    HorizontalLayout {
+    content := Rectangle {
         x: 0;
         y: 0;
-        width: root.width;
-        height: root.height;
-        Sidebar {
-            width: root.sidebar-actual;
-            threads: root.threads;
-            groups: root.thread-groups;
-            group-collapsed(key, collapsed) => { root.thread-group-collapsed(key, collapsed); }
-            query <=> root.thread-query;
-            current <=> root.current-thread;
-            import-sources: root.agents;
-            select(i) => { root.select-thread(i); }
-            edit(i) => { root.edit-thread(i); }
-            remove(i) => { root.delete-thread(i); }
-            new-thread => { root.new-thread(); }
-            import-from(i) => { root.import-from(i); }
-            open-settings => { root.settings-open = true; }
-        }
-        Splitter {
-            dragged(dx) => {
-                root.sidebar-width = clamp(root.sidebar-actual + dx, root.sidebar-min,
-                    max(root.sidebar-min, min(480px, root.side-space - (root.right-visible ? root.right-actual : 0px))));
-            }
-        }
-        chat := ChatPane {
-            width: max(0px, root.width - root.sidebar-actual
-                - (root.right-visible ? root.right-actual + 10px : 5px));
-            clip: true;
-            thread: root.active-thread;
-            items: root.items;
-            queue: root.queue;
-            right-visible: root.right-visible;
-            config-options: root.config-options;
-            context-usage: root.context-usage;
-            activity: root.chat-activity;
-            workspace: root.workspace;
-            workspace-error: root.workspace-error;
-            permission-open: root.permission-open;
-            permission-title: root.permission-title;
-            permission-options: root.permission-options;
-            startup-notice: root.startup-notice;
-            can-compact: root.can-compact;
-            editing-queue <=> root.editing-queue;
-            send(t) => { return root.send(t); }
-            stop => { root.stop(); }
-            fork => { root.fork(); }
-            compact => { root.compact(); }
-            toggle-right-panel => { root.right-visible = !root.right-visible; }
-            queue-send-now(i) => { root.queue-send-now(i); }
-            queue-cancel(i) => { root.queue-cancel(i); }
-            queue-edit(i, t) => { root.queue-edit(i, t); }
-            config-select(id, value) => { root.config-select(id, value); }
-            config-toggle(id, on) => { root.config-toggle(id, on); }
-            workspace-updated(path) => { root.workspace-updated(path); }
-            permission-choice(i) => { root.permission-choice(i); }
-            permission-cancel => { root.permission-cancel(); }
-            toggle-expanded(row, kind, expanded) => {
-                root.transcript-toggle-expanded(row, kind, expanded);
-            }
-        }
-        if root.right-visible: Splitter {
-            dragged(dx) => { root.right-width = clamp(root.right-actual - dx, root.right-min, max(root.right-min, root.side-space - root.sidebar-actual)); }
-        }
-        if root.right-visible: Rectangle {
-            width: root.right-actual;
-            background: Theme.panel;
+        width: root.width / Settings.content-zoom;
+        height: root.height / Settings.content-zoom;
+        transform-origin: { x: 0px, y: 0px };
+        transform-scale-x: Settings.content-zoom * 100%;
+        transform-scale-y: Settings.content-zoom * 100%;
 
-            VerticalLayout {
-                HorizontalLayout {
-                    height: 44px;
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    right-tabs := Segmented {
-                        y: (parent.height - self.height) / 2;
-                        options: ["Agent", !Settings.git-manager-enabled ? "File Diff"
-                            : GitPanelModel.change-count > 0 ? "Git  " + GitPanelModel.change-count : "Git"];
-                        index <=> root.right-tab;
-                    }
-                }
-                Divider { }
-                Rectangle {
-                    vertical-stretch: 1;
-                    AgentPane {
-                        visible: root.right-tab == 0;
-                        width: parent.width;
-                        height: parent.height;
-                        agent: root.active-thread.agent;
-                        configs: root.agent-configs;
-                        config: root.config-options;
-                    }
-                    if Settings.git-manager-enabled: GitPane {
-                        visible: root.right-tab == 1;
-                        width: parent.width;
-                        height: parent.height;
-                        ask(reference) => {
-                            if reference != "" { chat.append-draft(reference); }
-                        }
-                    }
-                    if !Settings.git-manager-enabled: DiffPane {
-                        visible: root.right-tab == 1;
-                        width: parent.width;
-                        height: parent.height;
-                        files: root.diff-files;
-                        branch: root.branch;
-                        status: root.diff-status;
-                        refresh => { root.refresh-diff(); }
-                        set-collapsed(file, collapsed) => { root.diff-set-collapsed(file, collapsed); }
-                        ask(file, from, to) => {
-                            let reference = root.diff-reference(file, from, to);
-                            if reference != "" { chat.append-draft(reference); }
-                        }
-                    }
+        HorizontalLayout {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            Sidebar {
+                width: root.sidebar-actual;
+                threads: root.threads;
+                groups: root.thread-groups;
+                group-collapsed(key, collapsed) => { root.thread-group-collapsed(key, collapsed); }
+                query <=> root.thread-query;
+                current <=> root.current-thread;
+                import-sources: root.agents;
+                select(i) => { root.select-thread(i); }
+                edit(i) => { root.edit-thread(i); }
+                remove(i) => { root.delete-thread(i); }
+                new-thread => { root.new-thread(); }
+                import-from(i) => { root.import-from(i); }
+                open-settings => { root.settings-open = true; }
+            }
+            Splitter {
+                dragged(dx) => {
+                    root.sidebar-width = clamp(root.sidebar-actual + dx, root.sidebar-min,
+                        max(root.sidebar-min, min(480px, root.side-space - (root.right-visible ? root.right-actual : 0px))));
                 }
             }
+            chat := ChatPane {
+                width: max(0px, content.width - root.sidebar-actual
+                    - (root.right-visible ? root.right-actual + 10px : 5px));
+                clip: true;
+                thread: root.active-thread;
+                items: root.items;
+                queue: root.queue;
+                right-visible: root.right-visible;
+                config-options: root.config-options;
+                context-usage: root.context-usage;
+                activity: root.chat-activity;
+                workspace: root.workspace;
+                workspace-error: root.workspace-error;
+                permission-open: root.permission-open;
+                permission-title: root.permission-title;
+                permission-options: root.permission-options;
+                startup-notice: root.startup-notice;
+                can-compact: root.can-compact;
+                queue-paused: root.queue-paused;
+                draft-attachments: root.draft-attachments;
+                draft-text <=> root.draft-text;
+                file-hover: root.file-drop-target != "" && (file-drop.has-drag || root.native-file-hover);
+                compact-disabled-reason: root.compact-disabled-reason;
+                editing-queue <=> root.editing-queue;
+                send(t) => { return root.send(t); }
+                paste-attachment(anchor, cursor) => { return root.paste-attachment(anchor, cursor); }
+                attach-files(anchor, cursor) => { return root.attach-files(anchor, cursor); }
+                drop-files(data, selection) => { return root.drop-files(data, selection); }
+                remove-draft-attachment(marker, selection) => { return root.remove-draft-attachment(marker, selection); }
+                draft-edited => { root.draft-edited(); }
+                stop => { root.stop(); }
+                fork => { root.fork(); }
+                compact => { root.compact(); }
+                toggle-right-panel => { root.right-visible = !root.right-visible; }
+                queue-send-now(i) => { root.queue-send-now(i); }
+                queue-cancel(i) => { root.queue-cancel(i); }
+                queue-edit(i, t) => { root.queue-edit(i, t); }
+                config-select(id, value) => { root.config-select(id, value); }
+                config-toggle(id, on) => { root.config-toggle(id, on); }
+                workspace-updated(path) => { root.workspace-updated(path); }
+                permission-choice(i) => { root.permission-choice(i); }
+                permission-cancel => { root.permission-cancel(); }
+                toggle-expanded(row, kind, expanded) => {
+                    root.transcript-toggle-expanded(row, kind, expanded);
+                }
+            }
+            if root.right-visible: Splitter {
+                dragged(dx) => { root.right-width = clamp(root.right-actual - dx, root.right-min, max(root.right-min, root.side-space - root.sidebar-actual)); }
+            }
+            if root.right-visible: Rectangle {
+                width: root.right-actual;
+                background: Theme.panel;
+
+                VerticalLayout {
+                    HorizontalLayout {
+                        height: 44px;
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        right-tabs := Segmented {
+                            y: (parent.height - self.height) / 2;
+                            options: ["Agent", !Settings.git-manager-enabled ? "File Diff"
+                                : GitPanelModel.change-count > 0 ? "Git  " + GitPanelModel.change-count : "Git"];
+                            index <=> root.right-tab;
+                        }
+                    }
+                    Divider { }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        AgentPane {
+                            visible: root.right-tab == 0;
+                            width: parent.width;
+                            height: parent.height;
+                            agent: root.active-thread.agent;
+                            agent-id: root.active-thread.agent-id;
+                            configs: root.agent-configs;
+                            config: root.config-options;
+                        }
+                        if Settings.git-manager-enabled: GitPane {
+                            visible: root.right-tab == 1;
+                            width: parent.width;
+                            height: parent.height;
+                            ask(reference) => {
+                                if reference != "" { chat.append-draft(reference); }
+                            }
+                        }
+                        if !Settings.git-manager-enabled: DiffPane {
+                            visible: root.right-tab == 1;
+                            width: parent.width;
+                            height: parent.height;
+                            files: root.diff-files;
+                            branch: root.branch;
+                            status: root.diff-status;
+                            refresh => { root.refresh-diff(); }
+                            set-collapsed(file, collapsed) => { root.diff-set-collapsed(file, collapsed); }
+                            ask(file, from, to) => {
+                                let reference = root.diff-reference(file, from, to);
+                                if reference != "" { chat.append-draft(reference); }
+                            }
+                            ask-reference(reference) => { chat.append-draft(reference); }
+                        }
+                    }
+                }
+            }
         }
-    }
 
-    if Settings.git-manager-enabled && GitPanelModel.dialog-title != "": GitConfirmation {
-        width: 100%;
-        height: 100%;
-    }
+        file-drop := DropArea {
+            enabled: root.file-drop-target != "";
+            can-drop(event) => { return root.has-dropped-files(event.data) ? DragAction.copy : DragAction.none; }
+            dropped(event) => { return root.receive-file-drop(event.data) ? DragAction.copy : DragAction.none; }
+        }
 
-    if root.settings-open: SettingsDialog {
-        width: 100%;
-        height: 100%;
-        agents: root.agent-configs;
-        plugins: root.plugins;
-        plugin-views: root.plugin-views;
-        plugin-commands: root.plugin-commands;
-        plugin-notice: root.plugin-notice;
-        plugin-error: root.plugin-error;
-        plugin-busy: root.plugin-busy;
-        plugin-confirm-open: root.plugin-confirm-open;
-        plugin-confirm-title: root.plugin-confirm-title;
-        plugin-confirm-detail: root.plugin-confirm-detail;
-        terminal-groups: root.terminal-groups;
-        terminal-error: root.terminal-policy-error;
-        close => { root.settings-open = false; }
-        agent-edited(i, f, v) => { root.agent-edited(i, f, v); }
-        agent-test(i) => { root.agent-test(i); }
-        agent-install(i) => { root.agent-install(i); }
-        agents-rescan => { root.agents-rescan(); }
-        terminal-group-toggled(id, on) => { root.terminal-group-toggled(id, on); }
-        terminal-action-toggled(id, on) => { root.terminal-action-toggled(id, on); }
-        terminal-group-expanded(id, open) => { root.terminal-group-expanded(id, open); }
-        plugin-install(source) => { root.plugin-install(source); }
-        plugin-inspect-source(source) => { root.plugin-inspect-source(source); }
-        plugin-refresh => { root.plugin-refresh(); }
-        plugin-enable(id) => { root.plugin-enable(id); }
-        plugin-disable(id) => { root.plugin-disable(id); }
-        plugin-configure(id, settings) => { root.plugin-configure(id, settings); }
-        plugin-request-update(id, source) => { root.plugin-request-update(id, source); }
-        plugin-request-uninstall(id) => { root.plugin-request-uninstall(id); }
-        plugin-confirm => { root.plugin-confirm(); }
-        plugin-cancel-confirm => { root.plugin-cancel-confirm(); }
-        plugin-open-view(id) => { root.plugin-open-view(id); }
-        plugin-run-command(plugin, id) => { root.plugin-run-command(plugin, id); }
-    }
+        if Settings.git-manager-enabled && GitPanelModel.dialog-title != "": GitConfirmation {
+            width: 100%;
+            height: 100%;
+        }
 
-    if root.plugin-view-open: PluginViewDialog {
-        width: 100%;
-        height: 100%;
-        view-title: root.plugin-view-title;
-        view-kind: root.plugin-view-kind;
-        view-url: root.plugin-view-url;
-        view-content: root.plugin-view-content;
-        view-schema: root.plugin-view-schema;
-        view-busy: root.plugin-view-busy;
-        view-error: root.plugin-view-error;
-        can-message: root.plugin-view-can-message;
-        view-message <=> root.plugin-view-message;
-        close => { root.plugin-view-close(); }
-        send(message) => { root.plugin-view-send(message); }
-        browse => { root.plugin-view-browse(); }
-    }
+        if root.settings-open: SettingsDialog {
+            width: 100%;
+            height: 100%;
+            agents: root.agent-configs;
+            plugins: root.plugins;
+            plugin-views: root.plugin-views;
+            plugin-commands: root.plugin-commands;
+            plugin-notice: root.plugin-notice;
+            plugin-error: root.plugin-error;
+            plugin-busy: root.plugin-busy;
+            plugin-confirm-open: root.plugin-confirm-open;
+            plugin-confirm-title: root.plugin-confirm-title;
+            plugin-confirm-detail: root.plugin-confirm-detail;
+            terminal-groups: root.terminal-groups;
+            terminal-error: root.terminal-policy-error;
+            close => { root.settings-open = false; }
+            agent-edited(i, f, v) => { root.agent-edited(i, f, v); }
+            connector-added(template, name) => { return root.connector-added(template, name); }
+            connector-archived(i, archived) => { root.connector-archived(i, archived); }
+            connector-removed(i) => { root.connector-removed(i); }
+            agent-test(i) => { root.agent-test(i); }
+            agent-install(i) => { root.agent-install(i); }
+            agents-rescan => { root.agents-rescan(); }
+            terminal-group-toggled(id, on) => { root.terminal-group-toggled(id, on); }
+            terminal-action-toggled(id, on) => { root.terminal-action-toggled(id, on); }
+            terminal-group-expanded(id, open) => { root.terminal-group-expanded(id, open); }
+            plugin-install(source) => { root.plugin-install(source); }
+            plugin-inspect-source(source) => { root.plugin-inspect-source(source); }
+            plugin-refresh => { root.plugin-refresh(); }
+            plugin-enable(id) => { root.plugin-enable(id); }
+            plugin-disable(id) => { root.plugin-disable(id); }
+            plugin-configure(id, settings) => { root.plugin-configure(id, settings); }
+            plugin-request-update(id, source) => { root.plugin-request-update(id, source); }
+            plugin-request-uninstall(id) => { root.plugin-request-uninstall(id); }
+            plugin-confirm => { root.plugin-confirm(); }
+            plugin-cancel-confirm => { root.plugin-cancel-confirm(); }
+            plugin-open-view(id) => { root.plugin-open-view(id); }
+            plugin-run-command(plugin, id) => { root.plugin-run-command(plugin, id); }
+        }
 
-    if root.import-open: ImportDialog {
-        width: 100%;
-        height: 100%;
-        agent: root.import-agent;
-        scope <=> root.import-scope;
-        folder <=> root.import-folder;
-        current-folder: root.import-current-folder;
-        status: root.import-status;
-        error: root.import-error;
-        can-more: root.import-can-more;
-        sessions: root.import-sessions;
-        close => { root.import-close(); }
-        more => { root.import-more(); }
-        select(i) => { root.import-select(i); }
-        retry => { root.import-retry(); }
-        scope-changed => { root.import-scope-changed(); }
-    }
+        if root.plugin-view-open: PluginViewDialog {
+            width: 100%;
+            height: 100%;
+            view-title: root.plugin-view-title;
+            view-kind: root.plugin-view-kind;
+            view-url: root.plugin-view-url;
+            view-content: root.plugin-view-content;
+            view-schema: root.plugin-view-schema;
+            view-busy: root.plugin-view-busy;
+            view-error: root.plugin-view-error;
+            can-message: root.plugin-view-can-message;
+            view-message <=> root.plugin-view-message;
+            close => { root.plugin-view-close(); }
+            send(message) => { root.plugin-view-send(message); }
+            browse => { root.plugin-view-browse(); }
+        }
 
-    if root.new-thread-open: NewThreadDialog {
-        width: 100%;
-        height: 100%;
-        agents: root.agents;
-        agent-index <=> root.new-thread-agent-index;
-        default-index: root.new-thread-default-index;
-        workspace <=> root.new-thread-workspace;
-        error: root.new-thread-error;
-        close => { root.new-thread-close(); }
-        submit => { root.new-thread-submit(); }
-        set-default => { root.new-thread-set-default(); }
-    }
+        if root.import-open: ImportDialog {
+            width: 100%;
+            height: 100%;
+            agent: root.import-agent;
+            scope <=> root.import-scope;
+            folder <=> root.import-folder;
+            current-folder: root.import-current-folder;
+            status: root.import-status;
+            error: root.import-error;
+            can-more: root.import-can-more;
+            sessions: root.import-sessions;
+            close => { root.import-close(); }
+            more => { root.import-more(); }
+            select(i) => { root.import-select(i); }
+            retry => { root.import-retry(); }
+            scope-changed => { root.import-scope-changed(); }
+        }
 
-    if root.edit-open: ThreadDialog {
-        width: 100%;
-        height: 100%;
-        thread-title <=> root.edit-title;
-        agents: root.edit-agents;
-        agent-index <=> root.edit-agent-index;
-        carry-available: root.edit-carry-available;
-        carry-context <=> root.edit-carry;
-        busy: root.edit-busy;
-        error: root.edit-error;
-        hint: root.edit-hint;
-        close => { root.edit-close(); }
-        submit => { root.edit-submit(); }
-    }
+        if root.new-thread-open: NewThreadDialog {
+            width: 100%;
+            height: 100%;
+            agents: root.agents;
+            agent-index <=> root.new-thread-agent-index;
+            default-index: root.new-thread-default-index;
+            workspace <=> root.new-thread-workspace;
+            error: root.new-thread-error;
+            close => { root.new-thread-close(); }
+            submit => { root.new-thread-submit(); }
+            set-default => { root.new-thread-set-default(); }
+        }
 
-    if root.fork-open: ForkDialog {
-        width: 100%;
-        height: 100%;
-        fork-title <=> root.fork-title;
-        agents: root.fork-agents;
-        agent-index <=> root.fork-agent-index;
-        anchors: root.fork-anchors;
-        anchor-index <=> root.fork-anchor-index;
-        busy: root.fork-busy;
-        error: root.fork-error;
-        close => { root.fork-close(); }
-        submit => { root.fork-submit(); }
+        if root.edit-open: ThreadDialog {
+            width: 100%;
+            height: 100%;
+            thread-title <=> root.edit-title;
+            agents: root.edit-agents;
+            agent-index <=> root.edit-agent-index;
+            carry-available: root.edit-carry-available;
+            carry-context <=> root.edit-carry;
+            busy: root.edit-busy;
+            error: root.edit-error;
+            hint: root.edit-hint;
+            close => { root.edit-close(); }
+            submit => { root.edit-submit(); }
+        }
+
+        if root.fork-open: ForkDialog {
+            width: 100%;
+            height: 100%;
+            fork-title <=> root.fork-title;
+            agents: root.fork-agents;
+            agent-index <=> root.fork-agent-index;
+            anchors: root.fork-anchors;
+            anchor-index <=> root.fork-anchor-index;
+            busy: root.fork-busy;
+            error: root.fork-error;
+            close => { root.fork-close(); }
+            submit => { root.fork-submit(); }
+        }
     }
 }

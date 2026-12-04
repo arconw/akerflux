@@ -1,34 +1,37 @@
-use crate::agents::{self, AgentId};
+use crate::agents::AgentId;
 #[cfg(unix)]
 use crate::api::HostStartError;
 use crate::api::{ApiServer, Profile};
 use crate::app::{
     ConfigControl, ConfigSelection, Controller, DiffSnapshot, PermissionId, SessionConfigState,
-    login_hint,
 };
-use crate::domain::{Message, MessageId, MessageKind, ThreadId, ToolStatus, TurnId};
-use crate::managed::{self, ManagedStatus};
-use crate::store::{
-    AgentSetting, Store, ThreadGroupBy, ThreadListSettings, ThreadSortBy, UiSettings,
-};
-use slint::{
-    ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, Timer, TimerMode,
-    VecModel,
-};
+use crate::domain::{MessageKind, QueueEntry, ThreadId, TurnId};
+use crate::store::{Store, ThreadGroupBy, ThreadListSettings, ThreadSortBy, UiSettings};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
-    rc::{Rc, Weak},
-    sync::{Arc, Mutex},
+    collections::{HashMap, HashSet},
+    rc::Rc,
     time::Duration,
 };
 
 slint::include_modules!();
 
+mod connectors;
+use connectors::{
+    agent_defaults, choice_names, choices, enabled_agent_at, sync_configs, sync_enabled_agents,
+};
+mod draft;
 mod git_panel;
 mod markdown_selection;
+mod plugins;
+use plugins::{PluginAction, PluginConfirm, refresh_plugins, run_pending_plugin_action};
+mod screenshots;
 pub(crate) mod shortcuts;
 mod thread_list;
+mod transcript;
+pub use transcript::TranscriptModel;
+pub(crate) mod wheel;
 
 pub struct ViewState {
     ids: Vec<ThreadId>,
@@ -47,8 +50,10 @@ pub struct ViewState {
     import_agent: Option<AgentId>,
     edit_target: Option<ThreadId>,
     edit_desired_agent: Option<AgentId>,
+    edit_connectors: Vec<AgentId>,
     fork_parent: Option<ThreadId>,
     fork_anchor_ids: Vec<TurnId>,
+    fork_connectors: Vec<AgentId>,
     diff_key: Option<(ThreadId, u64)>,
     diff_files: Rc<VecModel<DiffFile>>,
     git: git_panel::GitPanel,
@@ -56,6 +61,8 @@ pub struct ViewState {
     thread_list: thread_list::ThreadList,
     transcript: Rc<TranscriptModel>,
     queue: Rc<VecModel<Queued>>,
+    drafts: HashMap<ThreadId, draft::Draft>,
+    draft_attachments: Rc<VecModel<DraftAttachment>>,
     import_rows: Rc<VecModel<ImportRow>>,
     plugin_rows: Rc<VecModel<PluginRow>>,
     plugin_views: Rc<VecModel<PluginViewRow>>,
@@ -80,39 +87,6 @@ pub struct ViewState {
     terminal_error: String,
 }
 
-enum PluginAction {
-    Install(String),
-    InspectSource(String),
-    Configure(String, String),
-    Enable(String),
-    Disable(String),
-    Update {
-        id: String,
-        source: String,
-        accept: bool,
-    },
-    Uninstall(String),
-    InvokeCommand {
-        plugin: String,
-        contribution: String,
-    },
-    OpenView(String),
-    SendView {
-        view: String,
-        message: String,
-    },
-    Refresh,
-}
-
-enum PluginConfirm {
-    Uninstall(String),
-    Update {
-        id: String,
-        source: String,
-        accept: bool,
-    },
-}
-
 impl ViewState {
     fn new(controller: &Shared<Controller>) -> Self {
         Self {
@@ -130,8 +104,10 @@ impl ViewState {
             import_agent: None,
             edit_target: None,
             edit_desired_agent: None,
+            edit_connectors: Vec::new(),
             fork_parent: None,
             fork_anchor_ids: Vec::new(),
+            fork_connectors: Vec::new(),
             diff_key: None,
             diff_files: Rc::new(VecModel::default()),
             git: git_panel::GitPanel::default(),
@@ -139,6 +115,8 @@ impl ViewState {
             thread_list: thread_list::ThreadList::default(),
             transcript: Rc::new(TranscriptModel::new(controller)),
             queue: Rc::new(VecModel::default()),
+            drafts: HashMap::new(),
+            draft_attachments: Rc::new(VecModel::default()),
             import_rows: Rc::new(VecModel::default()),
             plugin_rows: Rc::new(VecModel::default()),
             plugin_views: Rc::new(VecModel::default()),
@@ -165,399 +143,19 @@ impl ViewState {
     }
 }
 
-struct AgentCheckOutcome {
-    row: usize,
-    revision: u64,
-    result: Result<agents::AgentCheck, agents::CheckError>,
-}
-
 pub type Shared<T> = Rc<RefCell<T>>;
 
-fn thread_row(thread: &crate::domain::Thread, state: &str) -> Thread {
+fn thread_row(thread: &crate::domain::Thread, state: &str, agent_name: &str) -> Thread {
     Thread {
         id: thread.id.to_string().into(),
         title: thread.title.clone().into(),
-        agent: thread.agent.display_name().into(),
+        agent: agent_name.into(),
+        agent_id: thread.agent.as_str().as_ref().into(),
+        agent_template: thread.agent.display_name().into(),
         time: "".into(),
         running: matches!(state, "running" | "cancelling"),
         workspace_editable: thread.active_segment.is_none(),
         state: state.into(),
-    }
-}
-
-fn tool_details(message: &Message) -> String {
-    let mut sections = Vec::new();
-    if let Some(tool) = &message.tool {
-        if let Some(input) = tool.raw_input.as_ref().filter(|input| !input.is_empty()) {
-            sections.push(format!("Input\n{input}"));
-        }
-        if let Some(output) = tool.raw_output.as_ref().filter(|output| !output.is_empty()) {
-            sections.push(format!("Raw output\n{output}"));
-        }
-    }
-    if !message.text.is_empty() {
-        sections.push(if sections.is_empty() {
-            message.text.clone()
-        } else {
-            format!("Content\n{}", message.text)
-        });
-    }
-    sections.join("\n\n")
-}
-
-fn chat_item(message: &Message) -> ChatItem {
-    let (kind, title, status) = match message.kind {
-        MessageKind::User => (ItemKind::User, "", ""),
-        MessageKind::Agent => (ItemKind::Agent, "", ""),
-        MessageKind::Thinking => (ItemKind::Thinking, "Thinking", ""),
-        MessageKind::Plan => (ItemKind::Plan, "Plan", ""),
-        MessageKind::Tool => {
-            let (title, status) = message.tool.as_ref().map_or(("Tool call", ""), |tool| {
-                (
-                    tool.title.as_str(),
-                    match tool.status {
-                        ToolStatus::Running => "running",
-                        ToolStatus::Completed => "ok",
-                        ToolStatus::Failed => "failed",
-                    },
-                )
-            });
-            (ItemKind::Tool, title, status)
-        }
-        MessageKind::Compacted => (ItemKind::Compacted, "", ""),
-        MessageKind::Error => (ItemKind::Error, "Error", ""),
-        MessageKind::Notice => (ItemKind::Notice, "", ""),
-    };
-    ChatItem {
-        id: message.id.to_string().into(),
-        kind,
-        text: message.text.clone().into(),
-        blocks: if message.kind == MessageKind::Agent {
-            markdown_blocks(&message.text)
-        } else {
-            ModelRc::new(VecModel::default())
-        },
-        tool_details: if message.kind == MessageKind::Tool {
-            tool_details(message).into()
-        } else {
-            "".into()
-        },
-        title: title.into(),
-        status: status.into(),
-        meta: "".into(),
-        thinking_expanded: false,
-        thinking_overridden: false,
-        tool_expanded: false,
-        tool_overridden: false,
-    }
-}
-
-const TRANSCRIPT_CACHE_LIMIT: usize = 256;
-
-/// Lightweight row identity and UI-only revision. Message bodies stay in the
-/// controller and are materialized only for rows Slint asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TranscriptRow {
-    id: MessageId,
-    revision: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct TranscriptExpansion {
-    thinking: Option<bool>,
-    tool: Option<bool>,
-}
-
-#[derive(Default)]
-struct TranscriptCache {
-    entries: HashMap<MessageId, (u64, ChatItem)>,
-    order: VecDeque<MessageId>,
-}
-
-impl TranscriptCache {
-    fn get(&mut self, id: MessageId) -> Option<(u64, ChatItem)> {
-        let item = self.entries.get(&id)?.clone();
-        self.touch(id);
-        Some(item)
-    }
-
-    fn insert(&mut self, row: TranscriptRow, item: ChatItem) {
-        let id = row.id;
-        if self.entries.insert(id, (row.revision, item)).is_none() {
-            self.order.push_back(id);
-        } else {
-            self.touch(id);
-        }
-        while self.entries.len() > TRANSCRIPT_CACHE_LIMIT {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
-        }
-    }
-
-    fn remove(&mut self, id: MessageId) {
-        if self.entries.remove(&id).is_some() {
-            self.order.retain(|candidate| *candidate != id);
-        }
-    }
-
-    fn touch(&mut self, id: MessageId) {
-        if let Some(index) = self.order.iter().position(|candidate| *candidate == id) {
-            self.order.remove(index);
-        }
-        self.order.push_back(id);
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
-
-/// Lazy Slint model over the selected thread's transcript. Only row identity
-/// and revisions are indexed eagerly; each visible row is materialized on the
-/// first `row_data` call and kept in a bounded LRU.
-pub struct TranscriptModel {
-    notify: ModelNotify,
-    controller: Weak<RefCell<Controller>>,
-    thread: RefCell<Option<ThreadId>>,
-    rows: RefCell<Vec<TranscriptRow>>,
-    cache: RefCell<TranscriptCache>,
-    expansions: RefCell<HashMap<MessageId, TranscriptExpansion>>,
-    #[cfg(test)]
-    materializations: std::cell::Cell<u64>,
-}
-
-impl TranscriptModel {
-    fn new(controller: &Shared<Controller>) -> Self {
-        Self {
-            notify: ModelNotify::default(),
-            controller: Rc::downgrade(controller),
-            thread: RefCell::new(None),
-            rows: RefCell::new(Vec::new()),
-            cache: RefCell::new(TranscriptCache::default()),
-            expansions: RefCell::new(HashMap::new()),
-            #[cfg(test)]
-            materializations: std::cell::Cell::new(0),
-        }
-    }
-
-    fn indexed_rows(controller: &Controller, thread: ThreadId) -> Vec<TranscriptRow> {
-        controller.thread(thread).map_or_else(Vec::new, |thread| {
-            thread
-                .messages
-                .iter()
-                .map(|message| TranscriptRow {
-                    id: message.id,
-                    revision: controller.transcript_revision(thread.id, message.id),
-                })
-                .collect()
-        })
-    }
-
-    /// Reconciles the lightweight index with the selected thread. A thread
-    /// switch resets the model once; same-thread updates emit exact row
-    /// notifications without rebuilding offscreen content.
-    fn reconcile(&self, controller: &Controller, thread: Option<ThreadId>) {
-        if *self.thread.borrow() != thread {
-            *self.thread.borrow_mut() = thread;
-            self.cache.borrow_mut().clear();
-            let rows = thread.map_or_else(Vec::new, |id| Self::indexed_rows(controller, id));
-            *self.rows.borrow_mut() = rows;
-            self.notify.reset();
-            return;
-        }
-        let Some(thread) = thread else {
-            return;
-        };
-        let next = Self::indexed_rows(controller, thread);
-        self.reconcile_rows(next);
-    }
-
-    fn reconcile_rows(&self, next: Vec<TranscriptRow>) {
-        let current = {
-            let rows = self.rows.borrow();
-            if *rows == next {
-                return;
-            }
-            rows.clone()
-        };
-        let mut next_index = HashMap::with_capacity(next.len());
-        for (index, row) in next.iter().enumerate() {
-            next_index.insert(row.id, index);
-        }
-        let ordered = current
-            .iter()
-            .filter_map(|row| next_index.get(&row.id))
-            .try_fold(None, |last, position| match last {
-                Some(last) if last >= *position => None,
-                _ => Some(Some(*position)),
-            });
-        if ordered.is_none() {
-            self.cache.borrow_mut().clear();
-            *self.rows.borrow_mut() = next;
-            self.notify.reset();
-            return;
-        }
-        if current.len() == next.len()
-            && current
-                .iter()
-                .zip(&next)
-                .all(|(left, right)| left.id == right.id)
-        {
-            for (index, (left, right)) in current.iter().zip(&next).enumerate() {
-                if left.revision == right.revision {
-                    continue;
-                }
-                self.rows.borrow_mut()[index] = *right;
-                self.notify.row_changed(index);
-            }
-            return;
-        }
-
-        let mut end = current.len();
-        while end > 0 {
-            if next_index.contains_key(&current[end - 1].id) {
-                end -= 1;
-                continue;
-            }
-            let mut start = end - 1;
-            while start > 0 && !next_index.contains_key(&current[start - 1].id) {
-                start -= 1;
-            }
-            for row in &current[start..end] {
-                self.cache.borrow_mut().remove(row.id);
-            }
-            self.rows.borrow_mut().drain(start..end);
-            self.notify.row_removed(start, end - start);
-            end = start;
-        }
-
-        let existing = current
-            .iter()
-            .map(|row| row.id)
-            .filter(|id| next_index.contains_key(id))
-            .collect::<HashSet<_>>();
-        let mut cursor = 0;
-        while cursor < next.len() {
-            if existing.contains(&next[cursor].id) {
-                let changed = {
-                    let mut rows = self.rows.borrow_mut();
-                    if rows[cursor].revision == next[cursor].revision {
-                        false
-                    } else {
-                        rows[cursor].revision = next[cursor].revision;
-                        true
-                    }
-                };
-                if changed {
-                    self.notify.row_changed(cursor);
-                }
-                cursor += 1;
-                continue;
-            }
-            let start = cursor;
-            while cursor < next.len() && !existing.contains(&next[cursor].id) {
-                cursor += 1;
-            }
-            self.rows
-                .borrow_mut()
-                .splice(start..start, next[start..cursor].iter().copied());
-            self.notify.row_added(start, cursor - start);
-        }
-    }
-
-    /// Records a per-message expansion choice and refreshes that row. Without
-    /// an override the delegate keeps following the global setting.
-    fn toggle_expansion(&self, row: usize, kind: &str, expanded: bool) -> bool {
-        let Some(id) = self.rows.borrow().get(row).map(|row| row.id) else {
-            return false;
-        };
-        let mut expansions = self.expansions.borrow_mut();
-        let expansion = expansions.entry(id).or_default();
-        match kind {
-            "thinking" => expansion.thinking = Some(!expanded),
-            "tool" => expansion.tool = Some(!expanded),
-            _ => return false,
-        }
-        drop(expansions);
-        self.cache.borrow_mut().remove(id);
-        self.notify.row_changed(row);
-        true
-    }
-
-    #[cfg(test)]
-    fn cached_len(&self) -> usize {
-        self.cache.borrow().len()
-    }
-
-    #[cfg(test)]
-    fn materializations(&self) -> u64 {
-        self.materializations.get()
-    }
-}
-
-impl Model for TranscriptModel {
-    type Data = ChatItem;
-
-    fn row_count(&self) -> usize {
-        self.rows.borrow().len()
-    }
-
-    fn row_data(&self, row: usize) -> Option<Self::Data> {
-        let entry = *self.rows.borrow().get(row)?;
-        let cached = self.cache.borrow_mut().get(entry.id);
-        if let Some((revision, item)) = &cached
-            && *revision == entry.revision
-        {
-            return Some(item.clone());
-        }
-        let controller = self.controller.upgrade()?;
-        let controller = controller.try_borrow().ok()?;
-        let thread = (*self.thread.borrow())?;
-        let messages = &controller.thread(thread)?.messages;
-        // A notification can read rows while an insertion or removal is being
-        // reconciled. The UI index and the domain indices may briefly differ.
-        let message = messages
-            .get(row)
-            .filter(|message| message.id == entry.id)
-            .or_else(|| messages.iter().find(|message| message.id == entry.id))?;
-        let mut item = chat_item(message);
-        if let Some((_, previous)) = cached
-            && previous.kind == ItemKind::Agent
-            && item.kind == ItemKind::Agent
-            && item.text.starts_with(previous.text.as_str())
-        {
-            reuse_markdown_blocks(&mut item, previous);
-        }
-        #[cfg(test)]
-        self.materializations.set(self.materializations.get() + 1);
-        if let Some(expansion) = self.expansions.borrow().get(&entry.id).copied() {
-            if let Some(value) = expansion.thinking {
-                item.thinking_expanded = value;
-                item.thinking_overridden = true;
-            }
-            if let Some(value) = expansion.tool {
-                item.tool_expanded = value;
-                item.tool_overridden = true;
-            }
-        }
-        self.cache.borrow_mut().insert(entry, item.clone());
-        Some(item)
-    }
-
-    fn model_tracker(&self) -> &dyn ModelTracker {
-        &self.notify
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
     }
 }
 
@@ -620,13 +218,13 @@ fn diff_status(snapshot: Option<&DiffSnapshot>) -> String {
     }
 }
 
-fn import_row(session: &crate::app::ImportSession) -> ImportRow {
+fn import_row(session: &crate::app::ImportSession, agent_name: &str) -> ImportRow {
     ImportRow {
         id: session.session_id.clone().into(),
         title: session.display_title().into(),
         workspace: session.workspace.display().to_string().into(),
         updated: session.updated_at.clone().unwrap_or_default().into(),
-        agent: session.agent.display_name().into(),
+        agent: agent_name.into(),
     }
 }
 
@@ -637,121 +235,6 @@ fn strings(values: Vec<String>) -> ModelRc<SharedString> {
             .map(SharedString::from)
             .collect::<Vec<_>>(),
     ))
-}
-
-fn styled_text(markdown: &str) -> slint::StyledText {
-    slint::StyledText::from_markdown(markdown)
-        .unwrap_or_else(|_| slint::StyledText::from_plain_text(markdown))
-}
-
-fn bold_styled_text(markdown: &str) -> slint::StyledText {
-    if markdown.is_empty() {
-        return slint::StyledText::default();
-    }
-    styled_text(&format!("**{markdown}**"))
-}
-
-fn markdown_block(block: crate::markdown::Block) -> MarkdownBlock {
-    match block {
-        crate::markdown::Block::Text(text) => MarkdownBlock {
-            kind: "paragraph".into(),
-            rich_text: styled_text(&text),
-            ..Default::default()
-        },
-        crate::markdown::Block::ListItem(text) => MarkdownBlock {
-            kind: "list-item".into(),
-            rich_text: styled_text(&text),
-            ..Default::default()
-        },
-        crate::markdown::Block::Heading { level, text } => MarkdownBlock {
-            kind: "heading".into(),
-            rich_text: bold_styled_text(&text),
-            level: i32::from(level),
-            ..Default::default()
-        },
-        crate::markdown::Block::Quote(text) => MarkdownBlock {
-            kind: "quote".into(),
-            rich_text: styled_text(&text),
-            ..Default::default()
-        },
-        crate::markdown::Block::Code { language, text } => MarkdownBlock {
-            kind: "code".into(),
-            rich_text: slint::StyledText::from_plain_text(&text),
-            text: text.into(),
-            language: language.into(),
-            ..Default::default()
-        },
-        crate::markdown::Block::Table { alignments, rows } => {
-            let rows = rows
-                .into_iter()
-                .map(|row| {
-                    let cells = row
-                        .cells
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, cell)| MarkdownCell {
-                            rich_text: if row.header {
-                                bold_styled_text(&cell)
-                            } else {
-                                styled_text(&cell)
-                            },
-                            alignment: match alignments.get(index) {
-                                Some(crate::markdown::Alignment::Left) => "left",
-                                Some(crate::markdown::Alignment::Center) => "center",
-                                Some(crate::markdown::Alignment::Right) => "right",
-                                _ => "left",
-                            }
-                            .into(),
-                        })
-                        .collect::<Vec<_>>();
-                    MarkdownRow {
-                        cells: ModelRc::new(VecModel::from(cells)),
-                        header: row.header,
-                    }
-                })
-                .collect::<Vec<_>>();
-            MarkdownBlock {
-                kind: "table".into(),
-                rows: ModelRc::new(VecModel::from(rows)),
-                ..Default::default()
-            }
-        }
-        crate::markdown::Block::Rule => MarkdownBlock {
-            kind: "rule".into(),
-            ..Default::default()
-        },
-    }
-}
-
-fn markdown_blocks(markdown: &str) -> ModelRc<MarkdownBlock> {
-    ModelRc::new(VecModel::from(
-        crate::markdown::parse(markdown)
-            .into_iter()
-            .map(markdown_block)
-            .collect::<Vec<_>>(),
-    ))
-}
-
-fn reuse_markdown_blocks(item: &mut ChatItem, previous: ChatItem) {
-    let Some(blocks) = previous
-        .blocks
-        .as_any()
-        .downcast_ref::<VecModel<MarkdownBlock>>()
-    else {
-        return;
-    };
-    // Keep existing delegates alive as a streamed reply adds or extends blocks.
-    while blocks.row_count() > item.blocks.row_count() {
-        blocks.remove(blocks.row_count() - 1);
-    }
-    for (index, row) in item.blocks.iter().enumerate() {
-        match blocks.row_data(index) {
-            None => blocks.push(row),
-            Some(old) if old != row => blocks.set_row_data(index, row),
-            _ => {}
-        }
-    }
-    item.blocks = previous.blocks;
 }
 
 fn config_option(option: &crate::app::ConfigOption) -> ConfigOption {
@@ -824,12 +307,46 @@ fn usage_text(usage: Option<crate::app::ContextUsage>) -> String {
     })
 }
 
-fn queue_matches(model: &VecModel<Queued>, rows: &[Queued]) -> bool {
-    model.row_count() == rows.len()
-        && rows
-            .iter()
-            .enumerate()
-            .all(|(index, row)| model.row_data(index).is_some_and(|current| &current == row))
+fn queue_matches(model: &VecModel<Queued>, entries: &[QueueEntry]) -> bool {
+    model.row_count() == entries.len()
+        && entries.iter().enumerate().all(|(index, entry)| {
+            model.row_data(index).is_some_and(|current| {
+                current.id.as_str() == entry.id.to_string()
+                    && current.text.as_str() == entry.text
+                    && current.screenshot_count == entry.screenshots.len() as i32
+            })
+        })
+}
+
+fn queue_row(entry: &QueueEntry) -> Queued {
+    Queued {
+        id: entry.id.to_string().into(),
+        text: entry.text.clone().into(),
+        preview: queue_preview(&entry.text, entry.screenshots.len()),
+        screenshot_count: entry.screenshots.len() as i32,
+    }
+}
+
+fn queue_preview(text: &str, screenshots: usize) -> SharedString {
+    let mut chars = text.trim().chars();
+    let prefix: String = chars.by_ref().take(160).collect();
+    let mut preview = prefix.split_whitespace().collect::<Vec<_>>().join(" ");
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    if screenshots > 0 {
+        let label = if screenshots == 1 {
+            "1 screenshot".to_owned()
+        } else {
+            format!("{screenshots} screenshots")
+        };
+        preview = if preview.is_empty() {
+            label
+        } else {
+            format!("{label} · {preview}")
+        };
+    }
+    preview.into()
 }
 
 /// Updates only changed sidebar rows, so an unrelated poll cannot reset the
@@ -847,124 +364,6 @@ where
             model.set_row_data(index, row);
         }
     }
-}
-
-fn plugin_row(plugin: &crate::extensions::PluginSummary) -> PluginRow {
-    let review = plugin.capabilities.iter().any(|capability| {
-        !plugin
-            .granted_capabilities
-            .iter()
-            .any(|grant| grant == capability)
-    });
-    PluginRow {
-        id: plugin.id.clone().into(),
-        name: plugin.name.clone().into(),
-        version: plugin.version.clone().into(),
-        state: plugin.state.into(),
-        enabled: plugin.enabled,
-        capabilities: plugin.capabilities.join(", ").into(),
-        granted: plugin.granted_capabilities.join(", ").into(),
-        review,
-        settings: serde_json::to_string(&plugin.settings)
-            .unwrap_or_else(|_| "{}".into())
-            .into(),
-        error: plugin.last_error.clone().unwrap_or_default().into(),
-        source: plugin.source.path.clone().unwrap_or_default().into(),
-    }
-}
-
-fn refresh_plugins(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
-    let plugins = controller.plugin_list().unwrap_or_default();
-    let rows = plugins.iter().map(plugin_row).collect::<Vec<_>>();
-    sync_rows(&view.plugin_rows, rows);
-    let views = controller.plugin_views().unwrap_or_default();
-    sync_rows(
-        &view.plugin_views,
-        views
-            .iter()
-            .map(|surface| PluginViewRow {
-                id: surface.view_id.clone().into(),
-                plugin: surface.plugin.clone().into(),
-                title: surface.title.clone().into(),
-                kind: surface.kind.clone().into(),
-                description: surface.description.clone().into(),
-                url: surface.url.clone().unwrap_or_default().into(),
-            })
-            .collect::<Vec<_>>(),
-    );
-    let mut commands = Vec::new();
-    for plugin in &plugins {
-        if plugin.state != "running" {
-            continue;
-        }
-        for contribution in &plugin.contributions {
-            if contribution.kind == "command" {
-                commands.push(PluginCommandRow {
-                    plugin: plugin.id.clone().into(),
-                    id: contribution.id.clone().into(),
-                    title: contribution.title.clone().into(),
-                });
-            }
-        }
-    }
-    sync_rows(&view.plugin_commands, commands);
-
-    if let Some(open) = view.plugin_view_id.clone()
-        && !views.iter().any(|surface| surface.view_id == open)
-    {
-        view.plugin_view_id = None;
-        view.plugin_view_open = false;
-        view.plugin_view_error = "The plugin view was removed because its plugin stopped.".into();
-    }
-    if view.plugin_view_open
-        && let Some(open_id) = view.plugin_view_id.clone()
-        && let Some(host) = controller.extensions()
-    {
-        let mut latest = view.plugin_view_event_seq;
-        for event in host.view_events_after(view.plugin_view_event_seq) {
-            latest = latest.max(event.seq);
-            if event.data.get("view").and_then(serde_json::Value::as_str) == Some(open_id.as_str())
-                && let Some(message) = event.data.get("message")
-            {
-                view.plugin_view_content = pretty_json(message);
-            }
-        }
-        view.plugin_view_event_seq = latest;
-    }
-    ui.set_plugin_notice(view.plugin_notice.clone().into());
-    ui.set_plugin_error(view.plugin_error.clone().into());
-    ui.set_plugin_busy(view.plugin_busy);
-    let (title, detail) = match &view.plugin_confirm {
-        Some(PluginConfirm::Uninstall(id)) => (
-            format!("Uninstall {id}?"),
-            "The plugin process stops, live commands and views are removed, and its package and data are deleted.".to_owned(),
-        ),
-        Some(PluginConfirm::Update {
-            id,
-            source,
-            accept,
-        }) => (
-            format!("Update {id}?"),
-            if *accept {
-                format!("The update from {source} adds capabilities. Confirm again to accept them.")
-            } else {
-                format!("Stage the package from {source} and restart the plugin. Added capabilities need a second confirmation.")
-            },
-        ),
-        None => (String::new(), String::new()),
-    };
-    ui.set_plugin_confirm_open(view.plugin_confirm.is_some());
-    ui.set_plugin_confirm_title(title.into());
-    ui.set_plugin_confirm_detail(detail.into());
-    ui.set_plugin_view_open(view.plugin_view_open);
-    ui.set_plugin_view_title(view.plugin_view_title.clone().into());
-    ui.set_plugin_view_kind(view.plugin_view_kind.clone().into());
-    ui.set_plugin_view_url(view.plugin_view_url.clone().into());
-    ui.set_plugin_view_content(view.plugin_view_content.clone().into());
-    ui.set_plugin_view_schema(view.plugin_view_schema.clone().into());
-    ui.set_plugin_view_busy(view.plugin_busy);
-    ui.set_plugin_view_error(view.plugin_view_error.clone().into());
-    ui.set_plugin_view_can_message(view.plugin_view_kind != "url" && view.plugin_view_id.is_some());
 }
 
 fn terminal_group_rows(server: &ApiServer, expanded: &HashSet<String>) -> Vec<TerminalGroupRow> {
@@ -1024,211 +423,6 @@ fn sync_terminal_policy(ui: &AppWindow, api: Option<&ApiServer>, view: &mut View
     rebuild_terminal_policy(ui, api, view);
 }
 
-fn execute_plugin_action(
-    action: PluginAction,
-    controller: &Shared<Controller>,
-    view: &mut ViewState,
-) -> Result<Option<String>, String> {
-    match action {
-        PluginAction::Install(source) => {
-            let summary = controller
-                .borrow_mut()
-                .plugin_install(std::path::Path::new(&source), None)?;
-            Ok(Some(format!(
-                "Installed {} {}. Enable it to load contributions.",
-                summary.id, summary.version
-            )))
-        }
-        PluginAction::InspectSource(source) => {
-            let inspection = controller
-                .borrow_mut()
-                .plugin_inspect_source(std::path::Path::new(&source), None)?;
-            let capabilities = inspection.manifest.capability_strings().join(", ");
-            Ok(Some(format!(
-                "{} {} for {} · digest {} · capabilities: {}",
-                inspection.manifest.id,
-                inspection.manifest.version,
-                inspection.platform,
-                inspection.digest,
-                if capabilities.is_empty() {
-                    "none"
-                } else {
-                    capabilities.as_str()
-                }
-            )))
-        }
-        PluginAction::Configure(id, settings) => {
-            let value: serde_json::Value = serde_json::from_str(&settings)
-                .map_err(|error| format!("settings must be valid JSON: {error}"))?;
-            let object = value
-                .as_object()
-                .ok_or_else(|| "settings must be a JSON object".to_owned())?;
-            let settings = object
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect::<std::collections::BTreeMap<_, _>>();
-            controller.borrow_mut().plugin_configure(&id, &settings)?;
-            Ok(Some(format!("Configuration saved for {id}.")))
-        }
-        PluginAction::Enable(id) => {
-            let summary = controller.borrow_mut().plugin_enable(&id)?;
-            Ok(Some(format!("{} is now {}.", summary.id, summary.state)))
-        }
-        PluginAction::Disable(id) => {
-            let summary = controller.borrow_mut().plugin_disable(&id)?;
-            Ok(Some(format!("{} is now {}.", summary.id, summary.state)))
-        }
-        PluginAction::Update { id, source, accept } => match controller.borrow_mut().plugin_update(
-            &id,
-            std::path::Path::new(&source),
-            None,
-            accept,
-        ) {
-            Ok(summary) => Ok(Some(format!(
-                "{} is now version {} ({}).",
-                summary.id, summary.version, summary.state
-            ))),
-            Err(error)
-                if !accept
-                    && (error.contains("capabilit") || error.contains("accept_capabilities"))
-                    && source_has_package(&source) =>
-            {
-                view.plugin_confirm = Some(PluginConfirm::Update {
-                    id,
-                    source,
-                    accept: true,
-                });
-                Ok(Some(
-                    "The update adds capabilities; review and confirm again to accept them.".into(),
-                ))
-            }
-            Err(error) => Err(error),
-        },
-        PluginAction::Uninstall(id) => {
-            controller.borrow_mut().plugin_uninstall(&id)?;
-            if view
-                .plugin_view_id
-                .as_deref()
-                .is_some_and(|open| open.starts_with(&format!("{id}/")))
-            {
-                view.plugin_view_id = None;
-                ui_close_plugin_view(view);
-            }
-            Ok(Some(format!("{id} was uninstalled.")))
-        }
-        PluginAction::InvokeCommand {
-            plugin,
-            contribution,
-        } => {
-            let output = controller.borrow_mut().plugin_invoke(
-                &plugin,
-                crate::extensions::ContributionKind::Command,
-                &contribution,
-                serde_json::Value::Null,
-                None,
-            )?;
-            let text = serde_json::to_string(&output).unwrap_or_default();
-            let text = text.chars().take(2_000).collect::<String>();
-            Ok(Some(format!("{plugin}/{contribution}: {text}")))
-        }
-        PluginAction::OpenView(view_id) => {
-            view.plugin_view_event_seq = controller
-                .borrow()
-                .extensions()
-                .map_or(0, crate::extensions::ExtensionHost::latest_event_seq);
-            let opened = controller.borrow_mut().plugin_open_view(&view_id)?;
-            view.plugin_view_id = Some(opened.view_id);
-            view.plugin_view_open = true;
-            view.plugin_view_kind = opened.kind;
-            view.plugin_view_title = opened.title;
-            view.plugin_view_url = opened.url.unwrap_or_default();
-            view.plugin_view_content = pretty_json(&opened.content);
-            view.plugin_view_schema = opened
-                .schema
-                .map(|schema| pretty_json(&schema))
-                .unwrap_or_default();
-            view.plugin_view_error.clear();
-            Ok(None)
-        }
-        PluginAction::SendView {
-            view: view_id,
-            message,
-        } => {
-            let updated = controller
-                .borrow_mut()
-                .plugin_view_message(&view_id, serde_json::Value::String(message))?;
-            view.plugin_view_content = pretty_json(&updated.content);
-            view.plugin_view_schema = updated
-                .schema
-                .map(|schema| pretty_json(&schema))
-                .unwrap_or_default();
-            view.plugin_view_error.clear();
-            view.plugin_notice = "View message delivered.".into();
-            Ok(None)
-        }
-        PluginAction::Refresh => {
-            controller.borrow_mut().plugin_refresh();
-            Ok(Some("Plugin state refreshed.".into()))
-        }
-    }
-}
-
-fn source_has_package(source: &str) -> bool {
-    !source.trim().is_empty() && std::path::Path::new(source).exists()
-}
-
-fn pretty_json(value: &serde_json::Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_default()
-}
-
-fn ui_close_plugin_view(view: &mut ViewState) {
-    view.plugin_view_open = false;
-    view.plugin_view_kind.clear();
-    view.plugin_view_url.clear();
-    view.plugin_view_title.clear();
-    view.plugin_view_content.clear();
-    view.plugin_view_schema.clear();
-    view.plugin_view_error.clear();
-}
-
-fn enqueue_plugin_action(ui: &AppWindow, view: &Shared<ViewState>, action: PluginAction) {
-    let mut view = view.borrow_mut();
-    view.plugin_pending = Some(action);
-    view.plugin_busy = true;
-    view.plugin_error.clear();
-    view.plugin_notice.clear();
-    ui.set_plugin_busy(true);
-    ui.set_plugin_error("".into());
-    ui.set_plugin_notice("".into());
-}
-
-fn run_pending_plugin_action(controller: &Shared<Controller>, view: &Shared<ViewState>) -> bool {
-    let action = view.borrow_mut().plugin_pending.take();
-    let Some(action) = action else {
-        return false;
-    };
-    let result = {
-        let mut view = view.borrow_mut();
-        view.plugin_busy = true;
-        let result = execute_plugin_action(action, controller, &mut view);
-        view.plugin_busy = false;
-        result
-    };
-    let mut view = view.borrow_mut();
-    match result {
-        Ok(Some(notice)) => {
-            view.plugin_notice = notice;
-            view.plugin_error.clear();
-        }
-        Ok(None) => {}
-        Err(error) => {
-            view.plugin_error = error;
-            view.plugin_notice.clear();
-        }
-    }
-    true
-}
-
 /// Saves only when a command changed the controller. The dirty check must drop
 /// its immutable borrow before `save` takes the mutable one.
 fn save_if_dirty(controller: &Shared<Controller>) -> Result<bool, crate::store::StoreError> {
@@ -1245,7 +439,13 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     let rows: Vec<Thread> = controller
         .threads()
         .iter()
-        .map(|thread| thread_row(thread, controller.thread_state(thread.id)))
+        .map(|thread| {
+            thread_row(
+                thread,
+                controller.thread_state(thread.id),
+                controller.agent_settings().name(thread.agent),
+            )
+        })
         .collect();
     view.ids = controller
         .threads()
@@ -1253,8 +453,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
         .map(|thread| thread.id)
         .collect();
     sync_rows(&view.threads, rows);
-    view.thread_list
-        .sync(ui, controller.threads(), controller.ui_settings());
+    view.thread_list.sync(ui, controller);
     refresh_plugins(ui, controller, view);
     let selected = controller.selection();
     ui.set_chat_activity(
@@ -1265,14 +464,34 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     if view.current != selected {
         ui.set_editing_queue("".into());
         ui.set_workspace_error("".into());
+        if let Some(previous) = view.current
+            && controller.thread(previous).is_some()
+        {
+            let text = ui.get_draft_text();
+            if text.is_empty() {
+                view.drafts.remove(&previous);
+            } else {
+                view.drafts.entry(previous).or_default().text = text;
+            }
+        }
+        view.drafts.retain(|id, _| controller.thread(*id).is_some());
+        ui.set_draft_text(
+            selected
+                .and_then(|id| view.drafts.get(&id))
+                .map(|draft| draft.text.clone())
+                .unwrap_or_default(),
+        );
+        draft::refresh_attachments(ui, view, selected);
     }
     view.current = selected;
     refresh_import(ui, controller, view);
 
     let Some(id) = view.current else {
         refresh_edit_dialog(ui, controller, view);
-        view.shown_thread = None;
         view.transcript.reconcile(controller, None);
+        if view.shown_thread.take().is_some() {
+            ui.invoke_open_transcript_tail();
+        }
         if view.queue.row_count() > 0 {
             view.queue.set_vec(Vec::new());
         }
@@ -1288,6 +507,8 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
         ui.set_branch("".into());
         ui.set_diff_status("Select a thread to see changes".into());
         ui.set_can_compact(false);
+        ui.set_queue_paused(false);
+        ui.set_compact_disabled_reason("".into());
         if view.diff_key.is_some() {
             view.diff_key = None;
             view.diff_files.set_vec(Vec::new());
@@ -1310,16 +531,10 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     };
     let switched = view.shown_thread != Some(id);
     view.transcript.reconcile(controller, Some(id));
-    let queue = thread
-        .queue
-        .iter()
-        .map(|entry| Queued {
-            id: entry.id.to_string().into(),
-            text: entry.text.clone().into(),
-        })
-        .collect::<Vec<_>>();
-    if switched || !queue_matches(&view.queue, &queue) {
-        view.queue.set_vec(queue);
+    ui.set_queue_paused(thread.dispatch_paused);
+    if switched || !queue_matches(&view.queue, &thread.queue) {
+        view.queue
+            .set_vec(thread.queue.iter().map(queue_row).collect::<Vec<_>>());
     }
     let workspace_changed = view
         .workspace
@@ -1363,7 +578,9 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
             .into(),
     );
     ui.set_diff_status(diff_status(diff).into());
-    ui.set_can_compact(controller.can_compact(id));
+    let compact_error = controller.compact_error(id);
+    ui.set_can_compact(compact_error.is_none());
+    ui.set_compact_disabled_reason(compact_error.unwrap_or_default().into());
     let config = controller.session_config(id);
     if view.config_thread != Some(id) || view.config != config {
         view.config_thread = Some(id);
@@ -1403,6 +620,9 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     }
     ui.set_permission_open(permission.is_some());
     refresh_edit_dialog(ui, controller, view);
+    if switched {
+        ui.invoke_open_transcript_tail();
+    }
 }
 
 fn refresh_import(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
@@ -1411,7 +631,7 @@ fn refresh_import(ui: &AppWindow, controller: &Controller, view: &mut ViewState)
     ui.set_import_agent(
         view.import_agent
             .or(state.agent)
-            .map(|agent| agent.display_name())
+            .map(|agent| controller.agent_settings().name(agent))
             .unwrap_or("")
             .into(),
     );
@@ -1424,46 +644,27 @@ fn refresh_import(ui: &AppWindow, controller: &Controller, view: &mut ViewState)
     );
     ui.set_import_error(state.error.clone().unwrap_or_default().into());
     ui.set_import_can_more(state.can_load_more());
-    let rows = state.sessions.iter().map(import_row).collect::<Vec<_>>();
+    let rows = state
+        .sessions
+        .iter()
+        .map(|session| import_row(session, controller.agent_settings().name(session.agent)))
+        .collect::<Vec<_>>();
     sync_rows(&view.import_rows, rows);
 }
 
-fn agent_from_config(config: &AgentConfig) -> Option<AgentId> {
-    match config.id.as_str() {
-        "opencode" => Some(AgentId::OpenCode),
-        "codex" => Some(AgentId::Codex),
-        "claude-code" => Some(AgentId::ClaudeCode),
-        _ => None,
-    }
-}
-
-fn agent_from_name(name: &str) -> Option<AgentId> {
-    [AgentId::ClaudeCode, AgentId::Codex, AgentId::OpenCode]
-        .into_iter()
-        .find(|agent| agent.display_name() == name)
-}
-
-fn new_thread_agent(controller: &Controller, cfgs: &VecModel<AgentConfig>) -> Option<AgentId> {
-    let enabled = |id: AgentId| {
-        cfgs.iter()
-            .any(|config| config.enabled && agent_from_config(&config) == Some(id))
-    };
-    if let Some(agent) = controller.ui_settings().default_agent
-        && enabled(agent)
-    {
-        return Some(agent);
-    }
-    if let Some(agent) = controller
+fn new_thread_agent(controller: &Controller, configs: &VecModel<AgentConfig>) -> Option<AgentId> {
+    let options = choices(configs, None);
+    let selected = controller
         .selection()
         .and_then(|id| controller.thread(id))
-        .map(|thread| thread.agent)
-        && enabled(agent)
-    {
-        return Some(agent);
-    }
-    cfgs.iter()
-        .find(|config| config.enabled)
-        .and_then(|config| agent_from_config(&config))
+        .map(|thread| thread.agent);
+    controller
+        .ui_settings()
+        .default_agent
+        .into_iter()
+        .chain(selected)
+        .find(|id| options.iter().any(|(agent, _)| id == agent))
+        .or_else(|| options.first().map(|(agent, _)| *agent))
 }
 
 fn new_thread_workspace(controller: &Controller) -> std::path::PathBuf {
@@ -1558,69 +759,10 @@ fn diff_reference(file: Option<&DiffFile>, from: i32, to: i32) -> String {
     }
 }
 
-/// Sidebar footer and import menu list the enabled, named agents.
-fn sync_enabled_agents(ui: &AppWindow, cfgs: &VecModel<AgentConfig>) {
-    let names: Vec<SharedString> = cfgs
-        .iter()
-        .filter(|a| a.enabled && !a.name.is_empty())
-        .map(|a| a.name)
-        .collect();
-    ui.set_agents(ModelRc::new(VecModel::from(names)));
-}
-
-/// Resolves the import-menu row back to a stable agent ID using the same
-/// enabled-and-named filter the sidebar uses.
-fn enabled_agent_at(cfgs: &VecModel<AgentConfig>, row: usize) -> Option<AgentId> {
-    cfgs.iter()
-        .filter(|config| config.enabled && !config.name.is_empty())
-        .nth(row)
-        .and_then(|config| agent_from_config(&config))
-}
-
-fn enabled_agent_names(cfgs: &VecModel<AgentConfig>) -> Vec<SharedString> {
-    cfgs.iter()
-        .filter(|config| config.enabled && !config.name.is_empty())
-        .map(|config| config.name)
-        .collect()
-}
-
-/// The edit dialog keeps the current CLI selectable even when it was disabled
-/// later, so renaming alone cannot silently retarget the thread.
-fn edit_agent_names(cfgs: &VecModel<AgentConfig>, current: AgentId) -> Vec<SharedString> {
-    let mut names = enabled_agent_names(cfgs);
-    if !names
-        .iter()
-        .any(|name| name.as_str() == current.display_name())
-    {
-        names.insert(0, current.display_name().into());
-    }
-    names
-}
-
-fn edit_agent_at(
-    names: &[SharedString],
-    index: usize,
-    current: AgentId,
-    cfgs: &VecModel<AgentConfig>,
-) -> Option<AgentId> {
-    let agent = agent_from_name(names.get(index)?.as_str())?;
-    (agent == current
-        || cfgs
-            .iter()
-            .any(|config| config.enabled && agent_from_config(&config) == Some(agent)))
-    .then_some(agent)
-}
-
-fn enabled_agent_index(cfgs: &VecModel<AgentConfig>, agent: AgentId) -> i32 {
-    enabled_agent_names(cfgs)
-        .iter()
-        .position(|name| name.as_str() == agent.display_name())
-        .map_or(0, |index| index as i32)
-}
-
 fn close_edit(ui: &AppWindow, view: &mut ViewState) {
     view.edit_target = None;
     view.edit_desired_agent = None;
+    view.edit_connectors.clear();
     ui.set_edit_open(false);
     ui.set_edit_busy(false);
     ui.set_edit_error("".into());
@@ -1691,136 +833,13 @@ fn submit_edit(
     }
 }
 
-/// Builds the Slint agent rows from the stable provider specs and any saved
-/// per-agent launch fields, so tests and chat launches use the same values.
-fn agent_defaults(controller: &Controller) -> Vec<AgentConfig> {
-    agents::SPECS
-        .iter()
-        .map(|spec| {
-            let mut config = AgentConfig {
-                id: spec.id.as_str().into(),
-                name: spec.id.display_name().into(),
-                cli: spec.cli.into(),
-                command: spec.command.into(),
-                args: spec.args.into(),
-                ..Default::default()
-            };
-            let saved = controller
-                .agent_settings()
-                .agents
-                .iter()
-                .find(|setting| setting.id == spec.id.as_str());
-            if let Some(setting) = saved {
-                config.command = setting.command.clone().into();
-                config.args = setting.args.clone().into();
-                config.env = setting.env.clone().into();
-                config.enabled = setting.enabled;
-            }
-            detect_agent(&mut config);
-            if saved.is_none() {
-                config.enabled = !config.cli_path.is_empty();
-            }
-            apply_managed_status(&mut config, &controller.managed_status(spec.id));
-            config
-        })
-        .collect()
-}
-
-fn apply_managed_status(config: &mut AgentConfig, status: &ManagedStatus) {
-    config.managed = status.installed;
-    config.managed_version = status.version.clone().unwrap_or_default().into();
-    config.install_status = status.state.clone().into();
-    config.install_progress = status.progress;
-    config.install_detail = status.detail.clone().into();
-    config.install_can_cancel = matches!(
-        status.state.as_str(),
-        "downloading" | "verifying" | "installing" | "checking"
-    );
-}
-
-fn sync_managed_configs(cfgs: &VecModel<AgentConfig>, controller: &Controller) {
-    for index in 0..cfgs.row_count() {
-        let Some(mut config) = cfgs.row_data(index) else {
-            continue;
-        };
-        let Some(agent) = agent_from_config(&config) else {
-            continue;
-        };
-        if let Some(setting) = controller
-            .agent_settings()
-            .agents
-            .iter()
-            .find(|setting| setting.id == agent.as_str())
-            && (config.command.as_str() != setting.command.as_str()
-                || config.args.as_str() != setting.args.as_str()
-                || config.env.as_str() != setting.env.as_str()
-                || config.enabled != setting.enabled)
-        {
-            config.command = setting.command.clone().into();
-            config.args = setting.args.clone().into();
-            config.env = setting.env.clone().into();
-            config.enabled = setting.enabled;
-            detect_agent(&mut config);
-        }
-        apply_managed_status(&mut config, &controller.managed_status(agent));
-        cfgs.set_row_data(index, config);
-    }
-}
-
-/// Resolves the CLI and ACP command paths and derives actionable status text.
-fn detect_agent(config: &mut AgentConfig) {
-    config.cli_path = agents::resolve(&config.cli)
-        .map(|path| path.display().to_string())
-        .unwrap_or_default()
-        .into();
-    config.command_path = agents::resolve(&config.command)
-        .map(|path| path.display().to_string())
-        .unwrap_or_default()
-        .into();
-    let (status, detail) = if !config.command_path.is_empty() {
-        (
-            "ready",
-            "Adapter detected on PATH. Test runs an ACP initialize handshake.",
-        )
-    } else if !config.cli_path.is_empty() {
-        (
-            "no-adapter",
-            "The agent is installed, but its ACP adapter was not found. Install the adapter or set the command in Settings.",
-        )
-    } else {
-        (
-            "missing",
-            "Neither the agent nor its ACP adapter was found on PATH. Install one or set its command in Settings.",
-        )
-    };
-    config.status = status.into();
-    config.detail = detail.into();
-}
-
-fn login_status(config: &AgentConfig, message: &str) -> (String, String) {
-    let lower = message.to_ascii_lowercase();
-    let login = ["auth", "login", "sign in", "sign-in", "unauthorized"]
-        .iter()
-        .any(|needle| lower.contains(needle));
-    if !login {
-        return ("failed".into(), message.into());
-    }
-    let hint = agent_from_config(config).map_or_else(
-        || "Sign in with the adapter's own login flow, then test again.".to_owned(),
-        |agent| {
-            managed::login_hint_for_command(agent, config.command.as_str())
-                .unwrap_or_else(|| login_hint(agent).to_owned())
-        },
-    );
-    ("login-required".into(), format!("{message} {hint}"))
-}
-
 fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings) {
     ui.set_new_thread_default_agent(
         settings
             .default_agent
-            .map(|agent| agent.as_str())
-            .unwrap_or("")
+            .map(AgentId::as_str)
+            .unwrap_or_default()
+            .as_ref()
             .into(),
     );
     ui.global::<Theme>().set_index(settings.theme_index());
@@ -1925,6 +944,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     };
     #[cfg(not(unix))]
     let api: Option<ApiServer> = None;
+    let qt = crate::ui_scale::select_desktop_backend()?;
     let ui = AppWindow::new()?;
     #[cfg(target_os = "linux")]
     i_slint_core::api::set_xdg_app_id("akerflux")?;
@@ -1940,7 +960,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     controller.borrow_mut().refresh_selected_diff();
     let initial_ui = controller.borrow().ui_settings().clone();
     apply_ui_settings(&ui, &initial_ui);
-    crate::ui_scale::init(&ui, initial_ui.scale_percent);
+    crate::ui_scale::init(&ui, initial_ui.scale_percent, qt);
     let agent_configs = Rc::new(VecModel::from(agent_defaults(&controller.borrow())));
     ui.set_agent_configs(ModelRc::from(agent_configs.clone()));
     sync_enabled_agents(&ui, &agent_configs);
@@ -2026,84 +1046,17 @@ impl AppBridge {
                 .into()
         });
 
-        let agent_checks = Rc::new(RefCell::new(HashMap::<usize, u64>::new()));
-        let agent_check_result: Arc<Mutex<Vec<AgentCheckOutcome>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        let check_timer = Timer::default();
-        {
-            let cfgs = agent_configs.clone();
-            let checks = agent_checks.clone();
-            let results = agent_check_result.clone();
-            check_timer.start(
-            TimerMode::Repeated,
-            Duration::from_millis(100),
-            move || {
-                let outcomes = results
-                    .lock()
-                    .map(|mut pending| std::mem::take(&mut *pending))
-                    .unwrap_or_default();
-                for outcome in outcomes {
-                    if checks.borrow().get(&outcome.row).copied() != Some(outcome.revision) {
-                        continue;
-                    }
-                    let Some(mut config) = cfgs.row_data(outcome.row) else {
-                        continue;
-                    };
-                    match outcome.result {
-                        Ok(check) => {
-                            config.status = "connected".into();
-                            let agent = check
-                                .agent_info
-                                .as_ref()
-                                .map(|info| info.name.as_str())
-                                .unwrap_or("unknown");
-                            let methods = check
-                                .auth_methods
-                                .iter()
-                                .map(crate::acp::AuthMethod::name)
-                                .collect::<Vec<_>>();
-                            config.detail = if methods.is_empty() {
-                                format!(
-                                    "Initialize succeeded: protocol v{}, {agent}.",
-                                    check.protocol_version
-                                )
-                                .into()
-                            } else {
-                                format!(
-                                    "Initialize succeeded with {agent}. Sign-in methods: {}.",
-                                    methods.join(", ")
-                                )
-                                .into()
-                            };
-                            println!(
-                                "[acp] {}: protocol v{}, adapter {agent}, loadSession={}, {} auth method(s)",
-                                config.name,
-                                check.protocol_version,
-                                check.capabilities.load_session,
-                                check.auth_methods.len()
-                            );
-                        }
-                        Err(error) => {
-                            let (status, detail) = login_status(&config, &error.to_string());
-                            config.status = status.into();
-                            config.detail = detail.into();
-                            println!("[acp] {}: {error}", config.name);
-                        }
-                    }
-                    cfgs.set_row_data(outcome.row, config);
-                }
-            },
-        );
-        }
-
         let selected = controller.borrow().selection();
         let connect_error = selected.and_then(|id| controller.borrow_mut().connect(id).err());
         let view: Shared<ViewState> = Rc::new(RefCell::new(ViewState::new(&controller)));
         git_panel::attach(ui, &controller, &view);
+        let check_timer = connectors::bind(ui, controller.clone(), agent_configs.clone(), &view);
+
         {
             ui.set_threads(ModelRc::from(view.borrow().threads.clone()));
             ui.set_items(ModelRc::from(view.borrow().transcript.clone()));
             ui.set_queue(ModelRc::from(view.borrow().queue.clone()));
+            ui.set_draft_attachments(ModelRc::from(view.borrow().draft_attachments.clone()));
             ui.set_import_sessions(ModelRc::from(view.borrow().import_rows.clone()));
             ui.set_plugins(ModelRc::from(view.borrow().plugin_rows.clone()));
             ui.set_plugin_views(ModelRc::from(view.borrow().plugin_views.clone()));
@@ -2180,22 +1133,23 @@ impl AppBridge {
                         thread.agent,
                         thread.messages.iter().any(|message| {
                             matches!(message.kind, MessageKind::User | MessageKind::Agent)
-                                && !message.text.trim().is_empty()
+                                && message.has_content()
                         }),
                     )
                 };
-                let agent_names = edit_agent_names(&cfgs, agent);
+                let options = choices(&cfgs, Some(agent));
                 {
                     let mut view = view.borrow_mut();
                     view.edit_target = Some(id);
                     view.edit_desired_agent = None;
+                    view.edit_connectors = options.iter().map(|(id, _)| *id).collect();
                 }
                 ui.set_edit_title(title.into());
-                ui.set_edit_agents(ModelRc::new(VecModel::from(agent_names.clone())));
+                ui.set_edit_agents(choice_names(&options));
                 ui.set_edit_agent_index(
-                    agent_names
+                    options
                         .iter()
-                        .position(|name| name.as_str() == agent.display_name())
+                        .position(|(id, _)| *id == agent)
                         .map_or(-1, |index| index as i32),
                 );
                 ui.set_edit_carry_available(carry_available);
@@ -2243,22 +1197,12 @@ impl AppBridge {
                     return;
                 }
                 let index = ui.get_edit_agent_index().max(0) as usize;
-                let names = edit_agent_names(
-                    &cfgs,
-                    controller
-                        .borrow()
-                        .thread(id)
-                        .map_or(AgentId::OpenCode, |thread| thread.agent),
-                );
-                let Some(agent) = edit_agent_at(
-                    &names,
-                    index,
-                    controller
-                        .borrow()
-                        .thread(id)
-                        .map_or(AgentId::OpenCode, |thread| thread.agent),
-                    &cfgs,
-                ) else {
+                let current = controller.borrow().thread(id).map(|thread| thread.agent);
+                let agent = view.borrow().edit_connectors.get(index).copied();
+                let Some(agent) = agent.filter(|agent| {
+                    Some(*agent) == current
+                        || choices(&cfgs, None).iter().any(|(id, _)| id == agent)
+                }) else {
                     ui.set_edit_error("Enable an agent in Settings before switching.".into());
                     return;
                 };
@@ -2299,6 +1243,7 @@ impl AppBridge {
                 (ui.as_weak(), controller.clone(), agent_configs.clone());
             ui.on_new_thread(move || {
                 let Some(ui) = weak.upgrade() else { return };
+                let options = choices(&cfgs, None);
                 let (agent, default_agent, workspace) = {
                     let controller = controller.borrow();
                     (
@@ -2314,26 +1259,22 @@ impl AppBridge {
                     );
                     return;
                 };
-                let names = enabled_agent_names(&cfgs);
                 ui.set_new_thread_agent_index(
-                    names
+                    options
                         .iter()
-                        .position(|name| name.as_str() == agent.display_name())
+                        .position(|(id, _)| *id == agent)
                         .map_or(0, |index| index as i32),
                 );
                 ui.set_new_thread_default_index(
                     default_agent
-                        .and_then(|default| {
-                            names
-                                .iter()
-                                .position(|name| name.as_str() == default.display_name())
-                        })
+                        .and_then(|default| options.iter().position(|(id, _)| *id == default))
                         .map_or(-1, |index| index as i32),
                 );
                 ui.set_new_thread_default_agent(
                     default_agent
-                        .map(|agent| agent.as_str())
-                        .unwrap_or("")
+                        .map(AgentId::as_str)
+                        .unwrap_or_default()
+                        .as_ref()
                         .into(),
                 );
                 ui.set_new_thread_workspace(workspace.display().to_string().into());
@@ -2410,7 +1351,7 @@ impl AppBridge {
                 let mut settings = controller.borrow().ui_settings().clone();
                 settings.default_agent = Some(agent);
                 controller.borrow_mut().set_ui_settings(settings);
-                ui.set_new_thread_default_agent(agent.as_str().into());
+                ui.set_new_thread_default_agent(agent.as_str().as_ref().into());
                 ui.set_new_thread_default_index(index as i32);
             });
         }
@@ -2522,8 +1463,14 @@ impl AppBridge {
                 };
                 ui.set_startup_notice("".into());
                 ui.set_fork_title(format!("{title} (fork)").into());
-                ui.set_fork_agents(ModelRc::new(VecModel::from(enabled_agent_names(&cfgs))));
-                ui.set_fork_agent_index(enabled_agent_index(&cfgs, agent));
+                let options = choices(&cfgs, Some(agent));
+                ui.set_fork_agents(choice_names(&options));
+                ui.set_fork_agent_index(
+                    options
+                        .iter()
+                        .position(|(id, _)| *id == agent)
+                        .map_or(0, |index| index as i32),
+                );
                 ui.set_fork_anchors(ModelRc::new(VecModel::from(
                     anchors
                         .iter()
@@ -2537,6 +1484,7 @@ impl AppBridge {
                     let mut view = view.borrow_mut();
                     view.fork_parent = Some(id);
                     view.fork_anchor_ids = anchors.iter().map(|anchor| anchor.id).collect();
+                    view.fork_connectors = options.iter().map(|(id, _)| *id).collect();
                 }
                 ui.set_fork_open(true);
             });
@@ -2550,6 +1498,7 @@ impl AppBridge {
                     let mut view = view.borrow_mut();
                     view.fork_parent = None;
                     view.fork_anchor_ids.clear();
+                    view.fork_connectors.clear();
                 }
                 ui.set_fork_open(false);
                 ui.set_fork_error("".into());
@@ -2578,9 +1527,19 @@ impl AppBridge {
                     };
                     (parent, anchor)
                 };
-                let Some(agent) =
-                    enabled_agent_at(&cfgs, ui.get_fork_agent_index().max(0) as usize)
-                else {
+                let current = controller
+                    .borrow()
+                    .thread(parent)
+                    .map(|thread| thread.agent);
+                let agent = view
+                    .borrow()
+                    .fork_connectors
+                    .get(ui.get_fork_agent_index().max(0) as usize)
+                    .copied();
+                let Some(agent) = agent.filter(|agent| {
+                    Some(*agent) == current
+                        || choices(&cfgs, None).iter().any(|(id, _)| id == agent)
+                }) else {
                     ui.set_fork_error("Enable an agent in Settings before forking.".into());
                     return;
                 };
@@ -2594,6 +1553,7 @@ impl AppBridge {
                             let mut view = view.borrow_mut();
                             view.fork_parent = None;
                             view.fork_anchor_ids.clear();
+                            view.fork_connectors.clear();
                         }
                         ui.set_fork_open(false);
                         ui.set_fork_error("".into());
@@ -2624,31 +1584,7 @@ impl AppBridge {
             });
         }
 
-        {
-            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_send(move |text| -> bool {
-                let Some(ui) = weak.upgrade() else {
-                    return false;
-                };
-                let Some(id) = current_thread(&ui, &view.borrow()) else {
-                    return false;
-                };
-                let result = controller.borrow_mut().send_checked(id, text.to_string());
-                match result {
-                    Ok(true) => {
-                        ui.set_startup_notice("".into());
-                    }
-                    Ok(false) => return false,
-                    Err(error) => {
-                        ui.set_startup_notice(error.to_string().into());
-                        refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
-                        return false;
-                    }
-                }
-                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
-                true
-            });
-        }
+        draft::bind(ui, &controller, &view);
 
         {
             let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
@@ -2814,11 +1750,7 @@ impl AppBridge {
                 let mut controller = controller.borrow_mut();
                 let settings = current_ui_settings(&ui, controller.ui_settings());
                 controller.set_ui_settings(settings);
-                view.borrow_mut().thread_list.sync(
-                    &ui,
-                    controller.threads(),
-                    controller.ui_settings(),
-                );
+                view.borrow_mut().thread_list.sync(&ui, &controller);
             });
         }
         {
@@ -2826,11 +1758,7 @@ impl AppBridge {
             ui.on_thread_search_changed(move || {
                 let Some(ui) = weak.upgrade() else { return };
                 let controller = controller.borrow();
-                view.borrow_mut().thread_list.sync(
-                    &ui,
-                    controller.threads(),
-                    controller.ui_settings(),
-                );
+                view.borrow_mut().thread_list.sync(&ui, &controller);
             });
         }
         {
@@ -2845,11 +1773,7 @@ impl AppBridge {
                     settings.collapsed_thread_groups.remove(key.as_str());
                 }
                 controller.set_ui_settings(settings);
-                view.borrow_mut().thread_list.sync(
-                    &ui,
-                    controller.threads(),
-                    controller.ui_settings(),
-                );
+                view.borrow_mut().thread_list.sync(&ui, &controller);
             });
         }
         {
@@ -2868,122 +1792,6 @@ impl AppBridge {
                 let mut controller = controller.borrow_mut();
                 let settings = current_ui_settings(&ui, controller.ui_settings());
                 controller.set_ui_settings(settings);
-            });
-        }
-
-        {
-            let (weak, cfgs, controller) =
-                (ui.as_weak(), agent_configs.clone(), controller.clone());
-            let checks = agent_checks.clone();
-            ui.on_agent_edited(move |i, field, value| {
-                let i = i as usize;
-                let Some(mut a) = cfgs.row_data(i) else {
-                    return;
-                };
-                match field.as_str() {
-                    "enabled" => a.enabled = value == "1",
-                    "command" => a.command = value,
-                    "args" => a.args = value,
-                    "env" => a.env = value,
-                    _ => return,
-                }
-                *checks.borrow_mut().entry(i).or_insert(0) += 1;
-                detect_agent(&mut a);
-                controller.borrow_mut().upsert_agent_setting(AgentSetting {
-                    id: a.id.to_string(),
-                    enabled: a.enabled,
-                    command: a.command.to_string(),
-                    args: a.args.to_string(),
-                    env: a.env.to_string(),
-                });
-                cfgs.set_row_data(i, a);
-                if let Some(ui) = weak.upgrade() {
-                    sync_enabled_agents(&ui, &cfgs);
-                }
-            });
-        }
-
-        {
-            let cfgs = agent_configs.clone();
-            let checks = agent_checks.clone();
-            let results = agent_check_result.clone();
-            ui.on_agent_test(move |i| {
-                let i = i as usize;
-                let Some(mut config) = cfgs.row_data(i) else {
-                    return;
-                };
-                let revision = {
-                    let mut checks = checks.borrow_mut();
-                    let revision = checks.entry(i).or_insert(0);
-                    *revision += 1;
-                    *revision
-                };
-                config.status = "checking".into();
-                config.detail = "Running the ACP initialize handshake...".into();
-                cfgs.set_row_data(i, config.clone());
-                let command = config.command.to_string();
-                let args = config.args.to_string();
-                let env = config.env.to_string();
-                let slot = results.clone();
-                std::thread::spawn(move || {
-                    let result =
-                        agents::check_fields(&command, &args, &env, Duration::from_secs(8));
-                    if let Ok(mut pending) = slot.lock() {
-                        pending.push(AgentCheckOutcome {
-                            row: i,
-                            revision,
-                            result,
-                        });
-                    }
-                });
-            });
-        }
-
-        {
-            let cfgs = agent_configs.clone();
-            let controller = controller.clone();
-            ui.on_agent_install(move |i| {
-                let i = i as usize;
-                let Some(mut config) = cfgs.row_data(i) else {
-                    return;
-                };
-                let Some(agent) = agent_from_config(&config) else {
-                    config.install_status = "failed".into();
-                    config.install_detail = "This agent has no managed package.".into();
-                    cfgs.set_row_data(i, config);
-                    return;
-                };
-                let result = {
-                    let mut controller = controller.borrow_mut();
-                    if matches!(
-                        config.install_status.as_str(),
-                        "downloading" | "verifying" | "installing" | "checking"
-                    ) {
-                        controller.cancel_managed_install(agent)
-                    } else {
-                        controller.start_managed_install(agent)
-                    }
-                };
-                match result {
-                    Ok(status) => apply_managed_status(&mut config, &status),
-                    Err(error) => {
-                        config.install_status = "failed".into();
-                        config.install_detail = error.into();
-                    }
-                }
-                cfgs.set_row_data(i, config);
-            });
-        }
-
-        {
-            let cfgs = agent_configs.clone();
-            ui.on_agents_rescan(move || {
-                for i in 0..cfgs.row_count() {
-                    if let Some(mut a) = cfgs.row_data(i) {
-                        detect_agent(&mut a);
-                        cfgs.set_row_data(i, a);
-                    }
-                }
             });
         }
 
@@ -3056,203 +1864,7 @@ impl AppBridge {
             });
         }
 
-        {
-            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_install(move |source| {
-                let Some(ui) = weak.upgrade() else { return };
-                if source.trim().is_empty() {
-                    let mut view = view.borrow_mut();
-                    view.plugin_error = "Choose a package folder or archive first.".into();
-                    refresh(&ui, &controller.borrow(), &mut view);
-                    return;
-                }
-                enqueue_plugin_action(&ui, &view, PluginAction::Install(source.to_string()));
-            });
-        }
-        {
-            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_inspect_source(move |source| {
-                let Some(ui) = weak.upgrade() else { return };
-                if source.trim().is_empty() {
-                    let mut view = view.borrow_mut();
-                    view.plugin_error = "Choose a package folder or archive first.".into();
-                    refresh(&ui, &controller.borrow(), &mut view);
-                    return;
-                }
-                enqueue_plugin_action(&ui, &view, PluginAction::InspectSource(source.to_string()));
-            });
-        }
-        {
-            let (weak, _controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_refresh(move || {
-                let Some(ui) = weak.upgrade() else { return };
-                enqueue_plugin_action(&ui, &view, PluginAction::Refresh);
-            });
-        }
-        {
-            let (weak, _controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_enable(move |id| {
-                let Some(ui) = weak.upgrade() else { return };
-                enqueue_plugin_action(&ui, &view, PluginAction::Enable(id.to_string()));
-            });
-        }
-        {
-            let (weak, _controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_disable(move |id| {
-                let Some(ui) = weak.upgrade() else { return };
-                enqueue_plugin_action(&ui, &view, PluginAction::Disable(id.to_string()));
-            });
-        }
-        {
-            let (weak, _controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_configure(move |id, settings| {
-                let Some(ui) = weak.upgrade() else { return };
-                enqueue_plugin_action(
-                    &ui,
-                    &view,
-                    PluginAction::Configure(id.to_string(), settings.to_string()),
-                );
-            });
-        }
-        {
-            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_request_update(move |id, source| {
-                let Some(ui) = weak.upgrade() else { return };
-                if source.trim().is_empty() {
-                    let mut view = view.borrow_mut();
-                    view.plugin_error = "Choose a folder or archive for the update.".into();
-                    refresh(&ui, &controller.borrow(), &mut view);
-                    return;
-                }
-                {
-                    let mut view = view.borrow_mut();
-                    view.plugin_confirm = Some(PluginConfirm::Update {
-                        id: id.to_string(),
-                        source: source.to_string(),
-                        accept: false,
-                    });
-                    view.plugin_error.clear();
-                    view.plugin_notice.clear();
-                }
-                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
-            });
-        }
-        {
-            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_request_uninstall(move |id| {
-                let Some(ui) = weak.upgrade() else { return };
-                {
-                    let mut view = view.borrow_mut();
-                    view.plugin_confirm = Some(PluginConfirm::Uninstall(id.to_string()));
-                    view.plugin_error.clear();
-                    view.plugin_notice.clear();
-                }
-                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
-            });
-        }
-        {
-            let (weak, _controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_confirm(move || {
-                let Some(ui) = weak.upgrade() else { return };
-                let action = {
-                    let mut view = view.borrow_mut();
-                    match view.plugin_confirm.take() {
-                        Some(PluginConfirm::Uninstall(id)) => Some(PluginAction::Uninstall(id)),
-                        Some(PluginConfirm::Update { id, source, accept }) => {
-                            Some(PluginAction::Update { id, source, accept })
-                        }
-                        None => None,
-                    }
-                };
-                if let Some(action) = action {
-                    enqueue_plugin_action(&ui, &view, action);
-                }
-            });
-        }
-        {
-            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_cancel_confirm(move || {
-                let Some(ui) = weak.upgrade() else { return };
-                view.borrow_mut().plugin_confirm = None;
-                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
-            });
-        }
-        {
-            let (weak, _controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_open_view(move |id| {
-                let Some(ui) = weak.upgrade() else { return };
-                enqueue_plugin_action(&ui, &view, PluginAction::OpenView(id.to_string()));
-            });
-        }
-        {
-            let (weak, _controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_run_command(move |plugin, contribution| {
-                let Some(ui) = weak.upgrade() else { return };
-                enqueue_plugin_action(
-                    &ui,
-                    &view,
-                    PluginAction::InvokeCommand {
-                        plugin: plugin.to_string(),
-                        contribution: contribution.to_string(),
-                    },
-                );
-            });
-        }
-        {
-            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_view_close(move || {
-                let Some(ui) = weak.upgrade() else { return };
-                {
-                    let mut view = view.borrow_mut();
-                    view.plugin_view_open = false;
-                    view.plugin_view_id = None;
-                    ui_close_plugin_view(&mut view);
-                    ui.set_plugin_view_open(false);
-                }
-                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
-            });
-        }
-        {
-            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_view_send(move |message| {
-                let Some(ui) = weak.upgrade() else { return };
-                let view_id = view.borrow().plugin_view_id.clone();
-                let Some(view_id) = view_id else {
-                    let mut view = view.borrow_mut();
-                    view.plugin_view_error = "No plugin view is open.".into();
-                    refresh(&ui, &controller.borrow(), &mut view);
-                    return;
-                };
-                enqueue_plugin_action(
-                    &ui,
-                    &view,
-                    PluginAction::SendView {
-                        view: view_id,
-                        message: message.to_string(),
-                    },
-                );
-            });
-        }
-        {
-            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            ui.on_plugin_view_browse(move || {
-                let Some(ui) = weak.upgrade() else { return };
-                let result = {
-                    let url = view.borrow().plugin_view_url.clone();
-                    if url.is_empty() {
-                        Err("This view has no external browser URL.".to_owned())
-                    } else {
-                        crate::browser::open_external_url(&url)
-                    }
-                };
-                let mut view = view.borrow_mut();
-                match result {
-                    Ok(()) => view.plugin_view_error.clear(),
-                    Err(error) => view.plugin_view_error = error,
-                }
-                refresh(&ui, &controller.borrow(), &mut view);
-            });
-        }
+        plugins::bind(ui, &controller, &view);
 
         let plugin_timer = Timer::default();
         {
@@ -3284,13 +1896,11 @@ impl AppBridge {
                     let _ = slint::quit_event_loop();
                     return;
                 }
-                if changed {
-                    sync_managed_configs(&cfgs, &controller.borrow());
-                }
                 if let Some(ui) = weak.upgrade() {
                     let controller = controller.borrow();
                     let mut view = view.borrow_mut();
                     if changed {
+                        sync_configs(&ui, &cfgs, &controller);
                         refresh(&ui, &controller, &mut view);
                     } else {
                         view.git.sync(&ui, &controller);
@@ -3304,7 +1914,7 @@ impl AppBridge {
         {
             let controller = controller.clone();
             save_timer.start(TimerMode::Repeated, Duration::from_millis(500), move || {
-                if let Err(error) = save_if_dirty(&controller) {
+                if let Err(error) = controller.borrow_mut().autosave() {
                     eprintln!("[store] {error}");
                 }
             });
@@ -3340,7 +1950,7 @@ impl AppBridge {
         }
         let controller = self.controller.borrow();
         if changed {
-            sync_managed_configs(&self.agent_configs, &controller);
+            sync_configs(ui, &self.agent_configs, &controller);
         }
         let mut view = self.view.borrow_mut();
         if changed {
@@ -3396,851 +2006,4 @@ fn service_api(api: &Shared<Option<ApiServer>>, controller: &Shared<Controller>)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn queue_snapshots_compare_stable_ids_and_text() {
-        let queue = Queued {
-            id: "queue-1".into(),
-            text: "one".into(),
-        };
-        let other = Queued {
-            id: "queue-2".into(),
-            text: "two".into(),
-        };
-        let model = VecModel::default();
-        assert!(queue_matches(&model, &[]));
-        model.set_vec(vec![queue.clone(), other.clone()]);
-        assert!(queue_matches(&model, &[queue.clone(), other.clone()]));
-        assert!(!queue_matches(&model, &[other.clone(), queue.clone()]));
-        assert!(!queue_matches(
-            &model,
-            &[
-                queue,
-                Queued {
-                    id: "queue-2".into(),
-                    text: "edited".into(),
-                },
-            ]
-        ));
-    }
-
-    #[test]
-    fn thread_snapshots_update_changed_rows_only() {
-        let thread = Thread {
-            id: "thread-1".into(),
-            title: "One".into(),
-            agent: "OpenCode".into(),
-            time: "".into(),
-            running: false,
-            workspace_editable: false,
-            state: "idle".into(),
-        };
-        let model = VecModel::default();
-        sync_rows(&model, vec![thread.clone()]);
-        sync_rows(&model, vec![thread.clone()]);
-        assert_eq!(model.row_data(0), Some(thread.clone()));
-        let mut running = thread;
-        running.running = true;
-        running.state = "running".into();
-        sync_rows(&model, vec![running.clone()]);
-        assert_eq!(model.row_count(), 1);
-        assert_eq!(model.row_data(0), Some(running));
-    }
-
-    #[test]
-    fn spaced_markdown_items_keep_numbering_and_nested_text() {
-        let blocks = markdown_blocks("5. **First**\n   - Nested\n6. Second");
-        let rendered: Vec<_> = blocks
-            .iter()
-            .map(|block| {
-                assert_eq!(block.kind, "list-item");
-                i_slint_core::styled_text::get_raw_text(&block.rich_text).into_owned()
-            })
-            .collect();
-        assert_eq!(rendered.len(), 2);
-        assert!(rendered[0].starts_with("5. First"));
-        assert!(rendered[0].contains("Nested"));
-        assert_eq!(rendered[1], "6. Second");
-    }
-
-    #[test]
-    fn agent_messages_render_markdown_blocks_without_raw_markup() {
-        let markdown = concat!(
-            "**Текст**: текст.\n\n",
-            "## Новости\n\n",
-            "| Сегмент | Что вышло |\n",
-            "| --- | --- |\n",
-            "| **Desktop** | [Ryzen](https://amd.com) |"
-        );
-        let message = Message::new(
-            crate::domain::MessageId::new(1),
-            None,
-            MessageKind::Agent,
-            markdown.into(),
-        );
-        let item = chat_item(&message);
-        assert_eq!(item.text, markdown);
-        let blocks = item.blocks.iter().collect::<Vec<_>>();
-        assert_eq!(blocks.len(), 3);
-        assert_eq!(blocks[0].kind, "paragraph");
-        assert_eq!(
-            blocks[0].rich_text,
-            slint::StyledText::from_markdown("**Текст**: текст.")
-                .expect("supported inline Markdown")
-        );
-        assert_eq!(blocks[1].kind, "heading");
-        assert_eq!(blocks[1].level, 2);
-        assert_eq!(
-            blocks[1].rich_text,
-            slint::StyledText::from_markdown("**Новости**").expect("heading")
-        );
-        assert_eq!(blocks[2].kind, "table");
-        let rows = blocks[2].rows.iter().collect::<Vec<_>>();
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].header);
-        let header = rows[0].cells.iter().collect::<Vec<_>>();
-        assert_eq!(
-            header[0].rich_text,
-            slint::StyledText::from_markdown("**Сегмент**").expect("header")
-        );
-        let body = rows[1].cells.iter().collect::<Vec<_>>();
-        assert_eq!(
-            body[1].rich_text,
-            slint::StyledText::from_markdown("[Ryzen](https://amd.com)").expect("link")
-        );
-    }
-
-    #[test]
-    fn tool_details_include_complete_raw_input_output_and_content() {
-        let mut message = Message::new(
-            crate::domain::MessageId::new(2),
-            None,
-            MessageKind::Tool,
-            "first line\nsecond line".into(),
-        );
-        message.tool = Some(crate::domain::ToolState {
-            title: "Run a command".into(),
-            status: ToolStatus::Completed,
-            raw_input: Some("{\"command\":\"printf hello\"}".into()),
-            raw_output: Some("raw output\nwithout truncation".into()),
-        });
-        let item = chat_item(&message);
-        assert_eq!(
-            item.tool_details,
-            "Input\n{\"command\":\"printf hello\"}\n\nRaw output\nraw output\nwithout truncation\n\nContent\nfirst line\nsecond line"
-        );
-        assert_eq!(item.title, "Run a command");
-    }
-
-    #[test]
-    fn config_option_view_preserves_ids_groups_and_selection() {
-        let option = crate::app::ConfigOption {
-            id: "model".into(),
-            label: "Model".into(),
-            description: Some("Adapter model".into()),
-            category: "model".into(),
-            legacy_mode: false,
-            legacy_model: false,
-            control: ConfigControl::Select {
-                current: "gpt-5".into(),
-                choices: vec![
-                    crate::app::ConfigChoice {
-                        value: "claude-sonnet".into(),
-                        label: "Claude Sonnet".into(),
-                        group: "Anthropic".into(),
-                    },
-                    crate::app::ConfigChoice {
-                        value: "gpt-5".into(),
-                        label: "GPT-5".into(),
-                        group: "OpenAI".into(),
-                    },
-                    crate::app::ConfigChoice {
-                        value: "gpt-5-mini".into(),
-                        label: "GPT-5 mini".into(),
-                        group: "OpenAI".into(),
-                    },
-                ],
-            },
-        };
-        let view = config_option(&option);
-        assert_eq!(view.id, "model");
-        assert_eq!(view.label, "Model");
-        assert_eq!(view.category, "model");
-        assert_eq!(view.description, "Adapter model");
-        assert_eq!(view.current_index, 1);
-        assert_eq!(view.value, "gpt-5");
-        assert_eq!(view.value_label, "GPT-5");
-        assert_eq!(
-            view.values.iter().collect::<Vec<_>>(),
-            ["claude-sonnet", "gpt-5", "gpt-5-mini"]
-        );
-        assert_eq!(
-            view.groups.iter().collect::<Vec<_>>(),
-            ["Anthropic", "OpenAI", "OpenAI"]
-        );
-        assert_eq!(view.group_count, 2);
-    }
-
-    #[test]
-    fn edit_submission_releases_the_shared_controller_borrow() {
-        let controller: Shared<Controller> = Rc::new(RefCell::new(Controller::load(
-            None,
-            Arc::new(agents::launch_for),
-        )));
-        let thread = controller
-            .borrow_mut()
-            .create_thread(AgentId::OpenCode, "/workspace");
-        let submission = submit_edit(
-            &controller,
-            thread,
-            "Renamed".into(),
-            AgentId::OpenCode,
-            false,
-        );
-        assert!(submission.result.is_ok());
-        assert!(!submission.pending);
-        assert!(submission.error.is_none());
-        assert_eq!(
-            controller.borrow().thread(thread).expect("thread").title,
-            "Renamed"
-        );
-    }
-
-    #[test]
-    fn edit_dialog_stays_open_until_a_submitted_target_commits() {
-        let mut controller = Controller::load(None, Arc::new(agents::launch_for));
-        let thread = controller.create_thread(AgentId::OpenCode, "/workspace");
-        assert!(
-            !edit_change_committed(&controller, thread, None),
-            "opening the dialog must not close it"
-        );
-        assert!(edit_change_committed(
-            &controller,
-            thread,
-            Some(AgentId::OpenCode)
-        ));
-        assert!(
-            !edit_change_committed(&controller, thread, Some(AgentId::Codex)),
-            "a prepared CLI change closes only after the binding commits"
-        );
-    }
-
-    #[test]
-    fn auth_failures_are_actionable_and_env_is_not_reported() {
-        let config = AgentConfig {
-            id: "opencode".into(),
-            ..Default::default()
-        };
-        let (status, detail) = login_status(
-            &config,
-            "session/new failed: Authentication required (-32000)",
-        );
-        assert_eq!(status, "login-required");
-        assert!(detail.contains("opencode auth login"), "{detail}");
-        let (status, _) = login_status(&config, "fixture prompt failure");
-        assert_eq!(status, "failed");
-    }
-
-    #[test]
-    fn new_thread_agent_resolves_enabled_agents_by_stable_id() {
-        let mut controller = Controller::load(None, Arc::new(agents::launch_for));
-        let selected = controller.create_thread(AgentId::OpenCode, "/workspace");
-        let configs = VecModel::from(vec![
-            AgentConfig {
-                id: "opencode".into(),
-                name: "OpenCode".into(),
-                enabled: false,
-                ..Default::default()
-            },
-            AgentConfig {
-                id: "codex".into(),
-                name: "Codex".into(),
-                enabled: true,
-                ..Default::default()
-            },
-        ]);
-        assert_eq!(
-            new_thread_agent(&controller, &configs),
-            Some(AgentId::Codex)
-        );
-        assert_eq!(controller.selection(), Some(selected));
-
-        let mut settings = controller.ui_settings().clone();
-        settings.default_agent = Some(AgentId::OpenCode);
-        controller.set_ui_settings(settings);
-        assert_eq!(
-            new_thread_agent(&controller, &configs),
-            Some(AgentId::Codex),
-            "a disabled default is ignored"
-        );
-
-        let mut opencode = configs.row_data(0).expect("OpenCode config");
-        opencode.enabled = true;
-        configs.set_row_data(0, opencode);
-        let mut settings = controller.ui_settings().clone();
-        settings.default_agent = Some(AgentId::Codex);
-        controller.set_ui_settings(settings);
-        assert_eq!(
-            new_thread_agent(&controller, &configs),
-            Some(AgentId::Codex),
-            "the enabled default wins over the current thread"
-        );
-    }
-
-    #[test]
-    fn diff_references_follow_the_displayed_snapshot() {
-        let lines = vec![
-            DiffLine {
-                kind: 3,
-                old_no: "".into(),
-                new_no: "".into(),
-                text: "@@ -10,3 +10,4 @@".into(),
-            },
-            DiffLine {
-                kind: 0,
-                old_no: "10".into(),
-                new_no: "10".into(),
-                text: "context".into(),
-            },
-            DiffLine {
-                kind: 2,
-                old_no: "11".into(),
-                new_no: "".into(),
-                text: "removed".into(),
-            },
-            DiffLine {
-                kind: 1,
-                old_no: "".into(),
-                new_no: "11".into(),
-                text: "added".into(),
-            },
-            DiffLine {
-                kind: 1,
-                old_no: "".into(),
-                new_no: "12".into(),
-                text: "added too".into(),
-            },
-        ];
-        let body = lines
-            .iter()
-            .map(|line| line.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let file = DiffFile {
-            path: "src/snapshot.rs".into(),
-            added: 2,
-            removed: 1,
-            body: body.clone().into(),
-            lines: ModelRc::new(VecModel::from(lines)),
-            collapsed: false,
-        };
-        assert_eq!(
-            diff_reference(Some(&file), 0, 0),
-            "src/snapshot.rs:10-12",
-            "whole-file references cover the displayed snapshot"
-        );
-        let start = body.find("added").expect("first added line");
-        let end = body.find("added too").expect("second added line") + "added too".len();
-        assert_eq!(
-            diff_reference(Some(&file), start as i32, end as i32),
-            "src/snapshot.rs:11-12"
-        );
-        assert_eq!(diff_reference(None, 0, 0), "");
-    }
-
-    #[test]
-    fn truncated_diffs_are_visible_with_files_and_without_them() {
-        let file = crate::git_diff::DiffFile {
-            path: "src/truncated.rs".into(),
-            added: 0,
-            removed: 0,
-            lines: Vec::new(),
-            body: String::new(),
-            binary: false,
-            truncated: false,
-        };
-        let snapshot = DiffSnapshot {
-            branch: "main".into(),
-            files: vec![file],
-            error: None,
-            truncated: true,
-            loading: false,
-            revision: 1,
-        };
-        assert_eq!(diff_status(Some(&snapshot)), "Changes truncated");
-        let snapshot = DiffSnapshot {
-            truncated: false,
-            ..snapshot
-        };
-        assert_eq!(diff_status(Some(&snapshot)), "");
-        let snapshot = DiffSnapshot {
-            files: Vec::new(),
-            truncated: true,
-            ..snapshot
-        };
-        assert_eq!(diff_status(Some(&snapshot)), "Changes truncated");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn service_api_publishes_desktop_controller_changes() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(".tmp/akerflux-acp/09-local-api-cli/unit");
-        std::fs::create_dir_all(&root).expect("test root");
-        let dir = tempfile::Builder::new()
-            .prefix("service-api-")
-            .tempdir_in(root)
-            .expect("temporary profile");
-        let profile = crate::api::Profile::new(dir.path());
-        let server = crate::api::ApiServer::start(&profile).expect("start host");
-        let api: Shared<Option<crate::api::ApiServer>> = Rc::new(RefCell::new(Some(server)));
-        let controller: Shared<Controller> = Rc::new(RefCell::new(Controller::production(None)));
-
-        service_api(&api, &controller);
-        let baseline = api.borrow().as_ref().expect("host").event_sequence();
-
-        let mut settings = controller.borrow().ui_settings().clone();
-        settings.theme = "ember".into();
-        assert!(controller.borrow_mut().set_ui_settings(settings));
-
-        let (changed, stopped) = service_api(&api, &controller);
-        assert!(!changed, "no API request changed the controller");
-        assert!(!stopped);
-        let published = api.borrow().as_ref().expect("host").event_sequence();
-        assert_eq!(
-            published,
-            baseline + 1,
-            "a controller-only change must publish one event"
-        );
-    }
-
-    #[test]
-    fn autosave_persists_a_dirty_controller() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(".tmp/akerflux-acp/03-live-chat");
-        std::fs::create_dir_all(&root).expect("test root");
-        let dir = tempfile::Builder::new()
-            .prefix("autosave-")
-            .tempdir_in(root)
-            .expect("temporary directory");
-        let store = Store::new(dir.path().join("state.json"));
-        let controller: Shared<Controller> = Rc::new(RefCell::new(Controller::load(
-            Some(store.clone()),
-            Arc::new(agents::launch_for),
-        )));
-        assert!(!save_if_dirty(&controller).expect("a clean controller is not saved"));
-        controller
-            .borrow_mut()
-            .create_thread(AgentId::OpenCode, dir.path());
-        assert!(controller.borrow().dirty());
-        assert!(save_if_dirty(&controller).expect("dirty controller saves"));
-        assert!(!controller.borrow().dirty());
-        let (state, error) = store.load_recovering();
-        assert!(error.is_none(), "saved state must load cleanly: {error:?}");
-        assert_eq!(state.threads.len(), 1);
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum TranscriptEvent {
-        Changed(usize),
-        Added(usize, usize),
-        Removed(usize, usize),
-        Reset,
-    }
-
-    struct TranscriptRecorder(Rc<RefCell<Vec<TranscriptEvent>>>);
-
-    impl slint::private_unstable_api::re_exports::ModelChangeListener for TranscriptRecorder {
-        fn row_changed(self: std::pin::Pin<&Self>, row: usize) {
-            self.0.borrow_mut().push(TranscriptEvent::Changed(row));
-        }
-
-        fn row_added(self: std::pin::Pin<&Self>, index: usize, count: usize) {
-            self.0
-                .borrow_mut()
-                .push(TranscriptEvent::Added(index, count));
-        }
-
-        fn row_removed(self: std::pin::Pin<&Self>, index: usize, count: usize) {
-            self.0
-                .borrow_mut()
-                .push(TranscriptEvent::Removed(index, count));
-        }
-
-        fn reset(self: std::pin::Pin<&Self>) {
-            self.0.borrow_mut().push(TranscriptEvent::Reset);
-        }
-    }
-
-    fn transcript_controller() -> Shared<Controller> {
-        let launch: crate::app::LaunchProvider =
-            Arc::new(|_| Err(crate::agents::LaunchError::Disabled));
-        Rc::new(RefCell::new(Controller::load(None, launch)))
-    }
-
-    fn transcript_message(id: u64, kind: MessageKind, text: impl Into<String>) -> Message {
-        Message::new(MessageId::new(id), None, kind, text.into())
-    }
-
-    fn record_transcript(
-        model: &TranscriptModel,
-    ) -> (
-        Rc<RefCell<Vec<TranscriptEvent>>>,
-        slint::private_unstable_api::re_exports::ModelChangeListenerBox<TranscriptRecorder>,
-    ) {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let listener = slint::private_unstable_api::re_exports::ModelChangeListenerBox::new(
-            TranscriptRecorder(events.clone()),
-        );
-        model
-            .model_tracker()
-            .attach_peer(listener.as_ref().model_peer());
-        (events, listener)
-    }
-
-    fn transcript_events(events: &Rc<RefCell<Vec<TranscriptEvent>>>) -> Vec<TranscriptEvent> {
-        std::mem::take(&mut *events.borrow_mut())
-    }
-
-    fn transcript_workspace() -> std::path::PathBuf {
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-    }
-
-    #[test]
-    fn transcript_model_emits_exact_lazy_row_changes() {
-        let controller = transcript_controller();
-        let thread = controller
-            .borrow_mut()
-            .create_thread(AgentId::OpenCode, transcript_workspace());
-        let model = TranscriptModel::new(&controller);
-        let (events, _listener) = record_transcript(&model);
-
-        controller.borrow_mut().test_seed_transcript(
-            thread,
-            vec![
-                transcript_message(100, MessageKind::User, "first"),
-                transcript_message(2, MessageKind::Agent, "**second**"),
-            ],
-        );
-        model.reconcile(&controller.borrow(), Some(thread));
-        assert_eq!(transcript_events(&events), [TranscriptEvent::Reset]);
-        assert_eq!(model.row_count(), 2);
-        assert_eq!(model.row_data(0).expect("first row").id, "message-100");
-        assert_eq!(model.row_data(1).expect("second row").id, "message-2");
-
-        controller.borrow_mut().test_insert_transcript(
-            thread,
-            2,
-            vec![transcript_message(7, MessageKind::Thinking, "tail")],
-        );
-        model.reconcile(&controller.borrow(), Some(thread));
-        assert_eq!(transcript_events(&events), [TranscriptEvent::Added(2, 1)]);
-        assert_eq!(model.row_count(), 3);
-
-        controller.borrow_mut().test_edit_transcript(
-            thread,
-            MessageId::new(2),
-            "**second streamed**",
-        );
-        model.reconcile(&controller.borrow(), Some(thread));
-        assert_eq!(transcript_events(&events), [TranscriptEvent::Changed(1)]);
-        assert_eq!(
-            model.row_data(1).expect("streamed row").text,
-            "**second streamed**"
-        );
-
-        controller.borrow_mut().test_insert_transcript(
-            thread,
-            0,
-            vec![transcript_message(999, MessageKind::Notice, "prefix")],
-        );
-        model.reconcile(&controller.borrow(), Some(thread));
-        assert_eq!(transcript_events(&events), [TranscriptEvent::Added(0, 1)]);
-        assert_eq!(
-            model
-                .iter()
-                .map(|item| item.id.to_string())
-                .collect::<Vec<_>>(),
-            ["message-999", "message-100", "message-2", "message-7"],
-            "numeric ID order must not replace transcript order"
-        );
-
-        controller.borrow_mut().test_insert_transcript(
-            thread,
-            2,
-            vec![transcript_message(4, MessageKind::Plan, "middle")],
-        );
-        model.reconcile(&controller.borrow(), Some(thread));
-        assert_eq!(transcript_events(&events), [TranscriptEvent::Added(2, 1)]);
-        assert_eq!(
-            model
-                .iter()
-                .map(|item| item.id.to_string())
-                .collect::<Vec<_>>(),
-            [
-                "message-999",
-                "message-100",
-                "message-4",
-                "message-2",
-                "message-7"
-            ]
-        );
-
-        controller.borrow_mut().test_edit_transcript_kind(
-            thread,
-            MessageId::new(7),
-            MessageKind::Compacted,
-            "Context compacted.",
-        );
-        model.reconcile(&controller.borrow(), Some(thread));
-        assert_eq!(transcript_events(&events), [TranscriptEvent::Changed(4)]);
-        assert_eq!(
-            model.row_data(4).expect("compaction row").kind,
-            ItemKind::Compacted
-        );
-    }
-
-    #[test]
-    fn transcript_model_removes_replay_rows_from_high_indices() {
-        let controller = transcript_controller();
-        let thread = controller
-            .borrow_mut()
-            .create_thread(AgentId::OpenCode, transcript_workspace());
-        let model = TranscriptModel::new(&controller);
-        let (events, _listener) = record_transcript(&model);
-        let rows = |ids: &[u64]| {
-            ids.iter()
-                .map(|id| transcript_message(*id, MessageKind::Agent, format!("body {id}")))
-                .collect::<Vec<_>>()
-        };
-        controller
-            .borrow_mut()
-            .test_seed_transcript(thread, rows(&[1, 2, 3, 4, 5]));
-        model.reconcile(&controller.borrow(), Some(thread));
-        transcript_events(&events);
-
-        controller
-            .borrow_mut()
-            .test_seed_transcript(thread, rows(&[1, 3, 5]));
-        model.reconcile(&controller.borrow(), Some(thread));
-        assert_eq!(
-            transcript_events(&events),
-            [
-                TranscriptEvent::Removed(3, 1),
-                TranscriptEvent::Removed(1, 1)
-            ]
-        );
-        assert_eq!(
-            model
-                .iter()
-                .map(|item| item.id.to_string())
-                .collect::<Vec<_>>(),
-            ["message-1", "message-3", "message-5"]
-        );
-    }
-
-    #[test]
-    fn transcript_model_resets_only_on_thread_switch() {
-        let controller = transcript_controller();
-        let first = controller
-            .borrow_mut()
-            .create_thread(AgentId::OpenCode, transcript_workspace());
-        let second = controller
-            .borrow_mut()
-            .create_thread(AgentId::OpenCode, transcript_workspace());
-        controller
-            .borrow_mut()
-            .test_seed_transcript(first, vec![transcript_message(1, MessageKind::User, "one")]);
-        controller.borrow_mut().test_seed_transcript(
-            second,
-            vec![transcript_message(2, MessageKind::User, "two")],
-        );
-        let model = TranscriptModel::new(&controller);
-        let (events, _listener) = record_transcript(&model);
-
-        model.reconcile(&controller.borrow(), Some(first));
-        assert_eq!(transcript_events(&events), [TranscriptEvent::Reset]);
-        controller
-            .borrow_mut()
-            .test_edit_transcript(first, MessageId::new(1), "one updated");
-        model.reconcile(&controller.borrow(), Some(first));
-        assert_eq!(transcript_events(&events), [TranscriptEvent::Changed(0)]);
-        model.reconcile(&controller.borrow(), Some(first));
-        assert!(transcript_events(&events).is_empty());
-
-        model.reconcile(&controller.borrow(), Some(second));
-        assert_eq!(transcript_events(&events), [TranscriptEvent::Reset]);
-        model.reconcile(&controller.borrow(), Some(first));
-        assert_eq!(transcript_events(&events), [TranscriptEvent::Reset]);
-
-        model.reconcile(&controller.borrow(), None);
-        assert_eq!(transcript_events(&events), [TranscriptEvent::Reset]);
-        model.reconcile(&controller.borrow(), None);
-        assert!(transcript_events(&events).is_empty());
-    }
-
-    #[test]
-    fn transcript_model_restores_expansion_overrides_after_cache_clear() {
-        let controller = transcript_controller();
-        let first = controller
-            .borrow_mut()
-            .create_thread(AgentId::OpenCode, transcript_workspace());
-        let second = controller
-            .borrow_mut()
-            .create_thread(AgentId::OpenCode, transcript_workspace());
-        controller.borrow_mut().test_seed_transcript(
-            first,
-            vec![
-                transcript_message(1, MessageKind::User, "one"),
-                transcript_message(2, MessageKind::Thinking, "reasoning"),
-            ],
-        );
-        controller.borrow_mut().test_seed_transcript(
-            second,
-            vec![transcript_message(3, MessageKind::User, "two")],
-        );
-        let model = TranscriptModel::new(&controller);
-        let (events, _listener) = record_transcript(&model);
-        model.reconcile(&controller.borrow(), Some(first));
-        transcript_events(&events);
-
-        assert!(model.toggle_expansion(1, "thinking", false));
-        assert_eq!(transcript_events(&events), [TranscriptEvent::Changed(1)]);
-        let item = model.row_data(1).expect("thinking row");
-        assert!(item.thinking_overridden);
-        assert!(item.thinking_expanded);
-
-        model.reconcile(&controller.borrow(), Some(second));
-        transcript_events(&events);
-        model.reconcile(&controller.borrow(), Some(first));
-        assert_eq!(transcript_events(&events), [TranscriptEvent::Reset]);
-        let restored = model.row_data(1).expect("restored thinking row");
-        assert!(restored.thinking_overridden);
-        assert!(restored.thinking_expanded);
-        assert!(!restored.tool_overridden);
-    }
-
-    #[test]
-    fn streamed_markdown_keeps_the_existing_block_model() {
-        let controller = transcript_controller();
-        let thread = controller
-            .borrow_mut()
-            .create_thread(AgentId::OpenCode, transcript_workspace());
-        controller.borrow_mut().test_seed_transcript(
-            thread,
-            vec![transcript_message(
-                1,
-                MessageKind::Agent,
-                "**First paragraph.**",
-            )],
-        );
-        let model = TranscriptModel::new(&controller);
-        model.reconcile(&controller.borrow(), Some(thread));
-        let before = model.row_data(0).expect("first projection");
-
-        controller.borrow_mut().test_edit_transcript(
-            thread,
-            MessageId::new(1),
-            "**First paragraph.**\n\nSecond paragraph.\n\n## Heading",
-        );
-        model.reconcile(&controller.borrow(), Some(thread));
-        let after = model.row_data(0).expect("updated projection");
-        assert_eq!(before.blocks, after.blocks);
-        assert_eq!(after.blocks.row_count(), 3);
-        assert_eq!(
-            after.blocks.row_data(0).unwrap().rich_text,
-            styled_text("**First paragraph.**")
-        );
-    }
-
-    #[test]
-    fn transcript_model_bounds_cached_items_for_large_mixed_history() {
-        let controller = transcript_controller();
-        let thread = controller
-            .borrow_mut()
-            .create_thread(AgentId::OpenCode, transcript_workspace());
-        let messages = (0..4000)
-            .map(|index| {
-                let id = index as u64 * 7 + 3;
-                match index % 3 {
-                    0 => transcript_message(
-                        id,
-                        MessageKind::Agent,
-                        format!(
-                            "**block {index}**\n\n- wrapped content that is long enough to parse"
-                        ),
-                    ),
-                    1 => transcript_message(
-                        id,
-                        MessageKind::Thinking,
-                        format!("reasoning {index}\nwith a second line"),
-                    ),
-                    _ => {
-                        let mut message = transcript_message(
-                            id,
-                            MessageKind::Tool,
-                            format!("tool output {index}"),
-                        );
-                        message.tool = Some(crate::domain::ToolState {
-                            title: format!("tool {index}"),
-                            status: ToolStatus::Completed,
-                            raw_input: Some(format!("{{\"index\":{index}}}")),
-                            raw_output: Some(format!("raw {index}")),
-                        });
-                        message
-                    }
-                }
-            })
-            .collect::<Vec<_>>();
-        controller
-            .borrow_mut()
-            .test_seed_transcript(thread, messages);
-        let model = TranscriptModel::new(&controller);
-        let (events, _listener) = record_transcript(&model);
-        model.reconcile(&controller.borrow(), Some(thread));
-        assert_eq!(transcript_events(&events), [TranscriptEvent::Reset]);
-        assert_eq!(
-            controller.borrow().thread(thread).unwrap().messages.len(),
-            4000
-        );
-        assert_eq!(model.row_count(), 4000);
-
-        for (start, end) in [(0, 40), (1900, 1940), (3960, 4000)] {
-            for row in start..end {
-                let item = model.row_data(row).expect("visible row");
-                assert_eq!(item.id, format!("message-{}", row as u64 * 7 + 3));
-            }
-            assert!(
-                model.cached_len() <= TRANSCRIPT_CACHE_LIMIT,
-                "materialized rows stay bounded"
-            );
-        }
-
-        controller.borrow_mut().test_edit_transcript(
-            thread,
-            MessageId::new(1900 * 7 + 3),
-            "**edited block**",
-        );
-        model.reconcile(&controller.borrow(), Some(thread));
-        assert_eq!(
-            transcript_events(&events),
-            [TranscriptEvent::Changed(1900)],
-            "an unrelated delta reports only the changed row"
-        );
-        let baseline = model.materializations();
-        for row in 3960..4000 {
-            model.row_data(row).expect("still materialized");
-        }
-        assert_eq!(
-            model.materializations(),
-            baseline,
-            "cached rows are not rebuilt by unrelated updates"
-        );
-        assert!(
-            model.cached_len() <= TRANSCRIPT_CACHE_LIMIT,
-            "cache eviction keeps the working set bounded"
-        );
-    }
-}
+mod tests;

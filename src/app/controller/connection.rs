@@ -1,0 +1,346 @@
+use super::updates::close_reason;
+use super::*;
+
+#[derive(Clone, Debug)]
+pub(super) struct ExistingSession {
+    pub(super) session_id: String,
+    pub(super) transcript_known: bool,
+}
+
+pub(super) struct WorkerSetup {
+    pub(super) worker: u64,
+    pub(super) segment: SegmentId,
+    pub(super) agent: AgentId,
+    pub(super) workspace: PathBuf,
+    pub(super) generation: u64,
+    pub(super) initial: Option<WorkerPrompt>,
+    pub(super) existing: Option<ExistingSession>,
+    pub(super) extra_env: Vec<(OsString, OsString)>,
+    pub(super) mcp_servers: Vec<crate::acp::wire::McpServer>,
+    pub(super) stop: Arc<AtomicBool>,
+}
+
+pub(super) enum SetupOutcome {
+    Ready {
+        connection: Connection,
+        session: SessionId,
+        config_options: Vec<SessionConfigOption>,
+        modes: Option<Box<SessionModeState>>,
+        models: Option<Box<LegacySessionModelState>>,
+        prompt_capabilities: acp::wire::PromptCapabilities,
+        session_capabilities: acp::wire::SessionCapabilities,
+        replay: Vec<SessionNotification>,
+        pending: Vec<WorkerCommand>,
+    },
+    Stopped {
+        pending: Vec<WorkerCommand>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn setup_connection(
+    agent: AgentId,
+    workspace: &Path,
+    existing: Option<&ExistingSession>,
+    launch: &LaunchProvider,
+    extra_env: &[(OsString, OsString)],
+    mcp_servers: &[crate::acp::wire::McpServer],
+    stop: &AtomicBool,
+    commands: &Receiver<WorkerCommand>,
+) -> Result<SetupOutcome, String> {
+    if stop.load(Ordering::SeqCst) {
+        return Ok(SetupOutcome::Stopped {
+            pending: Vec::new(),
+        });
+    }
+    let launch = launch(agent)
+        .map_err(|error| error.to_string())?
+        .envs(extra_env.iter().cloned());
+    let launch_command = launch.command.clone();
+    let connection =
+        Connection::spawn(launch.current_dir(workspace)).map_err(|error| error.to_string())?;
+    let mut pending = Vec::new();
+    if !setup_allows_continue(stop, commands, &mut pending) {
+        let _ = connection.shutdown();
+        return Ok(SetupOutcome::Stopped { pending });
+    }
+    let initialized = match connection.initialize(SETUP_TIMEOUT) {
+        Ok(response) => response,
+        Err(error) => {
+            let _ = connection.shutdown();
+            return Err(error.to_string());
+        }
+    };
+    if !setup_allows_continue(stop, commands, &mut pending) {
+        let _ = connection.shutdown();
+        return Ok(SetupOutcome::Stopped { pending });
+    }
+    let prompt_capabilities = initialized.agent_capabilities.prompt_capabilities;
+    let session_capabilities = initialized.agent_capabilities.session_capabilities;
+    if let Some(existing) = existing {
+        let session_id = SessionId::new(existing.session_id.as_str());
+        let resume = session_capabilities.resume.is_some();
+        let load = initialized.agent_capabilities.load_session;
+        if resume && existing.transcript_known {
+            return resume_existing(
+                connection,
+                agent,
+                &session_id,
+                workspace,
+                &launch_command,
+                &initialized.auth_methods,
+                prompt_capabilities,
+                session_capabilities,
+                mcp_servers,
+                stop,
+                commands,
+                pending,
+            );
+        }
+        if load {
+            return load_existing(
+                connection,
+                agent,
+                &session_id,
+                workspace,
+                prompt_capabilities,
+                session_capabilities,
+                mcp_servers,
+                stop,
+                commands,
+                pending,
+            );
+        }
+        if resume {
+            return resume_existing(
+                connection,
+                agent,
+                &session_id,
+                workspace,
+                &launch_command,
+                &initialized.auth_methods,
+                prompt_capabilities,
+                session_capabilities,
+                mcp_servers,
+                stop,
+                commands,
+                pending,
+            );
+        }
+        let _ = connection.shutdown();
+        return Err(format!(
+            "{} cannot reopen this session: the adapter advertises neither session/load nor \
+             session/resume. The cached chat stays available; start a new chat or update the \
+             adapter.",
+            agent.display_name()
+        ));
+    }
+    let response = match connection.new_session_with(workspace, mcp_servers.to_vec(), SETUP_TIMEOUT)
+    {
+        Ok(response) => response,
+        Err(error) => {
+            let _ = connection.shutdown();
+            return Err(session_setup_error(
+                agent,
+                &error,
+                &initialized.auth_methods,
+                Some(&launch_command),
+            ));
+        }
+    };
+    if !setup_allows_continue(stop, commands, &mut pending) {
+        let _ = connection.shutdown();
+        return Ok(SetupOutcome::Stopped { pending });
+    }
+    Ok(SetupOutcome::Ready {
+        connection,
+        session: response.session_id,
+        config_options: response.config_options.unwrap_or_default(),
+        modes: response.modes.map(Box::new),
+        models: response.models.map(Box::new),
+        prompt_capabilities,
+        session_capabilities,
+        replay: Vec::new(),
+        pending,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resume_existing(
+    connection: Connection,
+    agent: AgentId,
+    session_id: &SessionId,
+    workspace: &Path,
+    command: &Path,
+    auth_methods: &[acp::AuthMethod],
+    prompt_capabilities: acp::wire::PromptCapabilities,
+    session_capabilities: acp::wire::SessionCapabilities,
+    mcp_servers: &[crate::acp::wire::McpServer],
+    stop: &AtomicBool,
+    commands: &Receiver<WorkerCommand>,
+    mut pending: Vec<WorkerCommand>,
+) -> Result<SetupOutcome, String> {
+    let response: ResumeSessionResponse = match connection.resume_session_with(
+        session_id,
+        workspace,
+        mcp_servers.to_vec(),
+        SETUP_TIMEOUT,
+    ) {
+        Ok(response) => response,
+        Err(error) => {
+            let _ = connection.shutdown();
+            return Err(session_setup_error(
+                agent,
+                &error,
+                auth_methods,
+                Some(command),
+            ));
+        }
+    };
+    if !setup_allows_continue(stop, commands, &mut pending) {
+        let _ = connection.shutdown();
+        return Ok(SetupOutcome::Stopped { pending });
+    }
+    Ok(SetupOutcome::Ready {
+        connection,
+        session: session_id.clone(),
+        config_options: response.config_options.unwrap_or_default(),
+        modes: response.modes.map(Box::new),
+        models: None,
+        prompt_capabilities,
+        session_capabilities,
+        replay: Vec::new(),
+        pending,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_existing(
+    connection: Connection,
+    agent: AgentId,
+    session_id: &SessionId,
+    workspace: &Path,
+    prompt_capabilities: acp::wire::PromptCapabilities,
+    session_capabilities: acp::wire::SessionCapabilities,
+    mcp_servers: &[crate::acp::wire::McpServer],
+    stop: &AtomicBool,
+    commands: &Receiver<WorkerCommand>,
+    mut pending: Vec<WorkerCommand>,
+) -> Result<SetupOutcome, String> {
+    let request_id =
+        match connection.start_load_session_with(session_id, workspace, mcp_servers.to_vec()) {
+            Ok(id) => id,
+            Err(error) => {
+                let _ = connection.shutdown();
+                return Err(format!("session/load could not start: {error}"));
+            }
+        };
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let mut replay = Vec::new();
+    loop {
+        if !setup_allows_continue(stop, commands, &mut pending) {
+            let _ = connection.shutdown();
+            return Ok(SetupOutcome::Stopped { pending });
+        }
+        if Instant::now() >= deadline {
+            let _ = connection.shutdown();
+            return Err(format!(
+                "session/load timed out after {} s",
+                SETUP_TIMEOUT.as_secs()
+            ));
+        }
+        match connection.recv_event(EVENT_POLL) {
+            Ok(Event::SessionUpdate(notification)) => {
+                if notification.session_id == *session_id {
+                    replay.push(*notification);
+                }
+            }
+            Ok(Event::ClientRequest(request)) => {
+                if request.method() == acp::wire::CLIENT_METHOD_NAMES.session_request_permission {
+                    let _ = request.respond_permission(acp::RequestPermissionOutcome::Cancelled);
+                } else {
+                    let _ = request.respond_method_not_found();
+                }
+            }
+            Ok(Event::Response(response)) if response.id == request_id => match response.result {
+                Ok(value) => match serde_json::from_value::<LoadSessionResponse>(value) {
+                    Ok(response) => {
+                        if !setup_allows_continue(stop, commands, &mut pending) {
+                            let _ = connection.shutdown();
+                            return Ok(SetupOutcome::Stopped { pending });
+                        }
+                        return Ok(SetupOutcome::Ready {
+                            connection,
+                            session: session_id.clone(),
+                            config_options: response.config_options.unwrap_or_default(),
+                            modes: response.modes.map(Box::new),
+                            models: None,
+                            prompt_capabilities,
+                            session_capabilities,
+                            replay,
+                            pending,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = connection.shutdown();
+                        return Err(format!(
+                            "invalid session/load response at line {} column {}",
+                            error.line(),
+                            error.column()
+                        ));
+                    }
+                },
+                Err(error) => {
+                    let _ = connection.shutdown();
+                    let message = if error.code == -32601 {
+                        format!(
+                            "{} does not support session/load; update the adapter or start a new chat.",
+                            agent.display_name()
+                        )
+                    } else {
+                        format!("session/load failed: {error}")
+                    };
+                    return Err(message);
+                }
+            },
+            Ok(Event::Response(_))
+            | Ok(Event::LegacyCurrentModelUpdate(_))
+            | Ok(Event::ProtocolError(_)) => {}
+            Ok(Event::Closed(reason)) => {
+                let _ = connection.shutdown();
+                return Err(format!(
+                    "session/load disconnected: {}",
+                    close_reason(&reason)
+                ));
+            }
+            Err(acp::EventRecvError::Timeout) => {}
+            Err(acp::EventRecvError::Closed) => {
+                let _ = connection.shutdown();
+                return Err("session/load disconnected: the event stream closed".into());
+            }
+        }
+    }
+}
+
+/// Drains commands that arrived while the handshake blocked. Returns `false`
+/// when the worker must stop before creating or using a session.
+fn setup_allows_continue(
+    stop: &AtomicBool,
+    commands: &Receiver<WorkerCommand>,
+    pending: &mut Vec<WorkerCommand>,
+) -> bool {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        match commands.try_recv() {
+            Ok(WorkerCommand::Shutdown) => {
+                pending.push(WorkerCommand::Shutdown);
+                return false;
+            }
+            Ok(command) => pending.push(command),
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+}

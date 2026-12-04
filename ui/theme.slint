@@ -29,6 +29,7 @@ export struct ChatItem {
     kind: ItemKind,
     text: string,
     blocks: [MarkdownBlock],
+    screenshots: [image],
     // Complete tool input/output, independent of the collapsed preview.
     tool-details: string,
     // tool: command line; thinking: label
@@ -45,11 +46,24 @@ export struct ChatItem {
     tool-overridden: bool,
 }
 
+export struct DraftAttachment {
+    marker: string,
+    preview: image,
+    is-image: bool,
+}
+
+export struct DraftSelection {
+    anchor: int,
+    cursor: int,
+}
+
 export struct Thread {
     // Stable ThreadId; view state such as inline rename is keyed by it.
     id: string,
     title: string,
     agent: string,
+    agent-id: string,
+    agent-template: string,
     time: string,
     running: bool,
     // False once the chat owns an ACP session; the workspace is fixed then.
@@ -68,7 +82,7 @@ export struct ThreadGroup {
 }
 
 // `id` is the stable QueueEntryId; editing state must survive model updates.
-export struct Queued { id: string, text: string }
+export struct Queued { id: string, text: string, preview: string, screenshot-count: int }
 
 // One adapter session offered by the sidebar import picker.
 export struct ImportRow {
@@ -172,9 +186,14 @@ export struct TerminalGroupRow {
 
 // An ACP agent server: `command args` speaks ACP over stdio; `cli` is the agent itself.
 export struct AgentConfig {
-    // Stable provider id: "claude-code" | "codex" | "opencode".
+    // Stable connector ID and its template's display name.
     id: string,
     name: string,
+    name-entry: string,
+    template: string,
+    custom: bool,
+    archived: bool,
+    removable: bool,
     cli: string,
     cli-path: string,
     command: string,
@@ -239,18 +258,31 @@ export global Theme {
     out property <color> danger: pick(#f07178, #d33a3a, #ef7a68);
     out property <color> info: pick(#7cc7ff, #1b7fc4, #8cc4e8);
     out property <color> scrim: pick(#00000099, #1e222859, #00000099);
+
+    // Typography. UI chrome uses these tokens; the transcript and input
+    // content sizes are user-adjustable through Settings.
+    out property <string> font-sans: "Adwaita Sans";
+    out property <string> font-mono: "Adwaita Mono";
+    out property <length> font-size-xs: 10px;
+    out property <length> font-size-sm: 11px;
+    out property <length> font-size-md: 12px;
+    out property <length> font-size-lg: 13px;
+    out property <length> font-size-xl: 14px;
+    out property <length> font-size-2xl: 15px;
+    out property <length> font-size-3xl: 16px;
 }
 
 export global Settings {
     in-out property <int> scale-percent: 100;
+    in property <float> content-zoom: 1;
     in-out property <bool> git-manager-enabled: false;
     in-out property <int> thread-group-by: 0;
     in-out property <int> thread-sort-by: 1;
     in-out property <bool> thread-sort-ascending: false;
-    in-out property <length> chat-font: 13px;
-    in-out property <length> input-font: 14px;
-    in-out property <length> agent-font: 14px;
-    in-out property <length> user-font: 14px;
+    in-out property <length> chat-font: Theme.font-size-lg;
+    in-out property <length> input-font: Theme.font-size-xl;
+    in-out property <length> agent-font: Theme.font-size-xl;
+    in-out property <length> user-font: Theme.font-size-xl;
     in-out property <int> text-spacing-percent: 120;
     out property <float> text-spacing: text-spacing-percent / 100;
     in-out property <bool> thinking-expanded: false;

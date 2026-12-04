@@ -51,7 +51,7 @@ fn isolated_agent_path(profile: &Path, agent: AgentId) -> OsString {
     std::fs::create_dir_all(&bin).expect("isolated PATH directory");
     let managed = profile
         .join("managed/agents")
-        .join(agent.as_str())
+        .join(agent.template_key())
         .join(catalog::entry(agent).version);
     let mut dirs = vec![bin, managed.clone()];
     if agent == AgentId::Codex {
@@ -193,6 +193,7 @@ fn synthetic_claude_install_selects_persists_and_reloads() {
         command: FIXTURE.into(),
         args: "--mode basic".into(),
         env: String::new(),
+        ..Default::default()
     });
     let (archive, digest) = synthetic_claude_archive(scratch.path());
     let plan = claude_plan(&profile, &archive, &digest);
@@ -242,6 +243,7 @@ fn install_failure_preserves_settings_and_retry_succeeds() {
         command: FIXTURE.into(),
         args: "--mode basic".into(),
         env: String::new(),
+        ..Default::default()
     });
     let (archive, digest) = synthetic_claude_archive(scratch.path());
     let good = claude_plan(&profile, &archive, &digest);
@@ -303,6 +305,7 @@ fn failed_upgrade_keeps_the_persisted_version() {
         command: FIXTURE.into(),
         args: "--mode basic".into(),
         env: String::new(),
+        ..Default::default()
     });
     let (archive, digest) = synthetic_claude_archive(scratch.path());
     let good = claude_plan(&profile, &archive, &digest);
@@ -361,6 +364,7 @@ fn cancellation_keeps_settings_and_a_retry_installs() {
         command: FIXTURE.into(),
         args: "--mode basic".into(),
         env: String::new(),
+        ..Default::default()
     });
     let (archive, digest) = synthetic_claude_archive(scratch.path());
     let mut plan = claude_plan(&profile, &archive, &digest);
@@ -555,6 +559,7 @@ fn seed_reusable_opencode(profile: &Path) {
             command: command.display().to_string(),
             args: String::new(),
             env: String::new(),
+            ..Default::default()
         }],
     };
     state.managed = ManagedSettings {
@@ -768,7 +773,7 @@ fn npm_metadata(agent: &ureq::Agent, url: &str) -> Option<(String, String)> {
 fn live_managed_opencode_and_codex_install_and_initialize() {
     let scratch = scratch();
     for agent in [AgentId::OpenCode, AgentId::Codex] {
-        let profile = scratch.path().join(agent.as_str());
+        let profile = scratch.path().join(agent.template_key());
         std::fs::create_dir_all(&profile).expect("profile");
         let store = Store::new(profile.join("state.json"));
         let mut controller = Controller::load(Some(store), fixture_launch());

@@ -1,5 +1,5 @@
 import { ListView, ScrollView } from "std-widgets.slint";
-import { Theme, DiffFile } from "theme.slint";
+import { Theme, Settings, DiffFile } from "theme.slint";
 import { Icon, IconButton, Badge, Button, Divider, Field, Check } from "widgets.slint";
 import { GitDiffCard } from "diff.slint";
 
@@ -60,7 +60,7 @@ export global GitPanelModel {
 }
 
 component GitLabel inherits Text {
-    font-size: 11px;
+    font-size: Theme.font-size-sm;
     color: Theme.muted;
     vertical-alignment: center;
     overflow: elide;
@@ -92,7 +92,7 @@ component GitMenuLine inherits Rectangle {
         vertical-alignment: center;
         text: root.item.label;
         color: root.item.danger ? Theme.danger : Theme.text;
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
     }
     touch := TouchArea {
         enabled: root.item.enabled;
@@ -144,7 +144,7 @@ component GitFileLine inherits FocusScope {
         Text {
             text: root.file.name;
             color: Theme.text;
-            font-size: 12px;
+            font-size: Theme.font-size-md;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
@@ -180,7 +180,7 @@ component GitFileLine inherits FocusScope {
             label: "File actions";
             icon: @image-url("icons/more.svg");
             clicked => {
-                root.menu(root.file.key, { x: self.absolute-position.x, y: self.absolute-position.y + self.height });
+                root.menu(root.file.key, { x: self.absolute-position.x, y: self.absolute-position.y + self.height * Settings.content-zoom });
             }
         }
     }
@@ -216,7 +216,7 @@ component GitGroup inherits VerticalLayout {
         if root.files.length > 0: stage-group-button := Button {
             y: (parent.height - self.height) / 2;
             text: root.staged ? "Unstage all" : "Stage all";
-            font-size: 11px;
+            font-size: Theme.font-size-sm;
             height: 23px;
             subtle: true;
             enabled: !GitPanelModel.busy;
@@ -257,7 +257,7 @@ component GitViewTab inherits Rectangle {
         Text {
             text: root.title;
             color: root.active ? Theme.text : tab-touch.has-hover ? Theme.text : Theme.muted;
-            font-size: 12px;
+            font-size: Theme.font-size-md;
             font-weight: root.active ? 600 : 500;
             vertical-alignment: center;
         }
@@ -301,24 +301,24 @@ component GitHistoryLine inherits FocusScope {
         padding-right: 5px;
         spacing: 5px;
         Image { width: 48px; height: 48px; source: root.commit.graph; image-fit: contain; }
-        if root.selection-mode: GitLabel { text: root.commit.chosen ? "☑" : "☐"; font-size: 15px; color: Theme.accent; }
+        if root.selection-mode: GitLabel { text: root.commit.chosen ? "☑" : "☐"; font-size: Theme.font-size-2xl; color: Theme.accent; }
         VerticalLayout {
             horizontal-stretch: 1;
             alignment: center;
             spacing: 2px;
-            Text { text: root.commit.title; color: Theme.text; font-size: 12px; font-weight: 600; overflow: elide; }
+            Text { text: root.commit.title; color: Theme.text; font-size: Theme.font-size-md; font-weight: 600; overflow: elide; }
             GitLabel { text: root.commit.author + (root.commit.head ? " · HEAD" : "")
                     + (root.commit.refs != "" ? " · " + root.commit.refs : ""); }
         }
         if root.width >= 365px: GitLabel { text: root.commit.date; }
-        GitLabel { text: root.commit.short-id; font-family: "Adwaita Mono"; color: Theme.info; }
+        GitLabel { text: root.commit.short-id; font-family: Theme.font-mono; color: Theme.info; }
         GitActionIcon {
             y: (parent.height - self.height) / 2;
             label: "Commit actions";
             size: 24px;
             icon-size: 14px;
             icon: @image-url("icons/more.svg");
-            clicked => { root.menu({ x: self.absolute-position.x, y: self.absolute-position.y + self.height }); }
+            clicked => { root.menu({ x: self.absolute-position.x, y: self.absolute-position.y + self.height * Settings.content-zoom }); }
         }
     }
 }
@@ -338,6 +338,7 @@ component GitPreview inherits VerticalLayout {
         file: GitPanelModel.diff;
         label: GitPanelModel.diff-label;
         ask(from, to) => { root.ask(GitPanelModel.reference(from, to)); }
+        ask-reference(reference) => { root.ask(reference); }
         close => { GitPanelModel.action("close-diff", ""); }
     }
 }
@@ -395,8 +396,8 @@ export component GitPane inherits Rectangle {
     function menu(items: [GitMenuRow], target: string, point: Point) {
         root.menu-items = items;
         root.menu-target = target;
-        root.menu-x = clamp(point.x - root.absolute-position.x, 3px, max(3px, root.width - 211px));
-        let relative-y = point.y - root.absolute-position.y;
+        root.menu-x = clamp((point.x - root.absolute-position.x) / Settings.content-zoom, 3px, max(3px, root.width - 211px));
+        let relative-y = (point.y - root.absolute-position.y) / Settings.content-zoom;
         let menu-height = 8px + items.length * 28px;
         root.menu-y = relative-y + menu-height <= root.height ? relative-y : max(3px, relative-y - menu-height - 26px);
         menu-popup.show();
@@ -509,7 +510,7 @@ export component GitPane inherits Rectangle {
                         Text {
                             text: GitPanelModel.branch;
                             color: Theme.text;
-                            font-size: 12px;
+                            font-size: Theme.font-size-md;
                             font-weight: 600;
                             overflow: elide;
                             vertical-alignment: center;
@@ -552,7 +553,7 @@ export component GitPane inherits Rectangle {
                     text: "Sync";
                     y: (parent.height - self.height) / 2;
                     height: 28px;
-                    font-size: 11px;
+                    font-size: Theme.font-size-sm;
                     has-icon: root.width >= 265px;
                     icon: @image-url("icons/refresh.svg");
                     enabled: !GitPanelModel.busy && GitPanelModel.has-remote;
@@ -573,7 +574,7 @@ export component GitPane inherits Rectangle {
                             { label: "Apply latest stash", action: "apply-stash", enabled: GitPanelModel.has-stash && !GitPanelModel.busy },
                             { label: "Merge branch…", action: "merge", enabled: GitPanelModel.has-head && !GitPanelModel.busy },
                             { label: "Rebase onto…", action: "rebase", enabled: GitPanelModel.has-head && !GitPanelModel.busy, danger: true },
-                        ], "", { x: self.absolute-position.x, y: self.absolute-position.y + self.height });
+                        ], "", { x: self.absolute-position.x, y: self.absolute-position.y + self.height * Settings.content-zoom });
                     }
                 }
             }
@@ -588,7 +589,7 @@ export component GitPane inherits Rectangle {
                     Text {
                         text: "Commit message";
                         color: Theme.text;
-                        font-size: 12px;
+                        font-size: Theme.font-size-md;
                         font-weight: 600;
                         vertical-alignment: center;
                     }
@@ -621,7 +622,7 @@ export component GitPane inherits Rectangle {
                                 single-line: false;
                                 enabled: !GitPanelModel.busy;
                                 wrap: word-wrap;
-                                font-size: 12px;
+                                font-size: Theme.font-size-md;
                                 color: Theme.text;
                                 selection-background-color: Theme.selection-bg;
                                 selection-foreground-color: Theme.selection-fg;
@@ -640,7 +641,7 @@ export component GitPane inherits Rectangle {
                             y: 5px;
                             width: parent.width - 12px;
                             text: "Describe your changes…";
-                            font-size: 12px;
+                            font-size: Theme.font-size-md;
                             color: Theme.faint;
                             overflow: elide;
                             vertical-alignment: top;
@@ -684,7 +685,7 @@ export component GitPane inherits Rectangle {
                                 { label: "Commit and push", action: "commit-push", enabled: root.can-commit && GitPanelModel.has-remote },
                                 { label: "Commit all changes", action: "commit-all", enabled: GitPanelModel.change-count > 0 && !GitPanelModel.busy },
                                 { label: "Amend last commit", action: "amend", enabled: GitPanelModel.has-head && !GitPanelModel.busy },
-                            ], "", { x: self.absolute-position.x, y: self.absolute-position.y + self.height });
+                            ], "", { x: self.absolute-position.x, y: self.absolute-position.y + self.height * Settings.content-zoom });
                         }
                     }
                     if root.width >= 220px: Check {
@@ -753,7 +754,7 @@ export component GitPane inherits Rectangle {
                 single-line: false;
                 wrap: word-wrap;
                 text: GitPanelModel.notice;
-                font-size: 11px;
+                font-size: Theme.font-size-sm;
                 color: GitPanelModel.notice-error ? Theme.danger : Theme.info;
                 selection-background-color: Theme.selection-bg;
                 selection-foreground-color: Theme.selection-fg;
@@ -768,7 +769,7 @@ export component GitPane inherits Rectangle {
             Text {
                 text: GitPanelModel.loading ? "Loading repository…" : GitPanelModel.status;
                 color: Theme.muted;
-                font-size: 12px;
+                font-size: Theme.font-size-md;
                 wrap: word-wrap;
                 horizontal-alignment: center;
             }
@@ -848,7 +849,7 @@ export component GitPane inherits Rectangle {
                     Button {
                         y: (parent.height - self.height) / 2;
                         height: 25px;
-                        font-size: 11px;
+                        font-size: Theme.font-size-sm;
                         text: root.selecting ? "Cancel" : root.width < 265px ? "Select" : "Select commits";
                         clicked => { root.toggle-selection(); }
                     }
@@ -861,7 +862,7 @@ export component GitPane inherits Rectangle {
                             root.menu([
                                 { label: "Select commits to squash", action: "select-commits", enabled: true },
                                 { label: "Refresh history", action: "refresh", enabled: true },
-                            ], "", { x: self.absolute-position.x, y: self.absolute-position.y + self.height });
+                            ], "", { x: self.absolute-position.x, y: self.absolute-position.y + self.height * Settings.content-zoom });
                         }
                     }
                 }
@@ -900,7 +901,7 @@ export component GitPane inherits Rectangle {
                     spacing: 4px;
                     Text {
                         text: root.selected-commit.title;
-                        font-size: 13px;
+                        font-size: Theme.font-size-lg;
                         font-weight: 600;
                         color: Theme.text;
                         wrap: word-wrap;
@@ -910,14 +911,14 @@ export component GitPane inherits Rectangle {
                         spacing: 4px;
                         view-commit-button := Button {
                             text: "View changes";
-                            font-size: 11px;
+                            font-size: Theme.font-size-sm;
                             height: 25px;
                             clicked => { root.dispatch("commit-diff", root.commit-id); }
                         }
                         if root.width >= 310px: Button {
                             text: "Revert";
                             subtle: true;
-                            font-size: 11px;
+                            font-size: Theme.font-size-sm;
                             height: 25px;
                             enabled: !GitPanelModel.busy;
                             clicked => { GitPanelModel.action("revert", root.commit-id); }
@@ -925,7 +926,7 @@ export component GitPane inherits Rectangle {
                         if root.width >= 310px: Button {
                             text: "Cherry-pick";
                             subtle: true;
-                            font-size: 11px;
+                            font-size: Theme.font-size-sm;
                             height: 25px;
                             enabled: !GitPanelModel.busy;
                             clicked => { GitPanelModel.action("cherry", root.commit-id); }
@@ -1032,8 +1033,8 @@ export component GitConfirmation inherits Rectangle {
             content := VerticalLayout {
                 padding: 16px;
                 spacing: 10px;
-                Text { text: GitPanelModel.dialog-title; color: Theme.text; font-size: 16px; font-weight: 700; }
-                Text { text: GitPanelModel.dialog-description; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+                Text { text: GitPanelModel.dialog-title; color: Theme.text; font-size: Theme.font-size-3xl; font-weight: 700; }
+                Text { text: GitPanelModel.dialog-description; color: Theme.muted; font-size: Theme.font-size-md; wrap: word-wrap; }
                 if GitPanelModel.dialog-placeholder != "": Field {
                     text <=> GitPanelModel.dialog-input;
                     placeholder: GitPanelModel.dialog-placeholder;
@@ -1041,7 +1042,7 @@ export component GitConfirmation inherits Rectangle {
                 }
                 if GitPanelModel.dialog-error != "": Text {
                     text: GitPanelModel.dialog-error;
-                    font-size: 11px;
+                    font-size: Theme.font-size-sm;
                     color: Theme.danger;
                     wrap: word-wrap;
                 }

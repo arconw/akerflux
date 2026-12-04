@@ -278,7 +278,9 @@ impl Block {
 
 fn window_rect(item: &ItemRc) -> LogicalRect {
     let geometry = item.geometry();
-    LogicalRect::new(item.map_to_window(geometry.origin), geometry.size)
+    let origin = item.map_to_window(geometry.origin);
+    let far_corner = item.map_to_window(geometry.max());
+    LogicalRect::new(origin, (far_corner - origin).to_size())
 }
 
 fn focused_blocks(window: &Window) -> Vec<Block> {
@@ -323,13 +325,18 @@ fn hit_test(
     let adapter = WindowInner::from_pub(window).window_adapter();
     let styled = block.item.downcast::<StyledTextItem>()?;
     let scale = ScaleFactor::new(window.scale_factor());
-    let local = (point - block.rect.origin).to_point() * scale;
+    let size = block.item.geometry().size;
+    let offset = point - block.rect.origin;
+    let local = LogicalPoint::new(
+        offset.x * size.width / block.rect.size.width.max(1.0),
+        offset.y * size.height / block.rect.size.height.max(1.0),
+    ) * scale;
     let cache = adapter.renderer().text_layout_cache();
     let offset = byte_offset_under_cursor(
         scale,
         styled.as_pin_ref(),
         &block.item,
-        block.rect.size,
+        size,
         local,
         window,
         cache,
@@ -340,7 +347,7 @@ fn hit_test(
                 scale,
                 styled.as_pin_ref(),
                 &block.item,
-                block.rect.size,
+                size,
                 local,
                 window,
                 cache,

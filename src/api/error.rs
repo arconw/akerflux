@@ -167,3 +167,57 @@ impl Serialize for ApiError {
         state.end()
     }
 }
+
+#[derive(Debug)]
+pub enum ClientError {
+    Unavailable { endpoint: String, message: String },
+    Io(String),
+    Protocol(String),
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable { endpoint, message } => write!(
+                formatter,
+                "Akerflux host is not available at {endpoint}: {message}. Start it with `akerflux host start`."
+            ),
+            Self::Io(message) | Self::Protocol(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+/// One JSON-RPC error returned by the host.
+#[derive(Clone, Debug)]
+pub struct RpcFailure {
+    pub code: i32,
+    pub message: String,
+    pub machine: Option<String>,
+    pub data: Option<Box<Value>>,
+}
+
+impl RpcFailure {
+    #[must_use]
+    pub fn is_permission_denied(&self) -> bool {
+        self.code == -32001 || self.machine.as_deref() == Some("permission_denied")
+    }
+
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "code": self.code,
+            "message": self.message,
+            "data": self.data.as_deref()
+        })
+    }
+}
+
+impl fmt::Display for RpcFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RpcFailure {}

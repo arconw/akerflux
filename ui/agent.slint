@@ -11,13 +11,13 @@ component InfoRow inherits HorizontalLayout {
     Text {
         width: 76px;
         text: root.label;
-        font-size: 12px;
+        font-size: Theme.font-size-md;
         color: Theme.muted;
     }
     Text {
         text: root.value;
-        font-family: root.mono ? "Adwaita Mono" : "Adwaita Sans";
-        font-size: 12px;
+        font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+        font-size: Theme.font-size-md;
         color: Theme.text;
         wrap: char-wrap;
         horizontal-stretch: 1;
@@ -25,13 +25,14 @@ component InfoRow inherits HorizontalLayout {
 }
 
 component SectionTitle inherits Text {
-    font-size: 12px;
+    font-size: Theme.font-size-md;
     font-weight: 700;
     color: Theme.text;
 }
 
 export component AgentPane inherits ScrollView {
     in property <string> agent;
+    in property <string> agent-id;
     in property <[AgentConfig]> configs;
     in property <[ConfigOption]> config;
 
@@ -42,7 +43,7 @@ export component AgentPane inherits ScrollView {
 
         Text {
             text: root.agent == "" ? "No agent selected" : root.agent;
-            font-size: 16px;
+            font-size: Theme.font-size-3xl;
             font-weight: 700;
             color: Theme.text;
             overflow: elide;
@@ -53,7 +54,7 @@ export component AgentPane inherits ScrollView {
             SectionTitle { text: "Session configuration"; }
             if root.config.length == 0: Text {
                 text: "This adapter has not advertised any session configuration options.";
-                font-size: 12px;
+                font-size: Theme.font-size-md;
                 color: Theme.muted;
                 wrap: word-wrap;
             }
@@ -64,7 +65,7 @@ export component AgentPane inherits ScrollView {
                     spacing: 8px;
                     Text {
                         text: option.label;
-                        font-size: 12px;
+                        font-size: Theme.font-size-md;
                         font-weight: 600;
                         color: Theme.text;
                         vertical-alignment: center;
@@ -72,7 +73,7 @@ export component AgentPane inherits ScrollView {
                     }
                     if option.category != "": Text {
                         text: option.category;
-                        font-size: 10px;
+                        font-size: Theme.font-size-xs;
                         font-weight: 600;
                         color: Theme.faint;
                         vertical-alignment: center;
@@ -90,7 +91,7 @@ export component AgentPane inherits ScrollView {
                 }
                 if option.description != "": Text {
                     text: option.description;
-                    font-size: 11px;
+                    font-size: Theme.font-size-sm;
                     color: Theme.muted;
                     wrap: word-wrap;
                 }
@@ -102,7 +103,7 @@ export component AgentPane inherits ScrollView {
             spacing: 8px;
             SectionTitle { text: "ACP"; }
             for config in root.configs: VerticalLayout {
-                if config.name == root.agent: VerticalLayout {
+                if config.id == root.agent-id: VerticalLayout {
                     spacing: 8px;
                     InfoRow {
                         label: "Adapter";
@@ -123,7 +124,7 @@ export component AgentPane inherits ScrollView {
             }
             Text {
                 text: "ACP version and capabilities are unavailable in preview sessions.";
-                font-size: 12px;
+                font-size: Theme.font-size-md;
                 color: Theme.muted;
                 wrap: word-wrap;
             }
@@ -135,7 +136,7 @@ export component AgentPane inherits ScrollView {
             SectionTitle { text: "MCP"; }
             Text {
                 text: "Server information requires an ACP session.";
-                font-size: 12px;
+                font-size: Theme.font-size-md;
                 color: Theme.muted;
                 wrap: word-wrap;
             }

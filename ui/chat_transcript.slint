@@ -1,0 +1,579 @@
+import { Theme, Settings, Logic, ChatItem, ItemKind } from "theme.slint";
+import { Icon, IconButton, Badge, Divider } from "widgets.slint";
+
+export component TranscriptText inherits TextInput {
+    read-only: true;
+    single-line: false;
+    wrap: word-wrap;
+    line-height-factor: Settings.text-spacing + 0.05;
+    selection-background-color: Theme.selection-bg;
+    selection-foreground-color: Theme.selection-fg;
+}
+
+// "Show N more lines" / "Show less" toggle under a clipped block.
+component ExpandToggle inherits Rectangle {
+    in property <bool> expanded;
+    in property <int> hidden;
+    callback toggled;
+
+    height: 24px;
+    min-width: hl.preferred-width;
+    preferred-width: hl.preferred-width;
+
+    hl := HorizontalLayout {
+        spacing: 4px;
+        Icon {
+            y: (parent.height - self.height) / 2;
+            source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+            size: 12px;
+            colorize: ta.has-hover ? Theme.accent : Theme.faint;
+        }
+        Text {
+            text: root.expanded ? "Show less" : "Show " + root.hidden + (root.hidden == 1 ? " more line" : " more lines");
+            font-size: Theme.font-size-sm;
+            font-weight: 500;
+            color: ta.has-hover ? Theme.accent : Theme.faint;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+component UserMessage inherits Rectangle {
+    in property <ChatItem> item;
+    border-radius: 10px;
+    background: Theme.accent-soft;
+    border-width: 1px;
+    border-color: Theme.accent.with-alpha(22%);
+
+    VerticalLayout {
+        padding: 12px;
+        padding-left: 14px;
+        padding-top: 10px * Settings.text-spacing;
+        padding-bottom: self.padding-top;
+        spacing: 8px;
+        if root.item.screenshots.length > 0: FlexboxLayout {
+            spacing-horizontal: 8px;
+            spacing-vertical: 8px;
+            for picture in root.item.screenshots: Image {
+                source: picture;
+                width: 220px;
+                height: 140px;
+                image-fit: contain;
+                accessible-role: image;
+                accessible-label: "Screenshot";
+            }
+        }
+        if root.item.text != "": TranscriptText {
+            text: root.item.text;
+            font-size: Settings.user-font;
+            color: Theme.text;
+        }
+    }
+}
+
+export global MarkdownSelection {
+    callback pointer(PointerEventKind, Point, bool) -> string;
+    callback select-word(Point);
+    callback select-all;
+    callback copy;
+    callback clear;
+}
+
+component MarkdownText inherits StyledText {
+    in property <length> size: Settings.agent-font;
+    in property <color> text-color: Theme.text;
+    in property <string> family: "";
+    in property <string> alignment: "left";
+    default-font-size: root.size;
+    default-color: root.text-color;
+    default-font-family: root.family == "" ? Theme.font-sans : root.family;
+    horizontal-alignment: root.alignment == "center" ? center : root.alignment == "right" ? right : left;
+    link-color: Theme.accent;
+    selection-background-color: Theme.selection-bg;
+    selection-foreground-color: Theme.selection-fg;
+}
+
+component MarkdownBody inherits VerticalLayout {
+    in property <ChatItem> item;
+    padding-left: 2px;
+    padding-right: 2px;
+
+    pure function gap-before(index: int, kind: string) -> length {
+        if index == 0 { return 0px; }
+        let previous = root.item.blocks[index - 1].kind;
+        if kind == "heading" { return 18px; }
+        if kind == "list-item" { return previous == "list-item" ? 5px : 10px; }
+        return previous == "list-item" ? 13px : 11px;
+    }
+
+    for block[index] in root.item.blocks: VerticalLayout {
+        padding-top: root.gap-before(index, block.kind) * Settings.text-spacing;
+        padding-left: block.kind == "list-item" ? 12px : 0px;
+        if block.kind == "paragraph" || block.kind == "list-item": MarkdownText {
+            text: block.rich-text;
+        }
+        if block.kind == "heading": MarkdownText {
+            text: block.rich-text;
+            size: Settings.agent-font + (block.level == 1 ? 6px : block.level == 2 ? 4px : 2px);
+        }
+        if block.kind == "quote": quote := Rectangle {
+            border-radius: 6px;
+            background: Theme.panel;
+            HorizontalLayout {
+                Rectangle {
+                    width: 3px;
+                    background: Theme.border-strong;
+                }
+                VerticalLayout {
+                    padding: 8px;
+                    padding-top: 8px * Settings.text-spacing;
+                    padding-bottom: self.padding-top;
+                    MarkdownText {
+                        text: block.rich-text;
+                        text-color: Theme.muted;
+                    }
+                }
+            }
+        }
+        if block.kind == "code": Rectangle {
+            border-radius: 8px;
+            background: Theme.panel;
+            border-width: 1px;
+            border-color: Theme.border;
+            clip: true;
+            VerticalLayout {
+                padding: 10px;
+                padding-top: 10px * Settings.text-spacing;
+                padding-bottom: self.padding-top;
+                spacing: 6px * Settings.text-spacing;
+                if block.language != "": Text {
+                    text: block.language;
+                    font-family: Theme.font-mono;
+                    font-size: Theme.font-size-xs;
+                    color: Theme.faint;
+                }
+                MarkdownText {
+                    text: block.rich-text;
+                    family: Theme.font-mono;
+                    size: Settings.agent-font - 1px;
+                }
+            }
+        }
+        if block.kind == "table": Rectangle {
+            border-radius: 8px;
+            background: Theme.border;
+            clip: true;
+            GridLayout {
+                padding: 1px;
+                spacing: 1px;
+                for row in block.rows: Row {
+                    for cell in row.cells: table-cell := Rectangle {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        background: row.header ? Theme.surface : Theme.bg;
+                        VerticalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            padding-top: 8px * Settings.text-spacing;
+                            padding-bottom: self.padding-top;
+                            MarkdownText {
+                                text: cell.rich-text;
+                                alignment: cell.alignment;
+                                size: Settings.agent-font - 1px;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if block.kind == "rule": Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+    }
+}
+
+component AgentMessage inherits FocusScope {
+    in property <ChatItem> item;
+    in property <bool> streaming;
+    callback scroll-selection(length);
+    // Let streamed Markdown reflow within a two-line increment before moving the viewport.
+    property <length> height-step: 2 * Settings.agent-font * Settings.text-spacing;
+    preferred-height: root.streaming
+        ? ceil(body.preferred-height / root.height-step) * root.height-step
+        : body.preferred-height;
+    min-height: self.preferred-height;
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+
+    focus-lost => { MarkdownSelection.clear(); }
+    key-pressed(event) => {
+        if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt {
+            if event.text == "a" || event.text == "A" {
+                MarkdownSelection.select-all();
+                return accept;
+            }
+            if event.text == "c" || event.text == "C" {
+                MarkdownSelection.copy();
+                return accept;
+            }
+        }
+        return reject;
+    }
+
+    body := MarkdownBody {
+        height: self.preferred-height;
+        item: root.item;
+    }
+    selection-area := TouchArea {
+        height: body.height;
+        mouse-cursor: text;
+        pure function position() -> Point {
+            return {
+                x: self.absolute-position.x + self.mouse-x * Settings.content-zoom,
+                y: self.absolute-position.y + self.mouse-y * Settings.content-zoom,
+            };
+        }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.cancel {
+                MarkdownSelection.pointer(event.kind, self.position(), false);
+            } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                root.focus();
+                MarkdownSelection.pointer(event.kind, self.position(), event.modifiers.shift);
+            } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
+                let url = MarkdownSelection.pointer(event.kind, self.position(), false);
+                if url != "" { Platform.open-url(url); }
+            }
+        }
+        moved => {
+            if self.pressed { MarkdownSelection.pointer(PointerEventKind.move, self.position(), false); }
+        }
+        scroll-event(event) => {
+            if !self.pressed || event.delta-y == 0px { return reject; }
+            let pointer = self.position();
+            root.scroll-selection(event.delta-y);
+            MarkdownSelection.pointer(PointerEventKind.move, pointer, false);
+            return accept;
+        }
+        double-clicked => { MarkdownSelection.select-word(self.position()); }
+    }
+}
+
+component Thinking inherits Rectangle {
+    in property <ChatItem> item;
+    in property <bool> expanded;
+    callback toggled;
+    property <int> total: Logic.line-count(item.text);
+    property <int> hidden: max(0, total - Settings.thinking-lines);
+
+    VerticalLayout {
+        spacing: 4px * Settings.text-spacing;
+        HorizontalLayout {
+            spacing: 7px;
+            height: 22px;
+            if root.hidden > 0: Rectangle {
+                width: 12px;
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                    size: 12px;
+                    colorize: Theme.faint;
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggled(); }
+                }
+            }
+            Icon {
+                y: (parent.height - self.height) / 2;
+                source: @image-url("icons/sparkle.svg");
+                size: 13px;
+                colorize: Theme.accent;
+            }
+            Text {
+                text: root.item.title != "" ? root.item.title : "Thinking";
+                font-size: Settings.chat-font;
+                font-weight: 600;
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+            if root.item.meta != "": Text {
+                text: root.item.meta;
+                font-size: Settings.chat-font - 1px;
+                color: Theme.faint;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            // Left rail
+            Rectangle {
+                width: 2px;
+                border-radius: 1px;
+                background: Theme.border-strong;
+            }
+            VerticalLayout {
+                spacing: 2px * Settings.text-spacing;
+                TranscriptText {
+                    text: root.expanded || root.hidden == 0 ? root.item.text : Logic.head-lines(root.item.text, Settings.thinking-lines);
+                    font-size: Settings.chat-font;
+                    font-italic: true;
+                    color: Theme.muted;
+                }
+                if root.hidden > 0: ExpandToggle {
+                    expanded: root.expanded;
+                    hidden: root.hidden;
+                    toggled => { root.toggled(); }
+                }
+            }
+        }
+    }
+}
+
+component ToolCall inherits Rectangle {
+    in property <ChatItem> item;
+    in property <bool> expanded;
+    callback toggled;
+    property <int> total: Logic.line-count(item.tool-details);
+    property <int> hidden: max(0, total - Settings.tool-lines);
+    property <color> status-color: item.status == "ok" ? Theme.success : item.status == "failed" ? Theme.danger : Theme.warning;
+
+    border-radius: 9px;
+    background: Theme.panel;
+    border-width: 1px;
+    border-color: Theme.border;
+    clip: true;
+
+    VerticalLayout {
+        // Every call expands, even when it has input but no textual output.
+        Rectangle {
+            height: 34px;
+            background: Theme.surface;
+            header-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.toggled(); }
+            }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                    size: 12px;
+                    colorize: Theme.faint;
+                }
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    source: @image-url("icons/terminal.svg");
+                    size: 14px;
+                }
+                Text {
+                    text: root.item.title;
+                    font-family: Theme.font-mono;
+                    font-size: Settings.chat-font - 1px;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if root.item.meta != "": Text {
+                    text: root.item.meta;
+                    font-size: Theme.font-size-sm;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+                Badge {
+                    y: (parent.height - self.height) / 2;
+                    text: root.item.status == "ok" ? "done" : root.item.status;
+                    fg: root.status-color;
+                    bg: root.status-color.with-alpha(14%);
+                }
+            }
+        }
+        if root.expanded || root.item.tool-details != "": Divider { }
+        if root.expanded || root.item.tool-details != "": VerticalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 8px * Settings.text-spacing;
+            padding-bottom: (root.hidden > 0 ? 2px : 9px) * Settings.text-spacing;
+            spacing: 6px * Settings.text-spacing;
+            if root.expanded: VerticalLayout {
+                spacing: 3px * Settings.text-spacing;
+                Text {
+                    text: "Call";
+                    font-size: Theme.font-size-xs;
+                    font-weight: 600;
+                    color: Theme.faint;
+                }
+                TranscriptText {
+                    text: root.item.title;
+                    font-family: Theme.font-mono;
+                    font-size: Settings.chat-font - 1px;
+                    color: Theme.text;
+                }
+            }
+            if root.item.tool-details != "": TranscriptText {
+                text: root.expanded || root.hidden == 0 ? root.item.tool-details : Logic.head-lines(root.item.tool-details, Settings.tool-lines);
+                font-family: Theme.font-mono;
+                font-size: Settings.chat-font - 1px;
+                color: Theme.muted;
+            }
+            if root.expanded && root.item.tool-details == "": Text {
+                text: "No input or output was provided.";
+                font-size: Theme.font-size-sm;
+                color: Theme.faint;
+            }
+            if root.hidden > 0: ExpandToggle {
+                expanded: root.expanded;
+                hidden: root.hidden;
+                toggled => { root.toggled(); }
+            }
+        }
+    }
+}
+
+component PlanMessage inherits Rectangle {
+    in property <ChatItem> item;
+    border-radius: 9px;
+    background: Theme.panel;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding: 10px;
+        padding-top: 10px * Settings.text-spacing;
+        padding-bottom: self.padding-top;
+        spacing: 5px * Settings.text-spacing;
+        Text {
+            text: root.item.title;
+            font-size: Theme.font-size-sm;
+            font-weight: 700;
+            color: Theme.accent;
+        }
+        TranscriptText {
+            text: root.item.text;
+            font-family: Theme.font-mono;
+            font-size: Settings.chat-font - 1px;
+            color: Theme.muted;
+        }
+    }
+}
+
+component ErrorMessage inherits Rectangle {
+    in property <ChatItem> item;
+    border-radius: 9px;
+    background: Theme.danger.with-alpha(10%);
+    border-width: 1px;
+    border-color: Theme.danger.with-alpha(35%);
+
+    VerticalLayout {
+        padding: 10px;
+        padding-top: 10px * Settings.text-spacing;
+        padding-bottom: self.padding-top;
+        spacing: 3px * Settings.text-spacing;
+        Text {
+            text: root.item.title;
+            font-size: Theme.font-size-sm;
+            font-weight: 700;
+            color: Theme.danger;
+        }
+        TranscriptText {
+            text: root.item.text;
+            font-size: Settings.chat-font;
+            color: Theme.text;
+        }
+    }
+}
+
+component NoticeMessage inherits TranscriptText {
+    in property <ChatItem> item;
+    text: root.item.text;
+    font-size: Theme.font-size-sm;
+    color: Theme.faint;
+    horizontal-alignment: center;
+}
+
+component CompactedMarker inherits HorizontalLayout {
+    in property <ChatItem> item;
+    spacing: 10px;
+    height: 24px;
+    Rectangle { y: (parent.height - self.height) / 2; height: 1px; background: Theme.border; horizontal-stretch: 1; }
+    Icon {
+        y: (parent.height - self.height) / 2;
+        source: @image-url("icons/compact.svg");
+        size: 12px;
+        colorize: Theme.faint;
+    }
+    Text {
+        text: root.item.text;
+        font-size: Theme.font-size-sm;
+        color: Theme.faint;
+        vertical-alignment: center;
+    }
+    Rectangle { y: (parent.height - self.height) / 2; height: 1px; background: Theme.border; horizontal-stretch: 1; }
+}
+
+export component TranscriptRow inherits VerticalLayout {
+    in property <ChatItem> item;
+    in property <int> index;
+    in property <bool> last;
+    in property <bool> streaming;
+    in property <length> last-padding: 22px;
+    callback toggle-expanded(string, bool);
+    callback scroll-selection(length);
+
+    padding-top: root.index == 0 ? 22px : 0px;
+    padding-bottom: root.last ? root.last-padding : 16px * Settings.text-spacing;
+
+    transcript-row := VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            padding-left: 28px;
+            padding-right: 28px;
+            message-column := VerticalLayout {
+                min-width: 0px;
+                preferred-width: 824px;
+                max-width: 824px;
+                if root.item.kind == ItemKind.user: HorizontalLayout {
+                    alignment: end;
+                    UserMessage {
+                        min-width: 0px;
+                        max-width: 620px;
+                        item: root.item;
+                    }
+                }
+                if root.item.kind == ItemKind.agent: AgentMessage {
+                    item: root.item;
+                    streaming: root.streaming;
+                    scroll-selection(delta) => { root.scroll-selection(delta); }
+                }
+                if root.item.kind == ItemKind.thinking: Thinking {
+                    item: root.item;
+                    expanded: root.item.thinking-overridden
+                        ? root.item.thinking-expanded
+                        : Settings.thinking-expanded;
+                    toggled => { root.toggle-expanded("thinking", self.expanded); }
+                }
+                if root.item.kind == ItemKind.tool: ToolCall {
+                    item: root.item;
+                    expanded: root.item.tool-overridden
+                        ? root.item.tool-expanded
+                        : Settings.tool-expanded;
+                    toggled => { root.toggle-expanded("tool", self.expanded); }
+                }
+                if root.item.kind == ItemKind.plan: PlanMessage { item: root.item; }
+                if root.item.kind == ItemKind.error: ErrorMessage { item: root.item; }
+                if root.item.kind == ItemKind.notice: NoticeMessage { item: root.item; }
+                if root.item.kind == ItemKind.compacted: CompactedMarker { item: root.item; }
+            }
+        }
+    }
+}

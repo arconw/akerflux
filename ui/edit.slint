@@ -57,14 +57,14 @@ component DialogFrame inherits Rectangle {
                     horizontal-stretch: 1;
                     Text {
                         text: root.heading;
-                        font-size: 15px;
+                        font-size: Theme.font-size-2xl;
                         font-weight: 700;
                         color: Theme.text;
                         vertical-alignment: center;
                     }
                     Text {
                         text: root.description;
-                        font-size: 11px;
+                        font-size: Theme.font-size-sm;
                         color: Theme.muted;
                         vertical-alignment: center;
                     }
@@ -100,7 +100,7 @@ export component NewThreadDialog inherits DialogFrame {
 
     Text {
         text: "CLI";
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         font-weight: 600;
         color: Theme.faint;
     }
@@ -118,14 +118,14 @@ export component NewThreadDialog inherits DialogFrame {
         text: root.default-index >= 0 && root.default-index < root.agents.length
             ? "Default: " + root.agents[root.default-index]
             : "Set a default to preselect it next time.";
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         color: Theme.muted;
         wrap: word-wrap;
     }
 
     Text {
         text: "Workspace";
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         font-weight: 600;
         color: Theme.faint;
     }
@@ -134,7 +134,7 @@ export component NewThreadDialog inherits DialogFrame {
     }
     if root.error != "": Text {
         text: root.error;
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         color: Theme.danger;
         wrap: word-wrap;
     }
@@ -178,7 +178,7 @@ export component ThreadDialog inherits DialogFrame {
 
     Text {
         text: "Title";
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         font-weight: 600;
         color: Theme.faint;
     }
@@ -189,7 +189,7 @@ export component ThreadDialog inherits DialogFrame {
 
     Text {
         text: "CLI";
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         font-weight: 600;
         color: Theme.faint;
     }
@@ -219,13 +219,13 @@ export component ThreadDialog inherits DialogFrame {
                 horizontal-stretch: 1;
                 Text {
                     text: "Carry conversation context";
-                    font-size: 12px;
+                    font-size: Theme.font-size-md;
                     font-weight: 600;
                     color: Theme.text;
                 }
                 Text {
                     text: "Send the selected history to the new CLI before the first prompt.";
-                    font-size: 10px;
+                    font-size: Theme.font-size-xs;
                     color: Theme.muted;
                 }
             }
@@ -239,13 +239,13 @@ export component ThreadDialog inherits DialogFrame {
 
     if root.hint != "": Text {
         text: root.hint;
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         color: Theme.muted;
         wrap: word-wrap;
     }
     if root.error != "": Text {
         text: root.error;
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         color: Theme.danger;
         wrap: word-wrap;
     }
@@ -281,7 +281,7 @@ export component ForkDialog inherits DialogFrame {
 
     Text {
         text: "Title";
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         font-weight: 600;
         color: Theme.faint;
     }
@@ -292,7 +292,7 @@ export component ForkDialog inherits DialogFrame {
 
     Text {
         text: "CLI";
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         font-weight: 600;
         color: Theme.faint;
     }
@@ -309,7 +309,7 @@ export component ForkDialog inherits DialogFrame {
 
     Text {
         text: "Branch from";
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         font-weight: 600;
         color: Theme.faint;
     }
@@ -326,7 +326,7 @@ export component ForkDialog inherits DialogFrame {
 
     if root.error != "": Text {
         text: root.error;
-        font-size: 11px;
+        font-size: Theme.font-size-sm;
         color: Theme.danger;
         wrap: word-wrap;
     }

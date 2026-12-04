@@ -3,7 +3,7 @@
 use akerflux::acp::Launch;
 use akerflux::agents::AgentId;
 use akerflux::app::{ConfigControl, ConfigSelection, Controller, LaunchProvider};
-use akerflux::domain::{MessageKind, TurnOutcome};
+use akerflux::domain::{MessageKind, Screenshot, TurnOutcome};
 use akerflux::store::{AgentSetting, AgentSettings, PersistedState, Store, UiSettings};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -274,6 +274,54 @@ fn cancel_and_send_now_start_the_queued_entry_once() {
         .expect("user prompt");
     assert_eq!(last_user.text, "after");
     controller.shutdown();
+}
+
+#[test]
+fn screenshot_only_prompt_survives_queue_and_store() {
+    let dir = temp_dir();
+    let marker = dir.path().join("screenshot-marker");
+    let store = Store::new(dir.path().join("state.json"));
+    let launch = fixture_with_marker("cancel", marker.clone());
+    let mut controller = Controller::load(Some(store.clone()), launch.clone());
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "screenshots"));
+    assert!(controller.send(thread, "cancel me"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        !texts(controller, thread, MessageKind::Agent).is_empty()
+    });
+
+    use image::ImageEncoder as _;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+        .expect("encode synthetic screenshot");
+    let screenshot = Screenshot::from_png(&png);
+    assert_eq!(
+        controller.send_with_screenshots(thread, String::new(), vec![screenshot.clone()]),
+        Ok(true)
+    );
+    let entry = &controller.thread(thread).expect("thread").queue[0];
+    assert_eq!(entry.screenshots, [screenshot.clone()]);
+    assert!(controller.send_now(thread, entry.id));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        outcomes(controller, thread) == [TurnOutcome::Cancelled, TurnOutcome::Completed]
+    });
+    let log = std::fs::read_to_string(marker).expect("fixture log");
+    assert!(log.lines().any(|line| line == "prompt-blocks:image"));
+    assert!(log.lines().any(|line| line == "prompt-image:image/png"));
+    assert!(controller.save().expect("save transcript"));
+    controller.shutdown();
+
+    let restored = Controller::load(Some(store), launch);
+    let prompt = restored
+        .thread(thread)
+        .expect("thread")
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.kind == MessageKind::User)
+        .expect("screenshot prompt");
+    assert!(prompt.text.is_empty());
+    assert_eq!(prompt.screenshots, [screenshot]);
 }
 
 #[test]
@@ -606,6 +654,7 @@ fn production_launch_uses_saved_agent_fields() {
             command: FIXTURE.into(),
             args: "--mode launch-echo --marker-arg saved-args".into(),
             env: "AKERFLUX_FIXTURE_MARKER=saved-env".into(),
+            ..Default::default()
         }],
     };
     store.save(&state).expect("save agent settings");
@@ -622,6 +671,79 @@ fn production_launch_uses_saved_agent_fields() {
 }
 
 #[test]
+fn named_connectors_keep_separate_launch_settings_and_thread_bindings() {
+    use akerflux::agents::ConnectorTemplate;
+
+    let dir = temp_dir();
+    let store = Store::new(dir.path().join("state.json"));
+    let mut controller = Controller::production(Some(store.clone()));
+    let mut profiles = Vec::new();
+    for label in ["Private", "Teams"] {
+        let agent = controller
+            .create_connector(
+                ConnectorTemplate::ClaudeCode,
+                format!("Claude Code {label}"),
+            )
+            .expect("create named connector");
+        let mut settings = controller.agent_setting(agent).expect("new configuration");
+        settings.command = FIXTURE.into();
+        settings.args = format!("--mode launch-echo --marker-arg {label}-args");
+        settings.env = format!("AKERFLUX_FIXTURE_MARKER={label}-env");
+        controller.upsert_agent_setting(settings);
+        let thread = controller.create_thread(agent, workspace(&dir, label));
+        assert!(controller.send(thread, "launch"));
+        profiles.push((agent, thread, label));
+    }
+
+    for &(agent, thread, label) in &profiles {
+        let marker = format!("launch:{label}-args:{label}-env");
+        pump_until(&mut controller, TIMEOUT, |controller| {
+            controller.thread_state(thread) == "idle"
+                && joined(controller, thread, MessageKind::Agent).contains(&marker)
+        });
+        assert_eq!(
+            controller
+                .thread(thread)
+                .unwrap()
+                .current_segment()
+                .unwrap()
+                .agent,
+            agent
+        );
+        assert!(
+            !controller.remove_connector(agent),
+            "a bound connector can only be archived"
+        );
+    }
+    let (agent, thread, _) = profiles[1];
+    let mut settings = controller.agent_setting(agent).unwrap();
+    settings.name = "Claude Code Work".into();
+    controller.upsert_agent_setting(settings);
+    assert!(controller.archive_connector(agent, true));
+    controller.save().expect("persist connectors and chat");
+    controller.shutdown();
+
+    let mut controller = Controller::production(Some(store));
+    assert_eq!(controller.agent_settings().name(agent), "Claude Code Work");
+    assert!(!controller.agent_settings().available_for_new(agent));
+    assert_eq!(controller.thread(thread).unwrap().agent, agent);
+    let anchor = controller
+        .thread(thread)
+        .unwrap()
+        .latest_anchor()
+        .expect("completed turn");
+    let fork = controller
+        .fork(thread, "Work fork", agent, anchor)
+        .expect("reuse archived connector");
+    assert_eq!(controller.thread(fork).unwrap().agent, agent);
+    assert!(controller.send(fork, "verify archived launch"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, fork, MessageKind::Agent).contains("launch:Teams-args:Teams-env")
+    });
+    controller.shutdown();
+}
+
+#[test]
 fn edited_agent_fields_reach_the_next_chat_launch() {
     let dir = temp_dir();
     let mut controller = Controller::production(None);
@@ -631,6 +753,7 @@ fn edited_agent_fields_reach_the_next_chat_launch() {
         command: FIXTURE.into(),
         args: "--mode launch-echo --marker-arg edited-args".into(),
         env: "AKERFLUX_FIXTURE_MARKER=edited-env".into(),
+        ..Default::default()
     });
     let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "edited"));
     assert!(controller.send(thread, "launch"));
@@ -2247,6 +2370,54 @@ fn adapter_title_updates_an_untouched_chat() {
 }
 
 #[test]
+fn title_can_be_listed_after_the_first_turn_and_respects_a_manual_rename() {
+    let dir = temp_dir();
+    let mut controller = Controller::load(None, fixture("list-title"));
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "listed-title"));
+    controller
+        .edit_thread(thread, "New thread", AgentId::OpenCode, false)
+        .expect("save unchanged edit");
+    assert!(controller.send(thread, "hello"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller
+            .thread(thread)
+            .is_some_and(|thread| thread.title == "Listed title" && !thread.title_edited)
+    });
+
+    let local = controller.create_thread(AgentId::OpenCode, workspace(&dir, "local-title"));
+    assert!(controller.rename(local, "New thread"));
+    assert!(controller.send(local, "hello"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(local) == "idle"
+    });
+    let local = controller.thread(local).expect("thread");
+    assert_eq!(local.title, "New thread");
+    assert!(local.title_edited);
+    controller.shutdown();
+}
+
+#[test]
+fn queued_prompt_dispatches_before_background_title_lookup() {
+    let dir = temp_dir();
+    let marker = dir.path().join("queue-title-marker");
+    let mut controller = Controller::load(None, fixture_with_marker("list-title", marker.clone()));
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "queue-title"));
+    assert!(controller.send(thread, "first"));
+    assert!(controller.send(thread, "queued second"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(thread).is_some_and(|thread| {
+            thread.completed_turns.len() == 2 && thread.title == "Listed title"
+        })
+    });
+    let log = std::fs::read_to_string(marker).expect("fixture log");
+    assert!(
+        log.find("prompt:queued second").expect("queued prompt")
+            < log.find("session/list").expect("title lookup")
+    );
+    controller.shutdown();
+}
+
+#[test]
 fn local_rename_syncs_to_the_adapter_and_sticks() {
     let dir = temp_dir();
     let marker = dir.path().join("title-marker");
@@ -3597,12 +3768,13 @@ fn compaction_advertised_during_session_load_becomes_available() {
         controller.import_state().status() == "ready"
             && !controller.import_state().sessions.is_empty()
     });
-    let thread = controller.import_session(0).expect("import session");
-    assert!(controller.send(thread, "continue"));
+    let thread = controller
+        .select_import(0)
+        .expect("import and open session");
     wait_for_compaction_ready(&mut controller, thread);
     assert!(
-        joined(&controller, thread, MessageKind::Agent)
-            .contains("list-load-compact-reply:continue")
+        joined(&controller, thread, MessageKind::Agent).contains("history answer"),
+        "compaction becomes ready with the imported history before a local prompt"
     );
 
     controller
@@ -3612,7 +3784,7 @@ fn compaction_advertised_during_session_load_becomes_available() {
         controller.thread_state(thread) == "idle"
             && controller
                 .thread(thread)
-                .is_some_and(|thread| thread.completed_turns.len() == 2)
+                .is_some_and(|thread| thread.completed_turns.len() == 1)
     });
     assert_eq!(
         controller

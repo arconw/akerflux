@@ -9,6 +9,7 @@
 use crate::acp::wire::{
     ContentBlock, EmbeddedResource, EmbeddedResourceResource, ResourceLink, TextResourceContents,
 };
+use crate::domain::attachment::expanded_text;
 use crate::domain::{Message, MessageKind};
 use std::fs;
 use std::io::{self, Write};
@@ -38,22 +39,38 @@ pub fn context_text(messages: &[Message]) -> Option<String> {
             MessageKind::Agent => "Assistant",
             _ => continue,
         };
-        let text = message.text.trim();
-        if text.is_empty() {
+        if !message.has_content() {
             continue;
         }
-        entries.push((role, text));
+        let text = if message.attachments.is_empty() {
+            std::borrow::Cow::Borrowed(message.text.as_str())
+        } else {
+            expanded_text(&message.text, &message.attachments, true).into()
+        };
+        entries.push((role, text, message.screenshots.len()));
     }
     if entries.is_empty() {
         return None;
     }
 
     let mut body = String::new();
-    for (role, text) in entries {
+    for (role, text, screenshots) in entries {
+        let text = text.trim();
         body.push_str("## ");
         body.push_str(role);
         body.push_str("\n\n");
         body.push_str(text);
+        if screenshots > 0 {
+            if !text.is_empty() {
+                body.push('\n');
+            }
+            let label = if screenshots == 1 {
+                "screenshot"
+            } else {
+                "screenshots"
+            };
+            body.push_str(&format!("[{screenshots} {label} attached]"));
+        }
         body.push_str("\n\n");
     }
 

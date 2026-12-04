@@ -46,7 +46,7 @@ impl ManagedStatus {
     #[must_use]
     pub fn idle(agent: AgentId) -> Self {
         Self {
-            agent: agent.as_str().to_owned(),
+            agent: agent.as_str().into_owned(),
             state: "idle".into(),
             progress: 0,
             ..Default::default()
@@ -85,6 +85,7 @@ pub fn login_hint_for_command(agent: AgentId, command: &str) -> Option<String> {
             runtime.parent()?
         }
         AgentId::OpenCode | AgentId::ClaudeCode => path.parent()?,
+        AgentId::Connector { .. } => return None,
     };
     Some(login_hint_from_paths(agent, root, command))
 }
@@ -107,6 +108,7 @@ fn login_hint_from_paths(agent: AgentId, root: &Path, command: &str) -> String {
             let cli = shell_words::quote(&cli);
             format!("Run `{cli}` and sign in, then test the agent again.")
         }
+        AgentId::Connector { .. } => agent.login_hint().to_owned(),
     }
 }
 

@@ -1,602 +1,11 @@
-import { ListView, ScrollView } from "std-widgets.slint";
-import { Theme, Settings, Logic, ChatItem, ItemKind, Queued, Thread, ConfigOption } from "theme.slint";
+import { ListView } from "std-widgets.slint";
+import { Theme, Settings, Logic, ChatItem, ItemKind, Queued, Thread, ConfigOption, DraftAttachment, DraftSelection } from "theme.slint";
 import { Icon, IconButton, Button, Dropdown, Badge, Divider, Switch, VerticalScrollbar, NativePicker } from "widgets.slint";
 import { AgentColors } from "sidebar.slint";
+import { QueueRow } from "chat_queue.slint";
+import { TranscriptRow, TranscriptText, MarkdownSelection } from "chat_transcript.slint";
 
-component TranscriptText inherits TextInput {
-    read-only: true;
-    single-line: false;
-    wrap: word-wrap;
-    line-height-factor: Settings.text-spacing;
-    selection-background-color: Theme.selection-bg;
-    selection-foreground-color: Theme.selection-fg;
-}
-
-// "Show N more lines" / "Show less" toggle under a clipped block.
-component ExpandToggle inherits Rectangle {
-    in property <bool> expanded;
-    in property <int> hidden;
-    callback toggled;
-
-    height: 24px;
-    min-width: hl.preferred-width;
-    preferred-width: hl.preferred-width;
-
-    hl := HorizontalLayout {
-        spacing: 4px;
-        Icon {
-            y: (parent.height - self.height) / 2;
-            source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
-            size: 12px;
-            colorize: ta.has-hover ? Theme.accent : Theme.faint;
-        }
-        Text {
-            text: root.expanded ? "Show less" : "Show " + root.hidden + (root.hidden == 1 ? " more line" : " more lines");
-            font-size: 11px;
-            font-weight: 500;
-            color: ta.has-hover ? Theme.accent : Theme.faint;
-            vertical-alignment: center;
-        }
-    }
-
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.toggled(); }
-    }
-}
-
-component UserMessage inherits Rectangle {
-    in property <ChatItem> item;
-    border-radius: 10px;
-    background: Theme.accent-soft;
-    border-width: 1px;
-    border-color: Theme.accent.with-alpha(22%);
-
-    VerticalLayout {
-        padding: 12px;
-        padding-left: 14px;
-        padding-top: 10px * Settings.text-spacing;
-        padding-bottom: self.padding-top;
-        TranscriptText {
-            text: root.item.text;
-            font-size: Settings.user-font;
-            color: Theme.text;
-        }
-    }
-}
-
-export global MarkdownSelection {
-    callback pointer(PointerEventKind, Point, bool) -> string;
-    callback select-word(Point);
-    callback select-all;
-    callback copy;
-    callback clear;
-}
-
-component MarkdownText inherits StyledText {
-    in property <length> size: Settings.agent-font;
-    in property <color> text-color: Theme.text;
-    in property <string> family: "";
-    in property <string> alignment: "left";
-    default-font-size: root.size;
-    default-color: root.text-color;
-    default-font-family: root.family;
-    horizontal-alignment: root.alignment == "center" ? center : root.alignment == "right" ? right : left;
-    link-color: Theme.accent;
-    selection-background-color: Theme.selection-bg;
-    selection-foreground-color: Theme.selection-fg;
-}
-
-component MarkdownBody inherits VerticalLayout {
-    in property <ChatItem> item;
-    padding-left: 2px;
-    padding-right: 2px;
-
-    pure function gap-before(index: int, kind: string) -> length {
-        if index == 0 { return 0px; }
-        let previous = root.item.blocks[index - 1].kind;
-        if kind == "heading" { return 17px; }
-        if kind == "list-item" { return previous == "list-item" ? 3px : 8px; }
-        return previous == "list-item" ? 12px : 10px;
-    }
-
-    for block[index] in root.item.blocks: VerticalLayout {
-        padding-top: root.gap-before(index, block.kind) * Settings.text-spacing;
-        padding-left: block.kind == "list-item" ? 12px : 0px;
-        if block.kind == "paragraph" || block.kind == "list-item": MarkdownText {
-            text: block.rich-text;
-        }
-        if block.kind == "heading": MarkdownText {
-            text: block.rich-text;
-            size: Settings.agent-font + (block.level == 1 ? 6px : block.level == 2 ? 4px : 2px);
-        }
-        if block.kind == "quote": quote := Rectangle {
-            border-radius: 6px;
-            background: Theme.panel;
-            HorizontalLayout {
-                Rectangle {
-                    width: 3px;
-                    background: Theme.border-strong;
-                }
-                VerticalLayout {
-                    padding: 8px;
-                    padding-top: 8px * Settings.text-spacing;
-                    padding-bottom: self.padding-top;
-                    MarkdownText {
-                        text: block.rich-text;
-                        text-color: Theme.muted;
-                    }
-                }
-            }
-        }
-        if block.kind == "code": Rectangle {
-            border-radius: 8px;
-            background: Theme.panel;
-            border-width: 1px;
-            border-color: Theme.border;
-            clip: true;
-            VerticalLayout {
-                padding: 10px;
-                padding-top: 10px * Settings.text-spacing;
-                padding-bottom: self.padding-top;
-                spacing: 6px * Settings.text-spacing;
-                if block.language != "": Text {
-                    text: block.language;
-                    font-family: "Adwaita Mono";
-                    font-size: 10px;
-                    color: Theme.faint;
-                }
-                MarkdownText {
-                    text: block.rich-text;
-                    family: "Adwaita Mono";
-                    size: Settings.agent-font - 1px;
-                }
-            }
-        }
-        if block.kind == "table": Rectangle {
-            border-radius: 8px;
-            background: Theme.border;
-            clip: true;
-            GridLayout {
-                padding: 1px;
-                spacing: 1px;
-                for row in block.rows: Row {
-                    for cell in row.cells: table-cell := Rectangle {
-                        min-width: 0px;
-                        horizontal-stretch: 1;
-                        background: row.header ? Theme.surface : Theme.bg;
-                        VerticalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            padding-top: 8px * Settings.text-spacing;
-                            padding-bottom: self.padding-top;
-                            MarkdownText {
-                                text: cell.rich-text;
-                                alignment: cell.alignment;
-                                size: Settings.agent-font - 1px;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if block.kind == "rule": Rectangle {
-            height: 1px;
-            background: Theme.border;
-        }
-    }
-}
-
-component AgentMessage inherits FocusScope {
-    in property <ChatItem> item;
-    callback scroll-selection(length);
-    min-height: body.preferred-height;
-    preferred-height: body.preferred-height;
-    focus-on-click: false;
-    focus-on-tab-navigation: false;
-
-    focus-lost => { MarkdownSelection.clear(); }
-    key-pressed(event) => {
-        if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt {
-            if event.text == "a" || event.text == "A" {
-                MarkdownSelection.select-all();
-                return accept;
-            }
-            if event.text == "c" || event.text == "C" {
-                MarkdownSelection.copy();
-                return accept;
-            }
-        }
-        return reject;
-    }
-
-    body := MarkdownBody { item: root.item; }
-    selection-area := TouchArea {
-        mouse-cursor: text;
-        pure function position() -> Point {
-            return { x: self.absolute-position.x + self.mouse-x, y: self.absolute-position.y + self.mouse-y };
-        }
-        pointer-event(event) => {
-            if event.kind == PointerEventKind.cancel {
-                MarkdownSelection.pointer(event.kind, self.position(), false);
-            } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
-                root.focus();
-                MarkdownSelection.pointer(event.kind, self.position(), event.modifiers.shift);
-            } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
-                let url = MarkdownSelection.pointer(event.kind, self.position(), false);
-                if url != "" { Platform.open-url(url); }
-            }
-        }
-        moved => {
-            if self.pressed { MarkdownSelection.pointer(PointerEventKind.move, self.position(), false); }
-        }
-        scroll-event(event) => {
-            if !self.pressed || event.delta-y == 0px { return reject; }
-            let pointer = self.position();
-            root.scroll-selection(event.delta-y);
-            MarkdownSelection.pointer(PointerEventKind.move, pointer, false);
-            return accept;
-        }
-        double-clicked => { MarkdownSelection.select-word(self.position()); }
-    }
-}
-
-component Thinking inherits Rectangle {
-    in property <ChatItem> item;
-    in property <bool> expanded;
-    callback toggled;
-    property <int> total: Logic.line-count(item.text);
-    property <int> hidden: max(0, total - Settings.thinking-lines);
-
-    VerticalLayout {
-        spacing: 4px * Settings.text-spacing;
-        HorizontalLayout {
-            spacing: 7px;
-            height: 22px;
-            if root.hidden > 0: Rectangle {
-                width: 12px;
-                Icon {
-                    y: (parent.height - self.height) / 2;
-                    source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
-                    size: 12px;
-                    colorize: Theme.faint;
-                }
-                TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.toggled(); }
-                }
-            }
-            Icon {
-                y: (parent.height - self.height) / 2;
-                source: @image-url("icons/sparkle.svg");
-                size: 13px;
-                colorize: Theme.accent;
-            }
-            Text {
-                text: root.item.title != "" ? root.item.title : "Thinking";
-                font-size: Settings.chat-font;
-                font-weight: 600;
-                color: Theme.muted;
-                vertical-alignment: center;
-            }
-            if root.item.meta != "": Text {
-                text: root.item.meta;
-                font-size: Settings.chat-font - 1px;
-                color: Theme.faint;
-                vertical-alignment: center;
-            }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        HorizontalLayout {
-            spacing: 12px;
-            // Left rail
-            Rectangle {
-                width: 2px;
-                border-radius: 1px;
-                background: Theme.border-strong;
-            }
-            VerticalLayout {
-                spacing: 2px * Settings.text-spacing;
-                TranscriptText {
-                    text: root.expanded || root.hidden == 0 ? root.item.text : Logic.head-lines(root.item.text, Settings.thinking-lines);
-                    font-size: Settings.chat-font;
-                    font-italic: true;
-                    color: Theme.muted;
-                }
-                if root.hidden > 0: ExpandToggle {
-                    expanded: root.expanded;
-                    hidden: root.hidden;
-                    toggled => { root.toggled(); }
-                }
-            }
-        }
-    }
-}
-
-component ToolCall inherits Rectangle {
-    in property <ChatItem> item;
-    in property <bool> expanded;
-    callback toggled;
-    property <int> total: Logic.line-count(item.tool-details);
-    property <int> hidden: max(0, total - Settings.tool-lines);
-    property <color> status-color: item.status == "ok" ? Theme.success : item.status == "failed" ? Theme.danger : Theme.warning;
-
-    border-radius: 9px;
-    background: Theme.panel;
-    border-width: 1px;
-    border-color: Theme.border;
-    clip: true;
-
-    VerticalLayout {
-        // Every call expands, even when it has input but no textual output.
-        Rectangle {
-            height: 34px;
-            background: Theme.surface;
-            header-ta := TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.toggled(); }
-            }
-            HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                spacing: 8px;
-                Icon {
-                    y: (parent.height - self.height) / 2;
-                    source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
-                    size: 12px;
-                    colorize: Theme.faint;
-                }
-                Icon {
-                    y: (parent.height - self.height) / 2;
-                    source: @image-url("icons/terminal.svg");
-                    size: 14px;
-                }
-                Text {
-                    text: root.item.title;
-                    font-family: "Adwaita Mono";
-                    font-size: Settings.chat-font - 1px;
-                    color: Theme.text;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    horizontal-stretch: 1;
-                }
-                if root.item.meta != "": Text {
-                    text: root.item.meta;
-                    font-size: 11px;
-                    color: Theme.faint;
-                    vertical-alignment: center;
-                }
-                Badge {
-                    y: (parent.height - self.height) / 2;
-                    text: root.item.status == "ok" ? "done" : root.item.status;
-                    fg: root.status-color;
-                    bg: root.status-color.with-alpha(14%);
-                }
-            }
-        }
-        if root.expanded || root.item.tool-details != "": Divider { }
-        if root.expanded || root.item.tool-details != "": VerticalLayout {
-            padding-left: 12px;
-            padding-right: 12px;
-            padding-top: 8px * Settings.text-spacing;
-            padding-bottom: (root.hidden > 0 ? 2px : 9px) * Settings.text-spacing;
-            spacing: 6px * Settings.text-spacing;
-            if root.expanded: VerticalLayout {
-                spacing: 3px * Settings.text-spacing;
-                Text {
-                    text: "Call";
-                    font-size: 10px;
-                    font-weight: 600;
-                    color: Theme.faint;
-                }
-                TranscriptText {
-                    text: root.item.title;
-                    font-family: "Adwaita Mono";
-                    font-size: Settings.chat-font - 1px;
-                    color: Theme.text;
-                }
-            }
-            if root.item.tool-details != "": TranscriptText {
-                text: root.expanded || root.hidden == 0 ? root.item.tool-details : Logic.head-lines(root.item.tool-details, Settings.tool-lines);
-                font-family: "Adwaita Mono";
-                font-size: Settings.chat-font - 1px;
-                color: Theme.muted;
-            }
-            if root.expanded && root.item.tool-details == "": Text {
-                text: "No input or output was provided.";
-                font-size: 11px;
-                color: Theme.faint;
-            }
-            if root.hidden > 0: ExpandToggle {
-                expanded: root.expanded;
-                hidden: root.hidden;
-                toggled => { root.toggled(); }
-            }
-        }
-    }
-}
-
-component PlanMessage inherits Rectangle {
-    in property <ChatItem> item;
-    border-radius: 9px;
-    background: Theme.panel;
-    border-width: 1px;
-    border-color: Theme.border;
-
-    VerticalLayout {
-        padding: 10px;
-        padding-top: 10px * Settings.text-spacing;
-        padding-bottom: self.padding-top;
-        spacing: 5px * Settings.text-spacing;
-        Text {
-            text: root.item.title;
-            font-size: 11px;
-            font-weight: 700;
-            color: Theme.accent;
-        }
-        TranscriptText {
-            text: root.item.text;
-            font-family: "Adwaita Mono";
-            font-size: Settings.chat-font - 1px;
-            color: Theme.muted;
-        }
-    }
-}
-
-component ErrorMessage inherits Rectangle {
-    in property <ChatItem> item;
-    border-radius: 9px;
-    background: Theme.danger.with-alpha(10%);
-    border-width: 1px;
-    border-color: Theme.danger.with-alpha(35%);
-
-    VerticalLayout {
-        padding: 10px;
-        padding-top: 10px * Settings.text-spacing;
-        padding-bottom: self.padding-top;
-        spacing: 3px * Settings.text-spacing;
-        Text {
-            text: root.item.title;
-            font-size: 11px;
-            font-weight: 700;
-            color: Theme.danger;
-        }
-        TranscriptText {
-            text: root.item.text;
-            font-size: Settings.chat-font;
-            color: Theme.text;
-        }
-    }
-}
-
-component NoticeMessage inherits TranscriptText {
-    in property <ChatItem> item;
-    text: root.item.text;
-    font-size: 11px;
-    color: Theme.faint;
-    horizontal-alignment: center;
-}
-
-component CompactedMarker inherits HorizontalLayout {
-    in property <ChatItem> item;
-    spacing: 10px;
-    height: 24px;
-    Rectangle { y: (parent.height - self.height) / 2; height: 1px; background: Theme.border; horizontal-stretch: 1; }
-    Icon {
-        y: (parent.height - self.height) / 2;
-        source: @image-url("icons/compact.svg");
-        size: 12px;
-        colorize: Theme.faint;
-    }
-    Text {
-        text: root.item.text;
-        font-size: 11px;
-        color: Theme.faint;
-        vertical-alignment: center;
-    }
-    Rectangle { y: (parent.height - self.height) / 2; height: 1px; background: Theme.border; horizontal-stretch: 1; }
-}
-
-component QueueRow inherits Rectangle {
-    in property <Queued> entry;
-    in property <int> position;
-    in property <bool> editing;
-    callback send-now;
-    callback edit-start;
-    callback edit-cancel;
-    callback edit(string);
-    callback cancel;
-
-    height: 34px;
-    border-radius: 6px;
-    background: ta.has-hover ? Theme.hover : transparent;
-
-    ta := TouchArea { }
-
-    // Keep the editor usable when the queue model resets for an unrelated row.
-    init => {
-        if root.editing {
-            row-input.focus();
-            row-input.select-all();
-        }
-    }
-    changed editing => {
-        if root.editing {
-            row-input.focus();
-            row-input.select-all();
-        }
-    }
-
-    HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 4px;
-        spacing: 8px;
-        Text {
-            text: root.position + 1;
-            font-size: 11px;
-            font-weight: 700;
-            color: Theme.faint;
-            vertical-alignment: center;
-            width: 12px;
-        }
-        if !root.editing: Text {
-            text: root.entry.text;
-            font-size: 13px;
-            color: Theme.text;
-            vertical-alignment: center;
-            overflow: elide;
-            horizontal-stretch: 1;
-        }
-        row-input := TextInput {
-            visible: root.editing;
-            enabled: root.editing;
-            height: 24px;
-            font-size: 13px;
-            color: Theme.text;
-            selection-background-color: Theme.selection-bg;
-            selection-foreground-color: Theme.selection-fg;
-            vertical-alignment: center;
-            single-line: true;
-            horizontal-stretch: 1;
-            text: root.entry.text;
-            accepted => {
-                if self.text != "" { root.edit(self.text); }
-                else { root.edit-cancel(); }
-            }
-            key-pressed(event) => {
-                if event.text == Key.Escape {
-                    root.edit-cancel();
-                    return accept;
-                }
-                return reject;
-            }
-        }
-        Button {
-            y: (parent.height - self.height) / 2;
-            height: 24px;
-            subtle: true;
-            has-icon: true;
-            icon: @image-url("icons/send.svg");
-            text: "Send now";
-            font-size: 11px;
-            clicked => { root.send-now(); }
-        }
-        IconButton {
-            y: (parent.height - self.height) / 2;
-            size: 24px;
-            icon-size: 13px;
-            icon: @image-url("icons/pencil.svg");
-            clicked => { root.edit-start(); row-input.focus(); row-input.select-all(); }
-        }
-        IconButton {
-            y: (parent.height - self.height) / 2;
-            size: 24px;
-            icon-size: 13px;
-            icon: @image-url("icons/close.svg");
-            clicked => { root.cancel(); }
-        }
-    }
-}
+export { MarkdownSelection }
 
 component ConfigToggle inherits Rectangle {
     in property <ConfigOption> option;
@@ -616,70 +25,14 @@ component ConfigToggle inherits Rectangle {
         spacing: 7px;
         Text {
             text: root.option.label;
-            font-size: 12px;
-            color: Theme.faint;
+            font-size: Theme.font-size-md;
+            color: Theme.muted;
             vertical-alignment: center;
         }
         Switch {
             y: (parent.height - self.height) / 2;
             checked: root.option.checked;
             toggled(on) => { root.toggled(root.option.id, on); }
-        }
-    }
-}
-
-component TranscriptRow inherits VerticalLayout {
-    in property <ChatItem> item;
-    in property <int> index;
-    in property <bool> last;
-    in property <length> last-padding: 22px;
-    callback toggle-expanded(string, bool);
-    callback scroll-selection(length);
-
-    padding-top: root.index == 0 ? 22px : 0px;
-    padding-bottom: root.last ? root.last-padding : 16px * Settings.text-spacing;
-
-    transcript-row := VerticalLayout {
-        alignment: center;
-        HorizontalLayout {
-            alignment: center;
-            padding-left: 28px;
-            padding-right: 28px;
-            message-column := VerticalLayout {
-                min-width: 0px;
-                preferred-width: 824px;
-                max-width: 824px;
-                if root.item.kind == ItemKind.user: HorizontalLayout {
-                    alignment: end;
-                    UserMessage {
-                        min-width: 0px;
-                        max-width: 620px;
-                        item: root.item;
-                    }
-                }
-                if root.item.kind == ItemKind.agent: AgentMessage {
-                    item: root.item;
-                    scroll-selection(delta) => { root.scroll-selection(delta); }
-                }
-                if root.item.kind == ItemKind.thinking: Thinking {
-                    item: root.item;
-                    expanded: root.item.thinking-overridden
-                        ? root.item.thinking-expanded
-                        : Settings.thinking-expanded;
-                    toggled => { root.toggle-expanded("thinking", self.expanded); }
-                }
-                if root.item.kind == ItemKind.tool: ToolCall {
-                    item: root.item;
-                    expanded: root.item.tool-overridden
-                        ? root.item.tool-expanded
-                        : Settings.tool-expanded;
-                    toggled => { root.toggle-expanded("tool", self.expanded); }
-                }
-                if root.item.kind == ItemKind.plan: PlanMessage { item: root.item; }
-                if root.item.kind == ItemKind.error: ErrorMessage { item: root.item; }
-                if root.item.kind == ItemKind.notice: NoticeMessage { item: root.item; }
-                if root.item.kind == ItemKind.compacted: CompactedMarker { item: root.item; }
-            }
         }
     }
 }
@@ -698,6 +51,11 @@ export component ChatPane inherits Rectangle {
     in property <[Queued]> queue;
     in property <bool> right-visible;
     in property <bool> can-compact;
+    in property <bool> queue-paused;
+    in property <[DraftAttachment]> draft-attachments;
+    in-out property <string> draft-text;
+    in property <bool> file-hover;
+    in property <string> compact-disabled-reason;
     in property <string> workspace;
     in property <string> workspace-error;
 
@@ -713,6 +71,11 @@ export component ChatPane inherits Rectangle {
     in-out property <string> editing-queue;
 
     callback send(string) -> bool;
+    callback paste-attachment(int, int) -> int;
+    callback attach-files(int, int) -> int;
+    callback drop-files(data-transfer, DraftSelection) -> int;
+    callback remove-draft-attachment(string, DraftSelection) -> DraftSelection;
+    callback draft-edited;
     callback stop;
     callback fork;
     callback compact;
@@ -742,24 +105,44 @@ export component ChatPane inherits Rectangle {
     }
 
     function submit() {
-        if root.has-thread && input.text != "" && root.send(input.text) {
+        if root.has-thread && root.has-draft && root.send(input.text) {
             input.text = "";
         }
+    }
+    property <bool> has-draft: input.text != "";
+
+    function select-draft(anchor: int, cursor: int) {
+        input.focus();
+        input.set-selection-offsets(anchor, cursor);
+    }
+
+    public function receive-file-drop(data: data-transfer) -> bool {
+        let cursor = root.drop-files(data, {
+            anchor: input.anchor-position-byte-offset,
+            cursor: input.cursor-position-byte-offset,
+        });
+        if cursor < 0 { return false; }
+        root.select-draft(cursor, cursor);
+        return true;
     }
 
     function scroll-to-bottom() {
         transcript.content-y = min(0px, transcript.visible-height - transcript.content-height);
     }
 
-    function scroll-transcript(delta: length) {
-        transcript.content-y = clamp(transcript.content-y + delta,
-            min(0px, transcript.visible-height - transcript.content-height), 0px);
-        root.follow-bottom = root.at-bottom();
+    public function scroll-wheel(x: length, y: length, delta: length) -> bool {
+        if !root.transcript-overflows { return false; }
+        let origin = transcript.absolute-position;
+        let zoom = Settings.content-zoom;
+        if x < origin.x || x >= origin.x + transcript.visible-width * zoom
+            || y < origin.y || y >= origin.y + transcript.visible-height * zoom { return false; }
+        transcript-scrollbar.scroll-by(delta / zoom);
+        return true;
     }
 
     pure function at-bottom() -> bool {
         return transcript.content-y
-            - min(0px, transcript.visible-height - transcript.content-height) <= 8px;
+            - min(0px, transcript.visible-height - transcript.content-height) <= 0.5px;
     }
 
     // Following only happens when the user is already reading the tail.
@@ -769,22 +152,63 @@ export component ChatPane inherits Rectangle {
     property <int> item-count: items.length;
     property <length> transcript-height: transcript.content-height;
     property <length> transcript-viewport-height: transcript.visible-height;
-    changed item-count => { scroll-timer.running = true; }
+    property <length> transcript-offset: transcript.content-y;
+    property <bool> transcript-overflows: transcript-height > transcript-viewport-height;
+    property <bool> running: thread.running;
+    property <length> scrollbar-extent;
+    property <bool> measure-scrollbar: true;
+    function schedule-scrollbar-measurement() {
+        root.measure-scrollbar = true;
+        scroll-timer.running = true;
+    }
+    changed item-count => { root.schedule-scrollbar-measurement(); }
     // Coalesce streamed growth into one scroll adjustment per timer tick.
     changed transcript-height => { scroll-timer.running = true; }
-    changed transcript-viewport-height => { scroll-timer.running = true; }
-    changed active-thread-id => {
+    changed transcript-viewport-height => { root.schedule-scrollbar-measurement(); }
+    changed transcript-overflows => {
+        if root.transcript-overflows && root.scrollbar-extent <= root.transcript-viewport-height {
+            root.schedule-scrollbar-measurement();
+        }
+    }
+    changed running => { root.schedule-scrollbar-measurement(); }
+    changed transcript-offset => {
+        if follow-after-scroll.running { follow-after-scroll.restart(); }
+    }
+    public function open-transcript-tail() {
+        follow-after-scroll.stop();
         root.follow-bottom = true;
-        scroll-timer.running = true;
+        root.scrollbar-extent = 0px;
+        // Seek by index before the first layout estimates the transcript height.
+        if root.item-count > 0 {
+            transcript.ensure-row-visible(root.item-count - 1, ScrollBehavior.instant);
+        }
+        root.schedule-scrollbar-measurement();
+    }
+    follow-after-scroll := Timer {
+        interval: 200ms;
+        running: false;
+        triggered => {
+            self.stop();
+            root.follow-bottom = root.at-bottom();
+            if root.follow-bottom {
+                root.scroll-to-bottom();
+            }
+        }
     }
     scroll-timer := Timer {
         interval: 40ms;
         running: false;
         triggered => {
+            self.running = false;
             if root.follow-bottom && !transcript-scrollbar.dragging {
                 root.scroll-to-bottom();
             }
-            self.running = false;
+            // Slint estimates the extent from visible rows. Sample after content
+            // changes so walking past rows of different heights leaves the thumb size alone.
+            if root.measure-scrollbar {
+                root.scrollbar-extent = root.transcript-height;
+                root.measure-scrollbar = false;
+            }
         }
     }
 
@@ -798,7 +222,7 @@ export component ChatPane inherits Rectangle {
                 spacing: 8px;
                 Text {
                     text: root.thread.title;
-                    font-size: 13px;
+                    font-size: Theme.font-size-lg;
                     font-weight: 700;
                     color: Theme.text;
                     vertical-alignment: center;
@@ -829,8 +253,8 @@ export component ChatPane inherits Rectangle {
                                 width: parent.width;
                                 height: parent.height;
                                 text: root.workspace;
-                                font-family: "Adwaita Mono";
-                                font-size: 11px;
+                                font-family: Theme.font-mono;
+                                font-size: Theme.font-size-sm;
                                 color: Theme.muted;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -849,8 +273,8 @@ export component ChatPane inherits Rectangle {
                 Badge {
                     y: (parent.height - self.height) / 2;
                     text: root.thread.agent;
-                    fg: AgentColors.of(root.thread.agent);
-                    bg: AgentColors.of(root.thread.agent).with-alpha(14%);
+                    fg: AgentColors.of(root.thread.agent-template);
+                    bg: AgentColors.of(root.thread.agent-template).with-alpha(14%);
                 }
                 if root.thread.state == "running": Badge {
                     y: (parent.height - self.height) / 2;
@@ -892,6 +316,9 @@ export component ChatPane inherits Rectangle {
                     enabled: root.can-compact;
                     icon: @image-url("icons/compact.svg");
                     text: "Compact";
+                    Tooltip {
+                        text: @markdown("\{root.can-compact ? "Compact the conversation context" : root.compact-disabled-reason}");
+                    }
                     clicked => { root.compact(); }
                 }
                 IconButton {
@@ -913,7 +340,7 @@ export component ChatPane inherits Rectangle {
                 width: parent.width - 40px;
                 height: self.preferred-height;
                 text: root.workspace-error;
-                font-size: 11px;
+                font-size: Theme.font-size-sm;
                 color: Theme.danger;
             }
         }
@@ -927,7 +354,7 @@ export component ChatPane inherits Rectangle {
                 width: parent.width - 40px;
                 height: self.preferred-height;
                 text: root.startup-notice;
-                font-size: 11px;
+                font-size: Theme.font-size-sm;
                 color: Theme.danger;
             }
         }
@@ -952,7 +379,7 @@ export component ChatPane inherits Rectangle {
                     Text {
                         text: root.has-thread ? "Start a conversation with " + root.thread.agent
                             : "Create a thread to start";
-                        font-size: 14px;
+                        font-size: Theme.font-size-xl;
                         color: Theme.muted;
                         horizontal-alignment: center;
                     }
@@ -968,34 +395,53 @@ export component ChatPane inherits Rectangle {
                         item: it;
                         index: index;
                         last: index == root.items.length - 1;
-                        last-padding: root.thread.running ? 16px : 22px;
+                        streaming: self.last && root.running && root.activity == "";
+                        last-padding: root.thread.running && root.activity == "" ? 30px : 22px;
                         toggle-expanded(kind, expanded) => {
                             root.toggle-expanded(index, kind, expanded);
+                            root.schedule-scrollbar-measurement();
                         }
-                        scroll-selection(delta) => { root.scroll-transcript(delta); }
+                        scroll-selection(delta) => { transcript-scrollbar.scroll-by(delta); }
                     }
-                    scrolled => { root.follow-bottom = root.at-bottom(); }
+                    scrolled => {
+                        // A wheel step can reach the current limit before the
+                        // ListView measures the newly visible rows.
+                        if !root.follow-bottom && !follow-after-scroll.running && root.at-bottom() {
+                            root.follow-bottom = true;
+                            scroll-timer.start();
+                            return;
+                        }
+                        // Slint reports wheel input before smooth scrolling
+                        // reaches its destination.
+                        root.follow-bottom = false;
+                        if follow-after-scroll.running {
+                            follow-after-scroll.restart();
+                        } else {
+                            follow-after-scroll.start();
+                        }
+                    }
                 }
 
-                if root.thread.running && root.activity == "": HorizontalLayout {
-                    alignment: center;
-                    padding-left: 28px;
-                    padding-right: 28px;
-                    padding-bottom: 22px;
-                    VerticalLayout {
-                        max-width: 824px;
-                        horizontal-stretch: 1;
-                        height: 20px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            ActivityDot { y: (parent.height - self.height) / 2; }
-                            Text {
-                                text: root.thread.state == "cancelling" ? "Stopping…" : "Working…";
-                                font-size: Settings.chat-font;
-                                color: Theme.muted;
-                                vertical-alignment: center;
-                            }
-                        }
+            }
+            if root.thread.running && root.activity == "": working-badge := Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: max(0px, parent.height - self.height - 4px);
+                width: working-label.preferred-width;
+                height: 23px;
+                border-radius: 6px;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+                working-label := HorizontalLayout {
+                    spacing: 6px;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    ActivityDot { y: (parent.height - self.height) / 2; }
+                    Text {
+                        text: root.thread.state == "cancelling" ? "Stopping…" : "Working…";
+                        font-size: Theme.font-size-sm;
+                        color: Theme.muted;
+                        vertical-alignment: center;
                     }
                 }
             }
@@ -1004,12 +450,13 @@ export component ChatPane inherits Rectangle {
                 y: transcript.y;
                 height: transcript.visible-height;
                 content-height: transcript.content-height;
-                offset: transcript.content-y;
-                scroll-to(position) => {
-                    transcript.content-y = position * min(0px, transcript.visible-height - transcript.content-height);
-                    root.follow-bottom = position == 1;
+                thumb-extent: root.scrollbar-extent > self.height
+                    ? root.scrollbar-extent : self.content-height;
+                offset <=> transcript.content-y;
+                scrolled => {
+                    follow-after-scroll.stop();
+                    root.follow-bottom = root.at-bottom();
                 }
-                wheel(delta) => { root.scroll-transcript(delta); }
                 changed dragging => {
                     if !self.dragging && root.follow-bottom {
                         scroll-timer.running = true;
@@ -1018,7 +465,8 @@ export component ChatPane inherits Rectangle {
             }
             if root.activity != "": chat-progress := Rectangle {
                 x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
+                y: root.item-count == 0 ? (parent.height - self.height) / 2
+                    : max(0px, parent.height - self.height - 4px);
                 width: progress-content.preferred-width;
                 height: 34px;
                 border-radius: 8px;
@@ -1033,7 +481,7 @@ export component ChatPane inherits Rectangle {
                     ActivityDot { y: (parent.height - self.height) / 2; }
                     Text {
                         text: root.thread.state == "cancelling" ? "Stopping…" : root.activity;
-                        font-size: 13px;
+                        font-size: Theme.font-size-lg;
                         color: Theme.text;
                         vertical-alignment: center;
                     }
@@ -1063,7 +511,7 @@ export component ChatPane inherits Rectangle {
                     spacing: 8px;
                     Text {
                         text: root.permission-title;
-                        font-size: 12px;
+                        font-size: Theme.font-size-md;
                         font-weight: 700;
                         color: Theme.warning;
                         wrap: word-wrap;
@@ -1086,6 +534,7 @@ export component ChatPane inherits Rectangle {
 
             // Queue
             if root.queue.length > 0: Rectangle {
+                min-width: 0px;
                 border-radius: 10px;
                 background: Theme.panel;
                 border-width: 1px;
@@ -1104,27 +553,64 @@ export component ChatPane inherits Rectangle {
                             colorize: Theme.faint;
                         }
                         Text {
-                            text: "Queued · " + root.queue.length;
-                            font-size: 11px;
+                            text: (root.queue-paused ? "Queue paused · " : "Queued · ") + root.queue.length;
+                            font-size: Theme.font-size-sm;
                             font-weight: 600;
                             color: Theme.faint;
                             vertical-alignment: center;
                         }
-                    }
-                    for q[i] in root.queue: QueueRow {
-                        entry: q;
-                        position: i;
-                        editing: root.editing-queue == q.id;
-                        send-now => { root.queue-send-now(i); }
-                        edit-start => { root.editing-queue = q.id; }
-                        edit-cancel => { root.editing-queue = ""; }
-                        edit(text) => {
-                            root.queue-edit(i, text);
-                            root.editing-queue = "";
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.queue-paused && !root.thread.running: Button {
+                            height: 22px;
+                            subtle: true;
+                            text: "Resume";
+                            clicked => { root.queue-send-now(0); }
                         }
-                        cancel => {
-                            root.queue-cancel(i);
-                            if root.editing-queue == q.id { root.editing-queue = ""; }
+                    }
+                    Rectangle {
+                        min-width: 0px;
+                        height: min(142px, queue-rows.height);
+                        property <length> minimum-offset: queue-scrollbar.minimum-offset;
+                        changed minimum-offset => {
+                            if queue-viewport.content-y < self.minimum-offset {
+                                queue-viewport.content-y = self.minimum-offset;
+                            }
+                        }
+                        queue-viewport := Flickable {
+                            width: max(0px, parent.width - queue-scrollbar.width);
+                            height: parent.height;
+                            content-width: self.width;
+                            content-height: queue-rows.height;
+                            mouse-drag-pan-enabled: false;
+                            queue-rows := VerticalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: queue-viewport.width;
+                                height: self.preferred-height;
+                                spacing: 2px;
+                                for q[i] in root.queue: QueueRow {
+                                    entry: q;
+                                    position: i;
+                                    editing: root.editing-queue == q.id;
+                                    send-now => { root.queue-send-now(i); }
+                                    edit-start => { root.editing-queue = q.id; }
+                                    edit-cancel => { root.editing-queue = ""; }
+                                    edit(text) => {
+                                        root.queue-edit(i, text);
+                                        root.editing-queue = "";
+                                    }
+                                    cancel => {
+                                        root.queue-cancel(i);
+                                        if root.editing-queue == q.id { root.editing-queue = ""; }
+                                    }
+                                }
+                            }
+                        }
+                        queue-scrollbar := VerticalScrollbar {
+                            x: parent.width - self.width;
+                            height: parent.height;
+                            content-height: queue-viewport.content-height;
+                            offset <=> queue-viewport.content-y;
                         }
                     }
                 }
@@ -1136,7 +622,7 @@ export component ChatPane inherits Rectangle {
                 alignment: end;
                 usage-label := Text {
                     text: root.context-usage;
-                    font-size: 11px;
+                    font-size: Theme.font-size-sm;
                     color: Theme.muted;
                     vertical-alignment: center;
                     overflow: elide;
@@ -1148,7 +634,8 @@ export component ChatPane inherits Rectangle {
                 border-radius: 12px;
                 background: Theme.surface;
                 border-width: 1px;
-                border-color: input.has-focus ? Theme.accent.with-alpha(60%) : Theme.border-strong;
+                border-color: root.file-hover ? Theme.accent
+                    : input.has-focus ? Theme.accent.with-alpha(60%) : Theme.border-strong;
                 drop-shadow-blur: 16px;
                 drop-shadow-offset-y: 4px;
                 drop-shadow-color: Theme.dark ? #00000040 : #0000000f;
@@ -1158,6 +645,53 @@ export component ChatPane inherits Rectangle {
                     padding: 12px;
                     padding-bottom: 8px;
                     spacing: 10px;
+
+                    if root.draft-attachments.length > 0: FlexboxLayout {
+                        spacing-horizontal: 8px;
+                        spacing-vertical: 8px;
+                        for item in root.draft-attachments: draft-attachment := Rectangle {
+                            width: item.is-image ? 88px : 138px;
+                            height: item.is-image ? 64px : 34px;
+                            border-radius: 6px;
+                            clip: true;
+                            background: Theme.panel;
+                            if item.is-image: Image {
+                                width: parent.width;
+                                height: parent.height - 17px;
+                                source: item.preview;
+                                image-fit: contain;
+                                accessible-role: image;
+                                accessible-label: "Attached screenshot";
+                            }
+                            Text {
+                                x: 6px;
+                                y: item.is-image ? parent.height - 17px : 0px;
+                                width: parent.width - (item.is-image ? 12px : 34px);
+                                height: item.is-image ? 17px : parent.height;
+                                vertical-alignment: center;
+                                text: item.marker;
+                                color: Theme.text;
+                                font-size: Theme.font-size-xs;
+                                overflow: elide;
+                            }
+                            remove-attachment := IconButton {
+                                x: parent.width - self.width - 2px;
+                                y: item.is-image ? 2px : (parent.height - self.height) / 2;
+                                size: 20px;
+                                icon-size: 12px;
+                                icon: @image-url("icons/close.svg");
+                                accessible-role: button;
+                                accessible-label: "Remove " + item.marker;
+                                clicked => {
+                                    let selection = root.remove-draft-attachment(item.marker, {
+                                        anchor: input.anchor-position-byte-offset,
+                                        cursor: input.cursor-position-byte-offset,
+                                    });
+                                    root.select-draft(selection.anchor, selection.cursor);
+                                }
+                            }
+                        }
+                    }
 
                     composer-viewport := Rectangle {
                         height: max(Settings.input-font * 2.8, min(input.preferred-height, Settings.input-font * 18));
@@ -1172,8 +706,11 @@ export component ChatPane inherits Rectangle {
                                 input-scroll := Flickable {
                                     width: 100%;
                                     height: 100%;
+                                    content-width: self.width;
+                                    content-height: input.height;
                                     mouse-drag-pan-enabled: false;
                                     input := TextInput {
+                                        text <=> root.draft-text;
                                         x: 0;
                                         y: 0;
                                         width: max(40px, input-area.width - 10px);
@@ -1184,12 +721,31 @@ export component ChatPane inherits Rectangle {
                                         selection-foreground-color: Theme.selection-fg;
                                         wrap: word-wrap;
                                         line-height-factor: Settings.text-spacing;
+                                        page-height: input-scroll.height;
                                         single-line: false;
                                         enabled: root.has-thread;
                                         accessible-label: "Message input";
+                                        edited => { root.draft-edited(); }
+                                        property <length> line-height: (self.font-metrics.ascent
+                                            - self.font-metrics.descent) * self.line-height-factor;
+                                        cursor-position-changed(position) => {
+                                            composer-scrollbar.reveal(position.y, position.y + self.line-height);
+                                        }
                                         key-pressed(event) => {
                                             if event.text == Key.Return && !event.modifiers.shift {
                                                 root.submit();
+                                                return accept;
+                                            }
+                                            if event.text == Key.PageUp || event.text == Key.PageDown {
+                                                let distance = max(0px, self.page-height - self.line-height);
+                                                composer-scrollbar.scroll-by(event.text == Key.PageUp ? distance : -distance);
+                                            }
+                                            if !event.modifiers.alt && !event.modifiers.shift
+                                                && (event.modifiers.control || event.modifiers.meta)
+                                                && (event.text == "v" || event.text == "V") {
+                                                let cursor = root.paste-attachment(self.anchor-position-byte-offset, self.cursor-position-byte-offset);
+                                                if cursor == -1 { self.paste(); }
+                                                if cursor >= 0 { root.select-draft(cursor, cursor); }
                                                 return accept;
                                             }
                                             if event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
@@ -1204,10 +760,6 @@ export component ChatPane inherits Rectangle {
                                                     }
                                                     if event.text == "x" || event.text == "X" {
                                                         self.cut();
-                                                        return accept;
-                                                    }
-                                                    if event.text == "v" || event.text == "V" {
-                                                        self.paste();
                                                         return accept;
                                                     }
                                                     if event.text == "z" || event.text == "Z" {
@@ -1231,15 +783,8 @@ export component ChatPane inherits Rectangle {
                                 composer-scrollbar := VerticalScrollbar {
                                     x: parent.width - self.width;
                                     height: parent.height;
-                                    content-height: input.height;
-                                    offset: input-scroll.content-y;
-                                    scroll-to(position) => {
-                                        input-scroll.content-y = position * min(0px, input-scroll.height - input.height);
-                                    }
-                                    wheel(delta) => {
-                                        input-scroll.content-y = clamp(input-scroll.content-y + delta,
-                                            min(0px, input-scroll.height - input.height), 0px);
-                                    }
+                                    content-height: input-scroll.content-height;
+                                    offset <=> input-scroll.content-y;
                                 }
                                 if input.text == "": Text {
                                     x: 0;
@@ -1281,11 +826,11 @@ export component ChatPane inherits Rectangle {
                                     width: 30px;
                                     height: 30px;
                                     border-radius: 8px;
-                                    background: input.text == "" ? Theme.hover : send-ta.has-hover ? Theme.accent.brighter(8%) : Theme.accent;
+                                    background: !root.has-draft ? Theme.hover : send-ta.has-hover ? Theme.accent.brighter(8%) : Theme.accent;
                                     Icon {
                                         source: root.thread.running ? @image-url("icons/queue.svg") : @image-url("icons/send.svg");
                                         size: 15px;
-                                        colorize: input.text == "" ? Theme.faint : Theme.accent-fg;
+                                        colorize: !root.has-draft ? Theme.faint : Theme.accent-fg;
                                     }
                                     send-ta := TouchArea {
                                         mouse-cursor: pointer;
@@ -1303,6 +848,15 @@ export component ChatPane inherits Rectangle {
                         spacing-vertical: 4px;
                         cross-axis-alignment: center;
                         cross-axis-line-alignment: start;
+                        if root.has-thread: attach-file := IconButton {
+                            icon: @image-url("icons/paperclip.svg");
+                            accessible-role: button;
+                            accessible-label: "Attach files";
+                            clicked => {
+                                let cursor = root.attach-files(input.anchor-position-byte-offset, input.cursor-position-byte-offset);
+                                if cursor >= 0 { root.select-draft(cursor, cursor); }
+                            }
+                        }
                         for option in root.config-options: VerticalLayout {
                             if option.kind == "select": Dropdown {
                                 label: option.label;

@@ -143,6 +143,7 @@ impl Plan {
                     self.root.join("node_modules/@openai/codex/bin/codex.js"),
                 ];
             }
+            AgentId::Connector { .. } => unreachable!("only built-in agents have managed packages"),
         }
     }
 
@@ -367,7 +368,7 @@ pub fn install(
     drop(staging);
 
     let install = ManagedInstall {
-        agent: plan.agent.as_str().to_owned(),
+        agent: plan.agent.as_str().into_owned(),
         version: plan.version.clone(),
         dir: plan.root.display().to_string(),
         command: plan.command.display().to_string(),

@@ -11,7 +11,7 @@ use akerflux::domain::{MessageKind, ThreadId, TurnOutcome};
 use akerflux::store::Store;
 use akerflux::ui::{
     AgentConfig, AppBridge, AppWindow, ChatItem, ConfigOption, DiffFile, DiffLine, GitPanelModel,
-    ItemKind, MarkdownBlock, NativePicker, Settings,
+    ItemKind, MarkdownBlock, NativePicker, Settings, Thread,
 };
 use i_slint_backend_testing::ElementHandle;
 use i_slint_core::items::StyledTextItem;
@@ -169,10 +169,18 @@ fn git_workspace(root: &Path) -> PathBuf {
 #[test]
 fn slint_callbacks_cover_persistence_queue_edit_handoff_fork_and_diff() {
     i_slint_backend_testing::init_no_event_loop();
+    if std::env::var_os("AKERFLUX_TEST_SCREENSHOT_CLIPBOARD").is_some() {
+        clipboard_file_and_screenshot_attachments();
+        return;
+    }
 
+    working_badge_overlays_transcript();
+    file_drop_uses_the_draft_insertion_point();
     new_chat_picker_filters_agents_and_remembers_default();
+    named_connectors_in_the_chat_picker();
     session_options_are_available_before_the_first_prompt();
     composer_keyboard_shortcuts();
+    composer_long_text_attachment();
     composer_layout();
     right_panel_fills_the_window();
     sidebar_groups_and_sorts_threads();
@@ -187,9 +195,106 @@ fn slint_callbacks_cover_persistence_queue_edit_handoff_fork_and_diff() {
     compaction_shows_progress();
     markdown_selection_crosses_block_boundaries();
     markdown_selection_scrolls_while_pressed();
+    transcript_wheel_steps_accumulate_distance();
     transcript_scrolling_and_bottom_following();
+    streaming_transcript_reserves_tail_height();
     transcript_anchor_survives_history_insertions();
     large_transcript_keeps_delegates_bounded();
+}
+
+fn named_connectors_in_the_chat_picker() {
+    let dir = scratch();
+    let (ui, bridge) = window(Controller::load(None, fixture()));
+    assert!(ui.invoke_connector_added("claude-code".into(), "Claude Code Private".into()));
+    assert!(ui.invoke_connector_added("claude-code".into(), "Claude Code Teams".into()));
+    let rows = ui.get_agent_configs();
+    let private = rows.row_data(2).unwrap();
+    let teams = rows.row_data(3).unwrap();
+    assert_eq!(private.command, "claude-agent-acp");
+    assert_eq!(teams.command, private.command);
+    assert_ne!(private.id, teams.id);
+    assert!(
+        ui.get_agents()
+            .iter()
+            .any(|name| name == "Claude Code Teams")
+    );
+
+    ui.invoke_new_thread();
+    ui.set_new_thread_agent_index(3);
+    ui.set_new_thread_workspace(dir.path().to_str().unwrap().into());
+    ui.invoke_new_thread_submit();
+    let thread = bridge.controller.borrow().selection().unwrap();
+    assert_eq!(
+        bridge
+            .controller
+            .borrow()
+            .thread(thread)
+            .unwrap()
+            .agent
+            .as_str(),
+        teams.id.as_str()
+    );
+
+    ui.invoke_agent_edited(3, "name".into(), "Work".into());
+    assert_eq!(ui.get_threads().row_data(0).unwrap().agent, "Work");
+    ui.invoke_connector_archived(3, true);
+    assert!(!ui.get_agents().iter().any(|name| name == "Work"));
+    ui.invoke_connector_removed(3);
+    assert_eq!(rows.row_count(), 4, "a thread still uses this connector");
+
+    ui.window().set_size(LogicalSize::new(1360.0, 980.0));
+    ElementHandle::find_by_element_id(&ui, "Sidebar::settings-ta")
+        .next()
+        .expect("settings shortcut")
+        .mock_single_click(PointerEventButton::Left);
+    ElementHandle::find_by_element_id(&ui, "SettingsDialog::nav-ta")
+        .nth(2)
+        .expect("Agents page")
+        .mock_single_click(PointerEventButton::Left);
+    let add = ElementHandle::find_by_element_id(&ui, "AgentsPage::add-connector")
+        .next()
+        .expect("Add connector");
+    let rescan = ElementHandle::find_by_element_id(&ui, "AgentsPage::rescan-agents")
+        .next()
+        .expect("Rescan");
+    assert_eq!(add.absolute_position().y, rescan.absolute_position().y);
+
+    add.mock_single_click(PointerEventButton::Left);
+    let field = ElementHandle::find_by_element_id(&ui, "AgentsPage::connector-name")
+        .next()
+        .expect("connector name field");
+    let input = ElementHandle::find_by_element_id(&ui, "SingleLineInput::input")
+        .find(|input| input.absolute_position().y == field.absolute_position().y)
+        .expect("connector name text input");
+    let home_x = input.absolute_position().x;
+    field.mock_single_click(PointerEventButton::Left);
+    type_text(&ui, &"Connector name ".repeat(20));
+    assert!(input.absolute_position().x < home_x - 20.0);
+    key_event(&ui, Key::Home.into(), true);
+    key_event(&ui, Key::Home.into(), false);
+    assert!((input.absolute_position().x - home_x).abs() <= 1.0);
+    for _ in 0..100 {
+        key_event(&ui, Key::RightArrow.into(), true);
+        key_event(&ui, Key::RightArrow.into(), false);
+    }
+    assert!(input.absolute_position().x < home_x - 20.0);
+    for _ in 0..100 {
+        key_event(&ui, Key::LeftArrow.into(), true);
+        key_event(&ui, Key::LeftArrow.into(), false);
+    }
+    assert!((input.absolute_position().x - home_x).abs() <= 1.0);
+    add.mock_single_click(PointerEventButton::Left);
+
+    let mut delete_controls = ElementHandle::find_by_element_id(&ui, "AgentCard::delete-connector");
+    let delete = delete_controls
+        .next()
+        .expect("Delete connector on the unused card");
+    assert!(delete_controls.next().is_none());
+    delete.mock_single_click(PointerEventButton::Left);
+    assert_eq!(rows.row_count(), 3, "an unused connector can be removed");
+    ui.invoke_connector_archived(2, false);
+    assert!(ui.get_agents().iter().any(|name| name == "Work"));
+    bridge.controller.borrow_mut().shutdown();
 }
 
 fn new_chat_picker_filters_agents_and_remembers_default() {
@@ -662,6 +767,290 @@ fn composer_layout() {
     );
     assert!(scrollbar.size().height > 0.0);
     assert!(thumb.size().height < viewport.size().height);
+
+    let viewport_y = viewport.absolute_position().y;
+    let end_y = input.absolute_position().y;
+    assert!(
+        end_y < viewport_y,
+        "typing follows the caret past the first page"
+    );
+
+    viewport.scroll(0.0, 120.0);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    assert!(
+        input.absolute_position().y > end_y,
+        "the mouse wheel scrolls the draft"
+    );
+
+    for (key, expected_at_top) in [(Key::Home, true), (Key::End, false)] {
+        key_event(&ui, Key::Control.into(), true);
+        key_event(&ui, key.into(), true);
+        key_event(&ui, key.into(), false);
+        key_event(&ui, Key::Control.into(), false);
+        let expected = if expected_at_top { viewport_y } else { end_y };
+        assert!((input.absolute_position().y - expected).abs() <= 2.0);
+    }
+
+    key_event(&ui, Key::PageUp.into(), true);
+    key_event(&ui, Key::PageUp.into(), false);
+    assert!(
+        input.absolute_position().y > end_y,
+        "Page Up follows the caret"
+    );
+}
+
+fn working_badge_overlays_transcript() {
+    let ui = AppWindow::new().expect("headless Slint window");
+    ui.window().set_size(LogicalSize::new(1480.0, 900.0));
+    ui.set_current_thread(0);
+    ui.set_context_usage("108908 / 450000 tokens".into());
+    let mut row = Thread {
+        id: "thread-1".into(),
+        ..Default::default()
+    };
+    ui.set_threads(ModelRc::new(VecModel::from(vec![row.clone()])));
+    ui.set_items(ModelRc::new(VecModel::from(vec![ChatItem {
+        kind: ItemKind::User,
+        text: "A message in the transcript".into(),
+        ..Default::default()
+    }])));
+    let transcript = transcript_viewport(&ui);
+    let transcript_height = transcript.size().height;
+    row.running = true;
+    row.state = "running".into();
+    ui.set_threads(ModelRc::new(VecModel::from(vec![row])));
+    let badge = ElementHandle::find_by_element_id(&ui, "ChatPane::working-badge")
+        .next()
+        .expect("working badge");
+    let usage = ElementHandle::find_by_element_id(&ui, "ChatPane::usage-label")
+        .next()
+        .expect("token usage");
+    let bottom = transcript.absolute_position().y + transcript.size().height;
+    assert_eq!(transcript.size().height, transcript_height);
+    assert!(badge.absolute_position().y + badge.size().height <= bottom);
+    assert!(bottom <= usage.absolute_position().y);
+}
+
+fn file_drop_uses_the_draft_insertion_point() {
+    use i_slint_core::input::BackendDragEvent;
+    use i_slint_core::items::{AllowedDragActions, DragAction, DropEvent};
+
+    let dir = scratch();
+    let pdf = dir.path().join("notes #1.pdf");
+    let md = dir.path().join("notes.md");
+    std::fs::write(&pdf, "%PDF-1.4").unwrap();
+    std::fs::write(&md, "# Notes").unwrap();
+    let mut controller = Controller::load(None, fixture());
+    controller.create_thread(AgentId::OpenCode, dir.path());
+    let (ui, _bridge) = window(controller);
+    ui.window().set_size(LogicalSize::new(1480.0, 900.0));
+    let input = ElementHandle::find_by_element_id(&ui, "ChatPane::input")
+        .next()
+        .expect("composer");
+    input.mock_single_click(PointerEventButton::Left);
+    type_text(&ui, "before after");
+    for _ in 0..6 {
+        key_event(&ui, Key::LeftArrow.into(), true);
+        key_event(&ui, Key::LeftArrow.into(), false);
+    }
+
+    let mut event = DropEvent::default();
+    event.position = LogicalPosition::new(650.0, 500.0);
+    event.data.set_file_paths([pdf, md]);
+    event.proposed_action = DragAction::Move;
+    let allowed = AllowedDragActions {
+        copy: true,
+        move_: true,
+        link: false,
+    };
+    let window = WindowInner::from_pub(ui.window());
+    ui.set_new_thread_open(true);
+    assert_eq!(
+        window.process_drag_event(BackendDragEvent::Move {
+            event: event.clone(),
+            allowed
+        }),
+        None
+    );
+    ui.set_new_thread_open(false);
+    assert_eq!(
+        window.process_drag_event(BackendDragEvent::Move {
+            event: event.clone(),
+            allowed
+        }),
+        Some(DragAction::Copy)
+    );
+    assert_eq!(
+        window.process_drag_event(BackendDragEvent::Drop { event, allowed }),
+        Some(DragAction::Copy)
+    );
+    assert_eq!(ui.get_draft_attachments().row_count(), 2);
+    assert_eq!(
+        ui.get_draft_text(),
+        "before [file 1: notes #1.pdf] [file 2: notes.md] after"
+    );
+}
+
+// Run with a disposable display/clipboard. The clipboard backend is real
+// even though Slint dispatches the keyboard events through its test backend.
+fn clipboard_file_and_screenshot_attachments() {
+    use akerflux::domain::AttachmentContent;
+    let dir = scratch();
+    let path = dir.path().join("sample #1.pdf");
+    std::fs::write(&path, "%PDF-1.4").expect("synthetic PDF");
+    let log_path = dir.path().join("prompt.log");
+    let launch = {
+        let log_path = log_path.clone();
+        Arc::new(move |_| {
+            Ok(Launch::new(env!("CARGO_BIN_EXE_acp-fixture"))
+                .args(["--mode", "cancel", "--marker-file"])
+                .arg(log_path.as_os_str()))
+        })
+    };
+    let mut controller = Controller::load(None, launch);
+    let thread = controller.create_thread(AgentId::OpenCode, dir.path());
+    let (ui, bridge) = window(controller);
+    pump_until(&bridge, &ui, |_| ui.get_chat_activity().is_empty());
+
+    let mut clipboard = arboard::Clipboard::new().expect("disposable clipboard");
+    clipboard
+        .set()
+        .file_list(&[&path])
+        .expect("copy the PDF path");
+    let input = ElementHandle::find_by_element_id(&ui, "ChatPane::input")
+        .next()
+        .expect("composer input");
+    input.mock_single_click(PointerEventButton::Left);
+    type_text(&ui, "See the PDF:");
+    shortcut(&ui, 'v', false);
+    assert_eq!(ui.get_draft_attachments().row_count(), 1);
+    assert!(ui.get_draft_text().contains("[file 1: sample #1.pdf]"));
+
+    type_text(&ui, "then compare");
+    clipboard
+        .set_image(arboard::ImageData {
+            width: 2,
+            height: 1,
+            bytes: vec![255, 0, 0, 255, 0, 255, 0, 255].into(),
+        })
+        .expect("copy synthetic screenshot");
+    shortcut(&ui, 'v', false);
+    assert_eq!(ui.get_draft_attachments().row_count(), 2);
+    assert!(ui.get_draft_text().ends_with("[image 2] "));
+    ElementHandle::find_by_element_id(&ui, "ChatPane::remove-attachment")
+        .nth(1)
+        .expect("Remove image button")
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(ui.get_draft_attachments().row_count(), 1);
+    assert!(!ui.get_draft_text().contains("[image 2]"));
+    shortcut(&ui, 'v', false);
+    type_text(&ui, "\n");
+    wait_for_turns(&bridge, &ui, thread, 1);
+    assert_eq!(ui.get_draft_attachments().row_count(), 0);
+    let controller = bridge.controller.borrow();
+    let message = controller
+        .thread(thread)
+        .expect("thread")
+        .messages
+        .iter()
+        .find(|message| message.kind == MessageKind::User)
+        .expect("sent attachments");
+    assert!(message.text.contains("then compare [image 3]"));
+    assert_eq!(message.attachments.len(), 2);
+    assert!(
+        matches!(&message.attachments[0].content, AttachmentContent::File(file) if file == &path)
+    );
+    assert!(matches!(
+        message.attachments[1].content,
+        AttachmentContent::Image(_)
+    ));
+    let log = std::fs::read_to_string(log_path).expect("fixture log");
+    assert!(
+        log.lines()
+            .any(|line| line == "prompt-blocks:text,resource_link,text,image,text")
+    );
+    assert!(
+        log.lines()
+            .any(|line| line.ends_with("/sample%20%231.pdf:application/pdf"))
+    );
+}
+
+fn composer_long_text_attachment() {
+    use akerflux::domain::AttachmentContent;
+    let dir = scratch();
+    let store = Store::new(dir.path().join("state.json"));
+    let mut controller = Controller::load(Some(store.clone()), fixture());
+    let other = controller.create_thread(AgentId::OpenCode, dir.path());
+    let thread = controller.create_thread(AgentId::OpenCode, dir.path());
+    assert!(controller.send(thread, "cancel me"));
+    let (ui, bridge) = window(controller);
+    pump_until(&bridge, &ui, |controller| {
+        controller
+            .thread(thread)
+            .unwrap()
+            .messages
+            .iter()
+            .any(|message| message.kind == MessageKind::Agent)
+    });
+    assert!(
+        ElementHandle::find_by_element_id(&ui, "ThreadRow::agent-spinner")
+            .next()
+            .is_some()
+    );
+    let input = ElementHandle::find_by_element_id(&ui, "ChatPane::input")
+        .next()
+        .unwrap();
+    input.mock_single_click(PointerEventButton::Left);
+    type_text(&ui, "до XX после");
+    for _ in 0..6 {
+        key_event(&ui, Key::LeftArrow.into(), true);
+        key_event(&ui, Key::LeftArrow.into(), false);
+    }
+    key_event(&ui, Key::Shift.into(), true);
+    for _ in 0..2 {
+        key_event(&ui, Key::LeftArrow.into(), true);
+        key_event(&ui, Key::LeftArrow.into(), false);
+    }
+    key_event(&ui, Key::Shift.into(), false);
+
+    let pasted = "Long context\n".repeat(26);
+    WindowInner::from_pub(ui.window())
+        .context()
+        .platform()
+        .set_clipboard_text(&pasted, Clipboard::DefaultClipboard);
+    shortcut(&ui, 'v', false);
+    assert_eq!(ui.get_draft_text().as_str(), "до [long text 1] после");
+    assert_eq!(ui.get_draft_attachments().row_count(), 1);
+    assert_eq!(
+        input.accessible_value().as_deref(),
+        Some("до [long text 1] после")
+    );
+
+    bridge.controller.borrow_mut().select(other);
+    bridge.refresh(&ui);
+    assert_eq!(ui.get_draft_text().as_str(), "");
+    assert_eq!(ui.get_draft_attachments().row_count(), 0);
+    bridge.controller.borrow_mut().select(thread);
+    bridge.refresh(&ui);
+    assert_eq!(ui.get_draft_text().as_str(), "до [long text 1] после");
+    assert_eq!(ui.get_draft_attachments().row_count(), 1);
+
+    input.mock_single_click(PointerEventButton::Left);
+    type_text(&ui, "\n");
+    bridge.save().unwrap();
+    assert!(ui.get_draft_text().is_empty());
+    assert_eq!(ui.get_draft_attachments().row_count(), 0);
+    let state = store.load().expect("stored queue");
+    let queued = &state
+        .threads
+        .iter()
+        .find(|row| row.id == thread)
+        .unwrap()
+        .queue[0];
+    assert_eq!(queued.text, "до [long text 1] после");
+    assert!(
+        matches!(&queued.attachments[0].content, AttachmentContent::Text(text) if text.as_ref() == pasted)
+    );
 }
 
 fn right_panel_fills_the_window() {
@@ -783,14 +1172,106 @@ fn queue_edit_send_now_cancel_and_stop() {
                 .is_some_and(|thread| !thread.messages.is_empty())
     });
 
-    assert!(ui.invoke_send("first".into()));
+    let long = format!("\n first\n\n{}", "long-input".repeat(4096));
+    assert!(ui.invoke_send(long.clone().into()));
     assert!(ui.invoke_send("second".into()));
     bridge.refresh(&ui);
     assert_eq!(ui.get_queue().row_count(), 2);
-    assert_eq!(
-        ui.get_queue().row_data(0).expect("queued row").text,
-        "first"
+    assert_eq!(ui.get_queue().row_data(0).expect("queued row").text, long);
+    let preview = ui.get_queue().row_data(0).expect("queued row").preview;
+    assert!(preview.starts_with("first long-input") && preview.ends_with('…'));
+    ui.window().set_size(LogicalSize::new(810.0, 700.0));
+    let viewport = ElementHandle::find_by_element_id(&ui, "ChatPane::queue-viewport")
+        .next()
+        .expect("queue viewport");
+    let previews =
+        ElementHandle::find_by_element_id(&ui, "QueueRow::queue-preview").collect::<Vec<_>>();
+    assert_eq!(previews.len(), 2);
+    let first_offset = previews[0].absolute_position().y - viewport.absolute_position().y;
+    for index in 0..6 {
+        assert!(ui.invoke_send(format!("Extra queued message {index}").into()));
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(100));
+    let viewport = ElementHandle::find_by_element_id(&ui, "ChatPane::queue-viewport")
+        .next()
+        .expect("expanded queue viewport");
+    let rows = ElementHandle::find_by_element_id(&ui, "ChatPane::queue-rows")
+        .next()
+        .expect("all queue rows");
+    assert!(rows.size().height > viewport.size().height + 68.0);
+    let scrolled_first = ElementHandle::find_by_element_id(&ui, "QueueRow::queue-preview")
+        .next()
+        .expect("first row before scrolling");
+    let queue_position = viewport.absolute_position();
+    let pointer = LogicalPosition::new(queue_position.x + 16.0, queue_position.y + 16.0);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: pointer });
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: pointer,
+        delta_x: 0.0,
+        delta_y: -90.0,
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
+    assert!(
+        scrolled_first.absolute_position().y < viewport.absolute_position().y - 34.0,
+        "the long queue can scroll past the first row: row at {:?}, viewport at {:?}, size {:?}",
+        scrolled_first.absolute_position(),
+        viewport.absolute_position(),
+        viewport.size()
     );
+    for index in (2..8).rev() {
+        ui.invoke_queue_cancel(index);
+    }
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
+    let viewport = ElementHandle::find_by_element_id(&ui, "ChatPane::queue-viewport")
+        .next()
+        .expect("queue shrunk back to two rows");
+    let first = ElementHandle::find_by_element_id(&ui, "QueueRow::queue-preview")
+        .next()
+        .expect("first preview is still present");
+    assert!(
+        (first.absolute_position().y - viewport.absolute_position().y - first_offset).abs() <= 1.0,
+        "shrinking the queue restores the first row to its original position"
+    );
+    assert!(first.size().width >= 80.0, "the preview has room for text");
+
+    let bounds = viewport.absolute_position();
+    for id in [
+        "send-now-button",
+        "edit-queue-button",
+        "cancel-queue-button",
+    ] {
+        let buttons =
+            ElementHandle::find_by_element_id(&ui, &format!("QueueRow::{id}")).collect::<Vec<_>>();
+        assert_eq!(buttons.len(), 2);
+        for button in buttons {
+            let position = button.absolute_position();
+            let size = button.size();
+            assert!(
+                size.width >= 24.0 && size.height >= 24.0,
+                "{id} has a usable hit area"
+            );
+            assert!(
+                position.x >= bounds.x && position.y >= bounds.y,
+                "{id} starts inside the queue viewport"
+            );
+            assert!(
+                position.x + size.width <= bounds.x + viewport.size().width + 1.0
+                    && position.y + size.height <= bounds.y + viewport.size().height + 1.0,
+                "{id} stays inside the queue viewport"
+            );
+        }
+    }
+
+    let first_id = ui.get_queue().row_data(0).expect("first queued row").id;
+    ElementHandle::find_by_element_id(&ui, "QueueRow::edit-queue-button")
+        .next()
+        .expect("first Edit button")
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(ui.get_editing_queue(), first_id);
+    key_event(&ui, Key::Escape.into(), true);
+    key_event(&ui, Key::Escape.into(), false);
+    assert!(ui.get_editing_queue().is_empty());
 
     ui.invoke_queue_edit(1, "second edited".into());
     assert_eq!(
@@ -805,10 +1286,15 @@ fn queue_edit_send_now_cancel_and_stop() {
         );
     }
 
-    ui.invoke_queue_cancel(0);
-    bridge.refresh(&ui);
+    ElementHandle::find_by_element_id(&ui, "QueueRow::cancel-queue-button")
+        .next()
+        .expect("first Cancel button")
+        .mock_single_click(PointerEventButton::Left);
     assert_eq!(ui.get_queue().row_count(), 1);
-    ui.invoke_queue_send_now(0);
+    ElementHandle::find_by_element_id(&ui, "QueueRow::send-now-button")
+        .next()
+        .expect("first Send now button")
+        .mock_single_click(PointerEventButton::Left);
     pump_until(&bridge, &ui, |controller| {
         controller.thread_state(thread) == "idle"
             && controller
@@ -1095,7 +1581,10 @@ fn selected_workspace_git_diff() {
         .expect("chat draft")
         .accessible_value()
         .expect("draft text");
-    assert_eq!(draft.trim(), ui.invoke_diff_reference(0, 0, 0).as_str());
+    assert_eq!(
+        draft.trim(),
+        ui.get_diff_files().row_data(0).unwrap().path.as_str()
+    );
     ui.window().set_size(LogicalSize::new(1480.0, 900.0));
 
     let toggle_git_manager = || {
@@ -1250,6 +1739,11 @@ fn file_diff_scrollbar_tracks_the_pointer() {
     let ui = AppWindow::new().expect("headless Slint window");
     ui.window().set_size(LogicalSize::new(1480.0, 900.0));
     ui.set_right_tab(1);
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "thread-1".into(),
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
     let files = Rc::new(VecModel::from(
         [67, 1, 48, 3, 16, 29, 2, 9, 3, 1]
             .into_iter()
@@ -1257,14 +1751,16 @@ fn file_diff_scrollbar_tracks_the_pointer() {
             .map(|(index, count)| DiffFile {
                 path: format!("file-{index}.txt").into(),
                 body: vec!["changed"; count].join("\n").into(),
-                lines: ModelRc::new(VecModel::from(vec![
-                    DiffLine {
-                        kind: 1,
-                        text: "changed".into(),
-                        ..Default::default()
-                    };
-                    count
-                ])),
+                lines: ModelRc::new(VecModel::from(
+                    (1..=count)
+                        .map(|line| DiffLine {
+                            kind: 1,
+                            new_no: line.to_string().into(),
+                            text: "changed".into(),
+                            ..Default::default()
+                        })
+                        .collect::<Vec<_>>(),
+                )),
                 ..Default::default()
             })
             .collect::<Vec<_>>(),
@@ -1301,6 +1797,37 @@ fn file_diff_scrollbar_tracks_the_pointer() {
         viewport.size(),
         sections.size(),
     );
+    viewport.scroll(0.0, -180.0);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
+    let header = element("FileSection::header");
+    assert!((header.absolute_position().y - view_top).abs() <= 1.0);
+    let header_ask = element("FileSection::ask-button");
+    header_ask.mock_single_click(PointerEventButton::Left);
+    assert_eq!(ui.get_draft_text().as_str(), "file-0.txt ");
+    let visible_row = ElementHandle::find_by_element_type_name(&ui, "DiffRow")
+        .find(|row| row.absolute_position().y >= view_top + header.size().height + 2.0)
+        .expect("visible row in the scrolled file");
+    let row_position = visible_row.absolute_position();
+    ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(row_position.x + 120.0, row_position.y + 3.0),
+    });
+    let ask_line = element("DiffBody::ask-line");
+    let line = ask_line
+        .accessible_label()
+        .expect("line Ask label")
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    assert!(line > 1 && line <= 67);
+    ask_line.mock_single_click(PointerEventButton::Left);
+    assert_eq!(
+        ui.get_draft_text().as_str(),
+        format!("file-0.txt file-0.txt:{line} ")
+    );
+    viewport.scroll(0.0, 1_000_000.0);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
     ui.window().dispatch_event(WindowEvent::PointerPressed {
         position: pointer(0.0),
         button: PointerEventButton::Left,
@@ -1574,18 +2101,48 @@ fn transcript_scrolling_and_bottom_following() {
         (transcript_bottom(&ui) - (view_bottom - 34.0)).abs() <= 4.0,
         "a new thread opens its tail"
     );
+    let thumb = ElementHandle::find_by_element_id(&ui, "VerticalScrollbar::thumb")
+        .next()
+        .expect("transcript thumb");
+
+    let tail = transcript_bottom(&ui);
+    let pointer_x = view.x + viewport.size().width / 2.0;
+    let pointer_y = view.y + viewport.size().height / 2.0;
+    assert!(ui.invoke_scroll_chat_wheel(pointer_x, pointer_y, 120.0));
+    assert!(
+        transcript_bottom(&ui) > tail + 50.0,
+        "a regular wheel step moves before the animation clock advances"
+    );
+    assert!(ui.invoke_scroll_chat_wheel(pointer_x, pointer_y, -120.0));
+    settle_transcript(&ui, &bridge);
+    viewport.scroll(0.0, 4.0);
+    settle_transcript(&ui, &bridge);
+    assert!(
+        transcript_bottom(&ui) > tail + 2.0,
+        "a small wheel movement leaves the bottom while the chat is idle"
+    );
+    let near_bottom = visible_transcript_anchor(&ui, &viewport);
+    assert!(ui.invoke_send("near the bottom".into()));
+    wait_for_turns(&bridge, &ui, thread, 2);
+    settle_transcript(&ui, &bridge);
+    assert!(
+        (visible_transcript_anchor(&ui, &viewport) - near_bottom).abs() <= 1.0,
+        "a small upward scroll also disables following the next reply"
+    );
+    let thumb_height = thumb.size().height;
 
     viewport.scroll(0.0, 900.0);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
     settle_transcript(&ui, &bridge);
     let anchored = visible_transcript_anchor(&ui, &viewport);
+    assert!((thumb.size().height - thumb_height).abs() <= 1.0);
     assert!(
         anchored.is_finite() && transcript_bottom(&ui) > view_bottom,
         "the transcript scrolled away from the bottom"
     );
 
     assert!(ui.invoke_send("anchor".into()));
-    wait_for_turns(&bridge, &ui, thread, 2);
+    wait_for_turns(&bridge, &ui, thread, 3);
     settle_transcript(&ui, &bridge);
 
     let moved = visible_transcript_anchor(&ui, &viewport);
@@ -1604,7 +2161,7 @@ fn transcript_scrolling_and_bottom_following() {
     );
 
     assert!(ui.invoke_send("follow".into()));
-    wait_for_turns(&bridge, &ui, thread, 3);
+    wait_for_turns(&bridge, &ui, thread, 4);
     settle_transcript(&ui, &bridge);
     let view = viewport.absolute_position();
     let view_bottom = view.y + viewport.size().height;
@@ -1612,6 +2169,87 @@ fn transcript_scrolling_and_bottom_following() {
         (transcript_bottom(&ui) - (view_bottom - 34.0)).abs() <= 4.0,
         "streaming follows the tail while the user is at the bottom"
     );
+}
+
+fn transcript_wheel_steps_accumulate_distance() {
+    let (ui, _bridge) = window(Controller::load(None, fixture()));
+    ui.window().set_size(LogicalSize::new(1360.0, 720.0));
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "wheel-test".into(),
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
+    let text = "A line of chat history\n".repeat(150);
+    ui.set_items(ModelRc::new(VecModel::from(vec![ChatItem {
+        kind: ItemKind::Notice,
+        text: text.into(),
+        ..Default::default()
+    }])));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(100));
+    let viewport = transcript_viewport(&ui);
+    let view = viewport.absolute_position();
+    let x = view.x + viewport.size().width / 2.0;
+    let y = view.y + viewport.size().height / 2.0;
+    assert!(ui.invoke_scroll_chat_wheel(x, y, 100000.0));
+    let start = transcript_bottom(&ui);
+    assert!(!ui.invoke_scroll_chat_wheel(view.x - 2.0, y, -120.0));
+    for (count, delta) in [(1, 120.0), (4, 30.0), (8, 15.0)] {
+        for _ in 0..count {
+            assert!(ui.invoke_scroll_chat_wheel(x, y, -delta));
+        }
+    }
+    let after = transcript_bottom(&ui);
+    assert!((start - after - 360.0).abs() <= 1.0);
+    assert!(ui.invoke_scroll_chat_wheel(x, y, 360.0));
+    assert!((transcript_bottom(&ui) - start).abs() <= 1.0);
+}
+
+fn streaming_transcript_reserves_tail_height() {
+    let (ui, _bridge) = window(Controller::load(None, fixture()));
+    ui.window().set_size(LogicalSize::new(1200.0, 700.0));
+    ui.global::<Settings>().set_text_spacing_percent(160);
+    let threads = Rc::new(VecModel::from(vec![Thread {
+        id: "streaming".into(),
+        running: true,
+        state: "running".into(),
+        ..Default::default()
+    }]));
+    ui.set_threads(ModelRc::from(threads.clone()));
+    ui.set_current_thread(0);
+
+    let reply = |text| ChatItem {
+        id: "streaming-reply".into(),
+        kind: ItemKind::Agent,
+        blocks: ModelRc::new(VecModel::from(vec![MarkdownBlock {
+            kind: "paragraph".into(),
+            rich_text: slint::StyledText::from_plain_text(text),
+            ..Default::default()
+        }])),
+        ..Default::default()
+    };
+    let items = Rc::new(VecModel::from(vec![reply("One line")]));
+    ui.set_items(ModelRc::from(items.clone()));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(100));
+    let item = ElementHandle::find_by_element_type_name(&ui, "AgentMessage")
+        .next()
+        .expect("streaming reply");
+    let reserved = item.size().height;
+
+    items.set_row_data(0, reply("One line\nTwo lines"));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(100));
+    assert!((item.size().height - reserved).abs() <= 1.0);
+
+    items.set_row_data(0, reply("One line\nTwo lines\nThree lines"));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(100));
+    let expanded = item.size().height;
+    assert!(expanded > reserved);
+
+    let mut thread = threads.row_data(0).expect("streaming thread");
+    thread.running = false;
+    thread.state = "idle".into();
+    threads.set_row_data(0, thread);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(100));
+    assert!(item.size().height < expanded);
 }
 
 fn markdown_selection_crosses_block_boundaries() {
@@ -2026,8 +2664,9 @@ fn large_transcript_keeps_delegates_bounded() {
         "bottom delegates stay bounded: {bottom}"
     );
     let view = viewport.absolute_position();
+    let tail_offset = transcript_bottom(&ui) - (view.y + viewport.size().height - 34.0);
     assert!(
-        (transcript_bottom(&ui) - (view.y + viewport.size().height - 34.0)).abs() <= 4.0,
-        "the bottom stays reachable after scrolling through a large transcript"
+        tail_offset.abs() <= 4.0,
+        "the bottom stays reachable after scrolling through a large transcript: {tail_offset}px from the tail"
     );
 }

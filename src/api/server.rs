@@ -26,6 +26,8 @@ const MAX_CONNECTIONS: usize = 64;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EVENT_QUEUE_BYTES: usize = 512 * 1024;
+// A diff response includes both the body and its lines, plus JSON escaping and line metadata.
+const MAX_RESPONSE_BYTES: usize = 16 * crate::git_diff::MAX_DIFF_BYTES;
 const EVENT_RETENTION: usize = 256;
 const MAX_SCOPES: usize = 64;
 
@@ -115,7 +117,12 @@ impl Peer {
             self.closed = true;
             return;
         };
-        if self.write.len().saturating_add(line.len()) > MAX_WRITE_BYTES {
+        let limit = if self.write.is_empty() {
+            MAX_RESPONSE_BYTES
+        } else {
+            MAX_WRITE_BYTES
+        };
+        if self.write.len().saturating_add(line.len()) > limit {
             self.closed = true;
             return;
         }
@@ -174,15 +181,30 @@ struct CompletedCheck {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Fingerprints {
-    threads: BTreeMap<u64, String>,
+    threads: BTreeMap<u64, ThreadFingerprint>,
     selection: Option<u64>,
     agents: String,
     preferences: String,
     import: String,
     permissions: BTreeMap<u64, String>,
     configs: BTreeMap<u64, String>,
-    diffs: BTreeMap<u64, String>,
+    diffs: BTreeMap<u64, Option<DiffFingerprint>>,
     plugins: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ThreadFingerprint {
+    metadata: Value,
+    message_count: usize,
+    transcript_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffFingerprint {
+    workspace: PathBuf,
+    revision: u64,
+    loading: bool,
+    error: Option<String>,
 }
 
 impl Fingerprints {
@@ -193,7 +215,29 @@ impl Fingerprints {
             .map(|thread| {
                 (
                     thread.id.get(),
-                    serde_json::to_string(thread).unwrap_or_default(),
+                    ThreadFingerprint {
+                        metadata: json!({
+                            "title": thread.title,
+                            "title_edited": thread.title_edited,
+                            "workspace": thread.workspace,
+                            "agent": thread.agent,
+                            "updated_at": thread.updated_at,
+                            "segments": thread.segments,
+                            "active_segment": thread.active_segment,
+                            "completed_turns": thread.completed_turns,
+                            "branch": thread.branch,
+                            "handoff": thread.handoff,
+                            "queue": queue_json(&thread.queue),
+                            "status": thread.status,
+                            "active_turn": thread.active_turn(),
+                            "pending_send_now": thread.pending_send_now,
+                            "dispatch_paused": thread.dispatch_paused,
+                        }),
+                        // History replay and appended messages grow the list.
+                        // Updates to existing messages advance the revision.
+                        message_count: thread.messages.len(),
+                        transcript_revision: controller.transcript_content_revision(thread.id),
+                    },
                 )
             })
             .collect();
@@ -219,8 +263,12 @@ impl Fingerprints {
                     thread.id.get(),
                     controller
                         .diff_snapshot(thread.id)
-                        .and_then(|snapshot| serde_json::to_string(snapshot).ok())
-                        .unwrap_or_default(),
+                        .map(|snapshot| DiffFingerprint {
+                            workspace: thread.workspace.clone(),
+                            revision: snapshot.revision,
+                            loading: snapshot.loading,
+                            error: snapshot.error.clone(),
+                        }),
                 )
             })
             .collect();
@@ -470,24 +518,29 @@ impl ApiServer {
         self.next_seq
     }
 
-    /// Injects the current revocable grant into each built-in ACP launch
+    /// Injects the current revocable grant into each ACP launch
     /// context. Every ACP launch is marked as an agent caller so the CLI never
     /// falls back to ambient owner-token discovery; a caller without a grant
     /// gets no token and therefore only default-deny access.
     pub fn apply_launch_environment(&self, controller: &mut Controller) {
-        for spec in agents::SPECS {
-            let mut env = vec![
-                ("AKERFLUX_ENDPOINT".to_owned(), self.endpoint.clone()),
-                ("AKERFLUX_CALLER".to_owned(), "agent".to_owned()),
-                (
-                    "AKERFLUX_PROFILE".to_owned(),
-                    self.profile.dir().display().to_string(),
-                ),
-            ];
-            if let Some(grant) = self.grants.active_injected_for_agent(spec.id.as_str()) {
-                env.push(("AKERFLUX_GRANT".to_owned(), grant.token.clone()));
+        controller.set_default_agent_launch_env(vec![
+            ("AKERFLUX_ENDPOINT".to_owned(), self.endpoint.clone()),
+            ("AKERFLUX_CALLER".to_owned(), "agent".to_owned()),
+            (
+                "AKERFLUX_PROFILE".to_owned(),
+                self.profile.dir().display().to_string(),
+            ),
+        ]);
+        let ids = controller.agent_settings().ids().collect::<Vec<_>>();
+        for agent in ids {
+            if let Some(grant) = self.grants.active_injected_for_agent(&agent.as_str()) {
+                controller.set_agent_launch_env(
+                    agent,
+                    vec![("AKERFLUX_GRANT".into(), grant.token.clone())],
+                );
+            } else {
+                controller.clear_agent_launch_env(agent);
             }
-            controller.set_agent_launch_env(spec.id, env);
         }
     }
 
@@ -840,26 +893,16 @@ impl ApiServer {
                     .optional_u64("timeout_ms")?
                     .unwrap_or(8000)
                     .clamp(1, 120_000);
-                let spec = agents::SPECS
-                    .iter()
-                    .find(|spec| spec.id == agent)
-                    .expect("known agents have a spec");
                 let setting = controller
-                    .agent_settings()
-                    .agents
-                    .iter()
-                    .find(|setting| setting.id == agent.as_str());
-                let (command, args, env) = setting.map_or(
-                    (spec.command.to_owned(), spec.args.to_owned(), String::new()),
-                    |setting| {
-                        (
-                            setting.command.clone(),
-                            setting.args.clone(),
-                            setting.env.clone(),
-                        )
-                    },
-                );
-                Ok((agent, command, args, env, Duration::from_millis(timeout)))
+                    .agent_setting(agent)
+                    .ok_or_else(|| ApiError::not_found("ACP connector does not exist"))?;
+                Ok((
+                    agent,
+                    setting.command,
+                    setting.args,
+                    setting.env,
+                    Duration::from_millis(timeout),
+                ))
             });
         let (agent, command, args, env, timeout) = match prepared {
             Ok(prepared) => prepared,
@@ -1187,6 +1230,16 @@ impl ApiServer {
             }
             "threads.create" => {
                 let agent = parse_agent(params.required_str("agent")?)?;
+                if agent.is_profile() && !controller.agent_settings().available_for_new(agent)
+                    || controller
+                        .agent_settings()
+                        .get(agent)
+                        .is_some_and(|setting| setting.archived)
+                {
+                    return Err(ApiError::invalid_state(
+                        "ACP connector is unavailable for new threads",
+                    ));
+                }
                 let workspace = params.required_str("workspace")?;
                 let workspace = absolute_workspace(workspace)?;
                 if !workspace.is_dir() {
@@ -1297,6 +1350,9 @@ impl ApiServer {
                             "the thread cannot accept a prompt now",
                         ));
                     }
+                    Err(SendRejection::ScreenshotUnavailable(message)) => {
+                        return Err(ApiError::invalid_state(message));
+                    }
                     Err(SendRejection::HookDenied {
                         plugin,
                         hook,
@@ -1333,7 +1389,7 @@ impl ApiServer {
             }
             "queue.list" => {
                 let id = thread_id(&params)?;
-                Ok(json!({ "queue": expect_thread(controller, id)?.queue }))
+                Ok(json!({ "queue": queue_json(&expect_thread(controller, id)?.queue) }))
             }
             "queue.edit" => {
                 let id = thread_id(&params)?;
@@ -1345,7 +1401,7 @@ impl ApiServer {
                 if !controller.edit_queue(id, entry, text) {
                     return Err(ApiError::not_found("queue entry does not exist"));
                 }
-                Ok(json!({ "queue": expect_thread(controller, id)?.queue }))
+                Ok(json!({ "queue": queue_json(&expect_thread(controller, id)?.queue) }))
             }
             "queue.remove" => {
                 let id = thread_id(&params)?;
@@ -1355,7 +1411,7 @@ impl ApiServer {
                 }
                 Ok(json!({
                     "removed": true,
-                    "queue": expect_thread(controller, id)?.queue
+                    "queue": queue_json(&expect_thread(controller, id)?.queue)
                 }))
             }
             "queue.send_now" => {
@@ -1373,7 +1429,7 @@ impl ApiServer {
                 }
                 Ok(json!({
                     "status": "accepted",
-                    "queue": expect_thread(controller, id)?.queue
+                    "queue": queue_json(&expect_thread(controller, id)?.queue)
                 }))
             }
             "workspace.set" => {
@@ -1475,23 +1531,12 @@ impl ApiServer {
             "agents.list" => Ok(json!({ "agents": agent_rows(controller) })),
             "agents.config" => {
                 let agent = parse_agent(params.required_str("agent")?)?;
-                let spec = agents::SPECS
-                    .iter()
-                    .find(|spec| spec.id == agent)
-                    .expect("known agents have a spec");
                 let mut setting = controller
-                    .agent_settings()
-                    .agents
-                    .iter()
-                    .find(|setting| setting.id == agent.as_str())
-                    .cloned()
-                    .unwrap_or_else(|| crate::store::AgentSetting {
-                        id: agent.as_str().to_owned(),
-                        enabled: true,
-                        command: spec.command.to_owned(),
-                        args: spec.args.to_owned(),
-                        env: String::new(),
-                    });
+                    .agent_setting(agent)
+                    .ok_or_else(|| ApiError::not_found("ACP connector does not exist"))?;
+                if controller.agent_settings().get(agent).is_none() {
+                    setting.enabled = true;
+                }
                 if let Some(enabled) = params.optional_bool("enabled")? {
                     setting.enabled = enabled;
                 }
@@ -1514,7 +1559,9 @@ impl ApiServer {
                 controller.upsert_agent_setting(setting);
                 let row = agent_rows(controller)
                     .into_iter()
-                    .find(|row| row.get("id").and_then(Value::as_str) == Some(agent.as_str()))
+                    .find(|row| {
+                        row.get("id").and_then(Value::as_str) == Some(agent.as_str().as_ref())
+                    })
                     .unwrap_or(Value::Null);
                 Ok(json!({ "agent": row }))
             }
@@ -1754,6 +1801,12 @@ impl ApiServer {
                     return Err(ApiError::invalid_params("caller must not be empty"));
                 }
                 let agent = params.optional_str("agent")?.map(ToOwned::to_owned);
+                if let Some(agent) = &agent {
+                    let id = parse_agent(agent)?;
+                    if id.is_profile() && controller.agent_settings().get(id).is_none() {
+                        return Err(ApiError::not_found("ACP connector does not exist"));
+                    }
+                }
                 let allow = params
                     .required_string_array("allow")?
                     .into_iter()
@@ -2220,6 +2273,28 @@ fn expect_thread(controller: &Controller, id: ThreadId) -> Result<&Thread, ApiEr
         .ok_or_else(|| ApiError::not_found("thread does not exist"))
 }
 
+fn queue_json(queue: &[crate::domain::QueueEntry]) -> Vec<Value> {
+    queue
+        .iter()
+        .map(|entry| {
+            let mut row = json!({ "id": entry.id, "text": entry.text });
+            let images = entry.screenshots.len()
+                + entry
+                    .attachments
+                    .iter()
+                    .filter(|item| item.image().is_some())
+                    .count();
+            if images > 0 {
+                row["screenshot_count"] = json!(images);
+            }
+            if !entry.attachments.is_empty() {
+                row["attachment_count"] = json!(entry.attachments.len());
+            }
+            row
+        })
+        .collect()
+}
+
 fn thread_summary(controller: &Controller, thread: &Thread) -> Value {
     json!({
         "id": thread.id.get(),
@@ -2228,7 +2303,7 @@ fn thread_summary(controller: &Controller, thread: &Thread) -> Value {
         "agent": thread.agent.as_str(),
         "state": controller.thread_state(thread.id),
         "status": thread.status,
-        "queue": thread.queue,
+        "queue": queue_json(&thread.queue),
         "queued": thread.queue.len(),
         "messages": thread.messages.len(),
         "active_turn": thread.active_turn().map(|turn| turn.id.get()),
@@ -2245,10 +2320,44 @@ fn thread_read(controller: &Controller, id: ThreadId) -> Result<Value, ApiError>
     let thread = expect_thread(controller, id)?;
     let anchors = controller.fork_anchors(id);
     let can_compact = controller.can_compact(id);
+    // Keep attachment payloads out of local API responses with small frame budgets.
+    let queue = queue_json(&thread.queue);
+    let thread_data = if thread
+        .messages
+        .iter()
+        .any(|message| !message.screenshots.is_empty() || !message.attachments.is_empty())
+        || thread
+            .queue
+            .iter()
+            .any(|entry| !entry.screenshots.is_empty() || !entry.attachments.is_empty())
+    {
+        let mut metadata = thread.clone();
+        metadata.queue.clear();
+        for message in &mut metadata.messages {
+            message.screenshots.clear();
+            message.attachments.clear();
+        }
+        let mut value = json!(metadata);
+        value["queue"] = json!(queue);
+        if let Some(messages) = value["messages"].as_array_mut() {
+            for (row, message) in messages.iter_mut().zip(&thread.messages) {
+                let images = message.images().count();
+                if images > 0 {
+                    row["screenshot_count"] = json!(images);
+                }
+                if !message.attachments.is_empty() {
+                    row["attachment_count"] = json!(message.attachments.len());
+                }
+            }
+        }
+        value
+    } else {
+        json!(thread)
+    };
     Ok(json!({
-        "thread": thread,
+        "thread": thread_data,
         "state": controller.thread_state(id),
-        "queue": thread.queue,
+        "queue": queue,
         "anchors": anchors.iter().map(|anchor| json!({
             "id": anchor.id.get(),
             "label": anchor.label
@@ -2344,23 +2453,13 @@ fn sessions_json(controller: &Controller, started: bool) -> Value {
 }
 
 fn agent_rows(controller: &Controller) -> Vec<Value> {
-    agents::SPECS
-        .iter()
-        .map(|spec| {
-            let setting = controller
-                .agent_settings()
-                .agents
-                .iter()
-                .find(|setting| setting.id == spec.id.as_str());
-            let command = setting.map_or(spec.command, |setting| setting.command.as_str());
-            let args = setting.map_or(spec.args, |setting| setting.args.as_str());
-            let env = setting.map_or("", |setting| setting.env.as_str());
-            let enabled = setting.map_or_else(
-                || agents::resolve(spec.cli).is_some(),
-                |setting| setting.enabled,
-            );
-            let command_path = agents::resolve(command);
-            let cli_path = agents::resolve(spec.cli);
+    controller
+        .agent_settings()
+        .ids()
+        .filter_map(|agent| {
+            let setting = controller.agent_setting(agent)?;
+            let command_path = agents::resolve(&setting.command);
+            let cli_path = agents::resolve(agent.cli());
             let (status, detail) = if command_path.is_some() {
                 ("ready", "Adapter found on PATH.")
             } else if cli_path.is_some() {
@@ -2374,21 +2473,23 @@ fn agent_rows(controller: &Controller) -> Vec<Value> {
                     "Neither the agent nor its adapter was found on PATH.",
                 )
             };
-            json!({
-                "id": spec.id.as_str(),
-                "name": spec.id.display_name(),
-                "cli": spec.cli,
-                "command": command,
-                "args": args,
-                "env": env,
-                "enabled": enabled,
+            Some(json!({
+                "id": setting.id,
+                "name": controller.agent_settings().name(agent),
+                "template": agent.template_key(),
+                "archived": setting.archived,
+                "cli": agent.cli(),
+                "command": setting.command,
+                "args": setting.args,
+                "env": setting.env,
+                "enabled": setting.enabled,
                 "available": command_path.is_some(),
                 "status": status,
                 "detail": detail,
                 "cli_path": cli_path.map(|path| path.display().to_string()),
                 "command_path": command_path.map(|path| path.display().to_string()),
-                "managed": controller.managed_status(spec.id)
-            })
+                "managed": controller.managed_status(agent)
+            }))
         })
         .collect()
 }
@@ -2470,6 +2571,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fingerprints_track_transcript_changes_without_serializing_bodies() {
+        use crate::domain::{Message, MessageId, MessageKind};
+
+        let mut controller = Controller::load(None, std::sync::Arc::new(crate::agents::launch_for));
+        let id = controller.create_thread(AgentId::OpenCode, "/workspace");
+        let message = MessageId::new(1);
+        controller.test_seed_transcript(
+            id,
+            vec![Message::new(
+                message,
+                None,
+                MessageKind::Agent,
+                "large transcript response ".repeat(8192),
+            )],
+        );
+        let before = Fingerprints::read(&controller);
+        assert!(
+            !before.threads[&id.get()]
+                .metadata
+                .to_string()
+                .contains("large transcript response")
+        );
+        controller.test_edit_transcript(id, message, "streamed update");
+        let after = Fingerprints::read(&controller);
+        assert_eq!(
+            before.changes(&after),
+            vec![format!("thread:{}", id.get()), "threads".to_owned()]
+        );
+    }
+
+    #[test]
     fn control_responses_survive_event_queue_overflow() {
         let (stream, _client) = UnixStream::pair().expect("socket pair");
         let mut peer = Peer::new(1, stream);
@@ -2487,5 +2619,14 @@ mod tests {
             control.contains("\"id\":7") && control.contains("resolved"),
             "the pending response must stay in the reliable queue: {control}"
         );
+    }
+
+    #[test]
+    fn a_single_diff_response_can_exceed_the_regular_write_budget() {
+        let (stream, _client) = UnixStream::pair().expect("socket pair");
+        let mut peer = Peer::new(1, stream);
+        peer.queue_result(json!(1), json!({ "diff": "x".repeat(MAX_WRITE_BYTES) }));
+        assert!(!peer.closed);
+        assert!(peer.write.len() > MAX_WRITE_BYTES);
     }
 }

@@ -5,6 +5,7 @@ use super::thread::{
     FinishOutcome, QueueEntry, SendNowOutcome, SendOutcome, StopOutcome, Thread, TurnOutcome,
     TurnTicket,
 };
+use super::{Attachment, Screenshot};
 use crate::agents::AgentId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -107,6 +108,17 @@ impl ChatState {
     pub fn send(&mut self, id: ThreadId, text: impl Into<String>) -> Option<SendOutcome> {
         let index = self.index_of(id)?;
         Some(self.threads[index].send(&mut self.ids, text))
+    }
+
+    pub(crate) fn send_prompt(
+        &mut self,
+        id: ThreadId,
+        text: String,
+        screenshots: Vec<Screenshot>,
+        attachments: Vec<Attachment>,
+    ) -> Option<SendOutcome> {
+        let index = self.index_of(id)?;
+        Some(self.threads[index].send_prompt(&mut self.ids, text, screenshots, attachments))
     }
 
     pub fn stop(&mut self, id: ThreadId) -> Option<StopOutcome> {

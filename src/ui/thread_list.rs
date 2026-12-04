@@ -1,7 +1,8 @@
 use super::{AppWindow, ThreadGroup};
 use crate::agents::AgentId;
+use crate::app::Controller;
 use crate::domain::{Thread, ThreadId};
-use crate::store::{ThreadGroupBy, ThreadListSettings, ThreadSortBy, UiSettings};
+use crate::store::{ThreadGroupBy, ThreadListSettings, ThreadSortBy};
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use slint::{ModelRc, VecModel};
 use std::cmp::{Ordering, Reverse};
@@ -14,6 +15,7 @@ struct Entry {
     title: String,
     folder: PathBuf,
     agent: AgentId,
+    agent_name: String,
     updated_at: Option<DateTime<Utc>>,
 }
 
@@ -24,6 +26,7 @@ impl From<&Thread> for Entry {
             title: thread.title.clone(),
             folder: thread.workspace.clone(),
             agent: thread.agent,
+            agent_name: thread.agent.display_name().to_owned(),
             updated_at: thread.updated_at,
         }
     }
@@ -47,10 +50,19 @@ pub(super) struct ThreadList {
 }
 
 impl ThreadList {
-    pub(super) fn sync(&mut self, ui: &AppWindow, threads: &[Thread], ui_settings: &UiSettings) {
+    pub(super) fn sync(&mut self, ui: &AppWindow, controller: &Controller) {
+        let ui_settings = controller.ui_settings();
         let settings = ui_settings.thread_list;
         let collapsed = &ui_settings.collapsed_thread_groups;
-        let entries = threads.iter().map(Entry::from).collect::<Vec<_>>();
+        let entries = controller
+            .threads()
+            .iter()
+            .map(|thread| {
+                let mut entry = Entry::from(thread);
+                entry.agent_name = controller.agent_settings().name(thread.agent).to_owned();
+                entry
+            })
+            .collect::<Vec<_>>();
         let query = ui.get_thread_query().trim().to_lowercase();
         if self.entries == entries
             && self.settings == settings
@@ -63,7 +75,13 @@ impl ThreadList {
         for (index, entry) in entries.iter().enumerate() {
             let title = entry.title.to_lowercase();
             let harness = entry.agent.display_name();
-            if !query.is_empty() && !format!("{title} {}", harness.to_lowercase()).contains(&query)
+            if !query.is_empty()
+                && !format!(
+                    "{title} {} {}",
+                    entry.agent_name.to_lowercase(),
+                    harness.to_lowercase()
+                )
+                .contains(&query)
             {
                 continue;
             }

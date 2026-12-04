@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme, Thread, ThreadGroup, Settings, Logic } from "theme.slint";
-import { Icon, IconButton, Divider, Segmented } from "widgets.slint";
+import { Icon, IconButton, Divider, Segmented, SingleLineInput } from "widgets.slint";
 
 export global AgentColors {
     public pure function of(agent: string) -> color {
@@ -37,22 +37,24 @@ component ThreadRow inherits Rectangle {
                 width: 26px;
                 height: 26px;
                 border-radius: 7px;
-                background: AgentColors.of(root.thread.agent).with-alpha(18%);
+                background: AgentColors.of(root.thread.agent-template).with-alpha(18%);
                 Text {
                     text: Logic.initial(root.thread.agent);
-                    font-size: 12px;
+                    font-size: Theme.font-size-md;
                     font-weight: 700;
-                    color: AgentColors.of(root.thread.agent);
+                    color: AgentColors.of(root.thread.agent-template);
                 }
-                if root.thread.running: Rectangle {
-                    x: parent.width - 7px;
-                    y: -2px;
-                    width: 9px;
-                    height: 9px;
-                    border-radius: 4.5px;
-                    border-width: 2px;
-                    border-color: Theme.panel;
-                    background: Theme.success;
+                if root.thread.running: agent-spinner := Path {
+                    width: 22px;
+                    height: 22px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    // Keep the arc centered without a renderer-dependent stroke offset.
+                    fit: preserve;
+                    commands: "M11 1.5 A9.5 9.5 0 1 1 1.5 11";
+                    transform-rotation: mod(animation-tick(), 1s) / 1s * 360deg;
+                    stroke: AgentColors.of(root.thread.agent-template);
+                    stroke-width: 1.4px;
                 }
             }
 
@@ -63,7 +65,7 @@ component ThreadRow inherits Rectangle {
 
                 Text {
                     text: root.thread.title;
-                    font-size: 13px;
+                    font-size: Theme.font-size-lg;
                     font-weight: root.selected ? 600 : 500;
                     color: Theme.text;
                     overflow: elide;
@@ -72,14 +74,14 @@ component ThreadRow inherits Rectangle {
                     spacing: 6px;
                     Text {
                         text: root.thread.running ? "Running…" : root.thread.agent;
-                        font-size: 11px;
+                        font-size: Theme.font-size-sm;
                         color: root.thread.running ? Theme.success : Theme.faint;
                         overflow: elide;
                         horizontal-stretch: 1;
                     }
                     Text {
                         text: root.thread.time;
-                        font-size: 11px;
+                        font-size: Theme.font-size-sm;
                         color: Theme.faint;
                     }
                 }
@@ -137,7 +139,7 @@ component ListOption inherits Rectangle {
         }
         Text {
             text: root.text;
-            font-size: 12px;
+            font-size: Theme.font-size-md;
             color: Theme.text;
             vertical-alignment: center;
         }
@@ -176,7 +178,7 @@ export component Sidebar inherits Rectangle {
             spacing: 2px;
             Text {
                 text: "Threads";
-                font-size: 13px;
+                font-size: Theme.font-size-lg;
                 font-weight: 700;
                 color: Theme.text;
                 vertical-alignment: center;
@@ -224,15 +226,9 @@ export component Sidebar inherits Rectangle {
                         min-width: 0px;
                         clip: true;
                         horizontal-stretch: 1;
-                        search := TextInput {
+                        search := SingleLineInput {
                             width: 100%;
                             height: 100%;
-                            font-size: 12px;
-                            color: Theme.text;
-                            selection-background-color: Theme.selection-bg;
-                            selection-foreground-color: Theme.selection-fg;
-                            vertical-alignment: center;
-                            single-line: true;
                             edited => { root.query = self.text; }
                         }
                         if search.text == "": Text {
@@ -240,7 +236,7 @@ export component Sidebar inherits Rectangle {
                             width: parent.width;
                             overflow: elide;
                             text: "Search threads";
-                            font-size: 12px;
+                            font-size: Theme.font-size-md;
                             color: Theme.faint;
                             vertical-alignment: center;
                         }
@@ -299,14 +295,14 @@ export component Sidebar inherits Rectangle {
                                 horizontal-stretch: 1;
                                 Text {
                                     text: group.title;
-                                    font-size: 11px;
+                                    font-size: Theme.font-size-sm;
                                     font-weight: 700;
                                     color: Theme.muted;
                                     overflow: elide;
                                 }
                                 if group.path != "": Text {
                                     text: group.path;
-                                    font-size: 10px;
+                                    font-size: Theme.font-size-xs;
                                     color: Theme.faint;
                                     overflow: elide;
                                 }
@@ -352,7 +348,7 @@ export component Sidebar inherits Rectangle {
                     }
                     Text {
                         text: "Settings";
-                        font-size: 13px;
+                        font-size: Theme.font-size-lg;
                         font-weight: 500;
                         color: settings-ta.has-hover ? Theme.text : Theme.muted;
                         vertical-alignment: center;
@@ -387,7 +383,7 @@ export component Sidebar inherits Rectangle {
                 Text {
                     height: 24px;
                     text: "Group By";
-                    font-size: 11px;
+                    font-size: Theme.font-size-sm;
                     font-weight: 700;
                     color: Theme.faint;
                     vertical-alignment: center;
@@ -402,7 +398,7 @@ export component Sidebar inherits Rectangle {
                     height: 35px;
                     Text {
                         text: "Sort By";
-                        font-size: 11px;
+                        font-size: Theme.font-size-sm;
                         font-weight: 700;
                         color: Theme.faint;
                         vertical-alignment: center;
@@ -446,7 +442,7 @@ export component Sidebar inherits Rectangle {
                     height: 28px;
                     Text {
                     text: "Import thread from";
-                    font-size: 11px;
+                    font-size: Theme.font-size-sm;
                     font-weight: 600;
                     color: Theme.faint;
                     vertical-alignment: center;
@@ -468,7 +464,7 @@ export component Sidebar inherits Rectangle {
                         }
                         Text {
                             text: src;
-                            font-size: 13px;
+                            font-size: Theme.font-size-lg;
                             color: Theme.text;
                             vertical-alignment: center;
                         }

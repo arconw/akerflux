@@ -154,6 +154,22 @@ fn stop_pauses_automatic_dispatch_until_send_now() {
 }
 
 #[test]
+fn sending_after_a_stop_with_no_pending_work_restarts_queue_dispatch() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let thread = chat.create_thread("Stop", directory.path(), AgentId::Codex);
+    let first = started(chat.send(thread, "start").expect("thread"));
+    chat.stop(thread);
+    let stopped = applied(chat.finish_turn(thread, first, TurnOutcome::Cancelled));
+    assert!(stopped.next.is_none());
+
+    let next = started(chat.send(thread, "restart").expect("thread"));
+    queued(chat.send(thread, "queued after restart").expect("thread"));
+    let finished = applied(chat.finish_turn(thread, next, TurnOutcome::Completed));
+    assert_eq!(start_effect(finished.next).1, "queued after restart");
+}
+
+#[test]
 fn send_now_starts_after_failure_but_queued_work_stays_paused() {
     let directory = temp_dir();
     let mut chat = ChatState::new();
@@ -372,6 +388,7 @@ fn store_round_trips_threads_selection_settings_and_queue() {
             command: "/usr/bin/opencode".into(),
             args: "acp".into(),
             env: "OPENCODE_CONFIG=/tmp/project".into(),
+            ..Default::default()
         }],
     };
     let ui = UiSettings {

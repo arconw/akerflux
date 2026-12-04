@@ -215,9 +215,7 @@ impl GrantStore {
             return Err("inject requires an agent identity".into());
         }
         if let Some(agent) = &agent
-            && !crate::agents::SPECS
-                .iter()
-                .any(|spec| spec.id.as_str() == agent)
+            && crate::agents::AgentId::parse(agent).is_none()
         {
             return Err(format!("unknown agent identity {agent}"));
         }

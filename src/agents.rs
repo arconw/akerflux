@@ -5,29 +5,80 @@
 //! stays in the binary.
 
 use crate::acp::{self, Launch};
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Stable provider identity, independent of display name and UI order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
+/// Stable connector identity. Built-in IDs also identify their templates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AgentId {
     ClaudeCode,
     Codex,
-    #[serde(rename = "opencode")]
     OpenCode,
+    Connector {
+        template: ConnectorTemplate,
+        id: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConnectorTemplate {
+    ClaudeCode,
+    Codex,
+    OpenCode,
+    Custom,
+}
+
+impl ConnectorTemplate {
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "claude-code" => Some(Self::ClaudeCode),
+            "codex" => Some(Self::Codex),
+            "opencode" => Some(Self::OpenCode),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    pub const fn builtin(self) -> Option<AgentId> {
+        match self {
+            Self::ClaudeCode => Some(AgentId::ClaudeCode),
+            Self::Codex => Some(AgentId::Codex),
+            Self::OpenCode => Some(AgentId::OpenCode),
+            Self::Custom => None,
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self.builtin() {
+            Some(agent) => agent.template_key(),
+            None => "custom",
+        }
+    }
 }
 
 impl AgentId {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> Cow<'static, str> {
+        match self {
+            Self::Connector { template, id } => Cow::Owned(format!("{}:{id:016x}", template.key())),
+            builtin => Cow::Borrowed(builtin.template_key()),
+        }
+    }
+
+    pub const fn template_key(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
+            Self::Connector { template, .. } => template.key(),
         }
+    }
+
+    pub const fn is_profile(self) -> bool {
+        matches!(self, Self::Connector { .. })
     }
 
     #[must_use]
@@ -36,6 +87,10 @@ impl AgentId {
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
             Self::OpenCode => "OpenCode",
+            Self::Connector { template, .. } => match template.builtin() {
+                Some(agent) => agent.display_name(),
+                None => "Custom ACP",
+            },
         }
     }
 
@@ -46,6 +101,10 @@ impl AgentId {
             Self::ClaudeCode => "claude",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
+            Self::Connector { template, .. } => match template.builtin() {
+                Some(agent) => agent.cli(),
+                None => "",
+            },
         }
     }
 
@@ -56,6 +115,10 @@ impl AgentId {
             Self::ClaudeCode => "claude-agent-acp",
             Self::Codex => "codex-acp",
             Self::OpenCode => "opencode",
+            Self::Connector { template, .. } => match template.builtin() {
+                Some(agent) => agent.adapter(),
+                None => "",
+            },
         }
     }
 
@@ -65,6 +128,10 @@ impl AgentId {
         match self {
             Self::OpenCode => "acp",
             Self::ClaudeCode | Self::Codex => "",
+            Self::Connector { template, .. } => match template.builtin() {
+                Some(agent) => agent.default_args(),
+                None => "",
+            },
         }
     }
 
@@ -76,16 +143,42 @@ impl AgentId {
             Self::ClaudeCode => "Run `claude` and sign in, then test the agent again.",
             Self::Codex => "Run `codex login`, then test the agent again.",
             Self::OpenCode => "Run `opencode auth login`, then test the agent again.",
+            Self::Connector { .. } => {
+                "Sign in using this connector's environment, then test it again."
+            }
         }
     }
 
     /// Resolves the stable ID used by the store, IPC and CLI.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        SPECS
-            .iter()
-            .find(|spec| spec.id.as_str() == value)
-            .map(|spec| spec.id)
+        if let Some((key, id)) = value.split_once(':') {
+            if id.len() != 16
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            {
+                return None;
+            }
+            return Some(Self::Connector {
+                template: ConnectorTemplate::from_key(key)?,
+                id: u64::from_str_radix(id, 16).ok()?,
+            });
+        }
+        ConnectorTemplate::from_key(value)?.builtin()
+    }
+}
+
+impl serde::Serialize for AgentId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for AgentId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&value).ok_or_else(|| serde::de::Error::custom("invalid ACP connector ID"))
     }
 }
 
@@ -125,6 +218,7 @@ pub const SPECS: [AgentSpec; 3] = [
 pub enum LaunchError {
     MissingCommand,
     Disabled,
+    MissingConnector,
     CommandNotFound { command: String },
     InvalidArguments { message: String },
     InvalidEnvironment { message: String },
@@ -135,6 +229,7 @@ impl fmt::Display for LaunchError {
         match self {
             Self::MissingCommand => f.write_str("no ACP command is configured"),
             Self::Disabled => f.write_str("agent is disabled in Settings"),
+            Self::MissingConnector => f.write_str("ACP connector is no longer configured"),
             Self::CommandNotFound { command } => write!(f, "ACP command not found: {command}"),
             Self::InvalidArguments { message } => write!(f, "invalid arguments: {message}"),
             Self::InvalidEnvironment { message } => {
@@ -195,6 +290,9 @@ pub fn launch_from_fields(command: &str, args: &str, env: &str) -> Result<Launch
 
 /// Builds the production launch configuration for a stable agent identity.
 pub fn launch_for(agent: AgentId) -> Result<Launch, LaunchError> {
+    if agent.is_profile() {
+        return Err(LaunchError::MissingConnector);
+    }
     launch_from_fields(agent.adapter(), agent.default_args(), "")
 }
 
@@ -326,7 +424,7 @@ mod tests {
 
     #[test]
     fn stable_ids_and_official_adapter_names() {
-        let ids: Vec<&str> = SPECS.iter().map(|spec| spec.id.as_str()).collect();
+        let ids: Vec<_> = SPECS.iter().map(|spec| spec.id.template_key()).collect();
         assert_eq!(ids, ["claude-code", "codex", "opencode"]);
         assert_eq!(AgentId::ClaudeCode.adapter(), "claude-agent-acp");
         assert_eq!(AgentId::Codex.adapter(), "codex-acp");

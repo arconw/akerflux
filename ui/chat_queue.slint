@@ -1,0 +1,117 @@
+import { Theme, Settings, Queued } from "theme.slint";
+import { Icon, IconButton, Button, SingleLineInput } from "widgets.slint";
+
+export component QueueRow inherits Rectangle {
+    in property <Queued> entry;
+    in property <int> position;
+    in property <bool> editing;
+    callback send-now;
+    callback edit-start;
+    callback edit-cancel;
+    callback edit(string);
+    callback cancel;
+
+    height: 34px;
+    min-width: 0px;
+    border-radius: 6px;
+    background: ta.has-hover ? Theme.hover : transparent;
+
+    ta := TouchArea { }
+
+    // Keep the editor usable when the queue model resets for an unrelated row.
+    init => {
+        if root.editing {
+            row-input.focus();
+            row-input.select-all();
+        }
+    }
+    changed editing => {
+        if root.editing {
+            row-input.focus();
+            row-input.select-all();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 4px;
+        spacing: 8px;
+        Text {
+            text: root.position + 1;
+            font-size: Theme.font-size-sm;
+            font-weight: 700;
+            color: Theme.faint;
+            vertical-alignment: center;
+            width: 12px;
+        }
+        Rectangle {
+            min-width: 0px;
+            preferred-width: 0px;
+            horizontal-stretch: 1;
+            clip: true;
+            if !root.editing: queue-preview := Text {
+                text: root.entry.preview;
+                width: parent.width;
+                height: parent.height;
+                font-size: Theme.font-size-lg;
+                color: Theme.text;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            row-input := SingleLineInput {
+                visible: root.editing;
+                enabled: root.editing;
+                y: (parent.height - self.height) / 2;
+                width: parent.width;
+                height: 24px;
+                font-size: Theme.font-size-lg;
+                text: root.editing ? root.entry.text : "";
+                accepted => {
+                    if self.text != "" || root.entry.screenshot-count > 0 { root.edit(self.text); }
+                    else { root.edit-cancel(); }
+                }
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        root.edit-cancel();
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+        }
+        HorizontalLayout {
+            height: 24px;
+            width: self.preferred-width;
+            spacing: 8px;
+            send-now-button := Button {
+                height: 24px;
+                subtle: true;
+                has-icon: true;
+                icon: @image-url("icons/send.svg");
+                text: root.width < 230px ? "" : "Send now";
+                accessible-role: button;
+                accessible-label: "Send now";
+                Tooltip { text: @markdown("Send now"); }
+                font-size: Theme.font-size-sm;
+                clicked => { root.send-now(); }
+            }
+            edit-queue-button := IconButton {
+                size: 24px;
+                icon-size: 13px;
+                icon: @image-url("icons/pencil.svg");
+                accessible-role: button;
+                accessible-label: "Edit queued message";
+                clicked => { root.edit-start(); row-input.focus(); row-input.select-all(); }
+            }
+            cancel-queue-button := IconButton {
+                size: 24px;
+                icon-size: 13px;
+                icon: @image-url("icons/close.svg");
+                accessible-role: button;
+                accessible-label: "Remove queued message";
+                clicked => { root.cancel(); }
+            }
+        }
+    }
+}
+

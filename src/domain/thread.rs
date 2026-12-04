@@ -6,7 +6,10 @@
 //! cancelled prompts.
 
 use super::ids::{IdGenerator, MessageId, QueueEntryId, SegmentId, ThreadId, TurnId};
-use super::message::{HistoryEntry, Message, MessageKind, ToolState, ToolStatus, ToolUpdate};
+use super::message::{
+    HistoryEntry, Message, MessageKind, Screenshot, ToolState, ToolStatus, ToolUpdate,
+};
+use super::{Attachment, attachment::expanded_text};
 use crate::agents::AgentId;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -128,6 +131,10 @@ impl ContextHandoff {
 pub struct QueueEntry {
     pub id: QueueEntryId,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<Screenshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +264,8 @@ pub struct Thread {
 }
 
 impl Thread {
+    pub const DEFAULT_TITLE: &str = "New thread";
+
     #[must_use]
     pub fn new(
         id: ThreadId,
@@ -294,6 +303,10 @@ impl Thread {
         }
         self.title = title.to_owned();
         true
+    }
+
+    pub(crate) fn needs_adapter_title(&self) -> bool {
+        !self.title_edited && self.title == Self::DEFAULT_TITLE
     }
 
     /// Updates the workspace a new session will use. The path is explicit and
@@ -498,8 +511,7 @@ impl Thread {
             return None;
         }
         if !transcript.iter().any(|message| {
-            matches!(message.kind, MessageKind::User | MessageKind::Agent)
-                && !message.text.trim().is_empty()
+            matches!(message.kind, MessageKind::User | MessageKind::Agent) && message.has_content()
         }) {
             return Some(thread);
         }
@@ -714,12 +726,31 @@ impl Thread {
     /// Starts a prompt or queues it when the thread is busy. The queue accepts
     /// work while cancelling as well, so nothing is lost during send-now.
     pub fn send(&mut self, ids: &mut IdGenerator, text: impl Into<String>) -> SendOutcome {
+        self.send_prompt(ids, text.into(), Vec::new(), Vec::new())
+    }
+
+    pub(crate) fn send_prompt(
+        &mut self,
+        ids: &mut IdGenerator,
+        text: String,
+        screenshots: Vec<Screenshot>,
+        attachments: Vec<Attachment>,
+    ) -> SendOutcome {
         self.updated_at = Some(chrono::Utc::now());
-        let text = text.into();
         if self.status == ThreadStatus::Idle {
-            SendOutcome::Started(self.begin_turn(ids, text))
+            if self.queue.is_empty() {
+                self.dispatch_paused = false;
+            }
+            SendOutcome::Started(self.begin_turn(ids, text, screenshots, attachments))
         } else {
-            SendOutcome::Queued(self.enqueue(ids, text))
+            let id = ids.queue_entry();
+            self.queue.push(QueueEntry {
+                id,
+                text,
+                screenshots,
+                attachments,
+            });
+            SendOutcome::Queued(id)
         }
     }
 
@@ -795,7 +826,12 @@ impl Thread {
         match self.status {
             ThreadStatus::Idle => {
                 let queued = self.queue.remove(0);
-                SendNowOutcome::Started(self.begin_turn(ids, queued.text))
+                SendNowOutcome::Started(self.begin_turn(
+                    ids,
+                    queued.text,
+                    queued.screenshots,
+                    queued.attachments,
+                ))
             }
             ThreadStatus::Running => {
                 self.status = ThreadStatus::Cancelling;
@@ -822,6 +858,10 @@ impl Thread {
             return false;
         };
         queued.text = text.into();
+        queued.attachments.retain(|item| item.is_in(&queued.text));
+        queued
+            .attachments
+            .sort_by_key(|item| queued.text.find(&item.marker));
         true
     }
 
@@ -1110,7 +1150,13 @@ impl Thread {
         self.pending_send_now = None;
     }
 
-    fn begin_turn(&mut self, ids: &mut IdGenerator, text: String) -> TurnEffect {
+    fn begin_turn(
+        &mut self,
+        ids: &mut IdGenerator,
+        text: String,
+        screenshots: Vec<Screenshot>,
+        attachments: Vec<Attachment>,
+    ) -> TurnEffect {
         let segment = match self.active_segment.filter(|id| self.segment(*id).is_some()) {
             Some(id) => id,
             None => self.add_segment(ids, self.agent),
@@ -1120,7 +1166,10 @@ impl Thread {
             .map_or(1, |segment| segment.generation);
         let id = ids.turn();
         let prompt = ids.message();
-        self.messages.push(Message::user(prompt, id, text.clone()));
+        let mut message = Message::user(prompt, id, text.clone());
+        message.screenshots = screenshots;
+        message.attachments = attachments;
+        self.messages.push(message);
         let active = ActiveTurn {
             id,
             segment,
@@ -1132,12 +1181,6 @@ impl Thread {
         self.active_turn = Some(active);
         self.status = ThreadStatus::Running;
         TurnEffect::Start { ticket, text }
-    }
-
-    fn enqueue(&mut self, ids: &mut IdGenerator, text: String) -> QueueEntryId {
-        let id = ids.queue_entry();
-        self.queue.push(QueueEntry { id, text });
-        id
     }
 
     fn take_next_entry(&mut self, ids: &mut IdGenerator) -> Option<TurnEffect> {
@@ -1154,7 +1197,7 @@ impl Thread {
                 None
             }
         });
-        next.map(|queued| self.begin_turn(ids, queued.text))
+        next.map(|queued| self.begin_turn(ids, queued.text, queued.screenshots, queued.attachments))
     }
 
     /// Checks invariants that must hold before saving or after loading. IDs are
@@ -1366,14 +1409,18 @@ fn merge_history(entries: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
                 kind,
                 stream_id: Some(stream_id),
                 text,
+                screenshots,
             } if kind != MessageKind::Plan => {
                 let key = (kind, stream_id.clone());
                 if let Some(&index) = text_positions.get(&key) {
                     if let HistoryEntry::Text {
-                        text: merged_text, ..
+                        text: merged_text,
+                        screenshots: merged_screenshots,
+                        ..
                     } = &mut merged[index]
                     {
                         merged_text.push_str(&text);
+                        merged_screenshots.extend(screenshots);
                     }
                 } else {
                     text_positions.insert(key, merged.len());
@@ -1381,6 +1428,7 @@ fn merge_history(entries: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
                         kind,
                         stream_id: Some(stream_id),
                         text,
+                        screenshots,
                     });
                 }
             }
@@ -1391,11 +1439,13 @@ fn merge_history(entries: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
                             kind: last_kind,
                             stream_id: last_stream,
                             text: last_text,
+                            screenshots: last_screenshots,
                         }),
                         HistoryEntry::Text {
                             kind,
                             stream_id,
                             text,
+                            screenshots,
                         },
                     ) => {
                         let same_stream = match (stream_id, last_stream) {
@@ -1408,6 +1458,7 @@ fn merge_history(entries: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
                                 *last_text = text.clone();
                             } else {
                                 last_text.push_str(text);
+                                last_screenshots.extend(screenshots.iter().cloned());
                             }
                             true
                         } else {
@@ -1431,6 +1482,7 @@ fn history_matches(message: &Message, entry: &HistoryEntry) -> bool {
             kind,
             stream_id,
             text,
+            screenshots,
         } => {
             if message.kind != *kind {
                 return false;
@@ -1440,7 +1492,13 @@ fn history_matches(message: &Message, entry: &HistoryEntry) -> bool {
             {
                 return false;
             }
-            message.text == *text
+            if message.attachments.is_empty() {
+                return message.text == *text
+                    && (screenshots.is_empty() || message.screenshots == *screenshots);
+            }
+            (message.text == *text
+                || expanded_text(&message.text, &message.attachments, false) == *text)
+                && (screenshots.is_empty() || message.images().eq(screenshots))
         }
         HistoryEntry::Tool { stream_id, .. } => {
             message.kind == MessageKind::Tool
@@ -1455,9 +1513,11 @@ fn history_message(ids: &mut IdGenerator, entry: HistoryEntry) -> Message {
             kind,
             stream_id,
             text,
+            screenshots,
         } => {
             let mut message = Message::new(ids.message(), None, kind, text);
             message.stream_id = stream_id;
+            message.screenshots = screenshots;
             message
         }
         HistoryEntry::Tool {

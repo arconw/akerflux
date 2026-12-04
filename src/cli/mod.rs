@@ -286,13 +286,13 @@ fn run_host(globals: &Globals) -> Result<i32, CliError> {
     }
     let mut last_save = Instant::now();
     loop {
-        let mut changed = controller.poll();
-        changed |= server.poll(&mut controller);
-        if changed {
+        let worker_changed = controller.poll();
+        let api_changed = server.poll(&mut controller);
+        if worker_changed || api_changed {
             server.publish(&controller);
         }
-        if controller.dirty() && (changed || last_save.elapsed() >= Duration::from_millis(500)) {
-            if let Err(error) = controller.save() {
+        if api_changed || last_save.elapsed() >= Duration::from_millis(500) {
+            if let Err(error) = controller.autosave() {
                 eprintln!("[store] {error}");
             }
             last_save = Instant::now();

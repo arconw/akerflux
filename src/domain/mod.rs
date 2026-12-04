@@ -3,13 +3,17 @@
 //! Nothing here depends on Slint or ACP wire types. Controllers perform
 //! [`thread::TurnEffect`] values and fence stale results with [`TurnTicket`].
 
+pub(crate) mod attachment;
 mod ids;
 mod message;
 mod state;
 mod thread;
 
+pub use attachment::{Attachment, AttachmentContent};
 pub use ids::{IdGenerator, MessageId, QueueEntryId, SegmentId, ThreadId, TurnId};
-pub use message::{HistoryEntry, Message, MessageKind, ToolState, ToolStatus, ToolUpdate};
+pub use message::{
+    HistoryEntry, Message, MessageKind, Screenshot, ToolState, ToolStatus, ToolUpdate,
+};
 pub use state::ChatState;
 pub use thread::{
     ActiveTurn, Branch, CompletedTurn, ContextHandoff, FinishOutcome, FinishedTurn, QueueEntry,
