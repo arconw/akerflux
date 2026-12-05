@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 
+# A fresh rustup install only adds cargo to PATH in new login shells.
+if ! command -v cargo >/dev/null 2>&1 && [ -r "$HOME/.cargo/env" ]; then
+    . "$HOME/.cargo/env"
+fi
+
 repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$repo_dir"
 
