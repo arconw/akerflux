@@ -250,6 +250,7 @@ fn run_host(globals: &Globals) -> Result<i32, CliError> {
     {
         return Err(CliError::Permission);
     }
+    crate::shell_env::import_login_shell_path();
     let profile = resolve_profile(globals)?;
     let mut server = crate::api::ApiServer::start(&profile).map_err(|error| match error {
         crate::api::HostStartError::AlreadyRunning { endpoint } => CliError::Unavailable(format!(

@@ -972,6 +972,7 @@ fn queue_entry(
 
 /// Runs the desktop application with the production store and agent discovery.
 pub fn run() -> Result<(), slint::PlatformError> {
+    crate::shell_env::import_login_shell_path();
     crate::ui_scale::enable_skia_partial_rendering();
     let profile = match Profile::from_env() {
         Ok(profile) => profile,

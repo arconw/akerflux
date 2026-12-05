@@ -1,7 +1,7 @@
 import "fonts/AdwaitaSans-Regular.ttf";
 import "fonts/AdwaitaMono-Regular.ttf";
 import { Palette } from "std-widgets.slint";
-import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, ThreadGroup, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
+import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, ThreadGroup, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
 import { DraftAttachment, DraftSelection, ThreadChildren } from "theme.slint";
 import { AgentPane } from "agent.slint";
 import { Sidebar } from "sidebar.slint";
@@ -15,7 +15,7 @@ import { PluginViewDialog } from "plugin_view.slint";
 import { AttachmentPreviewDialog } from "attachment_preview.slint";
 import { Divider, NativePicker, Segmented } from "widgets.slint";
 
-export { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow }
+export { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow }
 export { MarkdownSelection, SelectionSpan, TranscriptSelection }
 export { NativePicker }
 export { GitPanelModel, GitFileRow, GitCommitRow }
@@ -204,6 +204,7 @@ export component AppWindow inherits Window {
     callback agent-test(int);
     callback agent-install(int);
     callback agents-rescan;
+    callback agent-command-focused(int);
     callback terminal-group-toggled(string, bool);
     callback terminal-action-toggled(string, bool);
     callback terminal-group-expanded(string, bool);
@@ -457,6 +458,7 @@ export component AppWindow inherits Window {
             agent-test(i) => { root.agent-test(i); }
             agent-install(i) => { root.agent-install(i); }
             agents-rescan => { root.agents-rescan(); }
+            agent-command-focused(i) => { root.agent-command-focused(i); }
             terminal-group-toggled(id, on) => { root.terminal-group-toggled(id, on); }
             terminal-action-toggled(id, on) => { root.terminal-action-toggled(id, on); }
             terminal-group-expanded(id, open) => { root.terminal-group-expanded(id, open); }

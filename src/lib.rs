@@ -13,6 +13,7 @@ pub mod git_panel;
 pub mod managed;
 pub mod markdown;
 pub mod mcp;
+pub mod shell_env;
 pub mod store;
 pub mod ui;
 pub mod ui_scale;

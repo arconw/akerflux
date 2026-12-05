@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Settings, AgentConfig, Logic, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
+import { Theme, Settings, AgentConfig, CommandCandidate, Logic, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
 import { Icon, IconButton, Button, Badge, Dropdown, Segmented, Stepper, Switch, Field, Divider, Check, PathPicker } from "widgets.slint";
 import { AgentColors } from "sidebar.slint";
 
@@ -360,12 +360,146 @@ component LabeledField inherits HorizontalLayout {
     }
 }
 
+// Command field with lazily discovered adapter executables.
+component CommandField inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <string> placeholder;
+    in property <[CommandCandidate]> candidates;
+    callback edited(string);
+    callback focused;
+
+    spacing: 10px;
+
+    Text {
+        width: 70px;
+        text: root.label;
+        font-size: Theme.font-size-md;
+        color: Theme.muted;
+        vertical-alignment: center;
+    }
+    command-area := Rectangle {
+        horizontal-stretch: 1;
+        height: 30px;
+
+        command-input := Field {
+            width: 100%;
+            height: 100%;
+            text: root.value;
+            mono: true;
+            placeholder: root.placeholder;
+            edited(v) => {
+                root.edited(v);
+            }
+            focused => {
+                // Popups take focus when shown. Return it to the input so manual
+                // typing keeps working while the candidate list is open.
+                if (!command-popup.is-open) {
+                    root.focused();
+                    command-popup.show();
+                    command-input.focus-field();
+                }
+            }
+        }
+
+        // Clicking an already focused field must reopen a dismissed popup.
+        if (command-input.field-focused && !command-popup.is-open): TouchArea {
+            width: 100%;
+            height: 100%;
+            mouse-cursor: text;
+            clicked => {
+                root.focused();
+                command-popup.show();
+                command-input.focus-field();
+            }
+        }
+    }
+
+    command-popup := PopupWindow {
+        x: 80px;
+        y: root.height + 4px;
+        width: max(root.width - 80px, 320px);
+        height: min(320px, max(root.candidates.length, 1) * 34px + 12px);
+        close-policy: close-on-click-outside;
+
+        Rectangle {
+            background: Theme.elevated;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 18px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: #00000066;
+            clip: true;
+
+            if root.candidates.length == 0: Text {
+                x: 12px;
+                width: parent.width - 24px;
+                height: 100%;
+                text: "No matching executables found";
+                font-size: Theme.font-size-md;
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+
+            if root.candidates.length > 0: ScrollView {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    padding: 5px;
+                    for candidate[i] in root.candidates: Rectangle {
+                        height: 34px;
+                        border-radius: 6px;
+                        background: candidate-ta.has-hover ? Theme.hover : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            Text {
+                                text: candidate.path;
+                                font-family: Theme.font-mono;
+                                font-size: Theme.font-size-sm;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            if candidate.version != "": Text {
+                                text: candidate.version;
+                                font-size: Theme.font-size-xs;
+                                color: Theme.faint;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if candidate.managed: Badge {
+                                text: "managed";
+                                fg: Theme.accent;
+                                bg: Theme.accent-soft;
+                            }
+                        }
+
+                        candidate-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.edited(candidate.path);
+                                command-popup.close();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 component AgentCard inherits Rectangle {
     in property <AgentConfig> agent;
     callback edited(string, string);
     callback test;
     callback install;
     callback remove;
+    callback command-focused;
 
     property <bool> open;
     property <color> status-color: agent.status == "connected" || agent.status == "ready" ? Theme.success
@@ -462,7 +596,7 @@ component AgentCard inherits Rectangle {
             PathLine {
                 label: "ACP";
                 path: root.agent.command-path;
-                missing: root.agent.command == "" ? "no command set" : root.agent.command + " not found in PATH";
+                missing: root.agent.command == "" ? "no command set" : root.agent.command + " not found in PATH or common locations";
             }
             if root.agent.detail != "": Text {
                 text: root.agent.detail;
@@ -504,11 +638,13 @@ component AgentCard inherits Rectangle {
                 placeholder: root.agent.template;
                 edited(v) => { root.edited("name", v); }
             }
-            LabeledField {
+            CommandField {
                 label: "Command";
                 value: root.agent.command;
                 placeholder: "binary in PATH or absolute path";
+                candidates: root.agent.command-candidates;
                 edited(v) => { root.edited("command", v); }
+                focused => { root.command-focused(); }
             }
             LabeledField {
                 label: "Arguments";
@@ -532,6 +668,7 @@ component AgentsPage inherits VerticalLayout {
     callback test(int);
     callback install(int);
     callback rescan;
+    callback command-focused(int);
     callback add(string, string) -> bool;
     callback remove(int);
 
@@ -584,6 +721,7 @@ component AgentsPage inherits VerticalLayout {
         test => { root.test(i); }
         install => { root.install(i); }
         remove => { root.remove(i); }
+        command-focused => { root.command-focused(i); }
     }
 }
 
@@ -933,6 +1071,7 @@ export component SettingsDialog inherits Rectangle {
     callback agent-test(int);
     callback agent-install(int);
     callback agents-rescan;
+    callback agent-command-focused(int);
     callback terminal-group-toggled(string, bool);
     callback terminal-action-toggled(string, bool);
     callback terminal-group-expanded(string, bool);
@@ -1077,6 +1216,7 @@ export component SettingsDialog inherits Rectangle {
                             test(i) => { root.agent-test(i); }
                             install(i) => { root.agent-install(i); }
                             rescan => { root.agents-rescan(); }
+                            command-focused(i) => { root.agent-command-focused(i); }
                         }
                         if root.page == 3: PluginsPage {
                             plugins: root.plugins;

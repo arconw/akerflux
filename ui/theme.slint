@@ -208,6 +208,13 @@ export struct TerminalGroupRow {
     actions: [TerminalActionRow],
 }
 
+export struct CommandCandidate {
+    path: string,
+    // Empty while the background version probe is still running.
+    version: string,
+    managed: bool,
+}
+
 // An ACP agent server: `command args` speaks ACP over stdio; `cli` is the agent itself.
 export struct AgentConfig {
     // Stable connector ID and its template's display name.
@@ -222,6 +229,8 @@ export struct AgentConfig {
     args: string,
     env: string,
     command-path: string,
+    // Discovered executables for the adapter name, filled when the field opens.
+    command-candidates: [CommandCandidate],
     enabled: bool,
     // "ready" | "no-adapter" | "missing" | "checking" | "connected" | "login-required" | "failed"
     status: string,

@@ -1,4 +1,4 @@
-use super::{AgentConfig, AppWindow, Shared, ViewState, refresh, sync_rows};
+use super::{AgentConfig, AppWindow, CommandCandidate, Shared, ViewState, refresh, sync_rows};
 use crate::agents::{self, AgentId, ConnectorTemplate};
 use crate::app::{Controller, login_hint};
 use crate::managed::{self, ManagedStatus};
@@ -6,6 +6,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, Vec
 use std::{
     cell::RefCell,
     collections::HashMap,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
@@ -15,6 +16,16 @@ struct AgentCheckOutcome {
     agent: AgentId,
     revision: u64,
     result: Result<agents::AgentCheck, agents::CheckError>,
+}
+
+struct CandidateVersion {
+    agent: AgentId,
+    path: String,
+    version: String,
+}
+
+fn candidate_key(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
 }
 
 pub(super) fn agent_from_config(config: &AgentConfig) -> Option<AgentId> {
@@ -166,7 +177,7 @@ fn detect_agent(config: &mut AgentConfig) {
     let (status, detail) = if !config.command_path.is_empty() {
         (
             "ready",
-            "Adapter detected on PATH. Test runs an ACP initialize handshake.",
+            "Adapter detected. Test runs an ACP initialize handshake.",
         )
     } else if !config.cli_path.is_empty() {
         (
@@ -176,7 +187,7 @@ fn detect_agent(config: &mut AgentConfig) {
     } else {
         (
             "missing",
-            "Neither the agent nor its ACP adapter was found on PATH. Install one or set its command in Settings.",
+            "Neither the agent nor its ACP adapter was found in PATH or well-known install locations. Install one or set its command in Settings.",
         )
     };
     config.status = status.into();
@@ -209,15 +220,41 @@ pub(super) fn bind(
 ) -> Timer {
     let agent_checks = Rc::new(RefCell::new(HashMap::<AgentId, u64>::new()));
     let agent_check_result: Arc<Mutex<Vec<AgentCheckOutcome>>> = Arc::new(Mutex::new(Vec::new()));
+    let candidate_versions: Arc<Mutex<Vec<CandidateVersion>>> = Arc::new(Mutex::new(Vec::new()));
     let check_timer = Timer::default();
     {
         let cfgs = agent_configs.clone();
         let checks = agent_checks.clone();
         let results = agent_check_result.clone();
+        let versions = candidate_versions.clone();
         check_timer.start(
             TimerMode::Repeated,
             Duration::from_millis(100),
             move || {
+                let versions = versions
+                    .lock()
+                    .map(|mut pending| std::mem::take(&mut *pending))
+                    .unwrap_or_default();
+                for outcome in versions {
+                    let Some((row, mut config)) = cfgs.iter().enumerate().find(|(_, config)| {
+                        agent_from_config(config) == Some(outcome.agent)
+                    }) else {
+                        continue;
+                    };
+                    let mut candidates = config.command_candidates.iter().collect::<Vec<_>>();
+                    let Some(candidate) = candidates
+                        .iter_mut()
+                        .find(|candidate| candidate.path == outcome.path)
+                    else {
+                        continue;
+                    };
+                    if candidate.version.as_str() == outcome.version {
+                        continue;
+                    }
+                    candidate.version = outcome.version.into();
+                    config.command_candidates = ModelRc::new(VecModel::from(candidates));
+                    cfgs.set_row_data(row, config);
+                }
                 let outcomes = results
                     .lock()
                     .map(|mut pending| std::mem::take(&mut *pending))
@@ -314,6 +351,74 @@ pub(super) fn bind(
                 if field == "name" {
                     refresh(&ui, &controller, &mut view.borrow_mut());
                 }
+            }
+        });
+    }
+
+    {
+        let cfgs = agent_configs.clone();
+        let controller = controller.clone();
+        let results = candidate_versions.clone();
+        ui.on_agent_command_focused(move |i| {
+            let i = i as usize;
+            let Some(mut config) = cfgs.row_data(i) else {
+                return;
+            };
+            let Some(agent) = agent_from_config(&config) else {
+                return;
+            };
+            if agent.builtin_template().is_none() || agent.adapter().is_empty() {
+                if config.command_candidates.row_count() > 0 {
+                    config.command_candidates = ModelRc::new(VecModel::default());
+                    cfgs.set_row_data(i, config);
+                }
+                return;
+            }
+            let managed = controller
+                .borrow()
+                .managed_settings()
+                .get(agent.template_key())
+                .map(|install| PathBuf::from(&install.command));
+            // Candidates are searched by directory; managed installs store the
+            // executable itself.
+            let extra = managed
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .into_iter()
+                .collect::<Vec<_>>();
+            let paths = agents::candidates_with(agent.adapter(), &extra);
+            let managed_key = managed.as_deref().and_then(candidate_key);
+            let candidates = paths
+                .into_iter()
+                .map(|path| {
+                    let is_managed = managed_key
+                        .as_ref()
+                        .is_some_and(|managed| candidate_key(&path).as_ref() == Some(managed));
+                    CommandCandidate {
+                        path: path.display().to_string().into(),
+                        version: SharedString::default(),
+                        managed: is_managed,
+                    }
+                })
+                .collect::<Vec<_>>();
+            config.command_candidates = ModelRc::new(VecModel::from(candidates.clone()));
+            cfgs.set_row_data(i, config);
+            for candidate in candidates {
+                let path = PathBuf::from(candidate.path.as_str());
+                let slot = results.clone();
+                std::thread::spawn(move || {
+                    let Some(version) = agents::version(&path, Duration::from_secs(2)) else {
+                        return;
+                    };
+                    if let Ok(mut pending) = slot.lock() {
+                        pending.push(CandidateVersion {
+                            agent,
+                            path: candidate.path.to_string(),
+                            version,
+                        });
+                    }
+                });
             }
         });
     }

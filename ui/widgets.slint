@@ -544,6 +544,8 @@ export component Field inherits Rectangle {
     in property <string> placeholder;
     in property <bool> mono;
     callback edited(string);
+    callback focused;
+    out property <bool> field-focused: input.has-focus;
     public function focus-field() { input.focus(); }
 
     height: 30px;
@@ -551,6 +553,10 @@ export component Field inherits Rectangle {
     background: Theme.bg;
     border-width: 1px;
     border-color: input.has-focus ? Theme.accent : Theme.border;
+
+    changed field-focused => {
+        if (self.field-focused) { root.focused(); }
+    }
 
     input := SingleLineInput {
         x: 9px;

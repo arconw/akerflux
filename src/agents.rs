@@ -6,7 +6,8 @@
 
 use crate::acp::{self, Launch};
 use std::borrow::Cow;
-use std::ffi::OsString;
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -382,9 +383,39 @@ fn valid_env_name(name: &str) -> bool {
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
+/// User-level and system directories checked after PATH for agent CLIs.
+const FALLBACK_DIRS: &[&str] = &[
+    "~/.local/bin",
+    "~/.opencode/bin",
+    "~/.bun/bin",
+    "~/.npm-global/bin",
+    "~/.claude/local",
+    "~/.cargo/bin",
+    "~/bin",
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+];
+
 /// Finds `cmd` like a shell would: absolute/relative path or a PATH lookup.
+/// A bare command also checks well-known user and system directories, which
+/// desktop launches often omit from PATH.
 #[must_use]
 pub fn resolve(command: &str) -> Option<PathBuf> {
+    let home = home_dir();
+    resolve_with(
+        command,
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+        FALLBACK_DIRS,
+    )
+}
+
+fn resolve_with(
+    command: &str,
+    path: Option<&OsStr>,
+    home: Option<&Path>,
+    fallback: &[&str],
+) -> Option<PathBuf> {
     let command = command.trim();
     if command.is_empty() {
         return None;
@@ -392,13 +423,150 @@ pub fn resolve(command: &str) -> Option<PathBuf> {
     if command.contains(std::path::MAIN_SEPARATOR) {
         return Some(PathBuf::from(command)).filter(|path| is_executable(path));
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths).find_map(|dir| {
-            executable_names(command)
-                .map(|name| dir.join(name))
-                .find(|path| is_executable(path))
-        })
+    let dirs = path
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .chain(fallback_dirs(home, fallback));
+    find_in_dirs(command, dirs)
+}
+
+fn find_in_dirs(command: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    dirs.into_iter().find_map(|dir| {
+        executable_names(command)
+            .map(|name| dir.join(name))
+            .find(|path| is_executable(path))
     })
+}
+
+/// Finds every executable with this name on PATH, in the well-known
+/// directories and in `extra`, deduplicated by canonicalized path.
+#[must_use]
+pub fn candidates(command: &str) -> Vec<PathBuf> {
+    candidates_with(command, &[])
+}
+
+/// Like [`candidates`], with additional app-owned directories appended after
+/// the well-known ones.
+#[must_use]
+pub fn candidates_with(command: &str, extra: &[PathBuf]) -> Vec<PathBuf> {
+    let home = home_dir();
+    candidates_in(
+        command,
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+        FALLBACK_DIRS,
+        extra,
+    )
+}
+
+fn candidates_in(
+    command: &str,
+    path: Option<&OsStr>,
+    home: Option<&Path>,
+    fallback: &[&str],
+    extra: &[PathBuf],
+) -> Vec<PathBuf> {
+    let command = command.trim();
+    if command.is_empty() || command.contains(std::path::MAIN_SEPARATOR) {
+        return Vec::new();
+    }
+    let dirs = path
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .chain(fallback_dirs(home, fallback))
+        .chain(extra.iter().cloned());
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    for dir in dirs {
+        let Some(candidate) = executable_names(command)
+            .map(|name| dir.join(name))
+            .find(|path| is_executable(path))
+        else {
+            continue;
+        };
+        let canonical = std::fs::canonicalize(&candidate).ok();
+        let key = canonical.clone().unwrap_or_else(|| candidate.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        candidates.push(if dir.is_absolute() {
+            candidate
+        } else {
+            canonical.unwrap_or(candidate)
+        });
+    }
+    candidates
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+fn fallback_dirs<'a>(
+    home: Option<&'a Path>,
+    dirs: &'a [&'a str],
+) -> impl Iterator<Item = PathBuf> + 'a {
+    dirs.iter().filter_map(move |dir| expand_home(dir, home))
+}
+
+fn expand_home(dir: &str, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(rest) = dir.strip_prefix("~/") {
+        return home.map(|home| home.join(rest));
+    }
+    if dir == "~" {
+        return home.map(Path::to_path_buf);
+    }
+    Some(PathBuf::from(dir))
+}
+
+/// Runs `<path> --version` with a hard timeout and returns its first non-empty
+/// line. Used by Settings to label discovered adapters without blocking the UI.
+#[must_use]
+pub fn version(path: &Path, timeout: Duration) -> Option<String> {
+    let output = output_with_timeout(path, &["--version"], timeout)?;
+    String::from_utf8_lossy(&output)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(120).collect())
+}
+
+fn output_with_timeout(path: &Path, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = std::process::Command::new(path)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let _ = stdout.take(64 * 1024).read_to_end(&mut bytes);
+        let _ = tx.send(bytes);
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    rx.recv_timeout(remaining).ok()
 }
 
 fn executable_names(command: &str) -> impl Iterator<Item = String> + '_ {
@@ -498,9 +666,126 @@ mod tests {
         assert!(resolved.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn fallback_directories_expand_home_and_follow_path() {
+        let directory = scratch("fallback");
+        let home = directory.path().join("home");
+        let path_dir = directory.path().join("path");
+        let local_bin = home.join(".local/bin");
+        let opencode_bin = home.join(".opencode/bin");
+        for dir in [&path_dir, &local_bin, &opencode_bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_executable(&opencode_bin.join("fake-agent"));
+        let fallback = ["~/.local/bin", "~/.opencode/bin"];
+        let resolved = resolve_with("fake-agent", Some(OsStr::new("")), Some(&home), &fallback)
+            .expect("fallback directory resolves a bare command");
+        assert_eq!(resolved, opencode_bin.join("fake-agent"));
+
+        write_executable(&path_dir.join("fake-agent"));
+        let resolved = resolve_with(
+            "fake-agent",
+            Some(path_dir.as_os_str()),
+            Some(&home),
+            &fallback,
+        )
+        .expect("PATH keeps priority");
+        assert_eq!(resolved, path_dir.join("fake-agent"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_directories_skip_tilde_entries_without_home() {
+        let directory = scratch("no-home");
+        let bin = directory.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_executable(&bin.join("fake-agent"));
+        let absolute = bin.display().to_string();
+        let fallback = ["~/bin", absolute.as_str()];
+        let resolved = resolve_with("fake-agent", Some(OsStr::new("")), None, &fallback)
+            .expect("absolute fallback entries do not need HOME");
+        assert_eq!(resolved, bin.join("fake-agent"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_commands_bypass_fallback_directories() {
+        let directory = scratch("separator");
+        let bin = directory.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_executable(&bin.join("fake-agent"));
+        let absolute = bin.display().to_string();
+        assert!(
+            resolve_with(
+                "missing/fake-agent",
+                Some(OsStr::new("")),
+                None,
+                &[absolute.as_str()],
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidates_keep_path_order_and_dedupe_symlinks() {
+        let directory = scratch("candidates");
+        let home = directory.path().join("home");
+        let path_dir = directory.path().join("path");
+        let local_bin = home.join(".local/bin");
+        let opencode_bin = home.join(".opencode/bin");
+        let managed = directory.path().join("managed");
+        for dir in [&path_dir, &local_bin, &opencode_bin, &managed] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let first = directory.path().join("first");
+        write_executable(&first);
+        write_executable(&opencode_bin.join("fake-agent"));
+        write_executable(&managed.join("fake-agent"));
+        std::os::unix::fs::symlink(&first, path_dir.join("fake-agent")).unwrap();
+        std::os::unix::fs::symlink(&first, local_bin.join("fake-agent")).unwrap();
+        let fallback = ["~/.local/bin", "~/.opencode/bin"];
+        let found = candidates_in(
+            "fake-agent",
+            Some(path_dir.as_os_str()),
+            Some(&home),
+            &fallback,
+            std::slice::from_ref(&managed),
+        );
+        assert_eq!(
+            found,
+            [
+                path_dir.join("fake-agent"),
+                opencode_bin.join("fake-agent"),
+                managed.join("fake-agent"),
+            ]
+        );
+    }
+
     #[test]
     fn missing_command_is_reported_without_invoking_a_shell() {
         let error = launch_from_fields("", "", "").unwrap_err();
         assert_eq!(error, LaunchError::MissingCommand);
+    }
+
+    #[cfg(unix)]
+    fn scratch(name: &str) -> tempfile::TempDir {
+        let root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(".tmp/agent-discovery/{name}"));
+        std::fs::create_dir_all(&root).unwrap();
+        tempfile::Builder::new()
+            .prefix("test-")
+            .tempdir_in(root)
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).unwrap();
     }
 }

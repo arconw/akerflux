@@ -66,7 +66,10 @@ headlessly in `tests/ui_actions.rs`.
 ## Connecting agents
 
 Agents are local ACP servers over stdio. Configure `command`, `args` and `env`
-in Settings, or keep the PATH defaults. The Settings agent cards also offer
+in Settings, or keep the PATH defaults. Desktop and host launches import PATH
+from the user's login shell once at startup, so tools installed by version
+managers are found; set `AKERFLUX_NO_SHELL_ENV=1` to keep the inherited PATH.
+The Settings agent cards also offer
 **Download & Install** for the current OS and architecture. The managed catalog
 pins OpenCode 1.19.6, Codex ACP 2.12.1 with its Codex CLI 0.172.0 and Node.js
 24.11.1 runtime, and the standalone Claude ACP 0.113.0 archive with its paired

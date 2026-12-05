@@ -21,7 +21,8 @@ flowchart LR
 | `src/domain/` | Plain Rust IDs, threads, session segments, completed turn anchors, messages, queues, and state transitions. No Slint or wire types. |
 | `src/app/` | Composes chat, session lifecycle, settings and diff workflows. Owns runtime jobs and maps ACP events to domain actions. UI updates stay on the Slint thread. |
 | `src/acp/` | Owns process lifecycle, JSON-RPC I/O and request correlation, typed ACP capabilities and events, optional protocol features, and responses to client requests. |
-| `src/agents.rs` | Stable agent IDs and process launch configuration. PATH discovery, explicit commands, arguments and environment overrides. |
+| `src/agents.rs` | Stable agent IDs and process launch configuration. PATH discovery, well-known install directories, explicit commands, arguments and environment overrides. |
+| `src/shell_env.rs` | One-time login-shell PATH import for desktop and host launches. |
 | `src/markdown.rs` | CommonMark block parsing and normalization for styled chat paragraphs, headings, tables, quotes, lists and code blocks. |
 | `src/managed/` | Pinned ACP distribution catalog, bounded verified downloads, staged installation, rollback and persisted managed selection. |
 | `src/store/` | Versioned local application state, atomic writes and restoration. ACP session IDs are scoped to agent identity and workspace. |
