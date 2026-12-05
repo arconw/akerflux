@@ -122,6 +122,7 @@ impl Controller {
                 message,
             });
         }
+        self.finish_agent_turn(id);
         let Some(outcome) = self.chat.send_prompt(id, text, screenshots, attachments) else {
             return Err(SendRejection::Rejected);
         };
@@ -145,16 +146,20 @@ impl Controller {
 
     pub fn stop(&mut self, id: ThreadId) -> bool {
         let children = self.stop_subagents(id);
+        let agent_turn = self.agent_turn(id).is_some();
         let stopped = if let Some(StopOutcome::Cancel(effect)) = self.chat.stop(id) {
             self.dispatch(effect);
             true
         } else {
             false
         };
-        if stopped || children {
+        if agent_turn {
+            self.cancel_agent_turn(id);
+        }
+        if stopped || children || agent_turn {
             self.touch();
         }
-        stopped || children
+        stopped || children || agent_turn
     }
 
     pub fn send_now(&mut self, id: ThreadId, entry: QueueEntryId) -> bool {
@@ -169,8 +174,13 @@ impl Controller {
             return false;
         };
         match outcome {
-            SendNowOutcome::Started(effect) | SendNowOutcome::Cancelling(effect) => {
+            SendNowOutcome::Started(effect) => self.dispatch(effect),
+            SendNowOutcome::Cancelling(effect) => {
+                let agent_turn = self.agent_turn(id).is_some();
                 self.dispatch(effect);
+                if agent_turn {
+                    self.cancel_agent_turn(id);
+                }
             }
             SendNowOutcome::Deferred | SendNowOutcome::NotFound => {}
         }
@@ -214,6 +224,7 @@ impl Controller {
         let Some(thread_id) = self.thread_for_segment(ticket.segment) else {
             return;
         };
+        self.agent_turn_tails.remove(&thread_id);
         let Some((agent, workspace, session_id, transcript_known, (screenshots, attachments))) =
             self.chat.thread(thread_id).and_then(|thread| {
                 thread.segment(ticket.segment).map(|segment| {

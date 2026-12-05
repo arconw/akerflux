@@ -1,0 +1,126 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Divider, IconButton } from "widgets.slint";
+
+export component AttachmentPreviewDialog inherits Rectangle {
+    in property <string> preview-kind;
+    in property <string> preview-title;
+    in property <string> preview-detail;
+    in property <string> preview-text;
+    in property <image> preview-image;
+    callback close;
+
+    background: Theme.scrim;
+
+    TouchArea { clicked => { root.close(); } }
+
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle {
+        width: min(root.width - 80px, 980px);
+        height: min(root.height - 80px, 760px);
+        border-radius: 14px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: #00000080;
+        clip: true;
+
+        TouchArea { }
+
+        VerticalLayout {
+            HorizontalLayout {
+                height: 54px;
+                padding-left: 22px;
+                padding-right: 12px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: root.preview-title;
+                        font-size: Theme.font-size-2xl;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.preview-detail;
+                        font-family: Theme.font-mono;
+                        font-size: Theme.font-size-sm;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    icon: @image-url("icons/close.svg");
+                    clicked => { root.close(); }
+                }
+            }
+            Divider { }
+
+            if root.preview-kind == "image": Rectangle {
+                vertical-stretch: 1;
+                background: Theme.bg;
+                Image {
+                    x: 16px;
+                    y: 16px;
+                    width: parent.width - 32px;
+                    height: parent.height - 32px;
+                    source: root.preview-image;
+                    image-fit: contain;
+                    accessible-role: image;
+                    accessible-label: "Attachment preview";
+                }
+            }
+
+            if root.preview-kind != "image": ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+                    if root.preview-text == "" && root.preview-kind == "file": Text {
+                        text: "This file has no text preview. Use the path above to open it.";
+                        font-size: Theme.font-size-md;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
+                    if root.preview-text != "": TextInput {
+                        horizontal-stretch: 1;
+                        height: self.preferred-height;
+                        text: root.preview-text;
+                        read-only: true;
+                        single-line: false;
+                        wrap: word-wrap;
+                        font-family: Theme.font-mono;
+                        font-size: Theme.font-size-md;
+                        color: Theme.text;
+                        selection-background-color: Theme.selection-bg;
+                        selection-foreground-color: Theme.selection-fg;
+                        key-pressed(event) => {
+                            if event.text == Key.Escape {
+                                root.close();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

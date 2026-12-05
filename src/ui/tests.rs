@@ -1,5 +1,8 @@
 use super::connectors::login_status;
-use super::transcript::{TRANSCRIPT_CACHE_LIMIT, chat_item, markdown_blocks, styled_text};
+use super::transcript::{
+    TRANSCRIPT_CACHE_LIMIT, chat_item, markdown_blocks, styled_text, table_columns,
+    user_styled_text,
+};
 use super::*;
 use crate::agents;
 use crate::domain::{Message, MessageId, ToolStatus};
@@ -156,12 +159,14 @@ fn queue_snapshots_compare_stable_ids_and_text() {
         text: "one".into(),
         screenshots: Vec::new(),
         attachments: Vec::new(),
+        host: false,
     };
     let other = QueueEntry {
         id: crate::domain::QueueEntryId::new(2),
         text: "two".into(),
         screenshots: Vec::new(),
         attachments: Vec::new(),
+        host: false,
     };
     let model = VecModel::default();
     assert!(queue_matches(&model, &[]));
@@ -221,6 +226,200 @@ fn spaced_markdown_items_keep_numbering_and_nested_text() {
 }
 
 #[test]
+fn user_text_stays_literal_and_only_markers_are_styled() {
+    let text = "  *not bold* _not italic_\n[image 1] and [x](y)\n\nlast line\t\n";
+    let markers = vec!["[image 1]".to_owned()];
+    let styled = user_styled_text(text, &markers);
+    assert_eq!(
+        i_slint_core::styled_text::get_raw_text(&styled),
+        text,
+        "user text must round-trip byte for byte"
+    );
+    assert_ne!(
+        styled,
+        slint::StyledText::from_plain_text(text),
+        "the marker gets a link span"
+    );
+    let plain = user_styled_text(text, &[]);
+    assert_eq!(plain, slint::StyledText::from_plain_text(text));
+}
+
+#[test]
+fn user_typed_brackets_without_attachments_stay_plain() {
+    let text = "typed [plain text] and [image 1]";
+    let message = Message::new(MessageId::new(1), None, MessageKind::User, text.into());
+    let item = chat_item(&message);
+    assert_eq!(item.markers.row_count(), 0);
+    assert_eq!(item.user_text, slint::StyledText::from_plain_text(text));
+}
+
+#[test]
+fn marker_hover_hit_tests_only_link_spans() {
+    ensure_testing_backend();
+    let marker = "[image 1]";
+    let text = format!("{marker} plus plain text");
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.set_items(ModelRc::new(VecModel::from(vec![ChatItem {
+        id: "message-1".into(),
+        kind: ItemKind::User,
+        text: text.clone().into(),
+        user_text: user_styled_text(&text, &[marker.to_owned()]),
+        markers: ModelRc::new(VecModel::from(vec![SharedString::from(marker)])),
+        ..Default::default()
+    }])));
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "thread-1".into(),
+        title: "Thread".into(),
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
+    ui.set_right_visible(false);
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+
+    let text_element =
+        i_slint_backend_testing::ElementHandle::find_by_element_type_name(&ui, "MarkdownText")
+            .next()
+            .expect("user message text");
+    let origin = text_element.absolute_position();
+    let size = text_element.size();
+    let selection = ui.global::<MarkdownSelection>();
+    let marker_point = slint::LogicalPosition::new(origin.x + 4.0, origin.y + size.height / 2.0);
+    assert_eq!(selection.invoke_marker_at(marker_point), marker);
+    let plain_point =
+        slint::LogicalPosition::new(origin.x + size.width - 4.0, origin.y + size.height / 2.0);
+    assert_eq!(selection.invoke_marker_at(plain_point), "");
+}
+
+#[test]
+fn clicking_a_thumbnail_previews_the_matching_attachment() {
+    use crate::domain::{Attachment, AttachmentContent, Screenshot};
+
+    ensure_testing_backend();
+    let launch: crate::app::LaunchProvider =
+        Arc::new(|_| Err(crate::agents::LaunchError::Disabled));
+    let mut controller = Controller::load(None, launch);
+    let thread = controller.create_thread(AgentId::OpenCode, transcript_workspace());
+    let png = |color: [u8; 4]| {
+        let image = image::RgbaImage::from_pixel(2, 1, image::Rgba(color));
+        let mut bytes = Vec::new();
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        Screenshot::from_png(&bytes)
+    };
+    let first = "[image 1]";
+    let second = "[image 2]";
+    let mut message = Message::new(
+        MessageId::new(1),
+        None,
+        MessageKind::User,
+        format!("first {first} second {second}"),
+    );
+    for (marker, color) in [(first, [255, 0, 0, 255]), (second, [0, 0, 255, 255])] {
+        message.attachments.push(Attachment {
+            marker: marker.into(),
+            content: AttachmentContent::Image(png(color)),
+        });
+    }
+    controller.test_seed_transcript(thread, vec![message]);
+    controller.select(thread);
+
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(
+        &ui,
+        Rc::new(RefCell::new(controller)),
+        Rc::new(VecModel::default()),
+    );
+    ui.set_right_visible(false);
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+
+    let thumbnails = i_slint_backend_testing::ElementHandle::find_by_element_id(
+        &ui,
+        "UserMessage::thumbnail-ta",
+    )
+    .collect::<Vec<_>>();
+    assert_eq!(thumbnails.len(), 2);
+    thumbnails[1].mock_single_click(slint::platform::PointerEventButton::Left);
+    assert!(ui.get_attachment_preview_open());
+    assert_eq!(ui.get_attachment_preview_kind(), "image");
+    assert_eq!(ui.get_attachment_preview_detail(), second);
+}
+
+#[test]
+fn plain_marker_click_still_opens_the_preview() {
+    use crate::domain::{Attachment, AttachmentContent, Screenshot};
+    use i_slint_core::items::PointerEventKind;
+
+    ensure_testing_backend();
+    let launch: crate::app::LaunchProvider =
+        Arc::new(|_| Err(crate::agents::LaunchError::Disabled));
+    let mut controller = Controller::load(None, launch);
+    let thread = controller.create_thread(AgentId::OpenCode, transcript_workspace());
+    let marker = "[image 1]";
+    let text = format!("prefix {marker} suffix");
+    let image = image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 255]));
+    let mut bytes = Vec::new();
+    image
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    let mut message = Message::new(MessageId::new(1), None, MessageKind::User, text);
+    message.attachments.push(Attachment {
+        marker: marker.into(),
+        content: AttachmentContent::Image(Screenshot::from_png(&bytes)),
+    });
+    controller.test_seed_transcript(thread, vec![message]);
+    controller.select(thread);
+
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(
+        &ui,
+        Rc::new(RefCell::new(controller)),
+        Rc::new(VecModel::default()),
+    );
+    ui.set_right_visible(false);
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+
+    let text_element =
+        i_slint_backend_testing::ElementHandle::find_by_element_type_name(&ui, "MarkdownText")
+            .next()
+            .expect("user message text");
+    let origin = text_element.absolute_position();
+    let size = text_element.size();
+    let selection = ui.global::<MarkdownSelection>();
+    let y = origin.y + size.height / 2.0;
+    let mut point = None;
+    let mut x = origin.x + 1.0;
+    while x < origin.x + size.width {
+        let candidate = slint::LogicalPosition::new(x, y);
+        if selection.invoke_marker_at(candidate) == marker {
+            point = Some(candidate);
+            break;
+        }
+        x += 2.0;
+    }
+    let point = point.expect("point inside the marker");
+    selection.invoke_pointer(PointerEventKind::Down, point, false);
+    selection.invoke_pointer(PointerEventKind::Up, point, false);
+    assert!(ui.get_attachment_preview_open());
+    assert_eq!(ui.get_attachment_preview_detail(), marker);
+    let span = selection.invoke_span("message-1".into(), 0, 0, 0);
+    assert_eq!(span.from, span.to, "a plain click leaves no selection");
+}
+
+#[test]
 fn agent_messages_render_markdown_blocks_without_raw_markup() {
     let markdown = concat!(
         "**Текст**: текст.\n\n",
@@ -266,6 +465,113 @@ fn agent_messages_render_markdown_blocks_without_raw_markup() {
     );
 }
 
+fn table_test_row(header: bool, cells: &[&str]) -> crate::markdown::TableRow {
+    crate::markdown::TableRow {
+        header,
+        cells: cells.iter().map(|cell| (*cell).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn table_columns_keep_labels_compact_and_stretch_long_text() {
+    let rows = vec![
+        table_test_row(true, &["Узел", "Роль"]),
+        table_test_row(
+            false,
+            &["Десктоп", "Полная реплика: метаданные и все чанки"],
+        ),
+        table_test_row(
+            false,
+            &[
+                "Телефон",
+                "Частичная реплика: все метаданные, чанки только по запросу",
+            ],
+        ),
+        table_test_row(
+            false,
+            &[
+                "VPS",
+                "Полная слепая реплика: хранит чанки и журнал, но ключей не имеет",
+            ],
+        ),
+    ];
+    let columns = table_columns(&rows);
+    assert_eq!(columns.min_widths.len(), 2);
+    assert!(
+        columns.min_widths[0] < columns.min_widths[1],
+        "label column should keep a smaller minimum: {:?}",
+        columns.min_widths
+    );
+    assert!(
+        columns
+            .min_widths
+            .iter()
+            .all(|width| (48.0..=220.0).contains(width))
+    );
+    assert!(
+        columns.stretches[0] < columns.stretches[1],
+        "long text column should get more leftover width: {:?}",
+        columns.stretches
+    );
+    let shares: f32 = columns.min_width_shares.iter().sum();
+    assert!((shares - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn table_columns_cap_a_single_huge_token() {
+    let huge = "x".repeat(500);
+    let columns = table_columns(&[table_test_row(false, &[&huge])]);
+    assert_eq!(columns.min_widths, vec![220.0]);
+    assert_eq!(columns.stretches, vec![48.0]);
+}
+
+#[test]
+fn table_columns_share_the_minimum_budget_across_many_columns() {
+    let cells = (0..8)
+        .map(|index| format!("column {index}"))
+        .collect::<Vec<_>>();
+    let cells = cells.iter().map(String::as_str).collect::<Vec<_>>();
+    let columns = table_columns(&[table_test_row(true, &cells)]);
+    assert_eq!(columns.min_widths.len(), 8);
+    assert!(
+        columns
+            .min_widths
+            .iter()
+            .all(|width| (48.0..=220.0).contains(width))
+    );
+    let shares: f32 = columns.min_width_shares.iter().sum();
+    assert!((shares - 1.0).abs() < 1e-6);
+    assert!(columns.stretches.iter().all(|stretch| *stretch >= 1.0));
+}
+
+#[test]
+fn table_columns_measure_cjk_wider_than_cyrillic() {
+    let columns = table_columns(&[table_test_row(false, &["中文字符", "Те"])]);
+    assert_eq!(columns.min_widths.len(), 2);
+    assert!(
+        columns.min_widths[0] > columns.min_widths[1],
+        "CJK glyphs take a full em: {:?}",
+        columns.min_widths
+    );
+    assert_eq!(columns.min_widths[1], 48.0);
+}
+
+#[test]
+fn table_blocks_carry_column_layout_metrics() {
+    let blocks =
+        markdown_blocks("| Узел | Роль |\n|---|---|\n| VPS | Длинное описание роли с переносом |")
+            .iter()
+            .collect::<Vec<_>>();
+    let block = &blocks[0];
+    assert_eq!(block.kind, "table");
+    assert_eq!(block.columns, 2);
+    let rows = block.rows.iter().collect::<Vec<_>>();
+    let first = rows[0].cells.iter().collect::<Vec<_>>();
+    assert!(first[0].min_width < first[1].min_width);
+    assert!(first[0].stretch <= first[1].stretch);
+    assert!(first[0].min_width_share < first[1].min_width_share);
+}
+
 #[test]
 fn tool_details_show_the_full_command_once_and_keep_other_fields() {
     let mut message = Message::new(
@@ -287,6 +593,16 @@ fn tool_details_show_the_full_command_once_and_keep_other_fields() {
     );
     assert_eq!(item.tool_command, "printf hello\nprintf world");
     assert_eq!(item.title, "Run a command");
+}
+
+#[test]
+fn first_line_skips_blank_lines_and_marks_more_content() {
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    let first_line = |text: &str| ui.global::<Logic>().invoke_first_line(text.into());
+    assert_eq!(first_line("\n \nfirst  \n\nsecond").as_str(), "first …");
+    assert_eq!(first_line("first\n \n").as_str(), "first");
+    assert_eq!(first_line(" \n\t").as_str(), "");
 }
 
 #[test]
@@ -1060,5 +1376,722 @@ fn transcript_model_bounds_cached_items_for_large_mixed_history() {
     assert!(
         model.cached_len() <= TRANSCRIPT_CACHE_LIMIT,
         "cache eviction keeps the working set bounded"
+    );
+}
+
+#[test]
+fn programmatic_text_input_selection_renders_without_focus() {
+    use i_slint_core::item_tree::ItemRc;
+    use i_slint_core::items::TextInput;
+    use i_slint_core::window::WindowInner;
+    use std::ops::ControlFlow;
+
+    i_slint_core::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some("software".into()),
+        },
+    )))
+    .unwrap();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.set_items(ModelRc::new(VecModel::from(vec![ChatItem {
+        id: "message-1".into(),
+        kind: ItemKind::Thinking,
+        text: "select me".into(),
+        title: "Thinking".into(),
+        ..Default::default()
+    }])));
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "thread-1".into(),
+        title: "Thread".into(),
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
+    ui.set_right_visible(false);
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+
+    let root = ItemRc::new_root(WindowInner::from_pub(ui.window()).component());
+    let mut found = None;
+    root.visit_descendants::<()>(|item| {
+        if let Some(text) = item.downcast::<TextInput>()
+            && text.as_pin_ref().text() == "select me"
+        {
+            found = Some(text);
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    let text = found.expect("thinking TranscriptText");
+    assert!(!text.as_pin_ref().has_focus());
+    let before = ui.window().take_snapshot().expect("snapshot before");
+    text.as_pin_ref().anchor_position_byte_offset.set(0);
+    text.as_pin_ref().cursor_position_byte_offset.set(5);
+    assert_eq!(
+        text.as_pin_ref().visual_representation().selection_range,
+        0..5
+    );
+    let after = ui.window().take_snapshot().expect("snapshot after");
+    assert_ne!(
+        before.as_bytes(),
+        after.as_bytes(),
+        "the unfocused TextInput paints its programmatic selection"
+    );
+}
+
+#[test]
+fn model_copy_spans_user_agent_and_collapsed_tool_rows() {
+    use super::markdown_selection::{Endpoint, copy_selection};
+    use super::transcript::SegmentOptions;
+
+    let model = VecModel::from(vec![
+        ChatItem {
+            id: "message-1".into(),
+            kind: ItemKind::User,
+            text: "question".into(),
+            ..Default::default()
+        },
+        ChatItem {
+            id: "message-2".into(),
+            kind: ItemKind::Agent,
+            text: "**Answer**".into(),
+            blocks: markdown_blocks("**Answer**"),
+            ..Default::default()
+        },
+        ChatItem {
+            id: "message-3".into(),
+            kind: ItemKind::Tool,
+            title: "Run command".into(),
+            tool_details: "first\nsecond\nthird".into(),
+            ..Default::default()
+        },
+    ]);
+    let anchor = Endpoint {
+        row: 0,
+        id: "message-1".into(),
+        segment: 0,
+        offset: 0,
+    };
+    let focus = Endpoint {
+        row: 2,
+        id: "message-3".into(),
+        segment: 1,
+        offset: i32::MAX,
+    };
+    let options = SegmentOptions {
+        tool_lines: 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        copy_selection(&model, &anchor, &focus, &options),
+        "question\nAnswer\nRun command\nfirst\nsecond"
+    );
+
+    let expanded = SegmentOptions {
+        tool_expanded: true,
+        tool_lines: 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        copy_selection(&model, &anchor, &focus, &expanded),
+        "question\nAnswer\nRun command\nfirst\nsecond\nthird"
+    );
+}
+
+#[test]
+fn model_copy_reads_rows_that_were_never_instantiated() {
+    use super::markdown_selection::{Endpoint, copy_selection};
+    use super::transcript::SegmentOptions;
+
+    let controller = transcript_controller();
+    let thread = controller
+        .borrow_mut()
+        .create_thread(AgentId::OpenCode, transcript_workspace());
+    let mut tool = transcript_message(3, MessageKind::Tool, "first\nsecond\nthird");
+    tool.tool = Some(crate::domain::ToolState {
+        title: "Run command".into(),
+        status: ToolStatus::Completed,
+        raw_input: None,
+        raw_output: None,
+    });
+    controller.borrow_mut().test_seed_transcript(
+        thread,
+        vec![
+            transcript_message(1, MessageKind::User, "question"),
+            transcript_message(2, MessageKind::Agent, "**Answer**"),
+            tool,
+        ],
+    );
+    let model = TranscriptModel::new(&controller);
+    model.reconcile(&controller.borrow(), Some(thread));
+    assert_eq!(model.materializations(), 0);
+
+    let anchor = Endpoint {
+        row: 0,
+        id: "message-1".into(),
+        segment: 0,
+        offset: 0,
+    };
+    let focus = Endpoint {
+        row: 2,
+        id: "message-3".into(),
+        segment: 1,
+        offset: i32::MAX,
+    };
+    assert_eq!(
+        copy_selection(
+            &model,
+            &anchor,
+            &focus,
+            &SegmentOptions {
+                tool_lines: 2,
+                ..Default::default()
+            },
+        ),
+        "question\nAnswer\nRun command\nfirst\nsecond"
+    );
+    assert!(model.materializations() > 0, "copy reads the backing model");
+}
+
+#[test]
+fn transcript_drag_stays_within_the_starting_message() {
+    use i_slint_core::item_tree::ItemRc;
+    use i_slint_core::items::{PointerEventKind, StyledTextItem, TextInput};
+    use i_slint_core::lengths::LogicalRect;
+    use i_slint_core::platform::Clipboard;
+    use i_slint_core::styled_text::get_raw_text;
+    use i_slint_core::window::WindowInner;
+    use std::ops::ControlFlow;
+
+    i_slint_core::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some("software".into()),
+        },
+    )))
+    .unwrap();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.set_items(ModelRc::new(VecModel::from(vec![
+        ChatItem {
+            id: "message-1".into(),
+            kind: ItemKind::User,
+            text: "alpha".into(),
+            user_text: slint::StyledText::from_plain_text("alpha"),
+            ..Default::default()
+        },
+        ChatItem {
+            id: "message-2".into(),
+            kind: ItemKind::Agent,
+            text: "**beta**".into(),
+            blocks: markdown_blocks("**beta**"),
+            ..Default::default()
+        },
+        ChatItem {
+            id: "message-3".into(),
+            kind: ItemKind::Tool,
+            title: "Run command".into(),
+            tool_details: "gamma\ndelta".into(),
+            ..Default::default()
+        },
+    ])));
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "thread-1".into(),
+        title: "Thread".into(),
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
+    ui.set_right_visible(false);
+    ui.window().set_size(slint::LogicalSize::new(1000.0, 800.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+
+    let text_rect = |needle: &str| {
+        let root = ItemRc::new_root(WindowInner::from_pub(ui.window()).component());
+        let mut found: Option<LogicalRect> = None;
+        root.visit_descendants::<()>(|item| {
+            let matches = if let Some(input) = item.downcast::<TextInput>() {
+                input.as_pin_ref().text() == needle
+            } else if let Some(text) = item.downcast::<StyledTextItem>() {
+                get_raw_text(&text.as_pin_ref().text()) == needle
+            } else {
+                false
+            };
+            if matches {
+                let geometry = item.geometry();
+                let origin = item.map_to_window(geometry.origin);
+                let far = item.map_to_window(geometry.max());
+                found = Some(LogicalRect::new(origin, (far - origin).to_size()));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        found.unwrap_or_else(|| panic!("text {needle:?}"))
+    };
+
+    let start = text_rect("alpha");
+    let end = text_rect("gamma\ndelta");
+    let selection = ui.global::<MarkdownSelection>();
+    selection.invoke_pointer(
+        PointerEventKind::Down,
+        slint::LogicalPosition::new(start.min_x(), start.min_y() + start.height() / 2.0),
+        false,
+    );
+    selection.invoke_pointer(
+        PointerEventKind::Move,
+        slint::LogicalPosition::new(end.min_x(), end.max_y() + 2.0),
+        false,
+    );
+    selection.invoke_pointer(
+        PointerEventKind::Up,
+        slint::LogicalPosition::new(end.min_x(), end.max_y() + 2.0),
+        false,
+    );
+    selection.invoke_copy();
+    let copied = WindowInner::from_pub(ui.window())
+        .context()
+        .platform()
+        .clipboard_text(Clipboard::DefaultClipboard)
+        .expect("clipboard");
+    assert_eq!(copied, "alpha");
+
+    let user_span = selection.invoke_span("message-1".into(), 0, 0, 0);
+    assert_eq!((user_span.from, user_span.to), (0, 5));
+    let agent_span = selection.invoke_span("message-2".into(), 1, 0, 0);
+    assert_eq!((agent_span.from, agent_span.to), (0, 0));
+    let tool_header = selection.invoke_span("message-3".into(), 2, 0, 0);
+    assert_eq!((tool_header.from, tool_header.to), (0, 0));
+
+    // Dragging upwards stops at the start of the starting message.
+    let tool = text_rect("gamma\ndelta");
+    selection.invoke_pointer(
+        PointerEventKind::Down,
+        slint::LogicalPosition::new(tool.max_x() - 1.0, tool.max_y() - 2.0),
+        false,
+    );
+    selection.invoke_pointer(
+        PointerEventKind::Up,
+        slint::LogicalPosition::new(start.min_x(), start.min_y() + 1.0),
+        false,
+    );
+    selection.invoke_copy();
+    let copied = WindowInner::from_pub(ui.window())
+        .context()
+        .platform()
+        .clipboard_text(Clipboard::DefaultClipboard)
+        .expect("clipboard");
+    assert!(
+        copied.starts_with("Run command\n") && !copied.contains("alpha"),
+        "{copied:?}"
+    );
+}
+
+fn ensure_testing_backend() {
+    let _ = i_slint_core::platform::set_platform(Box::new(
+        i_slint_backend_testing::TestingBackend::new(
+            i_slint_backend_testing::TestingBackendOptions {
+                mock_time: true,
+                threading: false,
+                renderer_name: Some("software".into()),
+            },
+        ),
+    ));
+}
+
+fn clipboard_text(ui: &AppWindow) -> String {
+    use i_slint_core::platform::Clipboard;
+    use i_slint_core::window::WindowInner;
+
+    WindowInner::from_pub(ui.window())
+        .context()
+        .platform()
+        .clipboard_text(Clipboard::DefaultClipboard)
+        .unwrap_or_default()
+}
+
+fn select_mode_items() -> Vec<ChatItem> {
+    vec![
+        ChatItem {
+            id: "message-1".into(),
+            kind: ItemKind::User,
+            text: "one".into(),
+            ..Default::default()
+        },
+        ChatItem {
+            id: "message-2".into(),
+            kind: ItemKind::Agent,
+            text: "two".into(),
+            ..Default::default()
+        },
+        ChatItem {
+            id: "message-3".into(),
+            kind: ItemKind::User,
+            text: "three".into(),
+            ..Default::default()
+        },
+    ]
+}
+
+#[test]
+fn select_mode_copy_chat_reads_offscreen_rows() {
+    ensure_testing_backend();
+    let controller = transcript_controller();
+    let thread = controller
+        .borrow_mut()
+        .create_thread(AgentId::OpenCode, transcript_workspace());
+    let messages = (1..=300)
+        .map(|id| transcript_message(id, MessageKind::Agent, format!("body {id}")))
+        .collect();
+    controller
+        .borrow_mut()
+        .test_seed_transcript(thread, messages);
+    let model = Rc::new(TranscriptModel::new(&controller));
+    model.reconcile(&controller.borrow(), Some(thread));
+    assert_eq!(model.materializations(), 0);
+
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, controller, Rc::new(VecModel::default()));
+    ui.set_items(ModelRc::from(model.clone()));
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+
+    let selection = ui.global::<TranscriptSelection>();
+    selection.invoke_begin();
+    selection.invoke_copy_chat();
+
+    let copied = clipboard_text(&ui);
+    assert!(
+        copied.starts_with("**Agent:**\nbody 1\n\n**Agent:**\nbody 2"),
+        "{copied:?}"
+    );
+    assert!(copied.ends_with("**Agent:**\nbody 300"), "{copied:?}");
+    assert!(!selection.get_active());
+    assert!(model.materializations() > 0, "copy reads the backing model");
+}
+
+#[test]
+fn select_mode_copy_selected_uses_transcript_order_and_checks() {
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.set_items(ModelRc::new(VecModel::from(select_mode_items())));
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+
+    let selection = ui.global::<TranscriptSelection>();
+    selection.invoke_begin();
+    selection.invoke_toggle("message-3".into());
+    selection.invoke_toggle("message-1".into());
+    assert_eq!(selection.get_checked_count(), 2);
+    selection.invoke_copy_selected();
+
+    assert_eq!(clipboard_text(&ui), "**User:**\none\n\n**User:**\nthree");
+    assert!(!selection.get_active());
+    assert_eq!(selection.get_checked_count(), 0);
+}
+
+#[test]
+fn select_mode_quote_appends_to_the_draft() {
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.set_items(ModelRc::new(VecModel::from(select_mode_items())));
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "thread-1".into(),
+        title: "Thread".into(),
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
+    ui.set_right_visible(false);
+    ui.set_draft_text("Existing".into());
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+
+    let selection = ui.global::<TranscriptSelection>();
+    selection.invoke_begin();
+    selection.invoke_toggle("message-1".into());
+    selection.invoke_toggle("message-2".into());
+    selection.invoke_quote();
+
+    assert_eq!(
+        ui.get_draft_text().as_str(),
+        "Existing\n\n> **User:**\n> one\n> \n> **Agent:**\n> two\n\n"
+    );
+    assert!(!selection.get_active());
+}
+
+#[test]
+fn select_mode_checked_state_survives_row_recreation() {
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.set_items(ModelRc::new(VecModel::from(select_mode_items())));
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+
+    let selection = ui.global::<TranscriptSelection>();
+    selection.invoke_begin();
+    selection.invoke_toggle("message-2".into());
+    let revision = selection.get_revision();
+    assert!(selection.invoke_is_selected("message-2".into(), revision));
+
+    // The ListView rebuilds delegates after scrolling; the checked id stays.
+    ui.set_items(ModelRc::new(VecModel::from(select_mode_items())));
+    let revision = selection.get_revision();
+    assert!(selection.invoke_is_selected("message-2".into(), revision));
+    assert!(!selection.invoke_is_selected("message-1".into(), revision));
+}
+
+#[test]
+fn select_mode_cancel_clears_checked_messages() {
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.set_items(ModelRc::new(VecModel::from(select_mode_items())));
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+
+    let selection = ui.global::<TranscriptSelection>();
+    selection.invoke_begin();
+    selection.invoke_toggle("message-1".into());
+    assert!(selection.get_active());
+    assert_eq!(selection.get_checked_count(), 1);
+
+    selection.invoke_cancel();
+    assert!(!selection.get_active());
+    assert_eq!(selection.get_checked_count(), 0);
+    assert!(!selection.invoke_is_selected("message-1".into(), selection.get_revision()));
+}
+
+#[test]
+fn select_mode_escape_cancels_from_the_select_button() {
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.set_items(ModelRc::new(VecModel::from(select_mode_items())));
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "thread-1".into(),
+        title: "Thread".into(),
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
+    ui.set_right_visible(false);
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+
+    i_slint_backend_testing::ElementHandle::find_by_element_id(&ui, "ChatPane::select-button")
+        .next()
+        .expect("select button")
+        .mock_single_click(slint::platform::PointerEventButton::Left);
+    let selection = ui.global::<TranscriptSelection>();
+    assert!(selection.get_active());
+
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::Escape.into(),
+        });
+    assert!(!selection.get_active());
+}
+
+#[test]
+fn select_mode_switching_thread_clears_the_choice() {
+    ensure_testing_backend();
+    let controller = transcript_controller();
+    let first = controller
+        .borrow_mut()
+        .create_thread(AgentId::OpenCode, transcript_workspace());
+    let second = controller
+        .borrow_mut()
+        .create_thread(AgentId::OpenCode, transcript_workspace());
+    controller.borrow_mut().select(first);
+    let ui = AppWindow::new().unwrap();
+    let bridge = AppBridge::attach(&ui, controller.clone(), Rc::new(VecModel::default()));
+
+    let selection = ui.global::<TranscriptSelection>();
+    selection.invoke_begin();
+    selection.invoke_toggle("message-1".into());
+    assert!(selection.get_active());
+
+    controller.borrow_mut().select(second);
+    bridge.refresh(&ui);
+
+    assert!(!selection.get_active());
+    assert_eq!(selection.get_checked_count(), 0);
+    assert!(!selection.invoke_is_selected("message-1".into(), selection.get_revision()));
+}
+
+#[test]
+fn select_mode_checkbox_toggles_a_message() {
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.set_items(ModelRc::new(VecModel::from(select_mode_items())));
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+    let selection = ui.global::<TranscriptSelection>();
+    selection.invoke_begin();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+
+    let checks = i_slint_backend_testing::ElementHandle::find_by_element_type_name(&ui, "Check")
+        .collect::<Vec<_>>();
+    assert_eq!(checks.len(), 3, "one checkbox per visible message");
+    for check in &checks {
+        assert_eq!(check.size().width, 20.0);
+        assert_eq!(check.size().height, 20.0);
+    }
+    checks[1].mock_single_click(slint::platform::PointerEventButton::Left);
+    assert_eq!(selection.get_checked_count(), 1);
+    assert!(selection.invoke_is_selected("message-2".into(), selection.get_revision()));
+}
+
+#[test]
+fn select_mode_copy_preserves_markdown_source() {
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.set_items(ModelRc::new(VecModel::from(vec![
+        ChatItem {
+            id: "message-1".into(),
+            kind: ItemKind::User,
+            text: "**bold** and `code`".into(),
+            ..Default::default()
+        },
+        ChatItem {
+            id: "message-2".into(),
+            kind: ItemKind::Agent,
+            text: "- item\n\n[link](https://example.com)".into(),
+            ..Default::default()
+        },
+    ])));
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+
+    let selection = ui.global::<TranscriptSelection>();
+    selection.invoke_begin();
+    selection.invoke_copy_chat();
+
+    assert_eq!(
+        clipboard_text(&ui),
+        "**User:**\n**bold** and `code`\n\n**Agent:**\n- item\n\n[link](https://example.com)"
+    );
+}
+
+#[test]
+fn select_mode_tool_fence_outgrows_inner_backticks() {
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.set_items(ModelRc::new(VecModel::from(vec![ChatItem {
+        id: "message-1".into(),
+        kind: ItemKind::Tool,
+        title: "Run command".into(),
+        tool_details: "before ``` after".into(),
+        ..Default::default()
+    }])));
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+
+    let selection = ui.global::<TranscriptSelection>();
+    selection.invoke_begin();
+    selection.invoke_copy_chat();
+
+    assert_eq!(
+        clipboard_text(&ui),
+        "**Tool:** Run command\n\n````\nbefore ``` after\n````"
+    );
+}
+
+#[test]
+fn collapsed_tool_details_do_not_steal_selection_from_the_next_message() {
+    use i_slint_core::item_tree::ItemRc;
+    use i_slint_core::items::{PointerEventKind, StyledTextItem};
+    use i_slint_core::lengths::LogicalRect;
+    use i_slint_core::platform::Clipboard;
+    use i_slint_core::window::WindowInner;
+    use std::ops::ControlFlow;
+
+    i_slint_core::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some("software".into()),
+        },
+    )))
+    .unwrap();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    let reply = "first words of the reply and some more text";
+    ui.set_items(ModelRc::new(VecModel::from(vec![
+        ChatItem {
+            id: "message-1".into(),
+            kind: ItemKind::Tool,
+            title: "Run command".into(),
+            tool_details: (1..=30)
+                .map(|line| format!("hidden output line {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into(),
+            ..Default::default()
+        },
+        ChatItem {
+            id: "message-2".into(),
+            kind: ItemKind::Agent,
+            text: reply.into(),
+            blocks: markdown_blocks(reply),
+            ..Default::default()
+        },
+    ])));
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "thread-1".into(),
+        title: "Thread".into(),
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
+    ui.set_right_visible(false);
+    ui.window().set_size(slint::LogicalSize::new(1000.0, 800.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+
+    let root = ItemRc::new_root(WindowInner::from_pub(ui.window()).component());
+    let mut found: Option<LogicalRect> = None;
+    root.visit_descendants::<()>(|item| {
+        if let Some(text) = item.downcast::<StyledTextItem>()
+            && i_slint_core::styled_text::get_raw_text(&text.as_pin_ref().text()) == reply
+        {
+            let geometry = item.geometry();
+            let origin = item.map_to_window(geometry.origin);
+            let far = item.map_to_window(geometry.max());
+            found = Some(LogicalRect::new(origin, (far - origin).to_size()));
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    let rect = found.expect("agent reply text");
+    let y = rect.min_y() + rect.height() / 2.0;
+    let selection = ui.global::<MarkdownSelection>();
+    selection.invoke_pointer(
+        PointerEventKind::Down,
+        slint::LogicalPosition::new(rect.min_x() + 1.0, y),
+        false,
+    );
+    selection.invoke_pointer(
+        PointerEventKind::Up,
+        slint::LogicalPosition::new(rect.min_x() + 80.0, y),
+        false,
+    );
+    selection.invoke_copy();
+    let copied = WindowInner::from_pub(ui.window())
+        .context()
+        .platform()
+        .clipboard_text(Clipboard::DefaultClipboard)
+        .expect("clipboard");
+    assert!(
+        reply.starts_with(&copied) && !copied.is_empty(),
+        "selection stays in the reply under the collapsed tool card: {copied:?}"
     );
 }

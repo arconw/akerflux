@@ -1,5 +1,41 @@
 import { Theme, Settings, Logic, ChatItem, ItemKind } from "theme.slint";
-import { Icon, IconButton, Badge, Divider } from "widgets.slint";
+import { Icon, IconButton, Badge, Check, Divider } from "widgets.slint";
+
+export struct SelectionSpan {
+    from: int,
+    to: int,
+}
+
+export global MarkdownSelection {
+    callback pointer(PointerEventKind, Point, bool) -> string;
+    callback select-word(Point);
+    callback select-all;
+    callback copy;
+    callback clear;
+    // Attachment marker under a window point, or "" for plain text.
+    callback marker-at(Point) -> string;
+    // Bumped by Rust whenever the model-level selection changes.
+    in-out property <int> revision: 0;
+    // row id, row index, segment index, revision
+    pure callback span(string, int, int, int) -> SelectionSpan;
+}
+
+// Whole-message select mode. Checked ids live in Rust so virtualized rows can
+// be recreated without losing the choice.
+export global TranscriptSelection {
+    in-out property <bool> active: false;
+    // Bumped by Rust whenever the checked set changes.
+    in-out property <int> revision: 0;
+    in-out property <int> checked-count: 0;
+    callback begin;
+    callback cancel;
+    callback toggle(string);
+    callback copy-chat;
+    callback copy-selected;
+    callback quote;
+    // message id, revision
+    pure callback is-selected(string, int) -> bool;
+}
 
 export component TranscriptText inherits TextInput {
     read-only: true;
@@ -8,6 +44,110 @@ export component TranscriptText inherits TextInput {
     line-height-factor: Settings.text-spacing + 0.05;
     selection-background-color: Theme.selection-bg;
     selection-foreground-color: Theme.selection-fg;
+    in property <string> selection-row: "";
+    in property <int> selection-index: 0;
+    in property <int> selection-segment: 0;
+    private property <SelectionSpan> selection: MarkdownSelection.span(
+        root.selection-row, root.selection-index, root.selection-segment, MarkdownSelection.revision);
+    private property <bool> selection-applied: false;
+    init => {
+        if root.selection.from != root.selection.to {
+            self.set-selection-offsets(root.selection.from, root.selection.to);
+            root.selection-applied = true;
+        }
+    }
+    changed selection => {
+        if root.selection.from != root.selection.to || root.selection-applied {
+            self.set-selection-offsets(root.selection.from, root.selection.to);
+            root.selection-applied = root.selection.from != root.selection.to;
+        }
+    }
+}
+
+component SelectionArea inherits TouchArea {
+    callback focus-row;
+    callback scroll-selection(length);
+    callback tapped;
+    in property <bool> tap-enabled: false;
+    in property <bool> text-cursor: true;
+    // Enables marker hit-testing on hover for link-style cursors.
+    in property <bool> marker-links: false;
+    // Message id used when select mode turns a click into a checkbox toggle.
+    in property <string> selection-row: "";
+    property <bool> dragged: false;
+    property <bool> marker-hover: false;
+
+    mouse-cursor: TranscriptSelection.active ? pointer
+        : root.marker-hover || !root.text-cursor ? pointer : text;
+
+    pure function position() -> Point {
+        return {
+            x: self.absolute-position.x + self.mouse-x * Settings.content-zoom,
+            y: self.absolute-position.y + self.mouse-y * Settings.content-zoom,
+        };
+    }
+
+    function mark-dragged() {
+        if self.mouse-x - self.pressed-x > 3px
+            || self.pressed-x - self.mouse-x > 3px
+            || self.mouse-y - self.pressed-y > 3px
+            || self.pressed-y - self.mouse-y > 3px {
+            root.dragged = true;
+        }
+    }
+
+    // `moved` only fires while pressed, so hover over markers is tracked here.
+    changed has-hover => {
+        if !self.has-hover { root.marker-hover = false; }
+    }
+
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.move {
+            if root.marker-links && !self.pressed && !TranscriptSelection.active {
+                root.marker-hover = MarkdownSelection.marker-at(self.position()) != "";
+            }
+            return;
+        }
+        if TranscriptSelection.active {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
+                TranscriptSelection.toggle(root.selection-row);
+            }
+            return;
+        }
+        if event.kind == PointerEventKind.cancel {
+            MarkdownSelection.pointer(event.kind, self.position(), false);
+        } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+            root.dragged = false;
+            root.focus-row();
+            MarkdownSelection.pointer(event.kind, self.position(), event.modifiers.shift);
+        } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
+            let url = MarkdownSelection.pointer(event.kind, self.position(), false);
+            if url != "" {
+                Platform.open-url(url);
+            } else if root.tap-enabled && !root.dragged {
+                root.tapped();
+            }
+            root.dragged = false;
+        }
+    }
+    moved => {
+        if TranscriptSelection.active {
+            return;
+        }
+        if self.pressed {
+            root.mark-dragged();
+            MarkdownSelection.pointer(PointerEventKind.move, self.position(), false);
+        }
+    }
+    scroll-event(event) => {
+        if !self.pressed || event.delta-y == 0px { return reject; }
+        root.dragged = true;
+        let pointer = self.position();
+        root.scroll-selection(event.delta-y);
+        MarkdownSelection.pointer(PointerEventKind.move, pointer, false);
+        return accept;
+    }
+    double-clicked => { MarkdownSelection.select-word(self.position()); }
 }
 
 // "Show N more lines" / "Show less" toggle under a clipped block.
@@ -43,12 +183,50 @@ component ExpandToggle inherits Rectangle {
     }
 }
 
+component MarkdownText inherits StyledText {
+    in property <length> size: Settings.agent-font;
+    in property <color> text-color: Theme.text;
+    in property <string> family: "";
+    in property <string> alignment: "left";
+    in property <string> selection-row: "";
+    in property <int> selection-index: 0;
+    in property <int> selection-segment: 0;
+    default-font-size: root.size;
+    default-color: root.text-color;
+    default-font-family: root.family == "" ? Theme.font-sans : root.family;
+    horizontal-alignment: root.alignment == "center" ? center : root.alignment == "right" ? right : left;
+    link-color: Theme.accent;
+    selection-background-color: Theme.selection-bg;
+    selection-foreground-color: Theme.selection-fg;
+    private property <SelectionSpan> selection: MarkdownSelection.span(
+        root.selection-row, root.selection-index, root.selection-segment, MarkdownSelection.revision);
+    private property <bool> selection-applied: false;
+    init => {
+        if root.selection.from != root.selection.to {
+            self.set-selection-offsets(root.selection.from, root.selection.to);
+            root.selection-applied = true;
+        }
+    }
+    changed selection => {
+        if root.selection.from != root.selection.to || root.selection-applied {
+            self.set-selection-offsets(root.selection.from, root.selection.to);
+            root.selection-applied = root.selection.from != root.selection.to;
+        }
+    }
+}
+
 component UserMessage inherits Rectangle {
     in property <ChatItem> item;
+    in property <int> index;
+    callback focus-row;
+    callback scroll-selection(length);
+    callback preview-thumbnail(string, int);
+    property <bool> selected: TranscriptSelection.active
+        && TranscriptSelection.is-selected(root.item.id, TranscriptSelection.revision);
     border-radius: 10px;
-    background: Theme.accent-soft;
+    background: root.selected ? Theme.selected : Theme.accent-soft;
     border-width: 1px;
-    border-color: Theme.accent.with-alpha(22%);
+    border-color: root.selected ? Theme.accent : Theme.accent.with-alpha(22%);
 
     VerticalLayout {
         padding: 12px;
@@ -59,47 +237,53 @@ component UserMessage inherits Rectangle {
         if root.item.screenshots.length > 0: FlexboxLayout {
             spacing-horizontal: 8px;
             spacing-vertical: 8px;
-            for picture in root.item.screenshots: Image {
-                source: picture;
+            cross-axis-alignment: start;
+            for picture[thumbnail] in root.item.screenshots: Rectangle {
                 width: 220px;
-                height: 140px;
-                image-fit: contain;
-                accessible-role: image;
-                accessible-label: "Screenshot";
+                // Keep the thumbnail box at the image's aspect ratio so
+                // `contain` does not reserve a letterbox band above or below it.
+                height: min(thumbnail-image.preferred-height, 140px);
+                thumbnail-image := Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: picture;
+                    image-fit: contain;
+                    accessible-role: image;
+                    accessible-label: "Screenshot";
+                }
+                thumbnail-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.preview-thumbnail(root.item.id, thumbnail); }
+                }
             }
         }
-        if root.item.text != "": TranscriptText {
-            text: root.item.text;
-            font-size: Settings.user-font;
-            color: Theme.text;
+        if root.item.text != "": Rectangle {
+            height: user-text.preferred-height;
+            user-text := MarkdownText {
+                width: parent.width;
+                height: self.preferred-height;
+                text: root.item.user-text;
+                size: Settings.user-font;
+                text-color: Theme.text;
+                selection-row: root.item.id;
+                selection-index: root.index;
+                selection-segment: 0;
+            }
+            SelectionArea {
+                width: parent.width;
+                height: parent.height;
+                selection-row: root.item.id;
+                marker-links: root.item.markers.length > 0;
+                focus-row => { root.focus-row(); }
+                scroll-selection(delta) => { root.scroll-selection(delta); }
+            }
         }
     }
 }
 
-export global MarkdownSelection {
-    callback pointer(PointerEventKind, Point, bool) -> string;
-    callback select-word(Point);
-    callback select-all;
-    callback copy;
-    callback clear;
-}
-
-component MarkdownText inherits StyledText {
-    in property <length> size: Settings.agent-font;
-    in property <color> text-color: Theme.text;
-    in property <string> family: "";
-    in property <string> alignment: "left";
-    default-font-size: root.size;
-    default-color: root.text-color;
-    default-font-family: root.family == "" ? Theme.font-sans : root.family;
-    horizontal-alignment: root.alignment == "center" ? center : root.alignment == "right" ? right : left;
-    link-color: Theme.accent;
-    selection-background-color: Theme.selection-bg;
-    selection-foreground-color: Theme.selection-fg;
-}
-
 component MarkdownBody inherits VerticalLayout {
     in property <ChatItem> item;
+    in property <int> index;
     padding-left: 2px;
     padding-right: 2px;
 
@@ -116,10 +300,16 @@ component MarkdownBody inherits VerticalLayout {
         padding-left: block.kind == "list-item" ? 12px : 0px;
         if block.kind == "paragraph" || block.kind == "list-item": MarkdownText {
             text: block.rich-text;
+            selection-row: root.item.id;
+            selection-index: root.index;
+            selection-segment: block.segment;
         }
         if block.kind == "heading": MarkdownText {
             text: block.rich-text;
             size: Settings.agent-font + (block.level == 1 ? 6px : block.level == 2 ? 4px : 2px);
+            selection-row: root.item.id;
+            selection-index: root.index;
+            selection-segment: block.segment;
         }
         if block.kind == "quote": quote := Rectangle {
             border-radius: 6px;
@@ -136,6 +326,9 @@ component MarkdownBody inherits VerticalLayout {
                     MarkdownText {
                         text: block.rich-text;
                         text-color: Theme.muted;
+                        selection-row: root.item.id;
+                        selection-index: root.index;
+                        selection-segment: block.segment;
                     }
                 }
             }
@@ -161,10 +354,13 @@ component MarkdownBody inherits VerticalLayout {
                     text: block.rich-text;
                     family: Theme.font-mono;
                     size: Settings.agent-font - 1px;
+                    selection-row: root.item.id;
+                    selection-index: root.index;
+                    selection-segment: block.segment;
                 }
             }
         }
-        if block.kind == "table": Rectangle {
+        if block.kind == "table": table := Rectangle {
             border-radius: 8px;
             background: Theme.border;
             clip: true;
@@ -173,8 +369,11 @@ component MarkdownBody inherits VerticalLayout {
                 spacing: 1px;
                 for row in block.rows: Row {
                     for cell in row.cells: table-cell := Rectangle {
-                        min-width: 0px;
-                        horizontal-stretch: 1;
+                        property <float> font-scale: (Settings.agent-font - 1px) / 13px;
+                        property <length> natural-min: min(220px, max(48px, cell.min-width * self.font-scale));
+                        property <length> width-budget: max(0px, table.width - 2px - (block.columns - 1) * 1px);
+                        min-width: min(self.natural-min, self.width-budget * cell.min-width-share);
+                        horizontal-stretch: cell.stretch;
                         background: row.header ? Theme.surface : Theme.bg;
                         VerticalLayout {
                             padding-left: 8px;
@@ -185,6 +384,9 @@ component MarkdownBody inherits VerticalLayout {
                                 text: cell.rich-text;
                                 alignment: cell.alignment;
                                 size: Settings.agent-font - 1px;
+                                selection-row: root.item.id;
+                                selection-index: root.index;
+                                selection-segment: cell.segment;
                             }
                         }
                     }
@@ -200,8 +402,11 @@ component MarkdownBody inherits VerticalLayout {
 
 component AgentMessage inherits FocusScope {
     in property <ChatItem> item;
+    in property <int> index;
     in property <bool> streaming;
     callback scroll-selection(length);
+    property <bool> selected: TranscriptSelection.active
+        && TranscriptSelection.is-selected(root.item.id, TranscriptSelection.revision);
     // Let streamed Markdown reflow within a two-line increment before moving the viewport.
     property <length> height-step: 2 * Settings.agent-font * Settings.text-spacing;
     preferred-height: root.streaming
@@ -211,8 +416,11 @@ component AgentMessage inherits FocusScope {
     focus-on-click: false;
     focus-on-tab-navigation: false;
 
-    focus-lost => { MarkdownSelection.clear(); }
     key-pressed(event) => {
+        if TranscriptSelection.active && event.text == Key.Escape {
+            TranscriptSelection.cancel();
+            return accept;
+        }
         if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt {
             if event.text == "a" || event.text == "A" {
                 MarkdownSelection.select-all();
@@ -226,50 +434,38 @@ component AgentMessage inherits FocusScope {
         return reject;
     }
 
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: 8px;
+        background: root.selected ? Theme.selected : transparent;
+    }
     body := MarkdownBody {
         height: self.preferred-height;
         item: root.item;
+        index: root.index;
     }
-    selection-area := TouchArea {
+    selection-area := SelectionArea {
         height: body.height;
-        mouse-cursor: text;
-        pure function position() -> Point {
-            return {
-                x: self.absolute-position.x + self.mouse-x * Settings.content-zoom,
-                y: self.absolute-position.y + self.mouse-y * Settings.content-zoom,
-            };
-        }
-        pointer-event(event) => {
-            if event.kind == PointerEventKind.cancel {
-                MarkdownSelection.pointer(event.kind, self.position(), false);
-            } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
-                root.focus();
-                MarkdownSelection.pointer(event.kind, self.position(), event.modifiers.shift);
-            } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
-                let url = MarkdownSelection.pointer(event.kind, self.position(), false);
-                if url != "" { Platform.open-url(url); }
-            }
-        }
-        moved => {
-            if self.pressed { MarkdownSelection.pointer(PointerEventKind.move, self.position(), false); }
-        }
-        scroll-event(event) => {
-            if !self.pressed || event.delta-y == 0px { return reject; }
-            let pointer = self.position();
-            root.scroll-selection(event.delta-y);
-            MarkdownSelection.pointer(PointerEventKind.move, pointer, false);
-            return accept;
-        }
-        double-clicked => { MarkdownSelection.select-word(self.position()); }
+        selection-row: root.item.id;
+        focus-row => { root.focus(); }
+        scroll-selection(delta) => { root.scroll-selection(delta); }
     }
 }
 
 component Thinking inherits Rectangle {
     in property <ChatItem> item;
+    in property <int> index;
     in property <bool> expanded;
     callback toggled;
+    callback focus-row;
+    callback scroll-selection(length);
+    property <bool> selected: TranscriptSelection.active
+        && TranscriptSelection.is-selected(root.item.id, TranscriptSelection.revision);
     property <int> total: Logic.line-count(item.text);
     property <int> hidden: max(0, total - Settings.thinking-lines);
+    border-radius: 8px;
+    background: root.selected ? Theme.selected : transparent;
 
     VerticalLayout {
         spacing: 4px * Settings.text-spacing;
@@ -320,11 +516,26 @@ component Thinking inherits Rectangle {
             }
             VerticalLayout {
                 spacing: 2px * Settings.text-spacing;
-                TranscriptText {
-                    text: root.expanded || root.hidden == 0 ? root.item.text : Logic.head-lines(root.item.text, Settings.thinking-lines);
-                    font-size: Settings.chat-font;
-                    font-italic: true;
-                    color: Theme.muted;
+                Rectangle {
+                    height: thinking-text.preferred-height;
+                    thinking-text := TranscriptText {
+                        width: parent.width;
+                        height: self.preferred-height;
+                        text: root.expanded || root.hidden == 0 ? root.item.text : Logic.head-lines(root.item.text, Settings.thinking-lines);
+                        font-size: Settings.chat-font;
+                        font-italic: true;
+                        color: Theme.muted;
+                        selection-row: root.item.id;
+                        selection-index: root.index;
+                        selection-segment: 0;
+                    }
+                    SelectionArea {
+                        width: parent.width;
+                        height: parent.height;
+                        selection-row: root.item.id;
+                        focus-row => { root.focus-row(); }
+                        scroll-selection(delta) => { root.scroll-selection(delta); }
+                    }
                 }
                 if root.hidden > 0: ExpandToggle {
                     expanded: root.expanded;
@@ -338,16 +549,23 @@ component Thinking inherits Rectangle {
 
 component ToolCall inherits Rectangle {
     in property <ChatItem> item;
+    in property <int> index;
     in property <bool> expanded;
     callback toggled;
+    callback focus-row;
+    callback scroll-selection(length);
+    private property <SelectionSpan> header-selection: MarkdownSelection.span(
+        root.item.id, root.index, 0, MarkdownSelection.revision);
     property <string> command: item.tool-command != "" ? item.tool-command
         : (title-text.preferred-width > title-text.width || Logic.line-count(item.title) > 1) ? item.title : "";
     property <string> details: command == "" ? item.tool-details
         : item.tool-details == "" ? command : command + "\n\n" + item.tool-details;
     property <color> status-color: item.status == "ok" ? Theme.success : item.status == "failed" ? Theme.danger : Theme.warning;
+    property <bool> selected: TranscriptSelection.active
+        && TranscriptSelection.is-selected(root.item.id, TranscriptSelection.revision);
 
     border-radius: 9px;
-    background: Theme.panel;
+    background: root.selected ? Theme.selected : Theme.panel;
     border-width: 1px;
     border-color: Theme.border;
     clip: true;
@@ -357,9 +575,19 @@ component ToolCall inherits Rectangle {
         Rectangle {
             height: 34px;
             background: Theme.surface;
-            header-ta := TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.toggled(); }
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                visible: root.header-selection.from < root.header-selection.to;
+                background: Theme.selection-bg.with-alpha(35%);
+            }
+            header-marker := Text {
+                width: 0px;
+                height: 0px;
+                color: transparent;
+                text: "akerflux-tool-header";
             }
             HorizontalLayout {
                 padding-left: 10px;
@@ -377,7 +605,7 @@ component ToolCall inherits Rectangle {
                     size: 14px;
                 }
                 title-text := Text {
-                    text: root.item.title;
+                    text: Logic.first-line(root.item.title);
                     font-family: Theme.font-mono;
                     font-size: Settings.chat-font - 1px;
                     color: Theme.text;
@@ -397,6 +625,18 @@ component ToolCall inherits Rectangle {
                     fg: root.status-color;
                     bg: root.status-color.with-alpha(14%);
                 }
+            }
+            header-ta := SelectionArea {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                tap-enabled: true;
+                text-cursor: false;
+                selection-row: root.item.id;
+                tapped => { root.toggled(); }
+                focus-row => { root.focus-row(); }
+                scroll-selection(delta) => { root.scroll-selection(delta); }
             }
         }
         if root.expanded || root.details != "": Divider { }
@@ -423,6 +663,18 @@ component ToolCall inherits Rectangle {
                     font-family: Theme.font-mono;
                     font-size: Settings.chat-font - 1px;
                     color: Theme.muted;
+                    selection-row: root.item.id;
+                    selection-index: root.index;
+                    selection-segment: 1;
+                }
+                SelectionArea {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    selection-row: root.item.id;
+                    focus-row => { root.focus-row(); }
+                    scroll-selection(delta) => { root.scroll-selection(delta); }
                 }
             }
             if root.expanded && root.details == "": Text {
@@ -441,8 +693,13 @@ component ToolCall inherits Rectangle {
 
 component PlanMessage inherits Rectangle {
     in property <ChatItem> item;
+    in property <int> index;
+    callback focus-row;
+    callback scroll-selection(length);
+    property <bool> selected: TranscriptSelection.active
+        && TranscriptSelection.is-selected(root.item.id, TranscriptSelection.revision);
     border-radius: 9px;
-    background: Theme.panel;
+    background: root.selected ? Theme.selected : Theme.panel;
     border-width: 1px;
     border-color: Theme.border;
 
@@ -457,19 +714,39 @@ component PlanMessage inherits Rectangle {
             font-weight: 700;
             color: Theme.accent;
         }
-        TranscriptText {
-            text: root.item.text;
-            font-family: Theme.font-mono;
-            font-size: Settings.chat-font - 1px;
-            color: Theme.muted;
+        Rectangle {
+            height: plan-text.preferred-height;
+            plan-text := TranscriptText {
+                width: parent.width;
+                height: self.preferred-height;
+                text: root.item.text;
+                font-family: Theme.font-mono;
+                font-size: Settings.chat-font - 1px;
+                color: Theme.muted;
+                selection-row: root.item.id;
+                selection-index: root.index;
+                selection-segment: 0;
+            }
+            SelectionArea {
+                width: parent.width;
+                height: parent.height;
+                selection-row: root.item.id;
+                focus-row => { root.focus-row(); }
+                scroll-selection(delta) => { root.scroll-selection(delta); }
+            }
         }
     }
 }
 
 component ErrorMessage inherits Rectangle {
     in property <ChatItem> item;
+    in property <int> index;
+    callback focus-row;
+    callback scroll-selection(length);
+    property <bool> selected: TranscriptSelection.active
+        && TranscriptSelection.is-selected(root.item.id, TranscriptSelection.revision);
     border-radius: 9px;
-    background: Theme.danger.with-alpha(10%);
+    background: root.selected ? Theme.selected : Theme.danger.with-alpha(10%);
     border-width: 1px;
     border-color: Theme.danger.with-alpha(35%);
 
@@ -484,20 +761,57 @@ component ErrorMessage inherits Rectangle {
             font-weight: 700;
             color: Theme.danger;
         }
-        TranscriptText {
-            text: root.item.text;
-            font-size: Settings.chat-font;
-            color: Theme.text;
+        Rectangle {
+            height: error-text.preferred-height;
+            error-text := TranscriptText {
+                width: parent.width;
+                height: self.preferred-height;
+                text: root.item.text;
+                font-size: Settings.chat-font;
+                color: Theme.text;
+                selection-row: root.item.id;
+                selection-index: root.index;
+                selection-segment: 0;
+            }
+            SelectionArea {
+                width: parent.width;
+                height: parent.height;
+                selection-row: root.item.id;
+                focus-row => { root.focus-row(); }
+                scroll-selection(delta) => { root.scroll-selection(delta); }
+            }
         }
     }
 }
 
-component NoticeMessage inherits TranscriptText {
+component NoticeMessage inherits Rectangle {
     in property <ChatItem> item;
-    text: root.item.text;
-    font-size: Theme.font-size-sm;
-    color: Theme.faint;
-    horizontal-alignment: center;
+    in property <int> index;
+    callback focus-row;
+    callback scroll-selection(length);
+    property <bool> selected: TranscriptSelection.active
+        && TranscriptSelection.is-selected(root.item.id, TranscriptSelection.revision);
+    height: notice-text.preferred-height;
+    border-radius: 8px;
+    background: root.selected ? Theme.selected : transparent;
+    notice-text := TranscriptText {
+        width: parent.width;
+        height: self.preferred-height;
+        text: root.item.text;
+        font-size: Theme.font-size-sm;
+        color: Theme.faint;
+        horizontal-alignment: center;
+        selection-row: root.item.id;
+        selection-index: root.index;
+        selection-segment: 0;
+    }
+    SelectionArea {
+        width: parent.width;
+        height: parent.height;
+        selection-row: root.item.id;
+        focus-row => { root.focus-row(); }
+        scroll-selection(delta) => { root.scroll-selection(delta); }
+    }
 }
 
 component CompactedMarker inherits HorizontalLayout {
@@ -528,51 +842,144 @@ export component TranscriptRow inherits VerticalLayout {
     in property <length> last-padding: 22px;
     callback toggle-expanded(string, bool);
     callback scroll-selection(length);
+    callback preview-thumbnail(string, int);
 
-    padding-top: root.index == 0 ? 22px : 0px;
-    padding-bottom: root.last ? root.last-padding : 16px * Settings.text-spacing;
+    property <bool> empty-notice: root.item.kind == ItemKind.notice && root.item.text == "";
+    padding-top: root.empty-notice ? 0px : (root.index == 0 ? 22px : 0px);
+    padding-bottom: root.empty-notice ? 0px : (root.last ? root.last-padding : 16px * Settings.text-spacing);
+
+    row-marker := Text {
+        width: 0px;
+        height: 0px;
+        color: transparent;
+        text: "akerflux-transcript-row:" + root.index + ":" + root.item.id;
+    }
+    selection-focus := FocusScope {
+        width: 0px;
+        height: 0px;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if TranscriptSelection.active && event.text == Key.Escape {
+                TranscriptSelection.cancel();
+                return accept;
+            }
+            if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt {
+                if event.text == "a" || event.text == "A" {
+                    MarkdownSelection.select-all();
+                    return accept;
+                }
+                if event.text == "c" || event.text == "C" {
+                    MarkdownSelection.copy();
+                    return accept;
+                }
+            }
+            return reject;
+        }
+    }
 
     transcript-row := VerticalLayout {
         alignment: center;
         HorizontalLayout {
             alignment: center;
+            // Select mode keeps the right margin the floating select
+            // controls need; left-aligned rows reserve their own checkbox
+            // gutter below. User rows get their checkbox next to the bubble.
             padding-left: 28px;
-            padding-right: 28px;
+            padding-right: TranscriptSelection.active ? 46px : 28px;
             message-column := VerticalLayout {
                 min-width: 0px;
                 preferred-width: 824px;
                 max-width: 824px;
                 if root.item.kind == ItemKind.user: HorizontalLayout {
                     alignment: end;
+                    spacing: TranscriptSelection.active ? 9px : 0px;
+                    if TranscriptSelection.active: Check {
+                        y: 0px;
+                        size: 20px;
+                        border-width: 1.5px;
+                        border-color: self.checked ? Theme.accent : Theme.muted;
+                        checked: TranscriptSelection.is-selected(root.item.id, TranscriptSelection.revision);
+                        toggled => { TranscriptSelection.toggle(root.item.id); }
+                    }
                     UserMessage {
                         min-width: 0px;
                         max-width: 620px;
                         item: root.item;
+                        index: root.index;
+                        focus-row => { selection-focus.focus(); }
+                        scroll-selection(delta) => { root.scroll-selection(delta); }
+                        preview-thumbnail(id, thumbnail) => {
+                            root.preview-thumbnail(id, thumbnail);
+                        }
                     }
                 }
-                if root.item.kind == ItemKind.agent: AgentMessage {
-                    item: root.item;
-                    streaming: root.streaming;
-                    scroll-selection(delta) => { root.scroll-selection(delta); }
+                if root.item.kind != ItemKind.user: Rectangle {
+                    // The checkbox sits in a left gutter and does not take
+                    // part in the row layout, so checking never moves a row.
+                    height: row-content.preferred-height;
+                    if TranscriptSelection.active && !root.empty-notice: Check {
+                        x: 0px;
+                        y: 0px;
+                        size: 20px;
+                        border-width: 1.5px;
+                        border-color: self.checked ? Theme.accent : Theme.muted;
+                        checked: TranscriptSelection.is-selected(root.item.id, TranscriptSelection.revision);
+                        toggled => { TranscriptSelection.toggle(root.item.id); }
+                    }
+                    row-content := VerticalLayout {
+                        x: TranscriptSelection.active && !root.empty-notice ? 32px : 0px;
+                        y: 0px;
+                        width: parent.width - (TranscriptSelection.active && !root.empty-notice ? 32px : 0px);
+                        height: parent.height;
+                        min-width: 0px;
+                        if root.item.kind == ItemKind.agent: AgentMessage {
+                            item: root.item;
+                            index: root.index;
+                            streaming: root.streaming;
+                            scroll-selection(delta) => { root.scroll-selection(delta); }
+                        }
+                        if root.item.kind == ItemKind.thinking: Thinking {
+                            item: root.item;
+                            index: root.index;
+                            expanded: root.item.thinking-overridden
+                                ? root.item.thinking-expanded
+                                : Settings.thinking-expanded;
+                            toggled => { root.toggle-expanded("thinking", self.expanded); }
+                            focus-row => { selection-focus.focus(); }
+                            scroll-selection(delta) => { root.scroll-selection(delta); }
+                        }
+                        if root.item.kind == ItemKind.tool: ToolCall {
+                            item: root.item;
+                            index: root.index;
+                            expanded: root.item.tool-overridden
+                                ? root.item.tool-expanded
+                                : Settings.tool-expanded;
+                            toggled => { root.toggle-expanded("tool", self.expanded); }
+                            focus-row => { selection-focus.focus(); }
+                            scroll-selection(delta) => { root.scroll-selection(delta); }
+                        }
+                        if root.item.kind == ItemKind.plan: PlanMessage {
+                            item: root.item;
+                            index: root.index;
+                            focus-row => { selection-focus.focus(); }
+                            scroll-selection(delta) => { root.scroll-selection(delta); }
+                        }
+                        if root.item.kind == ItemKind.error: ErrorMessage {
+                            item: root.item;
+                            index: root.index;
+                            focus-row => { selection-focus.focus(); }
+                            scroll-selection(delta) => { root.scroll-selection(delta); }
+                        }
+                        if root.item.kind == ItemKind.notice && root.item.text != "": NoticeMessage {
+                            item: root.item;
+                            index: root.index;
+                            focus-row => { selection-focus.focus(); }
+                            scroll-selection(delta) => { root.scroll-selection(delta); }
+                        }
+                        if root.item.kind == ItemKind.compacted: CompactedMarker { item: root.item; }
+                    }
                 }
-                if root.item.kind == ItemKind.thinking: Thinking {
-                    item: root.item;
-                    expanded: root.item.thinking-overridden
-                        ? root.item.thinking-expanded
-                        : Settings.thinking-expanded;
-                    toggled => { root.toggle-expanded("thinking", self.expanded); }
-                }
-                if root.item.kind == ItemKind.tool: ToolCall {
-                    item: root.item;
-                    expanded: root.item.tool-overridden
-                        ? root.item.tool-expanded
-                        : Settings.tool-expanded;
-                    toggled => { root.toggle-expanded("tool", self.expanded); }
-                }
-                if root.item.kind == ItemKind.plan: PlanMessage { item: root.item; }
-                if root.item.kind == ItemKind.error: ErrorMessage { item: root.item; }
-                if root.item.kind == ItemKind.notice: NoticeMessage { item: root.item; }
-                if root.item.kind == ItemKind.compacted: CompactedMarker { item: root.item; }
             }
         }
     }

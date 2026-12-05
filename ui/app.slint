@@ -1,21 +1,22 @@
 import "fonts/AdwaitaSans-Regular.ttf";
 import "fonts/AdwaitaMono-Regular.ttf";
 import { Palette } from "std-widgets.slint";
-import { Theme, Settings, Logic, ChatItem, ItemKind, Thread, ThreadGroup, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
+import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, ThreadGroup, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
 import { DraftAttachment, DraftSelection, ThreadChildren } from "theme.slint";
 import { AgentPane } from "agent.slint";
 import { Sidebar } from "sidebar.slint";
-import { ChatPane, MarkdownSelection } from "chat.slint";
+import { ChatPane, MarkdownSelection, SelectionSpan, TranscriptSelection } from "chat.slint";
 import { GitPane, GitConfirmation, GitPanelModel, GitFileRow, GitCommitRow } from "git.slint";
 import { DiffPane } from "diff.slint";
 import { SettingsDialog } from "settings.slint";
 import { ImportDialog } from "import.slint";
 import { NewThreadDialog, ThreadDialog, ForkDialog } from "edit.slint";
 import { PluginViewDialog } from "plugin_view.slint";
+import { AttachmentPreviewDialog } from "attachment_preview.slint";
 import { Divider, NativePicker, Segmented } from "widgets.slint";
 
-export { Theme, Settings, Logic, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow }
-export { MarkdownSelection }
+export { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow }
+export { MarkdownSelection, SelectionSpan, TranscriptSelection }
 export { NativePicker }
 export { GitPanelModel, GitFileRow, GitCommitRow }
 
@@ -74,8 +75,15 @@ export component AppWindow inherits Window {
     in property <[DraftAttachment]> draft-attachments;
     in-out property <string> draft-text;
     in property <bool> native-file-hover;
+    in-out property <bool> attachment-preview-open;
+    in property <string> attachment-preview-kind;
+    in property <string> attachment-preview-title;
+    in property <string> attachment-preview-detail;
+    in property <string> attachment-preview-text;
+    in property <image> attachment-preview-image;
     property <bool> thread-dialog-open: root.settings-open || root.import-open || root.new-thread-open
         || root.edit-open || root.fork-open || root.plugin-view-open
+        || root.attachment-preview-open
         || (Settings.git-manager-enabled && GitPanelModel.dialog-title != "");
     out property <string> file-drop-target: root.thread-dialog-open || root.active-thread.subagent ? "" : root.active-thread.id;
     in property <string> compact-disabled-reason;
@@ -166,6 +174,11 @@ export component AppWindow inherits Window {
     pure callback has-dropped-files(data-transfer) -> bool;
     callback drop-files(data-transfer, DraftSelection) -> int;
     callback remove-draft-attachment(string, DraftSelection) -> DraftSelection;
+    callback normalize-draft-caret(int, int, bool) -> DraftSelection;
+    callback delete-draft-marker(bool, DraftSelection) -> DraftSelection;
+    callback marker-preview(string, string);
+    callback thumbnail-preview(string, int);
+    callback attachment-preview-close;
     callback draft-edited;
     callback stop;
     callback fork;
@@ -246,6 +259,10 @@ export component AppWindow inherits Window {
         chat.open-transcript-tail();
     }
 
+    public function append-quote(text: string) {
+        chat.append-quote(text);
+    }
+
     property <int> scale-percent: Settings.scale-percent;
     changed scale-percent => { root.scale-changed(root.scale-percent); }
 
@@ -322,6 +339,15 @@ export component AppWindow inherits Window {
                 attach-files(anchor, cursor) => { return root.attach-files(anchor, cursor); }
                 drop-files(data, selection) => { return root.drop-files(data, selection); }
                 remove-draft-attachment(marker, selection) => { return root.remove-draft-attachment(marker, selection); }
+                normalize-draft-caret(anchor, cursor, from-key) => {
+                    return root.normalize-draft-caret(anchor, cursor, from-key);
+                }
+                delete-draft-marker(backspace, selection) => {
+                    return root.delete-draft-marker(backspace, selection);
+                }
+                preview-thumbnail(id, thumbnail) => {
+                    root.thumbnail-preview(id, thumbnail);
+                }
                 draft-edited => { root.draft-edited(); }
                 stop => { root.stop(); }
                 fork => { root.fork(); }
@@ -523,6 +549,17 @@ export component AppWindow inherits Window {
             error: root.fork-error;
             close => { root.fork-close(); }
             submit => { root.fork-submit(); }
+        }
+
+        if root.attachment-preview-open: AttachmentPreviewDialog {
+            width: 100%;
+            height: 100%;
+            preview-kind: root.attachment-preview-kind;
+            preview-title: root.attachment-preview-title;
+            preview-detail: root.attachment-preview-detail;
+            preview-text: root.attachment-preview-text;
+            preview-image: root.attachment-preview-image;
+            close => { root.attachment-preview-close(); }
         }
     }
 }

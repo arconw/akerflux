@@ -17,7 +17,7 @@ pub enum AttachmentContent {
 }
 
 impl Attachment {
-    pub(crate) const MAX_TEXT_BYTES: usize = 256 * 1024;
+    pub(crate) const MAX_INLINE_TEXT_BYTES: usize = 256 * 1024;
 
     pub(crate) fn is_in(&self, text: &str) -> bool {
         !self.marker.is_empty() && text.contains(&self.marker)

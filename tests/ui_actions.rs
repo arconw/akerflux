@@ -1136,11 +1136,11 @@ fn composer_long_text_attachment() {
         .platform()
         .set_clipboard_text(&pasted, Clipboard::DefaultClipboard);
     shortcut(&ui, 'v', false);
-    assert_eq!(ui.get_draft_text().as_str(), "до [long text 1] после");
+    assert_eq!(ui.get_draft_text().as_str(), "до [Long context] после");
     assert_eq!(ui.get_draft_attachments().row_count(), 1);
     assert_eq!(
         input.accessible_value().as_deref(),
-        Some("до [long text 1] после")
+        Some("до [Long context] после")
     );
 
     bridge.controller.borrow_mut().select(other);
@@ -1149,10 +1149,24 @@ fn composer_long_text_attachment() {
     assert_eq!(ui.get_draft_attachments().row_count(), 0);
     bridge.controller.borrow_mut().select(thread);
     bridge.refresh(&ui);
-    assert_eq!(ui.get_draft_text().as_str(), "до [long text 1] после");
+    assert_eq!(ui.get_draft_text().as_str(), "до [Long context] после");
     assert_eq!(ui.get_draft_attachments().row_count(), 1);
 
-    input.mock_single_click(PointerEventButton::Left);
+    let origin = input.absolute_position();
+    let position = slint::LogicalPosition::new(
+        origin.x + input.size().width - 12.0,
+        origin.y + input.size().height / 2.0,
+    );
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
     type_text(&ui, "\n");
     bridge.save().unwrap();
     assert!(ui.get_draft_text().is_empty());
@@ -1164,7 +1178,7 @@ fn composer_long_text_attachment() {
         .find(|row| row.id == thread)
         .unwrap()
         .queue[0];
-    assert_eq!(queued.text, "до [long text 1] после");
+    assert_eq!(queued.text, "до [Long context] после");
     assert!(
         matches!(&queued.attachments[0].content, AttachmentContent::Text(text) if text.as_ref() == pasted)
     );
@@ -2412,8 +2426,13 @@ fn markdown_selection_crosses_block_boundaries() {
         assert!(cells[1].size().width > cells[0].size().width);
     }
 
-    let blocks =
-        || ElementHandle::find_by_element_type_name(&ui, "MarkdownText").collect::<Vec<_>>();
+    let blocks = || {
+        // User prompts now render through MarkdownText too; the agent rows
+        // follow the first user bubble.
+        ElementHandle::find_by_element_type_name(&ui, "MarkdownText")
+            .skip(1)
+            .collect::<Vec<_>>()
+    };
     let gaps = || {
         let blocks = blocks();
         let quote = ElementHandle::find_by_element_id(&ui, "MarkdownBody::quote")

@@ -297,7 +297,7 @@ impl Fingerprints {
                 serde_json::to_string(controller.agent_settings()).unwrap_or_default(),
                 serde_json::to_string(&controller.managed_statuses()).unwrap_or_default()
             ),
-            preferences: serde_json::to_string(controller.ui_settings()).unwrap_or_default(),
+            preferences: serde_json::to_string(&preferences_json(controller)).unwrap_or_default(),
             import: import_json(controller.import_state()).to_string(),
             permissions,
             configs,
@@ -1127,7 +1127,7 @@ impl ApiServer {
             state["agents"] = json!(agent_rows(controller));
         }
         if everything || scopes.contains("preferences") {
-            state["preferences"] = json!(controller.ui_settings());
+            state["preferences"] = preferences_json(controller);
         }
         if everything || scopes.contains("import") {
             state["import"] = import_json(controller.import_state());
@@ -1723,18 +1723,32 @@ impl ApiServer {
                     controller.can_compact(id),
                 ))
             }
-            "preferences.get" => Ok(json!({ "preferences": controller.ui_settings() })),
+            "preferences.get" => Ok(json!({ "preferences": preferences_json(controller) })),
             "preferences.set" => {
                 let object = params
                     .get("preferences")
                     .and_then(Value::as_object)
                     .ok_or_else(|| ApiError::invalid_params("preferences must be an object"))?;
+                if object.contains_key("max_subagents") && !caller.is_owner() {
+                    return Err(ApiError::permission_denied());
+                }
                 let allowed = serde_json::to_value(crate::store::UiSettings::default())
                     .ok()
                     .and_then(|value| value.as_object().cloned())
                     .unwrap_or_default();
-                for key in object.keys() {
-                    if !allowed.contains_key(key) {
+                let mut max_subagents = None;
+                for (key, value) in object {
+                    if key == "max_subagents" {
+                        let limit = value.as_u64().ok_or_else(|| {
+                            ApiError::invalid_params("max_subagents must be a positive integer")
+                        })?;
+                        let limit = usize::try_from(limit).map_err(|_| {
+                            ApiError::invalid_params("max_subagents is out of range")
+                        })?;
+                        crate::store::PolicySettings::validate_max_subagents(limit)
+                            .map_err(ApiError::invalid_params)?;
+                        max_subagents = Some(limit);
+                    } else if !allowed.contains_key(key) {
                         return Err(ApiError::invalid_params(format!(
                             "unknown preference {key}"
                         )));
@@ -1746,7 +1760,9 @@ impl ApiServer {
                     })?;
                 if let Value::Object(current) = &mut current {
                     for (key, value) in object {
-                        current.insert(key.clone(), value.clone());
+                        if key != "max_subagents" {
+                            current.insert(key.clone(), value.clone());
+                        }
                     }
                 }
                 let settings: crate::store::UiSettings =
@@ -1754,8 +1770,13 @@ impl ApiServer {
                         ApiError::invalid_params(format!("invalid preferences: {error}"))
                     })?;
                 settings.validate().map_err(ApiError::invalid_params)?;
+                if let Some(limit) = max_subagents {
+                    controller
+                        .set_max_subagents(limit)
+                        .map_err(ApiError::invalid_params)?;
+                }
                 controller.set_ui_settings(settings);
-                Ok(json!({ "preferences": controller.ui_settings() }))
+                Ok(json!({ "preferences": preferences_json(controller) }))
             }
             "permissions.list" => {
                 let permissions = match params.optional_u64("thread")? {
@@ -2415,6 +2436,9 @@ fn queue_json(queue: &[crate::domain::QueueEntry]) -> Vec<Value> {
             if !entry.attachments.is_empty() {
                 row["attachment_count"] = json!(entry.attachments.len());
             }
+            if entry.host {
+                row["host"] = json!(true);
+            }
             row
         })
         .collect()
@@ -2618,6 +2642,15 @@ fn agent_rows(controller: &Controller) -> Vec<Value> {
             }))
         })
         .collect()
+}
+
+fn preferences_json(controller: &Controller) -> Value {
+    let mut preferences =
+        serde_json::to_value(controller.ui_settings()).unwrap_or_else(|_| json!({}));
+    if let Value::Object(preferences) = &mut preferences {
+        preferences.insert("max_subagents".into(), json!(controller.max_subagents()));
+    }
+    preferences
 }
 
 fn terminal_policy_json(allow: &[String]) -> Value {
@@ -2826,6 +2859,214 @@ mod tests {
         );
         assert!(controller.delete(parent));
         assert!(server.authorize(&caller, "subagents.list").is_err());
+    }
+
+    #[test]
+    fn subagent_limit_blocks_extra_children_and_delete_frees_a_slot() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("subagent-limit-")
+            .tempdir_in(root)
+            .unwrap();
+        let mut server = ApiServer::start(&Profile::new(directory.path())).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let parent = controller.create_thread(AgentId::OpenCode, directory.path());
+        controller.connect(parent).unwrap();
+        let token = server
+            .parent_grants
+            .cached_token(parent)
+            .expect("automatic grant");
+        let (stream, _client) = UnixStream::pair().unwrap();
+        let index = server.peers.len();
+        server.peers.push(Peer::new(index as u64, stream));
+        assert!(
+            server
+                .authenticate(index, json!({"token":token}))
+                .0
+                .is_some()
+        );
+        let caller = server.peers[index].caller.clone().unwrap();
+        let owner = Caller::Owner {
+            client: "test".into(),
+        };
+        let agent = controller
+            .create_connector(agents::ConnectorTemplate::Codex, "Reviewer".into())
+            .unwrap();
+        let child_count = |controller: &Controller| {
+            controller
+                .threads()
+                .iter()
+                .filter(|thread| {
+                    thread
+                        .subagent
+                        .as_ref()
+                        .is_some_and(|child| child.parent == parent)
+                })
+                .count()
+        };
+        let create = |server: &mut ApiServer, controller: &mut Controller, title: &str| {
+            server.dispatch(
+                &caller,
+                "subagents.create",
+                json!({"agent":agent, "title":title}),
+                controller,
+            )
+        };
+
+        let preferences = server
+            .dispatch(
+                &owner,
+                "preferences.set",
+                json!({"preferences":{"max_subagents":2}}),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(preferences["preferences"]["max_subagents"], 2);
+
+        let first = create(&mut server, &mut controller, "First").unwrap();
+        let first = ThreadId::new(first["thread"]["id"].as_u64().unwrap());
+        create(&mut server, &mut controller, "Second").unwrap();
+        let error = create(&mut server, &mut controller, "Third").unwrap_err();
+        assert_eq!(error.code, crate::api::error::codes::INVALID_STATE);
+        assert_eq!(error.machine, "invalid_state");
+        assert!(
+            error
+                .message
+                .contains("This chat already has 2 subagents (limit 2)."),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("`subagents delete`"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            child_count(&controller),
+            2,
+            "a refused create adds no child"
+        );
+
+        server
+            .dispatch(
+                &caller,
+                "subagents.delete",
+                json!({"thread":first.get()}),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(child_count(&controller), 1);
+        let third = create(&mut server, &mut controller, "Third").unwrap();
+        assert_eq!(child_count(&controller), 2);
+        assert!(
+            controller
+                .thread(ThreadId::new(third["thread"]["id"].as_u64().unwrap()))
+                .is_some()
+        );
+
+        let preferences = server
+            .dispatch(
+                &owner,
+                "preferences.set",
+                json!({"preferences":{"max_subagents":1}}),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(preferences["preferences"]["max_subagents"], 1);
+        let error = create(&mut server, &mut controller, "Fourth").unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("This chat already has 2 subagents (limit 1)."),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            child_count(&controller),
+            2,
+            "lowering the limit keeps existing children"
+        );
+    }
+
+    #[test]
+    fn only_the_owner_can_change_the_subagent_limit() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("subagent-limit-owner-")
+            .tempdir_in(root)
+            .unwrap();
+        let mut server = ApiServer::start(&Profile::new(directory.path())).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let owner = Caller::Owner {
+            client: "test".into(),
+        };
+        server
+            .dispatch(
+                &owner,
+                "preferences.set",
+                json!({"preferences":{"max_subagents":4}}),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(controller.max_subagents(), 4);
+
+        let grant = server
+            .grants
+            .issue(
+                "agent-test".into(),
+                None,
+                vec!["preferences".into()],
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let agent = Caller::Agent {
+            id: "agent-test".into(),
+            grant: grant.id,
+            agent: None,
+        };
+        let error = server
+            .dispatch(
+                &agent,
+                "preferences.set",
+                json!({"preferences":{"max_subagents":20, "theme":"ember"}}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, crate::api::error::codes::PERMISSION_DENIED);
+        assert_eq!(error.machine, "permission_denied");
+        assert_eq!(
+            controller.max_subagents(),
+            4,
+            "an agent must not change the limit"
+        );
+        assert_eq!(
+            controller.ui_settings().theme,
+            "midnight",
+            "a denied request must not partially apply other preferences"
+        );
+
+        let preferences = server
+            .dispatch(
+                &owner,
+                "preferences.set",
+                json!({"preferences":{"max_subagents":20}}),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(preferences["preferences"]["max_subagents"], 20);
+        assert_eq!(controller.max_subagents(), 20);
     }
 
     #[test]

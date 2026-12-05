@@ -161,6 +161,19 @@ impl Client {
             "the local application API requires Unix-domain sockets".into(),
         ))
     }
+
+    pub fn next_event_timeout(
+        &mut self,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<Value>, ClientError> {
+        Err(ClientError::Protocol(
+            "the local application API requires Unix-domain sockets".into(),
+        ))
+    }
+
+    pub fn drain_events(&mut self) -> usize {
+        0
+    }
 }
 
 pub fn read_owner_token(_profile: &Profile) -> Result<String, ClientError> {

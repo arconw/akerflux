@@ -173,6 +173,7 @@ pub enum ClientError {
     Unavailable { endpoint: String, message: String },
     Io(String),
     Protocol(String),
+    TimedOut,
 }
 
 impl fmt::Display for ClientError {
@@ -183,6 +184,7 @@ impl fmt::Display for ClientError {
                 "Akerflux host is not available at {endpoint}: {message}. Start it with `akerflux host start`."
             ),
             Self::Io(message) | Self::Protocol(message) => formatter.write_str(message),
+            Self::TimedOut => formatter.write_str("timed out waiting for the host"),
         }
     }
 }

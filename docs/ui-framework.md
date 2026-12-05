@@ -5,9 +5,11 @@
 **Rejected:** iced (no Material), egui (tool-like look), GTK (foreign on macOS/Windows), Tauri/Dioxus (WebView).
 **Open:** Slint license, version.
 
-File drops use the Winit window events on Windows, macOS and X11. For native Wayland,
-the Linux installer enables `wayland-file-drop` when Qt 6 Widgets and Wayland
-development files are available. That build selects Slint's Qt backend in Wayland
-sessions, unless `SLINT_BACKEND` is set. The Qt Wayland platform plugin is needed
-at runtime. Clipboard paste and the file picker also work as entry points for the
-same draft attachments.
+File drops use the Winit window events on Windows, macOS and X11. Winit 0.30 has
+no native Wayland drops, so Wayland also runs Winit + Skia and has no native drop
+for now. The Linux installer still enables `wayland-file-drop` when Qt 6 Widgets
+and Wayland development files are available: it builds the Qt backend and wheel
+filter for the explicit `SLINT_BACKEND=qt` opt-in, which keeps native drops
+available. The Qt Wayland platform plugin is needed at runtime for that opt-in.
+Clipboard paste and the file picker also work as entry points for the same draft
+attachments.

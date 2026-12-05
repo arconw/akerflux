@@ -1,11 +1,11 @@
 import { ListView } from "std-widgets.slint";
-import { Theme, Settings, Logic, ChatItem, ItemKind, Queued, Thread, ConfigOption, DraftAttachment, DraftSelection } from "theme.slint";
+import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Queued, Thread, ConfigOption, DraftAttachment, DraftSelection } from "theme.slint";
 import { Icon, IconButton, Button, Dropdown, Badge, Divider, Switch, VerticalScrollbar, NativePicker } from "widgets.slint";
 import { AgentColors } from "sidebar.slint";
 import { QueueRow } from "chat_queue.slint";
-import { TranscriptRow, TranscriptText, MarkdownSelection } from "chat_transcript.slint";
+import { TranscriptRow, TranscriptText, MarkdownSelection, SelectionSpan, TranscriptSelection } from "chat_transcript.slint";
 
-export { MarkdownSelection }
+export { MarkdownSelection, SelectionSpan, TranscriptSelection }
 
 component ConfigToggle inherits Rectangle {
     in property <ConfigOption> option;
@@ -42,7 +42,35 @@ component ActivityDot inherits Rectangle {
     height: 8px;
     border-radius: 4px;
     background: Theme.accent;
-    opacity: 0.35 + 0.65 * abs(sin(animation-tick() * 0.36deg / 1ms));
+    opacity: 0.35 + 0.65 * abs(sin(Motion.phase * 30deg));
+}
+
+// Small square action used by the floating transcript select controls.
+component SelectAction inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> confirmed: false;
+    callback clicked;
+
+    width: 30px;
+    height: 30px;
+    border-radius: 6px;
+    background: root.confirmed ? Theme.success.with-alpha(18%)
+        : action-ta.has-hover ? Theme.elevated : Theme.surface;
+    border-width: 1px;
+    border-color: root.confirmed ? Theme.success.with-alpha(45%) : Theme.border;
+    Icon {
+        source: root.icon;
+        size: 15px;
+        colorize: root.confirmed ? Theme.success : action-ta.has-hover ? Theme.text : Theme.muted;
+    }
+    action-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    accessible-role: button;
+    accessible-label: root.label;
+    Tooltip { text: @markdown("\{root.label}"); }
 }
 
 export component ChatPane inherits Rectangle {
@@ -75,6 +103,9 @@ export component ChatPane inherits Rectangle {
     callback attach-files(int, int) -> int;
     callback drop-files(data-transfer, DraftSelection) -> int;
     callback remove-draft-attachment(string, DraftSelection) -> DraftSelection;
+    callback normalize-draft-caret(int, int, bool) -> DraftSelection;
+    callback delete-draft-marker(bool, DraftSelection) -> DraftSelection;
+    callback preview-thumbnail(string, int);
     callback draft-edited;
     callback stop;
     callback fork;
@@ -104,12 +135,26 @@ export component ChatPane inherits Rectangle {
         input.set-selection-offsets(input.text.character-count * 4, input.text.character-count * 4);
     }
 
+    // Appends a Markdown quote on a new paragraph without sending it.
+    public function append-quote(text: string) {
+        if !root.has-thread || root.thread.subagent { return; }
+        input.text = input.text == "" ? text : input.text + "\n\n" + text;
+        input.focus();
+        input.set-selection-offsets(input.text.character-count * 4, input.text.character-count * 4);
+    }
+
     function submit() {
         if root.has-thread && !root.thread.subagent && root.has-draft && root.send(input.text) {
             input.text = "";
         }
     }
     property <bool> has-draft: input.text != "";
+    property <bool> key-cursor: false;
+    key-cursor-timer := Timer {
+        interval: 120ms;
+        running: false;
+        triggered => { root.key-cursor = false; }
+    }
 
     function select-draft(anchor: int, cursor: int) {
         input.focus();
@@ -147,6 +192,20 @@ export component ChatPane inherits Rectangle {
 
     // Following only happens when the user is already reading the tail.
     property <bool> follow-bottom: true;
+    // Transient confirmation shown after copying whole messages.
+    property <bool> copied: false;
+    function show-copied() {
+        root.copied = true;
+        copied-timer.restart();
+    }
+    copied-timer := Timer {
+        interval: 1500ms;
+        running: false;
+        triggered => {
+            self.stop();
+            root.copied = false;
+        }
+    }
     property <string> active-thread-id: thread.id;
     property <bool> has-thread: root.active-thread-id != "";
     property <int> item-count: items.length;
@@ -418,6 +477,9 @@ export component ChatPane inherits Rectangle {
                             root.schedule-scrollbar-measurement();
                         }
                         scroll-selection(delta) => { transcript-scrollbar.scroll-by(delta); }
+                        preview-thumbnail(id, thumbnail) => {
+                            root.preview-thumbnail(id, thumbnail);
+                        }
                     }
                     scrolled => {
                         // A wheel step can reach the current limit before the
@@ -501,6 +563,64 @@ export component ChatPane inherits Rectangle {
                         color: Theme.text;
                         vertical-alignment: center;
                     }
+                }
+            }
+
+            // Floating whole-message selection controls in the right margin,
+            // fixed over the transcript instead of scrolling with its rows.
+            if root.item-count > 0: select-controls := VerticalLayout {
+                x: parent.width - self.width - 14px;
+                y: 12px;
+                width: 30px;
+                spacing: 6px;
+                if !TranscriptSelection.active: select-button := SelectAction {
+                    icon: @image-url("icons/check.svg");
+                    label: root.copied ? "Copied" : "Select";
+                    confirmed: root.copied;
+                    clicked => {
+                        TranscriptSelection.begin();
+                        select-mode-focus.focus();
+                    }
+                }
+                if TranscriptSelection.active: SelectAction {
+                    icon: @image-url("icons/close.svg");
+                    label: "Cancel";
+                    clicked => { TranscriptSelection.cancel(); }
+                }
+                if TranscriptSelection.active: SelectAction {
+                    icon: @image-url("icons/copy.svg");
+                    label: "Copy chat";
+                    clicked => {
+                        TranscriptSelection.copy-chat();
+                        root.show-copied();
+                    }
+                }
+                if TranscriptSelection.active && TranscriptSelection.checked-count > 0: SelectAction {
+                    icon: @image-url("icons/copy.svg");
+                    label: "Copy selected";
+                    clicked => {
+                        TranscriptSelection.copy-selected();
+                        root.show-copied();
+                    }
+                }
+                if TranscriptSelection.active && TranscriptSelection.checked-count > 0: SelectAction {
+                    icon: @image-url("icons/chat.svg");
+                    label: "Quote";
+                    clicked => { TranscriptSelection.quote(); }
+                }
+            }
+            select-mode-focus := FocusScope {
+                x: 0px;
+                y: 0px;
+                width: 0px;
+                height: 0px;
+                focus-on-tab-navigation: false;
+                key-pressed(event) => {
+                    if TranscriptSelection.active && event.text == Key.Escape {
+                        TranscriptSelection.cancel();
+                        return accept;
+                    }
+                    return reject;
                 }
             }
         }
@@ -747,9 +867,39 @@ export component ChatPane inherits Rectangle {
                                         property <length> line-height: (self.font-metrics.ascent
                                             - self.font-metrics.descent) * self.line-height-factor;
                                         cursor-position-changed(position) => {
+                                            let anchor = self.anchor-position-byte-offset;
+                                            let cursor = self.cursor-position-byte-offset;
+                                            let selection = root.normalize-draft-caret(anchor, cursor, root.key-cursor);
+                                            root.key-cursor = false;
+                                            key-cursor-timer.stop();
+                                            if selection.anchor != anchor || selection.cursor != cursor {
+                                                self.set-selection-offsets(selection.anchor, selection.cursor);
+                                            }
                                             composer-scrollbar.reveal(position.y, position.y + self.line-height);
                                         }
                                         key-pressed(event) => {
+                                            root.key-cursor = true;
+                                            key-cursor-timer.restart();
+                                            let pre-anchor = self.anchor-position-byte-offset;
+                                            let pre-cursor = self.cursor-position-byte-offset;
+                                            let normalized = root.normalize-draft-caret(pre-anchor, pre-cursor, true);
+                                            if normalized.anchor != pre-anchor || normalized.cursor != pre-cursor {
+                                                self.set-selection-offsets(normalized.anchor, normalized.cursor);
+                                            }
+                                            if event.text == Key.Backspace || event.text == Key.Delete {
+                                                let selection = root.delete-draft-marker(event.text == Key.Backspace, {
+                                                    anchor: self.anchor-position-byte-offset,
+                                                    cursor: self.cursor-position-byte-offset,
+                                                });
+                                                if selection.cursor >= 0 {
+                                                    self.set-selection-offsets(selection.anchor, selection.cursor);
+                                                    return accept;
+                                                }
+                                            }
+                                            if TranscriptSelection.active && event.text == Key.Escape {
+                                                TranscriptSelection.cancel();
+                                                return accept;
+                                            }
                                             if event.text == Key.Return && !event.modifiers.shift {
                                                 root.submit();
                                                 return accept;

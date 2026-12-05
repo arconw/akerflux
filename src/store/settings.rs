@@ -7,6 +7,9 @@ use std::collections::{BTreeSet, HashSet};
 
 pub const MIN_SCALE_PERCENT: i32 = 75;
 pub const MAX_SCALE_PERCENT: i32 = 150;
+pub const DEFAULT_MAX_SUBAGENTS: usize = 10;
+pub const MIN_MAX_SUBAGENTS: usize = 1;
+pub const MAX_MAX_SUBAGENTS: usize = 50;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,6 +144,48 @@ impl UiSettings {
             return Err("visible line defaults must be positive".into());
         }
         Ok(())
+    }
+}
+
+/// Host-enforced safety limits. Unlike [`UiSettings`], these are policy that
+/// the controller, the desktop app and the headless host all apply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PolicySettings {
+    #[serde(default = "default_max_subagents")]
+    pub max_subagents: usize,
+}
+
+fn default_max_subagents() -> usize {
+    DEFAULT_MAX_SUBAGENTS
+}
+
+impl Default for PolicySettings {
+    fn default() -> Self {
+        Self {
+            max_subagents: DEFAULT_MAX_SUBAGENTS,
+        }
+    }
+}
+
+impl PolicySettings {
+    #[must_use]
+    pub fn valid_max_subagents(limit: usize) -> bool {
+        (MIN_MAX_SUBAGENTS..=MAX_MAX_SUBAGENTS).contains(&limit)
+    }
+
+    pub fn validate_max_subagents(limit: usize) -> Result<(), String> {
+        if Self::valid_max_subagents(limit) {
+            Ok(())
+        } else {
+            Err(format!(
+                "max subagents {limit} must be {MIN_MAX_SUBAGENTS}..={MAX_MAX_SUBAGENTS}"
+            ))
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        Self::validate_max_subagents(self.max_subagents)
     }
 }
 

@@ -5,6 +5,14 @@ export enum ItemKind { user, agent, thinking, tool, compacted, plan, error, noti
 export struct MarkdownCell {
     rich-text: styled-text,
     alignment: string,
+    // Index of this cell among the row's selectable text segments.
+    segment: int,
+    // Approximate min-content width at the reference 13px table font.
+    min-width: length,
+    // Normalized minimum width used to shrink columns on narrow layouts.
+    min-width-share: float,
+    // Relative share of leftover width from the column's capped text length.
+    stretch: float,
 }
 
 export struct MarkdownRow {
@@ -21,6 +29,10 @@ export struct MarkdownBlock {
     language: string,
     level: int,
     rows: [MarkdownRow],
+    // Number of table columns, used for spacing in the minimum-width budget.
+    columns: int,
+    // Index of this block's first selectable text segment within the row.
+    segment: int,
 }
 
 export struct ChatItem {
@@ -28,8 +40,12 @@ export struct ChatItem {
     id: string,
     kind: ItemKind,
     text: string,
+    // User message text with attachment markers styled as links; other kinds
+    // keep this empty.
+    user-text: styled-text,
     blocks: [MarkdownBlock],
     screenshots: [image],
+    markers: [string],
     tool-command: string,
     // Tool parameters and output, independent of the collapsed preview.
     tool-details: string,
@@ -69,6 +85,7 @@ export struct Thread {
     running: bool,
     subagent: bool,
     has-active-subagents: bool,
+    subagents-running: bool,
     // False once the chat owns an ACP session; the workspace is fixed then.
     workspace-editable: bool,
     // "idle" | "running" | "cancelling" | "failed" | "disconnected"
@@ -89,7 +106,7 @@ export struct ThreadChildren {
 }
 
 // `id` is the stable QueueEntryId; editing state must survive model updates.
-export struct Queued { id: string, text: string, preview: string, screenshot-count: int }
+export struct Queued { id: string, text: string, preview: string, screenshot-count: int, host: bool }
 
 // One adapter session offered by the sidebar import picker.
 export struct ImportRow {
@@ -243,7 +260,7 @@ export global Theme {
     out property <color> border-strong: pick(#3e4552, #c9ced7, #4b4239);
     out property <color> text: pick(#dfe3ea, #1e2228, #eee6dd);
     out property <color> muted: pick(#8e96a5, #5c6470, #a69888);
-    out property <color> faint: pick(#5f6674, #9aa1ac, #6f6359);
+    out property <color> faint: pick(#7c8492, #7b828d, #8d7f72);
     out property <color> accent: pick(#74a7ff, #2d6be0, #f2a65e);
     out property <color> accent-fg: pick(#0f1520, #ffffff, #1d140b);
     out property <color> accent-soft: pick(#74a7ff26, #2d6be01f, #f2a65e26);
@@ -294,6 +311,7 @@ export global Settings {
     in-out property <int> thinking-lines: 3;
     in-out property <bool> tool-expanded: false;
     in-out property <int> tool-lines: 2;
+    in-out property <int> max-subagents: 10;
 
     callback settings-changed;
 
@@ -311,12 +329,21 @@ export global Settings {
     changed thinking-lines => { settings-changed(); }
     changed tool-expanded => { settings-changed(); }
     changed tool-lines => { settings-changed(); }
+    changed max-subagents => { settings-changed(); }
+}
+
+// Shared low-rate animation phase. Rust advances it only while a running
+// indicator is visible, so idle windows never repaint on a timer.
+export global Motion {
+    in-out property <int> phase: 0;
 }
 
 // Small string helpers implemented in Rust.
 export global Logic {
     // First `n` lines of `text`.
     pure callback head-lines(string, int) -> string;
+    // First non-empty line, suffixed with " …" when another non-empty line follows.
+    pure callback first-line(string) -> string;
     pure callback line-count(string) -> int;
     // First letter, uppercased.
     pure callback initial(string) -> string;

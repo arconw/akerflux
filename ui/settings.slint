@@ -235,6 +235,18 @@ component GeneralPage inherits VerticalLayout {
         }
     }
 
+    Section { text: "SUBAGENTS"; }
+    Row {
+        label: "Maximum per chat";
+        hint: "Refuse new child chats beyond this limit";
+        Stepper {
+            y: (parent.height - self.height) / 2;
+            value <=> Settings.max-subagents;
+            minimum: 1;
+            maximum: 50;
+        }
+    }
+
     Section { text: "AGENT TERMINAL"; }
     Rectangle {
         height: 38px;

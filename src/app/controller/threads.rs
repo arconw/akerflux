@@ -77,6 +77,23 @@ impl Controller {
                     && thread.status != ThreadStatus::Cancelling
             })
             .ok_or_else(|| "The parent chat is unavailable.".to_owned())?;
+        let limit = self.policy.max_subagents;
+        let children = self
+            .chat
+            .threads
+            .iter()
+            .filter(|thread| {
+                thread
+                    .subagent
+                    .as_ref()
+                    .is_some_and(|child| child.parent == parent)
+            })
+            .count();
+        if children >= limit {
+            return Err(format!(
+                "This chat already has {children} subagents (limit {limit}). Delete finished subagents with `subagents delete` before creating more."
+            ));
+        }
         if !self.agents.get(agent).is_some_and(AgentSetting::is_enabled) {
             return Err("Choose an enabled connector from the subagent connector list.".into());
         }

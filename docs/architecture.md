@@ -33,7 +33,7 @@ Module boundaries follow responsibility. Keep leaf helpers in their owning block
 
 ## Thread and turn lifecycle
 
-A thread owns its display title, workspace, transcript, queue and session segments. A segment binds one adapter to an optional opaque ACP session ID and has its own lifecycle generation. Keep completed turns as branch anchors. Route new events by connection, session and turn identity, including replay that arrives before load completes. Persist user messages, agent transcript and pending work. Restore interrupted turns as interrupted and leave pending work under user control.
+A thread owns its display title, workspace, transcript, queue and session segments. A segment binds one adapter to an optional opaque ACP session ID and has its own lifecycle generation. Keep completed turns as branch anchors. Route new events by connection, session and turn identity, including replay that arrives before load completes. Persist user messages, agent transcript and pending work. Restore interrupted turns as interrupted and leave pending work under user control. Adapters may also work between prompts: ticketless transcript updates open an agent-initiated turn that completes after four seconds of silence.
 
 ```mermaid
 stateDiagram-v2

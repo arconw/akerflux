@@ -6,10 +6,13 @@ use crate::app::{
     ConfigControl, ConfigSelection, Controller, DiffSnapshot, PermissionId, SessionConfigState,
 };
 use crate::domain::{MessageKind, QueueEntry, ThreadId, TurnId};
-use crate::store::{Store, ThreadGroupBy, ThreadListSettings, ThreadSortBy, UiSettings};
+use crate::store::{
+    MAX_MAX_SUBAGENTS, MIN_MAX_SUBAGENTS, Store, ThreadGroupBy, ThreadListSettings, ThreadSortBy,
+    UiSettings,
+};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
     time::Duration,
@@ -17,6 +20,7 @@ use std::{
 
 slint::include_modules!();
 
+mod attachment_preview;
 mod connectors;
 use connectors::{
     agent_defaults, choice_names, choices, enabled_agent_at, sync_configs, sync_enabled_agents,
@@ -24,6 +28,7 @@ use connectors::{
 mod draft;
 mod git_panel;
 mod markdown_selection;
+mod message_select;
 mod plugins;
 use plugins::{PluginAction, PluginConfirm, refresh_plugins, run_pending_plugin_action};
 mod screenshots;
@@ -60,8 +65,10 @@ pub struct ViewState {
     threads: Rc<VecModel<Thread>>,
     thread_list: thread_list::ThreadList,
     transcript: Rc<TranscriptModel>,
+    message_select: Rc<RefCell<message_select::MessageSelect>>,
     queue: Rc<VecModel<Queued>>,
     drafts: HashMap<ThreadId, draft::Draft>,
+    paste_dir: Option<std::path::PathBuf>,
     draft_attachments: Rc<VecModel<DraftAttachment>>,
     import_rows: Rc<VecModel<ImportRow>>,
     plugin_rows: Rc<VecModel<PluginRow>>,
@@ -114,8 +121,10 @@ impl ViewState {
             threads: Rc::new(VecModel::default()),
             thread_list: thread_list::ThreadList::default(),
             transcript: Rc::new(TranscriptModel::new(controller)),
+            message_select: Rc::new(RefCell::new(message_select::MessageSelect::default())),
             queue: Rc::new(VecModel::default()),
             drafts: HashMap::new(),
+            paste_dir: None,
             draft_attachments: Rc::new(VecModel::default()),
             import_rows: Rc::new(VecModel::default()),
             plugin_rows: Rc::new(VecModel::default()),
@@ -156,6 +165,7 @@ fn thread_row(thread: &crate::domain::Thread, state: &str, agent_name: &str) -> 
         running: matches!(state, "running" | "cancelling"),
         subagent: thread.subagent.is_some(),
         has_active_subagents: false,
+        subagents_running: false,
         workspace_editable: thread.subagent.is_none() && thread.active_segment.is_none(),
         state: state.into(),
     }
@@ -316,6 +326,7 @@ fn queue_matches(model: &VecModel<Queued>, entries: &[QueueEntry]) -> bool {
                 current.id.as_str() == entry.id.to_string()
                     && current.text.as_str() == entry.text
                     && current.screenshot_count == entry.screenshots.len() as i32
+                    && current.host == entry.host
             })
         })
 }
@@ -326,6 +337,7 @@ fn queue_row(entry: &QueueEntry) -> Queued {
         text: entry.text.clone().into(),
         preview: queue_preview(&entry.text, entry.screenshots.len()),
         screenshot_count: entry.screenshots.len() as i32,
+        host: entry.host,
     }
 }
 
@@ -449,6 +461,17 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
                 .map(|child| child.parent)
         })
         .collect::<HashSet<_>>();
+    let running_parents = controller
+        .threads()
+        .iter()
+        .filter_map(|thread| {
+            thread
+                .subagent
+                .as_ref()
+                .filter(|_| matches!(controller.thread_state(thread.id), "running" | "cancelling"))
+                .map(|child| child.parent)
+        })
+        .collect::<HashSet<_>>();
     let rows: Vec<Thread> = controller
         .threads()
         .iter()
@@ -459,6 +482,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
                 controller.agent_settings().name(thread.agent),
             );
             row.has_active_subagents = active_parents.contains(&thread.id);
+            row.subagents_running = running_parents.contains(&thread.id);
             row
         })
         .collect();
@@ -477,6 +501,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
             .into(),
     );
     if view.current != selected {
+        message_select::reset(ui, &view.message_select);
         ui.set_editing_queue("".into());
         ui.set_workspace_error("".into());
         if let Some(previous) = view.current
@@ -484,12 +509,20 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
         {
             let text = ui.get_draft_text();
             if text.is_empty() {
-                view.drafts.remove(&previous);
+                draft::discard(view, previous);
             } else {
                 view.drafts.entry(previous).or_default().text = text;
             }
         }
-        view.drafts.retain(|id, _| controller.thread(*id).is_some());
+        let stale = view
+            .drafts
+            .keys()
+            .filter(|id| controller.thread(**id).is_none())
+            .copied()
+            .collect::<Vec<_>>();
+        for id in stale {
+            draft::discard(view, id);
+        }
         ui.set_draft_text(
             selected
                 .and_then(|id| view.drafts.get(&id))
@@ -848,7 +881,7 @@ fn submit_edit(
     }
 }
 
-fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings) {
+fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings, max_subagents: usize) {
     ui.set_new_thread_default_agent(
         settings
             .default_agent
@@ -873,6 +906,7 @@ fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings) {
     ui_settings.set_thinking_lines(settings.thinking_lines as i32);
     ui_settings.set_tool_expanded(settings.tool_expanded);
     ui_settings.set_tool_lines(settings.tool_lines as i32);
+    ui_settings.set_max_subagents(max_subagents as i32);
     ui.set_sidebar_width(settings.sidebar_width);
     ui.set_right_visible(settings.right_visible);
     ui.set_right_tab(settings.right_tab);
@@ -938,6 +972,7 @@ fn queue_entry(
 
 /// Runs the desktop application with the production store and agent discovery.
 pub fn run() -> Result<(), slint::PlatformError> {
+    crate::ui_scale::enable_skia_partial_rendering();
     let profile = match Profile::from_env() {
         Ok(profile) => profile,
         Err(error) => {
@@ -974,7 +1009,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         .set_mcp_servers(crate::mcp::acp_servers(&profile));
     controller.borrow_mut().refresh_selected_diff();
     let initial_ui = controller.borrow().ui_settings().clone();
-    apply_ui_settings(&ui, &initial_ui);
+    let max_subagents = controller.borrow().max_subagents();
+    apply_ui_settings(&ui, &initial_ui, max_subagents);
     crate::ui_scale::init(&ui, initial_ui.scale_percent, qt);
     let agent_configs = Rc::new(VecModel::from(agent_defaults(&controller.borrow())));
     ui.set_agent_configs(ModelRc::from(agent_configs.clone()));
@@ -991,6 +1027,31 @@ pub fn run() -> Result<(), slint::PlatformError> {
     result
 }
 
+/// Starts the shared low-rate animation tick only while a running indicator is
+/// visible, so an idle window has no periodic animation repaints.
+fn sync_motion(ui: &AppWindow, timer: &Timer, active: &Cell<bool>, view: &ViewState) {
+    let needed = view
+        .threads
+        .iter()
+        .any(|thread| thread.running || thread.subagents_running);
+    if active.get() == needed {
+        return;
+    }
+    active.set(needed);
+    if needed {
+        let weak = ui.as_weak();
+        timer.start(TimerMode::Repeated, Duration::from_millis(90), move || {
+            if let Some(ui) = weak.upgrade() {
+                let motion = ui.global::<Motion>();
+                motion.set_phase(motion.get_phase().wrapping_add(1));
+            }
+        });
+    } else {
+        timer.stop();
+        ui.global::<Motion>().set_phase(0);
+    }
+}
+
 /// The UI handlers and shared controller state owned by one window.
 pub struct AppBridge {
     pub controller: Shared<Controller>,
@@ -1001,6 +1062,8 @@ pub struct AppBridge {
     _plugin_timer: Timer,
     _poll_timer: Timer,
     _save_timer: Timer,
+    _motion_timer: Rc<Timer>,
+    _motion_active: Rc<Cell<bool>>,
 }
 
 impl AppBridge {
@@ -1052,6 +1115,14 @@ impl AppBridge {
                 .join("\n")
                 .into()
         });
+        logic.on_first_line(|text| {
+            let mut lines = text.lines().skip_while(|line| line.trim().is_empty());
+            let mut line = lines.next().unwrap_or_default().trim_end().to_owned();
+            if lines.any(|line| !line.trim().is_empty()) {
+                line.push_str(" …");
+            }
+            line.into()
+        });
         logic.on_line_count(|text| text.lines().count() as i32);
         logic.on_initial(|text| {
             text.chars()
@@ -1071,6 +1142,11 @@ impl AppBridge {
         };
         let connect_error = selected.and_then(|id| controller.borrow_mut().connect(id).err());
         let view: Shared<ViewState> = Rc::new(RefCell::new(ViewState::new(&controller)));
+        if let Ok(profile) = Profile::from_env() {
+            view.borrow_mut().paste_dir = Some(profile.dir().to_path_buf());
+        }
+        message_select::attach(ui, &view.borrow().message_select);
+        attachment_preview::bind(ui, &controller, &view);
         git_panel::attach(ui, &controller, &view);
         let check_timer = connectors::bind(ui, controller.clone(), agent_configs.clone(), &view);
 
@@ -1109,6 +1185,10 @@ impl AppBridge {
         if let Some(error) = connect_error {
             ui.set_startup_notice(error.into());
         }
+
+        let motion_timer = Rc::new(Timer::default());
+        let motion_active = Rc::new(Cell::new(false));
+        sync_motion(&ui, &motion_timer, &motion_active, &view.borrow());
 
         {
             let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
@@ -1777,6 +1857,12 @@ impl AppBridge {
             ui.global::<Settings>().on_settings_changed(move || {
                 let Some(ui) = weak.upgrade() else { return };
                 let mut controller = controller.borrow_mut();
+                let limit = ui
+                    .global::<Settings>()
+                    .get_max_subagents()
+                    .clamp(MIN_MAX_SUBAGENTS as i32, MAX_MAX_SUBAGENTS as i32)
+                    as usize;
+                let _ = controller.set_max_subagents(limit);
                 let settings = current_ui_settings(&ui, controller.ui_settings());
                 controller.set_ui_settings(settings);
                 view.borrow_mut().thread_list.sync(&ui, &controller);
@@ -1913,6 +1999,8 @@ impl AppBridge {
             let (weak, controller, view, api) =
                 (ui.as_weak(), controller.clone(), view.clone(), api.clone());
             let cfgs = agent_configs.clone();
+            let motion_timer = motion_timer.clone();
+            let motion_active = motion_active.clone();
             poll_timer.start(TimerMode::Repeated, Duration::from_millis(40), move || {
                 let mut changed = {
                     let mut controller = controller.borrow_mut();
@@ -1927,14 +2015,16 @@ impl AppBridge {
                 }
                 if let Some(ui) = weak.upgrade() {
                     let controller = controller.borrow();
-                    let mut view = view.borrow_mut();
+                    let mut state = view.borrow_mut();
                     if changed {
                         sync_configs(&ui, &cfgs, &controller);
-                        refresh(&ui, &controller, &mut view);
+                        refresh(&ui, &controller, &mut state);
                     } else {
-                        view.git.sync(&ui, &controller);
+                        state.git.sync(&ui, &controller);
                     }
-                    sync_terminal_policy(&ui, api.borrow().as_ref(), &mut view);
+                    sync_terminal_policy(&ui, api.borrow().as_ref(), &mut state);
+                    drop(state);
+                    sync_motion(&ui, &motion_timer, &motion_active, &view.borrow());
                 }
             });
         }
@@ -1958,6 +2048,8 @@ impl AppBridge {
             _plugin_timer: plugin_timer,
             _poll_timer: poll_timer,
             _save_timer: save_timer,
+            _motion_timer: motion_timer,
+            _motion_active: motion_active,
         }
     }
 
@@ -1988,6 +2080,13 @@ impl AppBridge {
             view.git.sync(ui, &controller);
         }
         sync_terminal_policy(ui, self.api.borrow().as_ref(), &mut view);
+        drop(view);
+        sync_motion(
+            ui,
+            &self._motion_timer,
+            &self._motion_active,
+            &self.view.borrow(),
+        );
         changed
     }
 
@@ -1997,6 +2096,13 @@ impl AppBridge {
         let mut view = self.view.borrow_mut();
         refresh(ui, &controller, &mut view);
         sync_terminal_policy(ui, self.api.borrow().as_ref(), &mut view);
+        drop(view);
+        sync_motion(
+            ui,
+            &self._motion_timer,
+            &self._motion_active,
+            &self.view.borrow(),
+        );
     }
 
     /// Saves controller changes when there are any.

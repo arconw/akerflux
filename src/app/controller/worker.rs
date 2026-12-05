@@ -79,7 +79,7 @@ impl Worker {
         }
         blocks.extend(screenshots.iter().map(image_block));
         if self.mention_subagents {
-            blocks.push(ContentBlock::from("Akerflux supports subagents across connectors. Use them only when the user explicitly asks, and first run `\"$AKERFLUX_CLI\" skill show subagents`.".to_owned()));
+            blocks.push(ContentBlock::from("Akerflux supports subagents across connectors. Use them when the user asks; for large tasks, suggest them to the user first. Before using them, run `\"$AKERFLUX_CLI\" skill show subagents`.".to_owned()));
             self.mention_subagents = false;
         }
         match self.connection.start_prompt(&self.session, blocks) {
@@ -97,9 +97,7 @@ impl Worker {
     }
 
     fn cancel(&mut self) {
-        if self.current.is_some() {
-            let _ = self.connection.cancel(&self.session);
-        }
+        let _ = self.connection.cancel(&self.session);
         self.dismiss_permissions();
     }
 
@@ -112,10 +110,6 @@ impl Worker {
     fn handle_client_request(&mut self, request: ClientRequest) {
         if request.method() != acp::wire::CLIENT_METHOD_NAMES.session_request_permission {
             let _ = request.respond_method_not_found();
-            return;
-        }
-        if self.current.is_none() {
-            let _ = request.respond_permission(acp::RequestPermissionOutcome::Cancelled);
             return;
         }
         let Ok(permission) = request.permission_request() else {
@@ -138,11 +132,7 @@ impl Worker {
         self.permissions.insert(local_id, request);
         self.send(WorkerEventKind::Permission {
             session: permission.session_id.clone(),
-            ticket: self
-                .current
-                .as_ref()
-                .map(|(ticket, _)| *ticket)
-                .expect("checked above"),
+            ticket: self.current.as_ref().map(|(ticket, _)| *ticket),
             local_id,
             title,
             option_ids,
@@ -547,27 +537,40 @@ pub(super) fn worker_main(
     let mut initial = initial;
     let mut deferred = Vec::<WorkerPrompt>::new();
     let mut stopped = stop.load(Ordering::SeqCst);
-    loop {
-        let command = if pending.is_empty() {
-            match commands.try_recv() {
-                Ok(command) => Some(command),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    stopped = true;
-                    None
-                }
-            }
-        } else {
-            Some(pending.remove(0))
-        };
-        let Some(command) = command else {
-            break;
-        };
-        match command {
-            WorkerCommand::Shutdown => {
+    while !stopped {
+        match commands.try_recv() {
+            Ok(WorkerCommand::Shutdown) => {
+                pending.push(WorkerCommand::Shutdown);
                 stopped = true;
-                break;
             }
+            Ok(command) => pending.push(command),
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => stopped = true,
+        }
+    }
+    if stopped || stop.load(Ordering::SeqCst) {
+        worker.dismiss_permissions();
+        let _ = worker.connection.shutdown();
+        return;
+    }
+    if !worker.send(WorkerEventKind::Ready {
+        session,
+        config_options,
+        modes: modes.map(|modes| *modes),
+        models: models.map(|models| *models),
+        replay,
+        supports_images: worker.prompt_capabilities.image,
+    }) {
+        return;
+    }
+    if stop.load(Ordering::SeqCst) {
+        worker.dismiss_permissions();
+        let _ = worker.connection.shutdown();
+        return;
+    }
+    while !pending.is_empty() && !stopped {
+        match pending.remove(0) {
+            WorkerCommand::Shutdown => stopped = true,
             WorkerCommand::Cancel => {
                 if let Some(prompt) = initial.take() {
                     worker.cancel();
@@ -613,21 +616,6 @@ pub(super) fn worker_main(
         }
     }
     if stopped || stop.load(Ordering::SeqCst) {
-        worker.dismiss_permissions();
-        let _ = worker.connection.shutdown();
-        return;
-    }
-    if !worker.send(WorkerEventKind::Ready {
-        session,
-        config_options,
-        modes: modes.map(|modes| *modes),
-        models: models.map(|models| *models),
-        replay,
-        supports_images: worker.prompt_capabilities.image,
-    }) {
-        return;
-    }
-    if stop.load(Ordering::SeqCst) {
         worker.dismiss_permissions();
         let _ = worker.connection.shutdown();
         return;

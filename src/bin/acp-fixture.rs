@@ -137,6 +137,7 @@ fn main() {
                         | "config-held-success"
                         | "config-notify-fail"
                         | "subagent-child"
+                        | "slow-turn"
                 ) {
                     result["configOptions"] = config_options(
                         &config_model,
@@ -488,6 +489,30 @@ fn main() {
                     chat_turn(&mut writer, id, &prompt);
                     continue;
                 }
+                if prompt_count == 1 && mode.starts_with("unsolicited") {
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    pending_prompt = None;
+                    std::thread::sleep(Duration::from_millis(700));
+                    if mode == "unsolicited-usage" {
+                        send_usage_value(&mut writer, 7777);
+                        send_session_info(&mut writer, &active_session, "Unsolicited info");
+                        mark(marker, "unsolicited-usage-sent");
+                    } else {
+                        send_unsolicited_updates(&mut writer, &active_session);
+                        mark(marker, "unsolicited-sent");
+                        if mode == "unsolicited-permission" {
+                            let outcome = request_permission(&mut reader, &mut writer);
+                            mark(marker, &format!("unsolicited-permission:{outcome}"));
+                            send_update_with_id(
+                                &mut writer,
+                                &active_session,
+                                "unsolicited-final",
+                                &format!("permission:{outcome}"),
+                            );
+                        }
+                    }
+                    continue;
+                }
                 if mode == "launch-echo" {
                     send_update(
                         &mut writer,
@@ -500,7 +525,7 @@ fn main() {
                     respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
                     continue;
                 }
-                if mode == "subagent-parent" {
+                if mode == "subagent-parent" && prompt_count == 1 {
                     let child = fixture_subagent_command(&[
                         "subagents",
                         "create",
@@ -541,6 +566,45 @@ fn main() {
                     respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
                     continue;
                 }
+                if mode == "subagent-parent-pair" && prompt_count == 1 {
+                    let mut children = Vec::new();
+                    for title in ["Review A", "Review B"] {
+                        let child = fixture_subagent_command(&[
+                            "subagents", "create", "codex", title, "--model", "gpt-5", "--effort",
+                            "low",
+                        ])
+                        .and_then(|value| value["thread"]["id"].as_u64());
+                        let Some(child) = child else {
+                            break;
+                        };
+                        if fixture_subagent_command(&[
+                            "subagents",
+                            "send",
+                            &child.to_string(),
+                            "Review this change",
+                        ])
+                        .is_none()
+                        {
+                            break;
+                        }
+                        children.push(child);
+                    }
+                    if children.len() != 2 {
+                        respond_error(
+                            &mut writer,
+                            id,
+                            -32000,
+                            "fixture could not create or send to the subagents",
+                        );
+                        continue;
+                    }
+                    send_update(
+                        &mut writer,
+                        &format!("subagents:{}:{}", children[0], children[1]),
+                    );
+                    pending_prompt = id;
+                    continue;
+                }
                 if matches!(mode.as_str(), "launch-auth" | "subagent-child") {
                     let caller = std::env::var("AKERFLUX_CALLER").unwrap_or_default();
                     let grant = std::env::var_os("AKERFLUX_GRANT").is_some();
@@ -564,6 +628,12 @@ fn main() {
                     send_update(&mut writer, &format!("reply:{prompt}:1"));
                     std::thread::sleep(Duration::from_millis(40));
                     send_update(&mut writer, &format!("reply:{prompt}:2"));
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
+                if mode == "slow-turn" {
+                    std::thread::sleep(Duration::from_millis(600));
+                    send_update(&mut writer, &format!("slow-reply:{prompt}"));
                     respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
                     continue;
                 }
@@ -915,6 +985,9 @@ fn main() {
                 settle_config(&mut writer, marker, &mut config_settle, "model");
             }
             "session/cancel" => {
+                if mode.starts_with("unsolicited") {
+                    mark(marker, "unsolicited-cancel");
+                }
                 if let Some(prompt_id) = pending_prompt.take() {
                     if mode == "compact-cancel-error" {
                         respond_error(
@@ -1025,6 +1098,12 @@ fn mark_prompt_blocks(message: &Value, marker: Option<&str>) {
         match kind {
             "text" => {
                 let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.contains("Akerflux supports subagents across connectors.") {
+                    mark(
+                        marker,
+                        &format!("prompt-hint:{}", serde_json::to_string(text).unwrap_or_default()),
+                    );
+                }
                 if text.contains("historical transcript from an earlier conversation") {
                     handoff = true;
                 } else if text.starts_with("Historical transcript:") {
@@ -1420,6 +1499,59 @@ fn send_update_with_id(writer: &mut impl Write, session_id: &str, message_id: &s
             }
         }),
     );
+}
+
+fn send_unsolicited_updates(writer: &mut impl Write, session_id: &str) {
+    for update in [
+        json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "unsolicited-thought",
+            "content": { "type": "text", "text": "Background reasoning\n" }
+        }),
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "unsolicited-answer",
+            "content": { "type": "text", "text": "Background " }
+        }),
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "unsolicited-tool",
+            "title": "Background task",
+            "kind": "execute",
+            "status": "in_progress"
+        }),
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "unsolicited-tool",
+            "status": "completed",
+            "content": [
+                { "type": "content", "content": { "type": "text", "text": "Background tool output" } }
+            ]
+        }),
+        json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                { "content": "Background step", "priority": "high", "status": "completed" }
+            ]
+        }),
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "unsolicited-answer",
+            "content": { "type": "text", "text": "result" }
+        }),
+    ] {
+        write_value(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": update
+                }
+            }),
+        );
+    }
 }
 
 fn send_tools_replay(writer: &mut impl Write, session_id: &str) {

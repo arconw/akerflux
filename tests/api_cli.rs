@@ -240,6 +240,36 @@ fn save_agent_state_with_args(profile: &Path, mode: &str, extra: &str) {
         .expect("seed agent setting");
 }
 
+fn save_subagent_state(profile: &Path, parent_mode: &str, child_mode: &str, parent_extra: &str) {
+    let mut state = PersistedState::empty(UiSettings::default());
+    for (id, mode, extra) in [
+        ("opencode", parent_mode, parent_extra),
+        ("codex", child_mode, ""),
+    ] {
+        state.agents.agents.push(AgentSetting {
+            id: id.into(),
+            enabled: true,
+            command: FIXTURE.into(),
+            args: format!("--mode {mode}{extra}"),
+            env: String::new(),
+            ..Default::default()
+        });
+    }
+    Store::new(profile.join("state.json"))
+        .save(&state)
+        .expect("seed subagent settings");
+}
+
+fn subagent_ids(listed: &Value, parent: u64) -> Vec<u64> {
+    listed["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|thread| thread["subagent"]["parent"] == parent)
+        .filter_map(|thread| thread["id"].as_u64())
+        .collect()
+}
+
 #[test]
 fn host_cli_catalog_preferences_grants_events_and_profile_ownership() {
     let scratch = scratch();
@@ -656,7 +686,12 @@ fn acp_launch_marks_agent_identity_and_injects_a_grant() {
     let scratch = scratch();
     let profile = scratch.path().join("profile");
     let workspace = workspace(scratch.path(), "workspace");
-    save_agent_state(&profile, "launch-auth");
+    let marker = scratch.path().join("launch.marker");
+    save_agent_state_with_args(
+        &profile,
+        "launch-auth",
+        &format!(" --marker-file {}", marker.display()),
+    );
     let _host = Host::start(&profile);
 
     let created = cli_json(
@@ -712,6 +747,13 @@ fn acp_launch_marks_agent_identity_and_injects_a_grant() {
     assert!(
         transcript.contains("launch-auth:caller=agent:grant=true:endpoint=true:profile=true"),
         "the ACP launch must carry the agent marker and injected grant: {transcript}"
+    );
+    let log = std::fs::read_to_string(&marker).expect("launch marker");
+    assert!(
+        log.contains(
+            "Use them when the user asks; for large tasks, suggest them to the user first."
+        ),
+        "the first prompt must carry the subagent hint: {log}"
     );
 }
 
@@ -779,6 +821,261 @@ fn parent_adapter_can_run_a_child_on_another_connector_without_inheriting_its_gr
     cli_json(&profile, None, &["threads", "stop", &parent.to_string()]);
     let read = cli_json(&profile, None, &["threads", "read", &child_id]);
     assert_eq!(read["state"], "stopped");
+}
+
+#[test]
+fn finished_child_turn_wakes_an_idle_parent_with_a_host_notice() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let workspace = workspace(scratch.path(), "workspace");
+    let marker = scratch.path().join("parent.marker");
+    save_subagent_state(
+        &profile,
+        "subagent-parent",
+        "subagent-child",
+        &format!(" --marker-file {}", marker.display()),
+    );
+    let _host = Host::start(&profile);
+    let parent = thread_id(&cli_json(
+        &profile,
+        None,
+        &["threads", "create", "opencode", workspace.to_str().unwrap()],
+    ));
+    let parent_arg = parent.to_string();
+    cli_json(&profile, None, &["threads", "send", &parent_arg, "Plan work"]);
+
+    let read = wait_for(
+        &profile,
+        |value| {
+            value
+                .pointer("/thread/messages")
+                .and_then(Value::as_array)
+                .is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        message["host"].as_bool() == Some(true)
+                            && message["kind"] == "user"
+                            && message["text"].as_str().is_some_and(|text| {
+                                text.contains("[Akerflux] Subagent update:")
+                                    && text.contains("turn completed")
+                                    && text.contains(
+                                        "Read results with `\"$AKERFLUX_CLI\" --json subagents read THREAD_ID`",
+                                    )
+                            })
+                    })
+                })
+        },
+        &["threads", "read", &parent_arg],
+    );
+    let notice = read["thread"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["host"].as_bool() == Some(true))
+        .unwrap();
+    assert_eq!(notice["kind"], "user");
+    assert_eq!(notice["host"], true);
+    let log = std::fs::read_to_string(&marker).expect("parent marker");
+    assert!(
+        log.contains("prompt:[Akerflux] Subagent update:"),
+        "the full notification prompt must reach the agent: {log}"
+    );
+}
+
+#[test]
+fn child_notifications_coalesce_while_the_parent_is_busy() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let workspace = workspace(scratch.path(), "workspace");
+    save_subagent_state(&profile, "subagent-parent-pair", "subagent-child", "");
+    let _host = Host::start(&profile);
+    let parent = thread_id(&cli_json(
+        &profile,
+        None,
+        &["threads", "create", "opencode", workspace.to_str().unwrap()],
+    ));
+    let parent_arg = parent.to_string();
+    cli_json(&profile, None, &["threads", "send", &parent_arg, "Plan two reviews"]);
+    let listed = wait_for(
+        &profile,
+        |value| subagent_ids(value, parent).len() == 2,
+        &["threads", "list"],
+    );
+    let children = subagent_ids(&listed, parent);
+    let queue = wait_for(
+        &profile,
+        |value| {
+            value["queue"].as_array().is_some_and(|queue| {
+                queue.len() == 1
+                    && queue[0]["host"].as_bool() == Some(true)
+                    && children.iter().all(|child| {
+                        queue[0]["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(&format!("#{child}")))
+                    })
+                    && queue[0]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.matches("turn completed").count() == 2)
+            })
+        },
+        &["queue", "list", &parent_arg],
+    );
+    assert_eq!(queue["queue"][0]["host"], true);
+    assert_eq!(queue["queue"].as_array().map(Vec::len), Some(1));
+
+    cli_json(&profile, None, &["threads", "stop", &parent_arg]);
+    std::thread::sleep(Duration::from_millis(100));
+    let after = cli_json(&profile, None, &["queue", "list", &parent_arg]);
+    assert_eq!(
+        after["queue"].as_array().map(Vec::len),
+        Some(1),
+        "stopping the parent must not add another wake-up"
+    );
+}
+
+#[test]
+fn stopping_the_parent_does_not_notify_it_about_stopped_children() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let workspace = workspace(scratch.path(), "workspace");
+    save_subagent_state(&profile, "subagent-parent-pair", "config-running", "");
+    let _host = Host::start(&profile);
+    let parent = thread_id(&cli_json(
+        &profile,
+        None,
+        &["threads", "create", "opencode", workspace.to_str().unwrap()],
+    ));
+    let parent_arg = parent.to_string();
+    cli_json(&profile, None, &["threads", "send", &parent_arg, "Plan two reviews"]);
+    let listed = wait_for(
+        &profile,
+        |value| {
+            let children = subagent_ids(value, parent);
+            children.len() == 2
+                && children.iter().all(|child| {
+                    value["threads"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|thread| thread["id"] == *child && thread["state"] == "running")
+                })
+        },
+        &["threads", "list"],
+    );
+    let _children = subagent_ids(&listed, parent);
+    cli_json(&profile, None, &["threads", "stop", &parent_arg]);
+    wait_for(
+        &profile,
+        |value| {
+            let children = subagent_ids(value, parent);
+            children.len() == 2
+                && children.iter().all(|child| {
+                    value["threads"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|thread| thread["id"] == *child && thread["state"] == "stopped")
+                })
+        },
+        &["threads", "list"],
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let read = cli_json(&profile, None, &["threads", "read", &parent_arg]);
+    assert!(
+        !read["thread"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["host"].as_bool() == Some(true)),
+        "a parent stop must not queue child notifications"
+    );
+    assert_eq!(read["thread"]["queue"].as_array().map(Vec::len), Some(0));
+}
+
+#[test]
+fn subagents_wait_blocks_until_a_child_finishes() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let workspace = workspace(scratch.path(), "workspace");
+    save_subagent_state(&profile, "subagent-parent", "slow-turn", "");
+    let _host = Host::start(&profile);
+    let parent = thread_id(&cli_json(
+        &profile,
+        None,
+        &["threads", "create", "opencode", workspace.to_str().unwrap()],
+    ));
+    cli_json(
+        &profile,
+        None,
+        &["threads", "send", &parent.to_string(), "Plan work"],
+    );
+    let listed = wait_for(
+        &profile,
+        |value| subagent_ids(value, parent).len() == 1,
+        &["threads", "list"],
+    );
+    let child = subagent_ids(&listed, parent)[0].to_string();
+    wait_for(
+        &profile,
+        |value| value["state"] == "running",
+        &["threads", "read", &child],
+    );
+    let output = cli_raw(
+        &profile,
+        None,
+        &["subagents", "wait", &child, "--timeout", "10"],
+    );
+    assert!(
+        output.status.success(),
+        "subagents wait failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let waited: Value = serde_json::from_slice(&output.stdout).expect("wait JSON");
+    assert_eq!(waited["timed_out"], false);
+    assert_eq!(waited["threads"][0]["id"].as_u64().unwrap().to_string(), child);
+    assert!(
+        !matches!(waited["threads"][0]["state"].as_str(), Some("running" | "cancelling")),
+        "the child must be settled before wait returns: {waited}"
+    );
+}
+
+#[test]
+fn subagents_wait_times_out_with_current_states() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let workspace = workspace(scratch.path(), "workspace");
+    save_subagent_state(&profile, "subagent-parent", "config-running", "");
+    let _host = Host::start(&profile);
+    let parent = thread_id(&cli_json(
+        &profile,
+        None,
+        &["threads", "create", "opencode", workspace.to_str().unwrap()],
+    ));
+    cli_json(
+        &profile,
+        None,
+        &["threads", "send", &parent.to_string(), "Plan work"],
+    );
+    let listed = wait_for(
+        &profile,
+        |value| subagent_ids(value, parent).len() == 1,
+        &["threads", "list"],
+    );
+    let child = subagent_ids(&listed, parent)[0].to_string();
+    wait_for(
+        &profile,
+        |value| value["state"] == "running",
+        &["threads", "read", &child],
+    );
+    let output = cli_raw(
+        &profile,
+        None,
+        &["subagents", "wait", &child, "--timeout", "1"],
+    );
+    assert_eq!(output.status.code(), Some(124));
+    let waited: Value = serde_json::from_slice(&output.stdout).expect("wait JSON");
+    assert_eq!(waited["timed_out"], true);
+    assert_eq!(waited["threads"][0]["id"].as_u64().unwrap().to_string(), child);
+    assert_eq!(waited["threads"][0]["state"], "running");
 }
 
 #[test]

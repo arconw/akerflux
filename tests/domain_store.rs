@@ -7,7 +7,8 @@ use akerflux::domain::{
     TurnOutcome, TurnTicket,
 };
 use akerflux::store::{
-    AgentSetting, AgentSettings, CURRENT_VERSION, PersistedState, Store, StoreError, UiSettings,
+    AgentSetting, AgentSettings, CURRENT_VERSION, DEFAULT_MAX_SUBAGENTS, PersistedState, Store,
+    StoreError, UiSettings,
 };
 use serde_json::Value;
 use std::fs;
@@ -744,4 +745,33 @@ fn reconnect_advances_generation_and_fences_the_previous_ticket() {
     let finished = applied(chat.finish_turn(thread, resumed, TurnOutcome::Completed));
     assert_eq!(finished.turn.outcome, TurnOutcome::Completed);
     assert_eq!(finished.turn.generation, resumed.generation);
+}
+
+#[test]
+fn subagent_limit_persists_and_defaults_to_ten() {
+    let directory = temp_dir();
+    let store = Store::new(directory.path().join("state.json"));
+    let mut state = PersistedState::empty(UiSettings::default());
+    assert_eq!(state.policy.max_subagents, DEFAULT_MAX_SUBAGENTS);
+
+    state.policy.max_subagents = 3;
+    store.save(&state).expect("save subagent limit");
+    assert_eq!(
+        store.load().expect("load subagent limit").policy.max_subagents,
+        3
+    );
+
+    let mut older: Value =
+        serde_json::from_slice(&fs::read(store.path()).expect("read saved state"))
+            .expect("parse saved state");
+    older.as_object_mut().unwrap().remove("policy");
+    fs::write(store.path(), serde_json::to_vec(&older).expect("encode older state"))
+        .expect("write older state");
+    assert_eq!(
+        store.load().expect("load older state").policy.max_subagents,
+        DEFAULT_MAX_SUBAGENTS
+    );
+
+    state.policy.max_subagents = 0;
+    assert!(matches!(store.save(&state), Err(StoreError::Invalid { .. })));
 }

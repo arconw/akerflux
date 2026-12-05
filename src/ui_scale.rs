@@ -14,18 +14,39 @@ pub(crate) fn select_desktop_backend() -> Result<bool, slint::PlatformError> {
         if let Some(backend) = std::env::var_os("SLINT_BACKEND") {
             return Ok(backend.to_string_lossy().eq_ignore_ascii_case("qt"));
         }
-        let wayland = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
-            .into_iter()
-            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-        // Slint's Qt backend handles native Wayland drops with Winit 0.30 still pinned.
-        let backend = if wayland { "qt" } else { "winit" };
+        // Winit 0.30 has no native Wayland file drops, but Qt's glyph-cache bug
+        // costs more than the drop support is worth. Winit + Skia is the default
+        // on Wayland too; Qt remains an explicit SLINT_BACKEND=qt opt-in.
+        // Select Winit explicitly because compiling the Qt backend makes it the
+        // selector's default backend.
         slint::BackendSelector::new()
-            .backend_name(backend.to_owned())
+            .backend_name("winit".to_owned())
             .select()?;
-        Ok(wayland)
+        Ok(false)
     }
     #[cfg(not(all(target_os = "linux", feature = "wayland-file-drop")))]
     Ok(false)
+}
+
+/// Enables Skia's dirty-region tracking for the automatic Winit renderer.
+///
+/// Slint 1.19.1 reads `SLINT_SKIA_PARTIAL_RENDERING` when it constructs the
+/// Skia renderer and has no builder API for it. Without the flag, automatic
+/// `winit-skia` only uses partial rendering when it lands on Skia software or
+/// usable-age OpenGL; the CPU fallback otherwise repaints the whole window.
+/// WGPU/Vulkan surfaces still redraw fully. Set the default only when the user
+/// did not, so `log`, `visualize` and explicit runs keep working. Leave the
+/// variable alone for the Qt opt-in because Qt does not use Skia.
+pub(crate) fn enable_skia_partial_rendering() {
+    if std::env::var_os("SLINT_SKIA_PARTIAL_RENDERING").is_some()
+        || std::env::var_os("SLINT_BACKEND")
+            .is_some_and(|backend| backend.to_string_lossy().eq_ignore_ascii_case("qt"))
+    {
+        return;
+    }
+    // SAFETY: called at startup before the Slint backend or its threads exist,
+    // so no other thread can read the environment concurrently.
+    unsafe { std::env::set_var("SLINT_SKIA_PARTIAL_RENDERING", "1") };
 }
 
 #[derive(Default)]

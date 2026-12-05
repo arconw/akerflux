@@ -40,9 +40,9 @@ use crate::agents::{self, AgentId, LaunchError};
 use crate::domain::attachment::{PromptPart, expanded_text, prompt_parts};
 use crate::domain::{
     Attachment, AttachmentContent, ChatState, ContextHandoff, FinishOutcome, HistoryEntry,
-    IdGenerator, MessageKind, QueueEntryId, Screenshot, SegmentId, SendNowOutcome, SendOutcome,
-    StopOutcome, Thread, ThreadId, ThreadStatus, ToolStatus, ToolUpdate, TurnEffect, TurnOutcome,
-    TurnTicket,
+    HostPromptOutcome, IdGenerator, MessageKind, QueueEntryId, Screenshot, SegmentId,
+    SendNowOutcome, SendOutcome, StopOutcome, Thread, ThreadId, ThreadStatus, ToolStatus,
+    ToolUpdate, TurnEffect, TurnOutcome, TurnTicket,
 };
 use crate::extensions::{
     ContributionKind, ExtensionHost, HookOutcome, PackageInspection, PluginSummary, PluginView,
@@ -52,7 +52,9 @@ use crate::managed::{
     self, InstallError, ManagedCheckStatus, ManagedInstall, ManagedSettings, ManagedStatus, Phase,
     Plan,
 };
-use crate::store::{AgentSetting, AgentSettings, PersistedState, Store, UiSettings};
+use crate::store::{
+    AgentSetting, AgentSettings, PersistedState, PolicySettings, Store, UiSettings,
+};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -69,6 +71,13 @@ const IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
 const EVENT_POLL: Duration = Duration::from_millis(20);
 const MAX_WORKER_EVENTS_PER_POLL: usize = 256;
 const WORKER_EVENT_BUDGET: Duration = Duration::from_millis(6);
+/// How long an adapter-initiated turn may stay quiet before it is completed.
+const AGENT_TURN_IDLE: Duration = Duration::from_secs(4);
+/// Tail updates from a just-finished prompt are not treated as a new turn.
+const TURN_TAIL_GRACE: Duration = Duration::from_millis(100);
+/// A cancelled or failed prompt can keep streaming while the adapter settles;
+/// ticketless updates must stay quiet for longer before they open a new turn.
+const SETTLED_TURN_TAIL_GRACE: Duration = Duration::from_secs(1);
 
 /// Builds the launch configuration for a stable agent identity. Tests inject a
 /// fixture; the application uses the production discovery helpers.
@@ -276,6 +285,11 @@ struct CompactRun {
     error: Option<String>,
 }
 
+struct AgentTurnWatch {
+    ticket: TurnTicket,
+    last_update: Instant,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DiffRequest {
     generation: u64,
@@ -446,7 +460,7 @@ enum WorkerEventKind {
     },
     Permission {
         session: SessionId,
-        ticket: TurnTicket,
+        ticket: Option<TurnTicket>,
         local_id: u64,
         title: String,
         option_ids: Vec<String>,
@@ -537,6 +551,26 @@ struct TranscriptRevisions {
     rows: HashMap<crate::domain::MessageId, u64>,
 }
 
+/// Suppresses ticketless adapter updates until a finished prompt's tail has
+/// been quiet for long enough to treat new output as adapter-initiated work.
+struct AgentTurnTail {
+    quiet_since: Instant,
+    grace: Duration,
+}
+
+impl AgentTurnTail {
+    fn new(grace: Duration) -> Self {
+        Self {
+            quiet_since: Instant::now(),
+            grace,
+        }
+    }
+
+    fn is_quiet(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.quiet_since) >= self.grace
+    }
+}
+
 /// The application-facing chat controller.
 pub struct Controller {
     chat: ChatState,
@@ -544,6 +578,7 @@ pub struct Controller {
     background_save: Option<BackgroundSave>,
     ui: UiSettings,
     agents: AgentSettings,
+    policy: PolicySettings,
     launch: LaunchProvider,
     launch_settings: Option<Arc<Mutex<AgentSettings>>>,
     launch_env_defaults: Vec<(OsString, OsString)>,
@@ -574,6 +609,9 @@ pub struct Controller {
     pending_config: HashMap<(ThreadId, u64), PendingConfigEdit>,
     commands: HashMap<(ThreadId, SegmentId), SessionCommands>,
     compactions: HashMap<ThreadId, CompactRun>,
+    agent_turns: HashMap<ThreadId, AgentTurnWatch>,
+    agent_turn_tails: HashMap<ThreadId, AgentTurnTail>,
+    agent_turn_idle: Duration,
     diffs: HashMap<ThreadId, DiffSnapshot>,
     diff_requests: HashMap<ThreadId, DiffRequest>,
     transcript_revisions: HashMap<ThreadId, TranscriptRevisions>,
@@ -625,6 +663,7 @@ impl Controller {
         state.restore_legacy_connectors();
         let agents = state.agents.clone();
         let managed = state.managed.clone();
+        let policy = state.policy.clone();
         let managed_root = store
             .as_ref()
             .and_then(|store| store.path().parent())
@@ -651,6 +690,7 @@ impl Controller {
             background_save: None,
             ui,
             agents,
+            policy,
             launch,
             launch_settings: None,
             launch_env_defaults: Vec::new(),
@@ -681,6 +721,9 @@ impl Controller {
             pending_config: HashMap::new(),
             commands: HashMap::new(),
             compactions: HashMap::new(),
+            agent_turns: HashMap::new(),
+            agent_turn_tails: HashMap::new(),
+            agent_turn_idle: AGENT_TURN_IDLE,
             diffs: HashMap::new(),
             diff_requests: HashMap::new(),
             transcript_revisions: HashMap::new(),
@@ -853,6 +896,13 @@ impl Controller {
         self.dirty = false;
     }
 
+    /// Overrides the agent-initiated turn silence window. Tests use this to
+    /// avoid waiting the production four seconds.
+    #[doc(hidden)]
+    pub fn set_agent_turn_idle(&mut self, idle: Duration) {
+        self.agent_turn_idle = idle.max(Duration::from_millis(1));
+    }
+
     #[must_use]
     pub fn agent_settings(&self) -> &AgentSettings {
         &self.agents
@@ -871,6 +921,24 @@ impl Controller {
         self.ui = settings;
         self.touch();
         true
+    }
+
+    /// The host-enforced limit on child chats per parent.
+    #[must_use]
+    pub fn max_subagents(&self) -> usize {
+        self.policy.max_subagents
+    }
+
+    /// Changes the subagent limit for subsequent creates. The persisted policy
+    /// is updated immediately; existing children are kept.
+    pub fn set_max_subagents(&mut self, limit: usize) -> Result<(), String> {
+        PolicySettings::validate_max_subagents(limit)?;
+        if self.policy.max_subagents == limit {
+            return Ok(());
+        }
+        self.policy.max_subagents = limit;
+        self.touch();
+        Ok(())
     }
 
     /// The live adapter configuration for one chat. Switching chats only
@@ -1114,6 +1182,9 @@ impl Controller {
                 decision,
             });
         }
+        if self.agent_turn(pending.view.thread) == Some(pending.ticket) {
+            self.touch_agent_turn(pending.view.thread, pending.ticket);
+        }
         self.touch();
         true
     }
@@ -1126,12 +1197,14 @@ impl Controller {
             changed |= host.poll();
         }
         let deadline = Instant::now() + WORKER_EVENT_BUDGET;
+        let mut backlog = false;
         for _ in 0..MAX_WORKER_EVENTS_PER_POLL {
             let Ok(event) = self.events_rx.try_recv() else {
                 break;
             };
             changed |= self.apply(event);
             if Instant::now() >= deadline {
+                backlog = true;
                 break;
             }
         }
@@ -1143,6 +1216,9 @@ impl Controller {
         }
         while let Ok(event) = self.managed_rx.try_recv() {
             changed |= self.apply_managed(event);
+        }
+        if !backlog {
+            changed |= self.poll_agent_turns();
         }
         if changed {
             self.touch();

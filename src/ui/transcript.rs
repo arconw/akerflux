@@ -1,7 +1,8 @@
 use super::{ChatItem, ItemKind, MarkdownBlock, MarkdownCell, MarkdownRow, Shared, screenshots};
 use crate::app::Controller;
 use crate::domain::{Message, MessageId, MessageKind, ThreadId, ToolStatus};
-use slint::{Model, ModelNotify, ModelRc, ModelTracker, VecModel};
+use i_slint_core::styled_text::get_raw_text;
+use slint::{Model, ModelNotify, ModelRc, ModelTracker, SharedString, VecModel};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
@@ -51,6 +52,7 @@ fn tool_details(message: &Message) -> (String, String) {
 
 pub(super) fn chat_item(message: &Message) -> ChatItem {
     let (kind, title, status) = match message.kind {
+        MessageKind::User if message.host => (ItemKind::Notice, "", ""),
         MessageKind::User => (ItemKind::User, "", ""),
         MessageKind::Agent => (ItemKind::Agent, "", ""),
         MessageKind::Thinking => (ItemKind::Thinking, "Thinking", ""),
@@ -77,10 +79,21 @@ pub(super) fn chat_item(message: &Message) -> ChatItem {
     } else {
         (String::new(), String::new())
     };
+    let markers = message
+        .attachments
+        .iter()
+        .filter(|item| !item.marker.is_empty())
+        .map(|item| item.marker.clone())
+        .collect::<Vec<_>>();
     ChatItem {
         id: message.id.to_string().into(),
         kind,
         text: message.text.clone().into(),
+        user_text: if kind == ItemKind::User {
+            user_styled_text(&message.text, &markers)
+        } else {
+            slint::StyledText::default()
+        },
         blocks: if message.kind == MessageKind::Agent {
             markdown_blocks(&message.text)
         } else {
@@ -90,6 +103,12 @@ pub(super) fn chat_item(message: &Message) -> ChatItem {
             message
                 .images()
                 .filter_map(screenshots::preview)
+                .collect::<Vec<_>>(),
+        )),
+        markers: ModelRc::new(VecModel::from(
+            markers
+                .into_iter()
+                .map(SharedString::from)
                 .collect::<Vec<_>>(),
         )),
         tool_command: tool_command.into(),
@@ -105,6 +124,125 @@ pub(super) fn chat_item(message: &Message) -> ChatItem {
 }
 
 pub(super) const TRANSCRIPT_CACHE_LIMIT: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SegmentJoin {
+    Newline,
+    Tab,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VisibleSegment {
+    pub text: String,
+    pub join: SegmentJoin,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct SegmentOptions {
+    pub thinking_expanded: bool,
+    pub thinking_lines: usize,
+    pub tool_expanded: bool,
+    pub tool_lines: usize,
+}
+
+fn head_lines(text: &str, lines: usize) -> String {
+    text.lines().take(lines).collect::<Vec<_>>().join("\n")
+}
+
+pub(super) fn first_line(text: &str) -> String {
+    let mut lines = text.lines().skip_while(|line| line.trim().is_empty());
+    let mut line = lines.next().unwrap_or_default().trim_end().to_owned();
+    if lines.any(|line| !line.trim().is_empty()) {
+        line.push_str(" …");
+    }
+    line
+}
+
+pub(super) fn tool_display_details(item: &ChatItem) -> String {
+    let command = if !item.tool_command.is_empty() {
+        item.tool_command.to_string()
+    } else if item.title.lines().count() > 1 {
+        item.title.to_string()
+    } else {
+        String::new()
+    };
+    if command.is_empty() {
+        item.tool_details.to_string()
+    } else if item.tool_details.is_empty() {
+        command
+    } else {
+        format!("{command}\n\n{}", item.tool_details)
+    }
+}
+
+/// The plain text segments a row shows, in reading order. Used by transcript-wide
+/// selection so rows outside the viewport copy the same text as instantiated ones.
+pub(super) fn visible_segments(item: &ChatItem, options: &SegmentOptions) -> Vec<VisibleSegment> {
+    let segment = |text: String| VisibleSegment {
+        text,
+        join: SegmentJoin::Newline,
+    };
+    let segments = match item.kind {
+        ItemKind::Agent => {
+            let mut segments = Vec::new();
+            for block in item.blocks.iter() {
+                match block.kind.as_str() {
+                    "paragraph" | "list-item" | "heading" | "quote" | "code" => {
+                        segments.push(segment(get_raw_text(&block.rich_text).into_owned()));
+                    }
+                    "table" => {
+                        for row in block.rows.iter() {
+                            for (index, cell) in row.cells.iter().enumerate() {
+                                segments.push(VisibleSegment {
+                                    text: get_raw_text(&cell.rich_text).into_owned(),
+                                    join: if index == 0 {
+                                        SegmentJoin::Newline
+                                    } else {
+                                        SegmentJoin::Tab
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            segments
+        }
+        ItemKind::Thinking => {
+            let expanded = if item.thinking_overridden {
+                item.thinking_expanded
+            } else {
+                options.thinking_expanded
+            };
+            let text = if expanded {
+                item.text.to_string()
+            } else {
+                head_lines(&item.text, options.thinking_lines)
+            };
+            vec![segment(text)]
+        }
+        ItemKind::Tool => {
+            let mut segments = vec![segment(first_line(&item.title))];
+            let details = tool_display_details(item);
+            if !details.is_empty() {
+                let expanded = if item.tool_overridden {
+                    item.tool_expanded
+                } else {
+                    options.tool_expanded
+                };
+                segments.push(segment(if expanded {
+                    details
+                } else {
+                    head_lines(&details, options.tool_lines)
+                }));
+            }
+            segments
+        }
+        _ => vec![segment(item.text.to_string())],
+    };
+    segments
+}
 
 /// Lightweight row identity and UI-only revision. Message bodies stay in the
 /// controller and are materialized only for rows Slint asks for.
@@ -123,6 +261,7 @@ struct TranscriptExpansion {
 #[derive(Default)]
 struct TranscriptCache {
     entries: HashMap<MessageId, (u64, ChatItem)>,
+    segments: HashMap<(MessageId, SegmentOptions), (u64, Rc<Vec<VisibleSegment>>)>,
     order: VecDeque<MessageId>,
 }
 
@@ -151,6 +290,7 @@ impl TranscriptCache {
     fn remove(&mut self, id: MessageId) {
         if self.entries.remove(&id).is_some() {
             self.order.retain(|candidate| *candidate != id);
+            self.segments.retain(|(cached, _), _| *cached != id);
         }
     }
 
@@ -163,6 +303,7 @@ impl TranscriptCache {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.segments.clear();
         self.order.clear();
     }
 
@@ -328,6 +469,30 @@ impl TranscriptModel {
         }
     }
 
+    /// Returns the row's selectable segments for the current options. The
+    /// result is cached with the row revision so repeated selection spans and
+    /// pointer hit-testing do not re-parse Markdown or allocate every time.
+    pub(super) fn cached_visible_segments(
+        &self,
+        row: usize,
+        options: SegmentOptions,
+    ) -> Option<Rc<Vec<VisibleSegment>>> {
+        let entry = *self.rows.borrow().get(row)?;
+        let key = (entry.id, options);
+        if let Some((revision, segments)) = self.cache.borrow().segments.get(&key)
+            && *revision == entry.revision
+        {
+            return Some(Rc::clone(segments));
+        }
+        let item = self.row_data(row)?;
+        let segments = Rc::new(visible_segments(&item, &options));
+        self.cache
+            .borrow_mut()
+            .segments
+            .insert(key, (entry.revision, Rc::clone(&segments)));
+        Some(segments)
+    }
+
     /// Records a per-message expansion choice and refreshes that row. Without
     /// an override the delegate keeps following the global setting.
     pub(super) fn toggle_expansion(&self, row: usize, kind: &str, expanded: bool) -> bool {
@@ -342,6 +507,10 @@ impl TranscriptModel {
             _ => return false,
         }
         drop(expansions);
+        {
+            let mut cache = self.cache.borrow_mut();
+            cache.segments.retain(|(cached, _), _| *cached != id);
+        }
         self.cache.borrow_mut().remove(id);
         self.notify.row_changed(row);
         true
@@ -421,6 +590,65 @@ pub(super) fn styled_text(markdown: &str) -> slint::StyledText {
         .unwrap_or_else(|_| slint::StyledText::from_plain_text(markdown))
 }
 
+/// Escapes literal text as numeric character references, so the Markdown parser
+/// reproduces it byte for byte instead of interpreting user text as syntax.
+fn encode_literal(text: &str, source: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for character in text.chars() {
+        source.push_str("&#x");
+        let mut value = character as u32;
+        let mut digits = [0u8; 8];
+        let mut count = 0;
+        loop {
+            digits[count] = HEX[(value & 0xf) as usize];
+            count += 1;
+            value >>= 4;
+            if value == 0 {
+                break;
+            }
+        }
+        for digit in digits[..count].iter().rev() {
+            source.push(char::from(*digit));
+        }
+        source.push(';');
+    }
+}
+
+/// User text shown literally with attachment markers styled as links.
+pub(super) fn user_styled_text(text: &str, markers: &[String]) -> slint::StyledText {
+    if markers.is_empty() {
+        return slint::StyledText::from_plain_text(text);
+    }
+    let mut spans = Vec::new();
+    for marker in markers.iter().filter(|marker| !marker.is_empty()) {
+        spans.extend(
+            text.match_indices(marker.as_str())
+                .map(|(start, matched)| (start, start + matched.len())),
+        );
+    }
+    spans.sort_unstable();
+    if spans.is_empty() {
+        return slint::StyledText::from_plain_text(text);
+    }
+    let mut source = String::new();
+    let mut cursor = 0;
+    for (start, end) in spans {
+        if start < cursor {
+            continue;
+        }
+        encode_literal(&text[cursor..start], &mut source);
+        source.push('[');
+        encode_literal(&text[start..end], &mut source);
+        // An empty destination keeps the marker click handled by the preview
+        // callback instead of opening a URL.
+        source.push_str("]()");
+        cursor = end;
+    }
+    encode_literal(&text[cursor..], &mut source);
+    slint::StyledText::from_markdown(&source)
+        .unwrap_or_else(|_| slint::StyledText::from_plain_text(text))
+}
+
 fn bold_styled_text(markdown: &str) -> slint::StyledText {
     if markdown.is_empty() {
         return slint::StyledText::default();
@@ -428,37 +656,143 @@ fn bold_styled_text(markdown: &str) -> slint::StyledText {
     styled_text(&format!("**{markdown}**"))
 }
 
-fn markdown_block(block: crate::markdown::Block) -> MarkdownBlock {
+const TABLE_REFERENCE_FONT: f32 = 13.0;
+const TABLE_CELL_PADDING: f32 = 16.0;
+const TABLE_MIN_WIDTH_FLOOR: f32 = 48.0;
+const TABLE_MIN_WIDTH_CAP: f32 = 220.0;
+const TABLE_STRETCH_CAP: f32 = 48.0;
+
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct TableColumns {
+    pub min_widths: Vec<f32>,
+    pub min_width_shares: Vec<f32>,
+    pub stretches: Vec<f32>,
+}
+
+// Approximate glyph advances in em units; CJK and full-width forms take a
+// full em, Latin/Cyrillic use conservative averages. Exact measuring would
+// need a live renderer and font, while these bounds only seed the layout
+// minimum and keep a little slack before a word can break.
+fn character_em(character: char) -> f32 {
+    match character {
+        '\u{1100}'..='\u{115f}'
+        | '\u{2e80}'..='\u{a4cf}'
+        | '\u{ac00}'..='\u{d7a3}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{fe30}'..='\u{fe4f}'
+        | '\u{ff00}'..='\u{ff60}'
+        | '\u{ffe0}'..='\u{ffe6}'
+        | '\u{1f300}'..='\u{1faff}' => 1.0,
+        'm' | 'w' | 'M' | 'W' => 0.88,
+        'A'..='Z' => 0.70,
+        '\u{0400}'..='\u{04ff}' => 0.67,
+        '0'..='9' => 0.62,
+        _ => 0.60,
+    }
+}
+
+fn text_em(text: &str) -> f32 {
+    text.chars().map(character_em).sum()
+}
+
+fn longest_word_em(text: &str) -> f32 {
+    text.split_whitespace().map(text_em).fold(0.0, f32::max)
+}
+
+/// Per-column minimum widths and stretch weights, computed once per table
+/// block. Minimums keep the longest word intact; weights are capped text
+/// measures so a huge column cannot consume the whole width.
+pub(super) fn table_columns(rows: &[crate::markdown::TableRow]) -> TableColumns {
+    let columns = rows.iter().map(|row| row.cells.len()).max().unwrap_or(0);
+    let mut longest = vec![0.0f32; columns];
+    let mut text = vec![0.0f32; columns];
+    for row in rows {
+        let bold = if row.header { 1.05 } else { 1.0 };
+        for (index, cell) in row.cells.iter().enumerate() {
+            longest[index] = longest[index].max(longest_word_em(cell) * bold);
+            text[index] += text_em(cell) * bold;
+        }
+    }
+    let min_widths = longest
+        .iter()
+        .map(|em| {
+            (em * TABLE_REFERENCE_FONT + TABLE_CELL_PADDING)
+                .clamp(TABLE_MIN_WIDTH_FLOOR, TABLE_MIN_WIDTH_CAP)
+        })
+        .collect::<Vec<_>>();
+    let total: f32 = min_widths.iter().sum();
+    let min_width_shares = min_widths
+        .iter()
+        .map(|width| if total > 0.0 { width / total } else { 0.0 })
+        .collect();
+    let stretches = text
+        .iter()
+        .map(|em| em.clamp(1.0, TABLE_STRETCH_CAP))
+        .collect();
+    TableColumns {
+        min_widths,
+        min_width_shares,
+        stretches,
+    }
+}
+
+fn markdown_block(block: crate::markdown::Block, segment: &mut i32) -> MarkdownBlock {
     match block {
-        crate::markdown::Block::Text(text) => MarkdownBlock {
-            kind: "paragraph".into(),
-            rich_text: styled_text(&text),
-            ..Default::default()
-        },
-        crate::markdown::Block::ListItem(text) => MarkdownBlock {
-            kind: "list-item".into(),
-            rich_text: styled_text(&text),
-            ..Default::default()
-        },
-        crate::markdown::Block::Heading { level, text } => MarkdownBlock {
-            kind: "heading".into(),
-            rich_text: bold_styled_text(&text),
-            level: i32::from(level),
-            ..Default::default()
-        },
-        crate::markdown::Block::Quote(text) => MarkdownBlock {
-            kind: "quote".into(),
-            rich_text: styled_text(&text),
-            ..Default::default()
-        },
-        crate::markdown::Block::Code { language, text } => MarkdownBlock {
-            kind: "code".into(),
-            rich_text: slint::StyledText::from_plain_text(&text),
-            text: text.into(),
-            language: language.into(),
-            ..Default::default()
-        },
+        crate::markdown::Block::Text(text) => {
+            let index = *segment;
+            *segment += 1;
+            MarkdownBlock {
+                kind: "paragraph".into(),
+                rich_text: styled_text(&text),
+                segment: index,
+                ..Default::default()
+            }
+        }
+        crate::markdown::Block::ListItem(text) => {
+            let index = *segment;
+            *segment += 1;
+            MarkdownBlock {
+                kind: "list-item".into(),
+                rich_text: styled_text(&text),
+                segment: index,
+                ..Default::default()
+            }
+        }
+        crate::markdown::Block::Heading { level, text } => {
+            let index = *segment;
+            *segment += 1;
+            MarkdownBlock {
+                kind: "heading".into(),
+                rich_text: bold_styled_text(&text),
+                level: i32::from(level),
+                segment: index,
+                ..Default::default()
+            }
+        }
+        crate::markdown::Block::Quote(text) => {
+            let index = *segment;
+            *segment += 1;
+            MarkdownBlock {
+                kind: "quote".into(),
+                rich_text: styled_text(&text),
+                segment: index,
+                ..Default::default()
+            }
+        }
+        crate::markdown::Block::Code { language, text } => {
+            let index = *segment;
+            *segment += 1;
+            MarkdownBlock {
+                kind: "code".into(),
+                rich_text: slint::StyledText::from_plain_text(&text),
+                text: text.into(),
+                language: language.into(),
+                segment: index,
+                ..Default::default()
+            }
+        }
         crate::markdown::Block::Table { alignments, rows } => {
+            let metrics = table_columns(&rows);
             let rows = rows
                 .into_iter()
                 .map(|row| {
@@ -466,19 +800,35 @@ fn markdown_block(block: crate::markdown::Block) -> MarkdownBlock {
                         .cells
                         .into_iter()
                         .enumerate()
-                        .map(|(index, cell)| MarkdownCell {
-                            rich_text: if row.header {
-                                bold_styled_text(&cell)
-                            } else {
-                                styled_text(&cell)
-                            },
-                            alignment: match alignments.get(index) {
-                                Some(crate::markdown::Alignment::Left) => "left",
-                                Some(crate::markdown::Alignment::Center) => "center",
-                                Some(crate::markdown::Alignment::Right) => "right",
-                                _ => "left",
+                        .map(|(index, cell)| {
+                            let segment_index = *segment;
+                            *segment += 1;
+                            MarkdownCell {
+                                rich_text: if row.header {
+                                    bold_styled_text(&cell)
+                                } else {
+                                    styled_text(&cell)
+                                },
+                                segment: segment_index,
+                                alignment: match alignments.get(index) {
+                                    Some(crate::markdown::Alignment::Left) => "left",
+                                    Some(crate::markdown::Alignment::Center) => "center",
+                                    Some(crate::markdown::Alignment::Right) => "right",
+                                    _ => "left",
+                                }
+                                .into(),
+                                min_width: metrics
+                                    .min_widths
+                                    .get(index)
+                                    .copied()
+                                    .unwrap_or(TABLE_MIN_WIDTH_FLOOR),
+                                min_width_share: metrics
+                                    .min_width_shares
+                                    .get(index)
+                                    .copied()
+                                    .unwrap_or(0.0),
+                                stretch: metrics.stretches.get(index).copied().unwrap_or(1.0),
                             }
-                            .into(),
                         })
                         .collect::<Vec<_>>();
                     MarkdownRow {
@@ -490,21 +840,25 @@ fn markdown_block(block: crate::markdown::Block) -> MarkdownBlock {
             MarkdownBlock {
                 kind: "table".into(),
                 rows: ModelRc::new(VecModel::from(rows)),
+                columns: metrics.min_widths.len() as i32,
+                segment: *segment,
                 ..Default::default()
             }
         }
         crate::markdown::Block::Rule => MarkdownBlock {
             kind: "rule".into(),
+            segment: *segment,
             ..Default::default()
         },
     }
 }
 
 pub(super) fn markdown_blocks(markdown: &str) -> ModelRc<MarkdownBlock> {
+    let mut segment = 0;
     ModelRc::new(VecModel::from(
         crate::markdown::parse(markdown)
             .into_iter()
-            .map(markdown_block)
+            .map(|block| markdown_block(block, &mut segment))
             .collect::<Vec<_>>(),
     ))
 }

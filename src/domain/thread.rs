@@ -135,6 +135,8 @@ pub struct QueueEntry {
     pub screenshots: Vec<Screenshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +146,10 @@ pub struct ActiveTurn {
     pub generation: u64,
     pub prompt: MessageId,
     pub cancel_requested: bool,
+    /// True for work the adapter started between prompts. No user prompt was
+    /// sent, so the turn is closed by inactivity instead of a prompt response.
+    #[serde(default)]
+    pub agent_initiated: bool,
 }
 
 impl ActiveTurn {
@@ -198,6 +204,14 @@ impl TurnEffect {
 pub enum SendOutcome {
     Started(TurnEffect),
     Queued(QueueEntryId),
+}
+
+/// Result of queueing a host-originated notification prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostPromptOutcome {
+    Started(TurnEffect),
+    Queued(QueueEntryId),
+    Appended(QueueEntryId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -651,6 +665,7 @@ impl Thread {
             .active_turn
             .take()
             .expect("the active turn was checked above");
+        let active = self.adopt_agent_prompt_from_content(active);
         let completed = CompletedTurn {
             id: active.id,
             segment: active.segment,
@@ -747,7 +762,7 @@ impl Thread {
             if self.queue.is_empty() {
                 self.dispatch_paused = false;
             }
-            SendOutcome::Started(self.begin_turn(ids, text, screenshots, attachments))
+            SendOutcome::Started(self.begin_turn(ids, text, screenshots, attachments, false))
         } else {
             let id = ids.queue_entry();
             self.queue.push(QueueEntry {
@@ -755,9 +770,71 @@ impl Thread {
                 text,
                 screenshots,
                 attachments,
+                host: false,
             });
             SendOutcome::Queued(id)
         }
+    }
+
+    /// Delivers a host-originated prompt without going through user send
+    /// restrictions. A notification that is still queued is extended in place
+    /// so several child results share one wake-up; otherwise the prompt starts
+    /// immediately when allowed or waits in the normal queue.
+    pub(crate) fn deliver_host_prompt(
+        &mut self,
+        ids: &mut IdGenerator,
+        text: String,
+        line: &str,
+        start_now: bool,
+    ) -> HostPromptOutcome {
+        self.updated_at = Some(chrono::Utc::now());
+        if let Some(queued) = self.queue.iter_mut().find(|queued| queued.host) {
+            const FOOTER: &str =
+                "\nRead results with `\"$AKERFLUX_CLI\" --json subagents read THREAD_ID`";
+            if let Some(index) = queued.text.find(FOOTER) {
+                queued.text.insert_str(index, &format!("\n{line}"));
+            } else {
+                queued.text.push('\n');
+                queued.text.push_str(line);
+            }
+            return HostPromptOutcome::Appended(queued.id);
+        }
+        if start_now && self.status == ThreadStatus::Idle {
+            return HostPromptOutcome::Started(self.begin_turn(
+                ids,
+                text,
+                Vec::new(),
+                Vec::new(),
+                true,
+            ));
+        }
+        let id = ids.queue_entry();
+        self.queue.push(QueueEntry {
+            id,
+            text,
+            screenshots: Vec::new(),
+            attachments: Vec::new(),
+            host: true,
+        });
+        HostPromptOutcome::Queued(id)
+    }
+
+    /// Starts a queued host notification once its thread is idle and unpaused.
+    /// The normal queue is drained by turn completion; this only covers a
+    /// notification held while a CLI change was prepared.
+    pub(crate) fn take_host_notification(&mut self, ids: &mut IdGenerator) -> Option<TurnEffect> {
+        if self.status != ThreadStatus::Idle || self.dispatch_paused {
+            return None;
+        }
+        let index = self.queue.iter().position(|queued| queued.host)?;
+        let queued = self.queue.remove(index);
+        Some(self.begin_turn(
+            ids,
+            queued.text,
+            queued.screenshots,
+            queued.attachments,
+            true,
+        ))
     }
 
     /// Starts an adapter command as a turn without adding a user message. The
@@ -789,6 +866,7 @@ impl Thread {
             generation,
             prompt,
             cancel_requested: false,
+            agent_initiated: false,
         };
         let ticket = active.ticket(self.id);
         self.active_turn = Some(active);
@@ -797,6 +875,84 @@ impl Thread {
             ticket,
             text: text.into(),
         })
+    }
+
+    /// Opens a turn for adapter-initiated work on an idle, bound session. No
+    /// prompt is sent to the adapter and no user message is added; a reserved
+    /// empty notice keeps the active turn saveable until its first streamed
+    /// entry arrives or the controller closes it by silence.
+    pub fn start_agent_turn(
+        &mut self,
+        ids: &mut IdGenerator,
+        segment: SegmentId,
+    ) -> Option<TurnTicket> {
+        if self.status != ThreadStatus::Idle
+            || self.active_turn.is_some()
+            || self.active_segment != Some(segment)
+        {
+            return None;
+        }
+        self.segment(segment)?.session_id.as_ref()?;
+        let generation = self.segment(segment)?.generation;
+        let id = ids.turn();
+        let prompt = ids.message();
+        self.messages.push(Message::new(
+            prompt,
+            Some(id),
+            MessageKind::Notice,
+            String::new(),
+        ));
+        let active = ActiveTurn {
+            id,
+            segment,
+            generation,
+            prompt,
+            cancel_requested: false,
+            agent_initiated: true,
+        };
+        let ticket = active.ticket(self.id);
+        self.active_turn = Some(active);
+        self.status = ThreadStatus::Running;
+        Some(ticket)
+    }
+
+    /// Replaces the reserved notice of a fresh agent-initiated turn with the
+    /// first transcript entry produced by the adapter.
+    pub fn adopt_agent_turn_prompt(&mut self, ticket: TurnTicket, message: MessageId) -> bool {
+        if !self.is_current(ticket) {
+            return false;
+        }
+        let Some(prompt) = self
+            .active_turn
+            .as_ref()
+            .filter(|active| active.agent_initiated)
+            .map(|active| active.prompt)
+        else {
+            return false;
+        };
+        if prompt == message {
+            return true;
+        }
+        if !self
+            .messages
+            .iter()
+            .any(|entry| entry.id == message && entry.turn == Some(ticket.turn))
+        {
+            return false;
+        }
+        let Some(index) = self.messages.iter().position(|entry| {
+            entry.id == prompt
+                && entry.turn == Some(ticket.turn)
+                && entry.kind == MessageKind::Notice
+                && entry.text.is_empty()
+        }) else {
+            return false;
+        };
+        self.messages.remove(index);
+        if let Some(active) = self.active_turn.as_mut() {
+            active.prompt = message;
+        }
+        true
     }
 
     /// Stops the active prompt and pauses automatic queue dispatch. A second
@@ -837,6 +993,7 @@ impl Thread {
                     queued.text,
                     queued.screenshots,
                     queued.attachments,
+                    queued.host,
                 ))
             }
             ThreadStatus::Running => {
@@ -880,6 +1037,34 @@ impl Thread {
         Some(queued)
     }
 
+    /// Drops the reserved empty notice when adapter content exists, so a
+    /// finished agent-initiated turn anchors on real transcript output.
+    fn adopt_agent_prompt_from_content(&mut self, mut active: ActiveTurn) -> ActiveTurn {
+        if !active.agent_initiated {
+            return active;
+        }
+        let reserved = self.messages.iter().any(|entry| {
+            entry.id == active.prompt
+                && entry.turn == Some(active.id)
+                && entry.kind == MessageKind::Notice
+                && entry.text.is_empty()
+        });
+        if !reserved {
+            return active;
+        }
+        let replacement = self
+            .messages
+            .iter()
+            .find(|entry| entry.turn == Some(active.id) && entry.id != active.prompt)
+            .map(|entry| entry.id);
+        let Some(replacement) = replacement else {
+            return active;
+        };
+        self.messages.retain(|entry| entry.id != active.prompt);
+        active.prompt = replacement;
+        active
+    }
+
     /// Applies a terminal prompt result. Stale tickets are ignored. A pending
     /// send-now wins over the pause; otherwise only an unpaused queue dispatches.
     /// Failed or interrupted turns pause automatic dispatch and keep the queue.
@@ -896,6 +1081,7 @@ impl Thread {
             .active_turn
             .take()
             .expect("a matching ticket has an active turn");
+        let active = self.adopt_agent_prompt_from_content(active);
         let completed = CompletedTurn {
             id: active.id,
             segment: active.segment,
@@ -1139,7 +1325,8 @@ impl Thread {
     /// Converts in-flight work into an interrupted anchor, pauses dispatch and
     /// clears transient send-now intent. Pending queue entries stay untouched.
     pub fn restore_interrupted(&mut self) {
-        let interrupted = self.active_turn.take().is_some_and(|active| {
+        let interrupted = if let Some(active) = self.active_turn.take() {
+            let active = self.adopt_agent_prompt_from_content(active);
             self.completed_turns.push(CompletedTurn {
                 id: active.id,
                 segment: active.segment,
@@ -1148,7 +1335,9 @@ impl Thread {
                 outcome: TurnOutcome::Interrupted,
             });
             true
-        });
+        } else {
+            false
+        };
         self.status = ThreadStatus::Idle;
         if interrupted || !self.queue.is_empty() {
             self.dispatch_paused = true;
@@ -1162,6 +1351,7 @@ impl Thread {
         text: String,
         screenshots: Vec<Screenshot>,
         attachments: Vec<Attachment>,
+        host: bool,
     ) -> TurnEffect {
         let segment = match self.active_segment.filter(|id| self.segment(*id).is_some()) {
             Some(id) => id,
@@ -1173,6 +1363,7 @@ impl Thread {
         let id = ids.turn();
         let prompt = ids.message();
         let mut message = Message::user(prompt, id, text.clone());
+        message.host = host;
         message.screenshots = screenshots;
         message.attachments = attachments;
         self.messages.push(message);
@@ -1182,6 +1373,7 @@ impl Thread {
             generation,
             prompt,
             cancel_requested: false,
+            agent_initiated: false,
         };
         let ticket = active.ticket(self.id);
         self.active_turn = Some(active);
@@ -1203,7 +1395,15 @@ impl Thread {
                 None
             }
         });
-        next.map(|queued| self.begin_turn(ids, queued.text, queued.screenshots, queued.attachments))
+        next.map(|queued| {
+            self.begin_turn(
+                ids,
+                queued.text,
+                queued.screenshots,
+                queued.attachments,
+                queued.host,
+            )
+        })
     }
 
     /// Checks invariants that must hold before saving or after loading. IDs are

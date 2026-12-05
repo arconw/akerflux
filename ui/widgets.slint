@@ -469,12 +469,14 @@ export component Check inherits Rectangle {
     in-out property <bool> checked;
     in property <bool> mixed;
     in property <bool> enabled: true;
+    // Box edge length; the check glyph and mixed dash scale with it.
+    in property <length> size: 16px;
     callback toggled(bool);
 
-    width: 16px;
-    height: 16px;
+    width: root.size;
+    height: root.size;
     horizontal-stretch: 0;
-    border-radius: 4px;
+    border-radius: root.size * 0.25;
     opacity: root.enabled ? 1 : 0.45;
     background: root.checked || root.mixed ? Theme.accent : transparent;
     border-width: 1px;
@@ -482,15 +484,15 @@ export component Check inherits Rectangle {
 
     if root.checked: Icon {
         source: @image-url("icons/check.svg");
-        size: 12px;
+        size: root.size - 4px;
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
         colorize: Theme.accent-fg;
     }
     if root.mixed && !root.checked: Rectangle {
-        x: 4px;
-        y: 7px;
-        width: 8px;
+        x: root.size * 0.25;
+        y: (root.size - 2px) / 2;
+        width: root.size * 0.5;
         height: 2px;
         border-radius: 1px;
         background: Theme.accent-fg;

@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Thread, ThreadGroup, ThreadChildren, Settings, Logic } from "theme.slint";
+import { Theme, Motion, Thread, ThreadGroup, ThreadChildren, Settings, Logic } from "theme.slint";
 import { Icon, IconButton, Divider, Segmented, SingleLineInput } from "widgets.slint";
 
 export global AgentColors {
@@ -52,7 +52,7 @@ component ThreadRow inherits Rectangle {
                     // Keep the arc centered without a renderer-dependent stroke offset.
                     fit: preserve;
                     commands: "M11 1.5 A9.5 9.5 0 1 1 1.5 11";
-                    transform-rotation: mod(animation-tick(), 1s) / 1s * 360deg;
+                    transform-rotation: mod(Motion.phase, 12) * 30deg;
                     stroke: AgentColors.of(root.thread.agent-template);
                     stroke-width: 1.4px;
                 }
@@ -103,6 +103,50 @@ component ThreadRow inherits Rectangle {
                     clicked => { root.remove(); }
                 }
             }
+        }
+    }
+}
+
+// Stacked-card hint shown instead of collapsed subagent rows. Only the running
+// branch reads the shared animation phase, so idle families do not repaint.
+component CollapsedSubagents inherits Rectangle {
+    in property <bool> running;
+    height: 12px;
+
+    if root.running: Rectangle {
+        Rectangle {
+            x: 8px;
+            y: 1px;
+            width: parent.width - 16px;
+            height: 3px;
+            border-radius: 2px;
+            background: Theme.faint.mix(Theme.accent, 0.15 + 0.55 * (0.5 + 0.5 * sin(Motion.phase * 360deg / 15)));
+        }
+        Rectangle {
+            x: 16px;
+            y: 5px;
+            width: parent.width - 32px;
+            height: 3px;
+            border-radius: 2px;
+            background: Theme.faint.mix(Theme.accent, 0.05 + 0.4 * (0.5 + 0.5 * sin(Motion.phase * 360deg / 15 + 90deg)));
+        }
+    }
+    if !root.running: Rectangle {
+        Rectangle {
+            x: 8px;
+            y: 1px;
+            width: parent.width - 16px;
+            height: 3px;
+            border-radius: 2px;
+            background: Theme.faint;
+        }
+        Rectangle {
+            x: 16px;
+            y: 5px;
+            width: parent.width - 32px;
+            height: 3px;
+            border-radius: 2px;
+            background: Theme.faint.with-alpha(55%);
         }
     }
 }
@@ -317,6 +361,7 @@ export component Sidebar inherits Rectangle {
                     for index in (group.collapsed ? [] : group.rows): thread-family := VerticalLayout {
                         property <bool> children-open: true;
                         property <[int]> child-rows: index < root.children.length ? root.children[index].rows : [];
+                        property <bool> subagents-running: index < root.threads.length && root.threads[index].subagents-running;
                         ThreadRow {
                             thread: root.threads[index];
                             selected: index == root.current;
@@ -332,20 +377,23 @@ export component Sidebar inherits Rectangle {
                             edit => { root.edit(index); }
                             remove => { root.remove(index); }
                         }
+                        if thread-family.child-rows.length > 0 && !thread-family.children-open: CollapsedSubagents {
+                            running: thread-family.subagents-running;
+                        }
                         for child[position] in (thread-family.children-open ? thread-family.child-rows : []): Rectangle {
                             height: 36px;
                             Rectangle {
                                 x: 16px;
                                 width: 1px;
                                 height: position == thread-family.child-rows.length - 1 ? parent.height / 2 : parent.height;
-                                background: Theme.border-strong;
+                                background: Theme.faint;
                             }
                             Rectangle {
                                 x: 16px;
                                 y: parent.height / 2;
                                 width: 9px;
                                 height: 1px;
-                                background: Theme.border-strong;
+                                background: Theme.faint;
                             }
                             subagent-row := ThreadRow {
                                 x: 25px;

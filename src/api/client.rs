@@ -3,7 +3,8 @@
 pub use super::error::{ClientError, RpcFailure};
 use super::profile::Profile;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ pub struct Client {
     stream: UnixStream,
     reader: BufReader<UnixStream>,
     next_id: u64,
+    pending_events: VecDeque<Value>,
 }
 
 impl Client {
@@ -45,6 +47,7 @@ impl Client {
             stream,
             reader,
             next_id: 1,
+            pending_events: VecDeque::new(),
         })
     }
 
@@ -75,6 +78,10 @@ impl Client {
                 data: None,
             })?;
             if message.get("method").is_some() {
+                if message.get("method").and_then(Value::as_str) == Some("event") {
+                    self.pending_events
+                        .push_back(message.get("params").cloned().unwrap_or(Value::Null));
+                }
                 continue;
             }
             if message.get("id").and_then(Value::as_u64) != Some(id) {
@@ -106,6 +113,9 @@ impl Client {
     }
 
     pub fn next_event(&mut self) -> Result<Value, ClientError> {
+        if let Some(event) = self.pending_events.pop_front() {
+            return Ok(event);
+        }
         loop {
             let message = self.read_message()?;
             if message.get("method").and_then(Value::as_str) == Some("event") {
@@ -116,6 +126,36 @@ impl Client {
                 return Err(ClientError::Protocol(failure.message));
             }
         }
+    }
+
+    /// Waits up to `timeout` for one event. Returns `None` on timeout and never
+    /// drops events that arrived while a call response was being awaited.
+    pub fn next_event_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<Value>, ClientError> {
+        if let Some(event) = self.pending_events.pop_front() {
+            return Ok(Some(event));
+        }
+        self.stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|error| {
+                ClientError::Io(format!("could not configure the host connection: {error}"))
+            })?;
+        let result = self.next_event();
+        let _ = self.stream.set_read_timeout(None);
+        match result {
+            Ok(event) => Ok(Some(event)),
+            Err(ClientError::TimedOut) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Drops events that were buffered while a call response was awaited.
+    pub fn drain_events(&mut self) -> usize {
+        let drained = self.pending_events.len();
+        self.pending_events.clear();
+        drained
     }
 
     fn send(&mut self, request: &Value) -> Result<(), ClientError> {
@@ -133,7 +173,11 @@ impl Client {
         loop {
             let mut line = String::new();
             let read = self.reader.read_line(&mut line).map_err(|error| {
-                ClientError::Io(format!("could not read from the host: {error}"))
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+                    ClientError::TimedOut
+                } else {
+                    ClientError::Io(format!("could not read from the host: {error}"))
+                }
             })?;
             if read == 0 {
                 return Err(ClientError::Protocol(

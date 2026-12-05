@@ -38,7 +38,7 @@ cc = "1"
 slint-build = "=1.19.1"
 
 [dev-dependencies]
-i-slint-backend-testing = "=1.19.1"
+i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }
 rmcp = { version = "3", default-features = false, features = ["client", "transport-child-process", "transport-io"] }
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "time"] }
 

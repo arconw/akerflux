@@ -232,6 +232,218 @@ fn late_updates_and_foreign_sessions_are_ignored() {
 }
 
 #[test]
+fn unsolicited_output_opens_an_agent_initiated_turn_and_finishes_after_silence() {
+    let dir = temp_dir();
+    let marker = dir.path().join("unsolicited-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("unsolicited", marker.clone()),
+    );
+    controller.set_agent_turn_idle(Duration::from_millis(200));
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "unsolicited"));
+    assert!(controller.send(thread, "kick off"));
+
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        outcomes(controller, thread).len() == 2
+            && joined(controller, thread, MessageKind::Agent).contains("Background result")
+    });
+    assert_eq!(
+        outcomes(&controller, thread),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+    let prompt = controller.thread(thread).expect("thread").completed_turns[1].id;
+    let thread = controller.thread(thread).expect("thread");
+    assert_eq!(
+        thread
+            .messages
+            .iter()
+            .filter(|message| message.kind == MessageKind::User)
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        ["kick off"]
+    );
+    assert!(thread.messages.iter().any(|message| {
+        message.turn == Some(prompt)
+            && message.kind == MessageKind::Agent
+            && message.text.contains("Background result")
+    }));
+    assert!(thread.messages.iter().any(|message| {
+        message.turn == Some(prompt)
+            && message.kind == MessageKind::Thinking
+            && message.text.contains("Background reasoning")
+    }));
+    assert!(thread.messages.iter().any(|message| {
+        message.turn == Some(prompt)
+            && message.kind == MessageKind::Tool
+            && message.stream_id.as_deref() == Some("unsolicited-tool")
+    }));
+    assert!(
+        thread
+            .messages
+            .iter()
+            .any(|message| { message.turn == Some(prompt) && message.kind == MessageKind::Plan })
+    );
+    let log = std::fs::read_to_string(&marker).expect("fixture log");
+    assert!(log.lines().any(|line| line == "unsolicited-sent"));
+    controller.shutdown();
+}
+
+#[test]
+fn prompt_during_unsolicited_turn_finishes_it_and_starts_the_prompt() {
+    let dir = temp_dir();
+    let marker = dir.path().join("unsolicited-send-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("unsolicited", marker.clone()),
+    );
+    controller.set_agent_turn_idle(Duration::from_secs(5));
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "unsolicited-send"));
+    assert!(controller.send(thread, "kick off"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "running"
+            && joined(controller, thread, MessageKind::Agent).contains("Background result")
+    });
+
+    assert!(controller.send(thread, "second"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        outcomes(controller, thread).len() == 3 && controller.thread_state(thread) == "idle"
+    });
+    assert_eq!(
+        outcomes(&controller, thread),
+        [
+            TurnOutcome::Completed,
+            TurnOutcome::Completed,
+            TurnOutcome::Completed
+        ]
+    );
+    let thread_state = controller.thread(thread).expect("thread");
+    assert_eq!(
+        thread_state
+            .messages
+            .iter()
+            .filter(|message| message.kind == MessageKind::User)
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        ["kick off", "second"]
+    );
+    let log = wait_for_marker(&marker, "prompt:second", TIMEOUT);
+    assert!(log.lines().any(|line| line == "prompt:kick off"));
+    controller.shutdown();
+}
+
+#[test]
+fn stop_cancels_an_agent_initiated_turn() {
+    let dir = temp_dir();
+    let marker = dir.path().join("unsolicited-stop-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("unsolicited-stop", marker.clone()),
+    );
+    controller.set_agent_turn_idle(Duration::from_secs(5));
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "unsolicited-stop"));
+    assert!(controller.send(thread, "kick off"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "running"
+            && joined(controller, thread, MessageKind::Agent).contains("Background result")
+    });
+
+    assert!(controller.stop(thread));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+    });
+    assert_eq!(
+        outcomes(&controller, thread),
+        [TurnOutcome::Completed, TurnOutcome::Cancelled]
+    );
+    assert!(
+        wait_for_marker(&marker, "unsolicited-cancel", TIMEOUT)
+            .lines()
+            .any(|line| line == "unsolicited-cancel")
+    );
+    assert_eq!(texts(&controller, thread, MessageKind::User), ["kick off"]);
+    controller.shutdown();
+}
+
+#[test]
+fn non_transcript_unsolicited_updates_do_not_open_a_turn() {
+    let dir = temp_dir();
+    let marker = dir.path().join("unsolicited-usage-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("unsolicited-usage", marker.clone()),
+    );
+    controller.set_agent_turn_idle(Duration::from_millis(100));
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "unsolicited-usage"));
+    assert!(controller.send(thread, "kick off"));
+    wait_for_marker(&marker, "unsolicited-usage-sent", TIMEOUT);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller
+            .session_config(thread)
+            .usage
+            .is_some_and(|usage| usage.used == 7777)
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < deadline {
+        controller.poll();
+        assert_eq!(controller.thread_state(thread), "idle");
+        assert_eq!(outcomes(&controller, thread), [TurnOutcome::Completed]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    controller.shutdown();
+}
+
+#[test]
+fn unsolicited_permission_attaches_to_the_agent_turn_and_blocks_silence() {
+    let dir = temp_dir();
+    let marker = dir.path().join("unsolicited-permission-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("unsolicited-permission", marker.clone()),
+    );
+    controller.set_agent_turn_idle(Duration::from_millis(200));
+    let thread =
+        controller.create_thread(AgentId::OpenCode, workspace(&dir, "unsolicited-permission"));
+    assert!(controller.send(thread, "kick off"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.permission_for(thread).is_some()
+    });
+    let permission = controller.permission_for(thread).expect("permission");
+    assert_eq!(permission.title, "Write fixture file");
+    assert_eq!(controller.thread_state(thread), "running");
+
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < deadline {
+        controller.poll();
+        assert!(controller.permission_for(thread).is_some());
+        assert_eq!(controller.thread_state(thread), "running");
+        assert_eq!(outcomes(&controller, thread), [TurnOutcome::Completed]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(controller.resolve_permission(permission.id, Some(0)));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        outcomes(controller, thread).len() == 2
+            && joined(controller, thread, MessageKind::Agent)
+                .contains("permission:selected:allow-once")
+    });
+    assert_eq!(
+        outcomes(&controller, thread),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+    assert!(
+        wait_for_marker(
+            &marker,
+            "unsolicited-permission:selected:allow-once",
+            TIMEOUT
+        )
+        .lines()
+        .any(|line| line == "unsolicited-permission:selected:allow-once")
+    );
+    controller.shutdown();
+}
+
+#[test]
 fn cancel_and_send_now_start_the_queued_entry_once() {
     let dir = temp_dir();
     let mut controller = controller(&dir, "cancel");

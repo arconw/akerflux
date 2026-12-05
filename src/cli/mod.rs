@@ -542,10 +542,13 @@ fn command_workspace(globals: &Globals, args: &[String]) -> Result<i32, CliError
 fn command_subagents(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     let Some(action) = args.first().map(String::as_str) else {
         return Err(CliError::Usage(
-            "subagents requires connectors, list, create, read, send, watch or delete".into(),
+            "subagents requires connectors, list, create, read, send, watch, wait or delete".into(),
         ));
     };
     let mut rest = args[1..].to_vec();
+    if action == "wait" {
+        return command_subagents_wait(globals, &rest);
+    }
     let params = match action {
         "connectors" | "list" => {
             ensure_positional(&rest, 0, "unexpected subagent arguments")?;
@@ -591,6 +594,152 @@ fn command_subagents(globals: &Globals, args: &[String]) -> Result<i32, CliError
     let value = call(globals, &operation, params)?;
     print_value(globals, &operation, &value);
     Ok(0)
+}
+
+fn command_subagents_wait(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
+    const DEFAULT_TIMEOUT_SECS: u64 = 600;
+    const TIMEOUT_CODE: i32 = 124;
+    let mut rest = args.to_vec();
+    let timeout = take_value(&mut rest, "--timeout")?
+        .map(|value| parse_u64(&value, "timeout"))
+        .transpose()?
+        .unwrap_or(DEFAULT_TIMEOUT_SECS);
+    if rest.is_empty() {
+        return Err(CliError::Usage(
+            "subagents wait requires at least one thread".into(),
+        ));
+    }
+    let threads = rest
+        .iter()
+        .map(|value| parse_u64(value, "thread"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let scopes = threads
+        .iter()
+        .map(|thread| format!("thread:{thread}"))
+        .collect::<Vec<_>>();
+    let mut client = open_client(globals)?;
+    client
+        .subscribe(&scopes, None, None)
+        .map_err(CliError::from_rpc)?;
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let (mut states, mut running) = subagent_wait_states(globals, &mut client, &threads)?;
+    loop {
+        if !running {
+            print_subagent_wait(globals, &states, false);
+            return Ok(0);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            print_subagent_wait(globals, &states, true);
+            return Ok(TIMEOUT_CODE);
+        }
+        match client
+            .next_event_timeout(remaining)
+            .map_err(CliError::from_client)?
+        {
+            Some(_) => {
+                client.drain_events();
+                (states, running) = subagent_wait_states(globals, &mut client, &threads)?;
+            }
+            None => {
+                print_subagent_wait(globals, &states, true);
+                return Ok(TIMEOUT_CODE);
+            }
+        }
+    }
+}
+
+fn subagent_wait_states(
+    globals: &Globals,
+    client: &mut Client,
+    threads: &[u64],
+) -> Result<(Vec<Value>, bool), CliError> {
+    let listed = match client.call("subagents.list", json!({})) {
+        Ok(value) => value,
+        Err(failure) if globals.owner && failure.is_permission_denied() => {
+            return subagent_wait_states_owner(client, threads);
+        }
+        Err(failure) => return Err(CliError::from_rpc(failure)),
+    };
+    let summaries = listed
+        .get("threads")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut states = Vec::with_capacity(threads.len());
+    let mut running = false;
+    for &thread in threads {
+        let summary = summaries
+            .iter()
+            .find(|summary| summary.get("id").and_then(Value::as_u64) == Some(thread));
+        if let Some(summary) = summary {
+            let state = summary
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            running |= matches!(state, "running" | "cancelling");
+            states.push(json!({
+                "id": thread,
+                "state": state,
+                "title": summary.get("title").and_then(Value::as_str).unwrap_or("")
+            }));
+        } else {
+            states.push(json!({ "id": thread, "state": "deleted", "title": "" }));
+        }
+    }
+    Ok((states, running))
+}
+
+fn subagent_wait_states_owner(
+    client: &mut Client,
+    threads: &[u64],
+) -> Result<(Vec<Value>, bool), CliError> {
+    let mut states = Vec::with_capacity(threads.len());
+    let mut running = false;
+    for &thread in threads {
+        match client.call("threads.read", json!({ "thread": thread })) {
+            Ok(value) => {
+                let state = value
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                running |= matches!(state, "running" | "cancelling");
+                states.push(json!({
+                    "id": thread,
+                    "state": state,
+                    "title": value.pointer("/thread/title").and_then(Value::as_str).unwrap_or("")
+                }));
+            }
+            Err(failure) if failure.code == crate::api::error::codes::NOT_FOUND => {
+                states.push(json!({ "id": thread, "state": "deleted", "title": "" }));
+            }
+            Err(failure) => return Err(CliError::from_rpc(failure)),
+        }
+    }
+    Ok((states, running))
+}
+
+fn print_subagent_wait(globals: &Globals, states: &[Value], timed_out: bool) {
+    if globals.json {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({ "threads": states, "timed_out": timed_out }))
+                .unwrap_or_default()
+        );
+    } else {
+        for state in states {
+            println!(
+                "{}\t{}\t{}",
+                state.get("id").and_then(Value::as_u64).unwrap_or(0),
+                state.get("state").and_then(Value::as_str).unwrap_or(""),
+                state.get("title").and_then(Value::as_str).unwrap_or("")
+            );
+        }
+        if timed_out {
+            println!("timed out waiting for subagents");
+        }
+    }
+    let _ = std::io::stdout().flush();
 }
 
 fn command_sessions(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
@@ -1755,8 +1904,10 @@ Commands:
   workspace set|diff                Workspace and diff operations
   sessions list|state|import|reconnect
                                     Adapter session import and reconnect
-  subagents connectors|list|create|read|send|watch|delete
+  subagents connectors|list|create|read|send|watch|wait|delete
                                     Manage this chat's Akerflux subagents
+  subagents wait THREAD_ID... [--timeout SECONDS]
+                                    Block until listed subagents stop running
   agents list|config|check          Adapter discovery, launch config and checks
   agents catalog                    Pinned managed packages for this platform
   agents install <agent> [--wait]   Download, verify and install a managed agent

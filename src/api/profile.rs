@@ -82,6 +82,12 @@ impl Profile {
         self.dir.join("grants.json")
     }
 
+    /// Files written for pasted text too large to keep inline in a draft.
+    #[must_use]
+    pub fn pasted_text_dir(&self) -> PathBuf {
+        self.dir.join("pasted-text")
+    }
+
     /// The opaque endpoint name reported to clients and used in launch
     /// environments.
     #[must_use]

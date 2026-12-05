@@ -105,6 +105,8 @@ pub struct Message {
     pub tool: Option<ToolState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host: bool,
 }
 
 /// One reconciled entry from an adapter's replayed session history. The
@@ -176,6 +178,7 @@ impl Message {
             attachments: Vec::new(),
             tool: None,
             stream_id: None,
+            host: false,
         }
     }
 

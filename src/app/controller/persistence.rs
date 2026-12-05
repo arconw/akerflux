@@ -8,10 +8,11 @@ impl Controller {
         if self.startup_error.is_some() {
             return background;
         }
-        let Some(store) = &self.store else {
+        let Some(store) = self.store.clone() else {
             self.dirty = false;
             return Ok(false);
         };
+        let _ = self.poll();
         if !self.dirty {
             return background;
         }
@@ -89,6 +90,7 @@ impl Controller {
             self.managed.clone(),
             self.ui.clone(),
         );
+        state.policy = self.policy.clone();
         for thread in &mut state.threads {
             let Some(pending) = self.pending_cli.get(&thread.id) else {
                 continue;

@@ -1,5 +1,6 @@
 use super::prompt::attachment_blocks;
 use super::*;
+use crate::store::DEFAULT_MAX_SUBAGENTS;
 
 #[test]
 fn named_connectors_share_the_host_context_without_sharing_grants() {
@@ -167,4 +168,40 @@ fn shutdown_joins_managed_workers() {
     );
     assert!(finished.load(Ordering::SeqCst));
     assert!(controller.managed_jobs.is_empty());
+}
+
+#[test]
+fn default_subagent_limit_is_ten() {
+    let mut state = PersistedState::empty(UiSettings::default());
+    state.agents = AgentSettings {
+        agents: vec![AgentSetting {
+            id: AgentId::OpenCode.as_str().into_owned(),
+            enabled: true,
+            command: "opencode".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let launch: LaunchProvider = Arc::new(|_| Err(LaunchError::MissingCommand));
+    let mut controller = Controller::new(None, state, None, launch);
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+    let parent = controller.create_thread(AgentId::OpenCode, workspace);
+    for index in 0..DEFAULT_MAX_SUBAGENTS {
+        controller
+            .create_subagent(
+                parent,
+                AgentId::OpenCode,
+                &format!("Child {index}"),
+                None,
+                None,
+            )
+            .expect("child below the limit");
+    }
+    let error = controller
+        .create_subagent(parent, AgentId::OpenCode, "Overflow", None, None)
+        .expect_err("the default limit must refuse an eleventh child");
+    assert_eq!(
+        error,
+        "This chat already has 10 subagents (limit 10). Delete finished subagents with `subagents delete` before creating more."
+    );
 }

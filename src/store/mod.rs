@@ -8,8 +8,9 @@
 mod settings;
 
 pub use settings::{
-    AgentSetting, AgentSettings, MAX_SCALE_PERCENT, MIN_SCALE_PERCENT, ThreadGroupBy,
-    ThreadListSettings, ThreadSortBy, UiSettings,
+    AgentSetting, AgentSettings, DEFAULT_MAX_SUBAGENTS, MAX_MAX_SUBAGENTS, MAX_SCALE_PERCENT,
+    MIN_MAX_SUBAGENTS, MIN_SCALE_PERCENT, PolicySettings, ThreadGroupBy, ThreadListSettings,
+    ThreadSortBy, UiSettings,
 };
 
 use crate::domain::{ChatState, IdGenerator, Thread, ThreadId};
@@ -38,6 +39,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub managed: ManagedSettings,
     #[serde(default)]
+    pub policy: PolicySettings,
+    #[serde(default)]
     pub ui: UiSettings,
 }
 
@@ -51,6 +54,7 @@ impl PersistedState {
             ids: IdGenerator::new(),
             agents: AgentSettings::default(),
             managed: ManagedSettings::default(),
+            policy: PolicySettings::default(),
             ui,
         }
     }
@@ -74,6 +78,7 @@ impl PersistedState {
             ids: chat.ids.clone(),
             agents,
             managed,
+            policy: PolicySettings::default(),
             ui,
         }
     }
@@ -119,6 +124,7 @@ impl PersistedState {
         ChatState::validate_threads(&self.threads, self.selection)?;
         self.agents.validate()?;
         self.managed.validate()?;
+        self.policy.validate()?;
         self.ui.validate()
     }
 }
@@ -266,6 +272,7 @@ impl Store {
             ids,
             agents,
             managed,
+            policy,
             ui,
             ..
         } = state;
@@ -278,6 +285,7 @@ impl Store {
             ids: chat.ids,
             agents,
             managed,
+            policy,
             ui,
         })
     }
