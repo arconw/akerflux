@@ -7,6 +7,45 @@ pub(super) struct ExistingSession {
     pub(super) transcript_known: bool,
 }
 
+/// A setup failure that callers can act on. A missing workspace is reported
+/// before the adapter process is spawned, and a failed reopen is kept separate
+/// so the controller can explain the limits of moving a bound session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SetupError {
+    WorkspaceMissing(PathBuf),
+    ReopenFailed(String),
+    Failed(String),
+}
+
+impl SetupError {
+    fn reopen(message: impl Into<String>) -> Self {
+        Self::ReopenFailed(message.into())
+    }
+}
+
+impl std::fmt::Display for SetupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WorkspaceMissing(path) => {
+                write!(formatter, "Workspace folder not found: {}", path.display())
+            }
+            Self::ReopenFailed(message) | Self::Failed(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl From<String> for SetupError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for SetupError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.to_owned())
+    }
+}
+
 pub(super) struct WorkerSetup {
     pub(super) worker: u64,
     pub(super) segment: SegmentId,
@@ -49,11 +88,14 @@ pub(super) fn setup_connection(
     mcp_servers: &[crate::acp::wire::McpServer],
     stop: &AtomicBool,
     commands: &Receiver<WorkerCommand>,
-) -> Result<SetupOutcome, String> {
+) -> Result<SetupOutcome, SetupError> {
     if stop.load(Ordering::SeqCst) {
         return Ok(SetupOutcome::Stopped {
             pending: Vec::new(),
         });
+    }
+    if !workspace.is_dir() {
+        return Err(SetupError::WorkspaceMissing(workspace.to_path_buf()));
     }
     let mut launch = launch(agent).map_err(|error| error.to_string())?;
     launch.env.retain(|(key, _)| key != "AKERFLUX_GRANT");
@@ -70,7 +112,7 @@ pub(super) fn setup_connection(
         Ok(response) => response,
         Err(error) => {
             let _ = connection.shutdown();
-            return Err(error.to_string());
+            return Err(error.to_string().into());
         }
     };
     if !setup_allows_continue(stop, commands, &mut pending) {
@@ -130,24 +172,24 @@ pub(super) fn setup_connection(
             );
         }
         let _ = connection.shutdown();
-        return Err(format!(
+        return Err(SetupError::reopen(format!(
             "{} cannot reopen this session: the adapter advertises neither session/load nor \
              session/resume. The cached chat stays available; start a new chat or update the \
              adapter.",
             agent.display_name()
-        ));
+        )));
     }
     let response = match connection.new_session_with(workspace, mcp_servers.to_vec(), SETUP_TIMEOUT)
     {
         Ok(response) => response,
         Err(error) => {
             let _ = connection.shutdown();
-            return Err(session_setup_error(
+            return Err(SetupError::Failed(session_setup_error(
                 agent,
                 &error,
                 &initialized.auth_methods,
                 Some(&launch_command),
-            ));
+            )));
         }
     };
     if !setup_allows_continue(stop, commands, &mut pending) {
@@ -181,7 +223,7 @@ fn resume_existing(
     stop: &AtomicBool,
     commands: &Receiver<WorkerCommand>,
     mut pending: Vec<WorkerCommand>,
-) -> Result<SetupOutcome, String> {
+) -> Result<SetupOutcome, SetupError> {
     let response: ResumeSessionResponse = match connection.resume_session_with(
         session_id,
         workspace,
@@ -191,12 +233,12 @@ fn resume_existing(
         Ok(response) => response,
         Err(error) => {
             let _ = connection.shutdown();
-            return Err(session_setup_error(
+            return Err(SetupError::reopen(session_setup_error(
                 agent,
                 &error,
                 auth_methods,
                 Some(command),
-            ));
+            )));
         }
     };
     if !setup_allows_continue(stop, commands, &mut pending) {
@@ -228,13 +270,15 @@ fn load_existing(
     stop: &AtomicBool,
     commands: &Receiver<WorkerCommand>,
     mut pending: Vec<WorkerCommand>,
-) -> Result<SetupOutcome, String> {
+) -> Result<SetupOutcome, SetupError> {
     let request_id =
         match connection.start_load_session_with(session_id, workspace, mcp_servers.to_vec()) {
             Ok(id) => id,
             Err(error) => {
                 let _ = connection.shutdown();
-                return Err(format!("session/load could not start: {error}"));
+                return Err(SetupError::reopen(format!(
+                    "session/load could not start: {error}"
+                )));
             }
         };
     let deadline = Instant::now() + SETUP_TIMEOUT;
@@ -246,10 +290,10 @@ fn load_existing(
         }
         if Instant::now() >= deadline {
             let _ = connection.shutdown();
-            return Err(format!(
+            return Err(SetupError::reopen(format!(
                 "session/load timed out after {} s",
                 SETUP_TIMEOUT.as_secs()
-            ));
+            )));
         }
         match connection.recv_event(EVENT_POLL) {
             Ok(Event::SessionUpdate(notification)) => {
@@ -285,11 +329,11 @@ fn load_existing(
                     }
                     Err(error) => {
                         let _ = connection.shutdown();
-                        return Err(format!(
+                        return Err(SetupError::reopen(format!(
                             "invalid session/load response at line {} column {}",
                             error.line(),
                             error.column()
-                        ));
+                        )));
                     }
                 },
                 Err(error) => {
@@ -302,7 +346,7 @@ fn load_existing(
                     } else {
                         format!("session/load failed: {error}")
                     };
-                    return Err(message);
+                    return Err(SetupError::reopen(message));
                 }
             },
             Ok(Event::Response(_))
@@ -310,15 +354,17 @@ fn load_existing(
             | Ok(Event::ProtocolError(_)) => {}
             Ok(Event::Closed(reason)) => {
                 let _ = connection.shutdown();
-                return Err(format!(
+                return Err(SetupError::reopen(format!(
                     "session/load disconnected: {}",
                     close_reason(&reason)
-                ));
+                )));
             }
             Err(acp::EventRecvError::Timeout) => {}
             Err(acp::EventRecvError::Closed) => {
                 let _ = connection.shutdown();
-                return Err("session/load disconnected: the event stream closed".into());
+                return Err(SetupError::reopen(
+                    "session/load disconnected: the event stream closed",
+                ));
             }
         }
     }

@@ -1,0 +1,112 @@
+import { Theme } from "theme.slint";
+import { Button, Divider } from "widgets.slint";
+
+// The workspace's parent folder disappeared. A bound session keeps its cached
+// transcript; this dialog only asks for the folder to use on the next attempt.
+export component WorkspaceRelocateDialog inherits Rectangle {
+    in property <string> message;
+    in property <string> path;
+    callback choose;
+    callback cancel;
+
+    background: Theme.scrim;
+
+    TouchArea { clicked => { root.cancel(); } }
+
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle {
+        width: min(root.width - 80px, 560px);
+        height: min(root.height - 200px, 300px);
+        border-radius: 14px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: #00000080;
+        clip: true;
+
+        TouchArea { }
+
+        VerticalLayout {
+            HorizontalLayout {
+                height: 54px;
+                padding-left: 22px;
+                padding-right: 22px;
+                spacing: 10px;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.danger;
+                }
+                Text {
+                    text: "Workspace folder not found";
+                    font-size: Theme.font-size-2xl;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+            }
+            Divider { }
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text {
+                    text: root.message;
+                    font-size: Theme.font-size-lg;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    height: max(30px, path-text.preferred-height + 10px);
+                    border-radius: 6px;
+                    background: Theme.panel;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    path-text := Text {
+                        x: 10px;
+                        y: (parent.height - self.height) / 2;
+                        width: parent.width - 20px;
+                        text: root.path;
+                        font-family: Theme.font-mono;
+                        font-size: Theme.font-size-sm;
+                        color: Theme.muted;
+                        overflow: elide;
+                    }
+                }
+                Text {
+                    text: "Choose the folder the chat now uses. Akerflux will keep the cached transcript and retry the session.";
+                    font-size: Theme.font-size-sm;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button {
+                        text: "Cancel";
+                        clicked => { root.cancel(); }
+                    }
+                    Button {
+                        text: "Choose folder…";
+                        primary: true;
+                        clicked => { root.choose(); }
+                    }
+                }
+            }
+        }
+    }
+}

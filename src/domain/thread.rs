@@ -251,6 +251,10 @@ pub struct Thread {
     #[serde(default)]
     pub title_edited: bool,
     pub workspace: PathBuf,
+    /// The previous workspace when the user moved a bound session to a new
+    /// folder. Cleared after the adapter reopens the session successfully.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relocated_from: Option<PathBuf>,
     pub agent: AgentId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -296,6 +300,7 @@ impl Thread {
             title: title.into(),
             title_edited: false,
             workspace: workspace.into(),
+            relocated_from: None,
             agent,
             updated_at: Some(chrono::Utc::now()),
             segments: Vec::new(),

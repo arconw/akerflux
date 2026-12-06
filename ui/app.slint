@@ -13,6 +13,7 @@ import { ImportDialog } from "import.slint";
 import { NewThreadDialog, ThreadDialog, ForkDialog } from "edit.slint";
 import { PluginViewDialog } from "plugin_view.slint";
 import { AttachmentPreviewDialog } from "attachment_preview.slint";
+import { WorkspaceRelocateDialog } from "workspace_relocate.slint";
 import { Divider, NativePicker, Segmented } from "widgets.slint";
 
 export { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow }
@@ -83,7 +84,7 @@ export component AppWindow inherits Window {
     in property <image> attachment-preview-image;
     property <bool> thread-dialog-open: root.settings-open || root.import-open || root.new-thread-open
         || root.edit-open || root.fork-open || root.plugin-view-open
-        || root.attachment-preview-open
+        || root.attachment-preview-open || root.workspace-relocate-open
         || (Settings.git-manager-enabled && GitPanelModel.dialog-title != "");
     out property <string> file-drop-target: root.thread-dialog-open || root.active-thread.subagent ? "" : root.active-thread.id;
     in property <string> compact-disabled-reason;
@@ -133,6 +134,12 @@ export component AppWindow inherits Window {
     in property <string> import-error;
     in property <bool> import-can-more;
     in property <[ImportRow]> import-sessions;
+
+    in property <bool> workspace-relocate-open;
+    in property <string> workspace-relocate-message;
+    in property <string> workspace-relocate-path;
+    callback workspace-relocate-choose;
+    callback workspace-relocate-cancel;
 
     in-out property <bool> edit-open;
     in-out property <string> edit-title;
@@ -509,6 +516,15 @@ export component AppWindow inherits Window {
             select(i) => { root.import-select(i); }
             retry => { root.import-retry(); }
             scope-changed => { root.import-scope-changed(); }
+        }
+
+        if root.workspace-relocate-open: WorkspaceRelocateDialog {
+            width: 100%;
+            height: 100%;
+            message: root.workspace-relocate-message;
+            path: root.workspace-relocate-path;
+            choose => { root.workspace-relocate-choose(); }
+            cancel => { root.workspace-relocate-cancel(); }
         }
 
         if root.new-thread-open: NewThreadDialog {

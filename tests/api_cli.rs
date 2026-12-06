@@ -723,6 +723,20 @@ fn acp_launch_marks_agent_identity_and_injects_a_grant() {
     );
     assert_eq!(grant["grant"]["inject"], true);
 
+    cli_json(&profile, None, &["threads", "send", &thread_arg, "/status"]);
+    wait_for(
+        &profile,
+        |value| {
+            value.pointer("/thread/completed_turns/0/outcome")
+                == Some(&Value::String("completed".into()))
+        },
+        &["threads", "read", &thread_arg],
+    );
+    let log = std::fs::read_to_string(&marker).unwrap_or_default();
+    assert!(
+        !log.contains("prompt-hint:"),
+        "a slash command must reach the agent without the subagent hint: {log}"
+    );
     cli_json(
         &profile,
         None,
@@ -731,7 +745,7 @@ fn acp_launch_marks_agent_identity_and_injects_a_grant() {
     let read = wait_for(
         &profile,
         |value| {
-            value.pointer("/thread/completed_turns/0/outcome")
+            value.pointer("/thread/completed_turns/1/outcome")
                 == Some(&Value::String("completed".into()))
         },
         &["threads", "read", &thread_arg],
@@ -753,7 +767,7 @@ fn acp_launch_marks_agent_identity_and_injects_a_grant() {
         log.contains(
             "Use them when the user asks; for large tasks, suggest them to the user first."
         ),
-        "the first prompt must carry the subagent hint: {log}"
+        "the first regular prompt must carry the subagent hint: {log}"
     );
 }
 

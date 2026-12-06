@@ -272,6 +272,9 @@ fn main() {
             }
             "session/load" => {
                 mark(marker, "session/load");
+                if let Some(cwd) = message.pointer("/params/cwd").and_then(Value::as_str) {
+                    mark(marker, &format!("session/load cwd:{cwd}"));
+                }
                 if let Some(servers) = message.pointer("/params/mcpServers") {
                     mark(
                         marker,
@@ -303,6 +306,9 @@ fn main() {
             }
             "session/resume" => {
                 mark(marker, "session/resume");
+                if let Some(cwd) = message.pointer("/params/cwd").and_then(Value::as_str) {
+                    mark(marker, &format!("session/resume cwd:{cwd}"));
+                }
                 if let Some(servers) = message.pointer("/params/mcpServers") {
                     mark(
                         marker,

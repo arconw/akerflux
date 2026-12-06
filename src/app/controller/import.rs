@@ -90,6 +90,18 @@ impl Controller {
             .get(index)
             .cloned()
             .ok_or_else(|| "the selected session is no longer listed".to_owned())?;
+        if !session.workspace.is_dir() {
+            self.report_workspace_problem(
+                WorkspaceTarget::Import {
+                    index,
+                    agent_created,
+                },
+                &session.workspace,
+            );
+            return Err(super::workspace::workspace_missing_message(
+                &session.workspace,
+            ));
+        }
         self.materialize_import(session, agent_created)
     }
 

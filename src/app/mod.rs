@@ -7,5 +7,6 @@ mod opencode_sessions;
 pub use controller::{
     ConfigChoice, ConfigControl, ConfigOption, ConfigSelection, ContextUsage, Controller,
     DiffSnapshot, ForkAnchor, ImportSession, ImportState, LaunchProvider, PermissionId,
-    PermissionView, ReconnectOutcome, SendRejection, SessionConfigState, login_hint,
+    PermissionView, ReconnectOutcome, SendRejection, SessionConfigState, WorkspaceProblem,
+    WorkspaceTarget, login_hint,
 };

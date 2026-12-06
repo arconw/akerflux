@@ -13,3 +13,8 @@ filter for the explicit `SLINT_BACKEND=qt` opt-in, which keeps native drops
 available. The Qt Wayland platform plugin is needed at runtime for that opt-in.
 Clipboard paste and the file picker also work as entry points for the same draft
 attachments.
+
+Regular text prefers the platform color emoji family at startup so emoji do not
+fall through to the monochrome emoji glyphs in Adwaita Mono. Explicit monospace
+runs keep Adwaita Mono. The Skia renderer draws CBDT color glyphs (verified with
+Noto Color Emoji); the software testing backend is not a color-font check.

@@ -2095,3 +2095,186 @@ fn collapsed_tool_details_do_not_steal_selection_from_the_next_message() {
         "selection stays in the reply under the collapsed tool card: {copied:?}"
     );
 }
+
+fn sidebar_thread(id: &str, title: &str, subagent: bool, state: &str) -> Thread {
+    Thread {
+        id: id.into(),
+        title: title.into(),
+        agent: "OpenCode".into(),
+        agent_id: "opencode".into(),
+        agent_template: "OpenCode".into(),
+        time: "12:00".into(),
+        running: matches!(state, "running" | "cancelling"),
+        subagent,
+        state: state.into(),
+        ..Default::default()
+    }
+}
+
+fn sidebar_children(rows: &[i32], count: usize) -> ModelRc<ThreadChildren> {
+    let empty = || ThreadChildren {
+        rows: ModelRc::new(VecModel::default()),
+    };
+    let mut children = vec![empty(); count];
+    if let Some(parent) = children.first_mut() {
+        parent.rows = ModelRc::new(VecModel::from(rows.to_vec()));
+    }
+    ModelRc::new(VecModel::from(children))
+}
+
+#[test]
+fn sidebar_subagent_pill_reports_the_family_and_toggles_it() {
+    use i_slint_backend_testing::ElementHandle;
+    use std::time::Duration;
+
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    // Keep the manually seeded sidebar models instead of refreshing an empty controller.
+    ui.on_select_thread(|_| {});
+    ui.set_threads(ModelRc::new(VecModel::from(vec![
+        Thread {
+            subagents_running: true,
+            ..sidebar_thread("parent", "Parent chat", false, "idle")
+        },
+        sidebar_thread("child-1", "Child one", true, "running"),
+        sidebar_thread("child-2", "Child two", true, "failed"),
+    ])));
+    ui.set_thread_groups(ModelRc::new(VecModel::from(vec![ThreadGroup {
+        key: "".into(),
+        title: "".into(),
+        path: "".into(),
+        collapsed: false,
+        rows: ModelRc::new(VecModel::from(vec![0])),
+    }])));
+    ui.set_thread_children(sidebar_children(&[1, 2], 3));
+    ui.set_current_thread(0);
+    ui.set_right_visible(false);
+    ui.window().set_size(slint::LogicalSize::new(900.0, 700.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(100));
+
+    let pill = || ElementHandle::find_by_element_id(&ui, "ThreadRow::subagent-pill").next();
+    let handle = pill().expect("a parent with subagents shows the family pill");
+    assert_eq!(handle.accessible_label().as_deref(), Some("2 subagents"));
+    assert_eq!(handle.accessible_expanded(), Some(true));
+    assert!(handle.size().width > 0.0 && handle.size().height > 0.0);
+    assert_eq!(
+        ElementHandle::find_by_element_id(&ui, "ThreadRow::subagent-running-dot").count(),
+        1,
+        "a running child adds one status dot"
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&ui, "ThreadRow::pill-chevron").count(),
+        1,
+        "the pill carries a chevron"
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_type_name(&ui, "CollapsedSubagents").count(),
+        0,
+        "the stacked-stripes hint is gone"
+    );
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "Child one").count() > 0,
+        "the family starts expanded"
+    );
+
+    pill()
+        .expect("pill")
+        .mock_single_click(slint::platform::PointerEventButton::Left);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    assert_eq!(
+        pill().expect("pill").accessible_expanded(),
+        Some(false),
+        "the pill collapses the family"
+    );
+    assert_eq!(
+        ElementHandle::find_by_accessible_label(&ui, "Child one").count(),
+        0
+    );
+
+    ui.set_current_thread(2);
+    ElementHandle::find_by_element_type_name(&ui, "ThreadRow")
+        .find(|row| row.accessible_label().as_deref() == Some("Parent chat"))
+        .expect("parent row")
+        .mock_single_click(slint::platform::PointerEventButton::Left);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    assert_eq!(ui.get_current_thread(), 0, "the parent row still selects");
+    assert_eq!(
+        ElementHandle::find_by_accessible_label(&ui, "Child one").count(),
+        0,
+        "selecting the parent no longer expands the family"
+    );
+
+    pill()
+        .expect("pill")
+        .mock_single_click(slint::platform::PointerEventButton::Left);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    assert_eq!(pill().expect("pill").accessible_expanded(), Some(true));
+    assert!(ElementHandle::find_by_accessible_label(&ui, "Child two").count() > 0);
+
+    ui.set_thread_children(sidebar_children(&[1], 3));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    assert_eq!(
+        pill().expect("pill").accessible_label().as_deref(),
+        Some("1 subagent"),
+        "the label is singular for one child"
+    );
+    assert_eq!(
+        ElementHandle::find_by_accessible_label(&ui, "Child two").count(),
+        0
+    );
+
+    ui.set_thread_children(sidebar_children(&[], 3));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    assert!(pill().is_none(), "a family without children has no pill");
+}
+
+#[test]
+fn scroll_to_bottom_button_follows_the_transcript_tail() {
+    use i_slint_backend_testing::ElementHandle;
+    use std::time::Duration;
+
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "thread-1".into(),
+        title: "Thread".into(),
+        ..Default::default()
+    }])));
+    ui.set_items(ModelRc::new(VecModel::from(vec![ChatItem {
+        id: "message-1".into(),
+        kind: ItemKind::Notice,
+        text: "Scrolling history\n".repeat(150).into(),
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
+    ui.set_right_visible(false);
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+
+    let button = || ElementHandle::find_by_element_id(&ui, "ChatPane::scroll-bottom-button").next();
+    assert!(
+        button().is_none(),
+        "the button hides while the transcript follows the tail"
+    );
+
+    assert!(ui.invoke_scroll_chat_wheel(700.0, 300.0, 100000.0));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    let handle = button().expect("the button appears after scrolling up");
+    assert_eq!(
+        handle.accessible_label().as_deref(),
+        Some("Scroll to bottom")
+    );
+
+    handle.mock_single_click(slint::platform::PointerEventButton::Left);
+    // Let the UI process the follow state before the hide timer can elapse.
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    assert!(
+        button().is_none(),
+        "clicking scrolls back to the tail and hides the button"
+    );
+}

@@ -1,3 +1,4 @@
+use super::connection::SetupError;
 use super::session_config::config_state_from;
 use super::*;
 
@@ -68,6 +69,7 @@ impl Controller {
                 if !thread.bind_session(event.segment, session.to_string()) {
                     return false;
                 }
+                thread.relocated_from = None;
                 if let Some(worker) = self.workers.get_mut(&event.segment) {
                     worker.state = RuntimeState::Alive;
                     worker.setting_up = false;
@@ -398,9 +400,31 @@ impl Controller {
                 option_id,
                 result,
             } => self.apply_config_result(event.segment, seq, option_id, result),
-            WorkerEventKind::SetupFailed { ticket, message } => {
+            WorkerEventKind::SetupFailed { ticket, error } => {
                 let Some(thread_id) = self.thread_for_segment(event.segment) else {
                     return false;
+                };
+                let message = match &error {
+                    SetupError::WorkspaceMissing(path) => {
+                        self.report_workspace_problem(WorkspaceTarget::Thread(thread_id), path);
+                        error.to_string()
+                    }
+                    SetupError::ReopenFailed(raw) => {
+                        let relocated = self
+                            .chat
+                            .thread(thread_id)
+                            .is_some_and(|thread| thread.relocated_from.is_some());
+                        if relocated {
+                            format!(
+                                "This agent cannot reopen the session from a new folder; the \
+                                 cached transcript stays available; start a new chat or use \
+                                 handoff. ({raw})"
+                            )
+                        } else {
+                            raw.clone()
+                        }
+                    }
+                    SetupError::Failed(raw) => raw.clone(),
                 };
                 if let Some(worker) = self.workers.get_mut(&event.segment) {
                     worker.state = RuntimeState::Failed;

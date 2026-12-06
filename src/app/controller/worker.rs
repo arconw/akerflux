@@ -60,6 +60,7 @@ impl Worker {
             });
             return;
         }
+        let slash_command = text.trim_start().starts_with('/');
         let body = (!attachments.is_empty()).then(|| attachment_blocks(&text, &attachments));
         let mut blocks = match &handoff {
             Some(handoff) => {
@@ -78,7 +79,9 @@ impl Worker {
             }
         }
         blocks.extend(screenshots.iter().map(image_block));
-        if self.mention_subagents {
+        // Agents only recognize a slash command when it is the whole prompt, so
+        // the one-time hint waits for the next regular message.
+        if self.mention_subagents && !slash_command {
             blocks.push(ContentBlock::from("Akerflux supports subagents across connectors. Use them when the user asks; for large tasks, suggest them to the user first. Before using them, run `\"$AKERFLUX_CLI\" skill show subagents`.".to_owned()));
             self.mention_subagents = false;
         }
@@ -419,7 +422,7 @@ pub(super) fn worker_main(
         &commands,
     ) {
         Ok(outcome) => outcome,
-        Err(message) => {
+        Err(error) => {
             let _ = send_worker_event(
                 &events,
                 worker,
@@ -427,7 +430,7 @@ pub(super) fn worker_main(
                 generation,
                 WorkerEventKind::SetupFailed {
                     ticket: initial.as_ref().map(|prompt| prompt.ticket),
-                    message,
+                    error,
                 },
             );
             return;
@@ -513,7 +516,7 @@ pub(super) fn worker_main(
             generation,
             WorkerEventKind::SetupFailed {
                 ticket: initial.as_ref().map(|prompt| prompt.ticket),
-                message,
+                error: message.into(),
             },
         );
         return;

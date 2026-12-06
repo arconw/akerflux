@@ -4,6 +4,7 @@ use crate::api::HostStartError;
 use crate::api::{ApiServer, Profile};
 use crate::app::{
     ConfigControl, ConfigSelection, Controller, DiffSnapshot, PermissionId, SessionConfigState,
+    WorkspaceTarget,
 };
 use crate::domain::{MessageKind, QueueEntry, ThreadId, TurnId};
 use crate::store::{
@@ -26,6 +27,7 @@ use connectors::{
     agent_defaults, choice_names, choices, enabled_agent_at, sync_configs, sync_enabled_agents,
 };
 mod draft;
+mod fonts;
 mod git_panel;
 mod markdown_selection;
 mod message_select;
@@ -51,6 +53,7 @@ pub struct ViewState {
     config_thread: Option<ThreadId>,
     config: SessionConfigState,
     workspace: Option<(ThreadId, std::path::PathBuf)>,
+    workspace_problem: Option<(WorkspaceTarget, std::path::PathBuf)>,
     import_open: bool,
     import_agent: Option<AgentId>,
     edit_target: Option<ThreadId>,
@@ -107,6 +110,7 @@ impl ViewState {
             config_thread: None,
             config: SessionConfigState::default(),
             workspace: None,
+            workspace_problem: None,
             import_open: false,
             import_agent: None,
             edit_target: None,
@@ -533,6 +537,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     }
     view.current = selected;
     refresh_import(ui, controller, view);
+    refresh_workspace_problem(ui, controller, view);
 
     let Some(id) = view.current else {
         refresh_edit_dialog(ui, controller, view);
@@ -670,6 +675,25 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     refresh_edit_dialog(ui, controller, view);
     if switched {
         ui.invoke_open_transcript_tail();
+    }
+}
+
+fn refresh_workspace_problem(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
+    match controller.workspace_problem() {
+        Some(problem) => {
+            let key = (problem.target, problem.path.clone());
+            if view.workspace_problem.as_ref() != Some(&key) {
+                ui.set_workspace_relocate_message(problem.message.clone().into());
+                ui.set_workspace_relocate_path(problem.path.display().to_string().into());
+                ui.set_workspace_relocate_open(true);
+                view.workspace_problem = Some(key);
+            }
+        }
+        None => {
+            if view.workspace_problem.take().is_some() {
+                ui.set_workspace_relocate_open(false);
+            }
+        }
     }
 }
 
@@ -997,6 +1021,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let api: Option<ApiServer> = None;
     let qt = crate::ui_scale::select_desktop_backend()?;
     let ui = AppWindow::new()?;
+    fonts::prefer_color_emoji();
     #[cfg(target_os = "linux")]
     i_slint_core::api::set_xdg_app_id("akerflux")?;
     let controller: Shared<Controller> = Rc::new(RefCell::new(Controller::production(Some(
@@ -1545,6 +1570,41 @@ impl AppBridge {
             };
             ui.on_import_retry(reload.clone());
             ui.on_import_scope_changed(reload);
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_workspace_relocate_choose(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let initial = ui.get_workspace_relocate_path();
+                let path = pick_native_path(&ui, initial.as_str(), false);
+                if path.is_empty() {
+                    return;
+                }
+                let result = controller.borrow_mut().relocate_workspace(path.to_string());
+                match result {
+                    Ok(()) => {
+                        ui.set_startup_notice("".into());
+                        if controller.borrow().import_state().agent.is_none() {
+                            let mut view = view.borrow_mut();
+                            view.import_open = false;
+                            view.import_agent = None;
+                        }
+                    }
+                    Err(error) => ui.set_startup_notice(error.into()),
+                }
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_workspace_relocate_cancel(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                controller.borrow_mut().dismiss_workspace_problem();
+                ui.set_workspace_relocate_open(false);
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
         }
 
         {

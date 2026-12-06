@@ -11,142 +11,193 @@ export global AgentColors {
 component ThreadRow inherits Rectangle {
     in property <Thread> thread;
     in property <bool> selected;
+    // Parents with children render a family pill under the agent line.
+    in property <int> subagent-count: 0;
+    in property <bool> children-open: true;
+    in property <bool> subagents-running: false;
     callback select;
     callback edit;
     callback remove;
+    callback toggle-children;
 
-    height: root.thread.subagent ? 36px : 52px;
+    property <bool> has-family: !root.thread.subagent && root.subagent-count > 0;
+    property <bool> row-hover: ta.has-hover;
+    property <length> main-height: root.thread.subagent ? 42px : 52px;
+    property <string> pill-label: root.subagent-count == 1 ? "1 subagent" : root.subagent-count + " subagents";
+    property <string> child-status: root.thread.state == "running" ? "Running…"
+        : root.thread.state == "cancelling" ? "Cancelling…"
+        : root.thread.state == "failed" ? "Failed"
+        : root.thread.state == "disconnected" ? "Disconnected"
+        : root.thread.state == "stopped" ? "Stopped" : "Idle";
+    property <color> child-status-color: root.thread.state == "running" ? Theme.success
+        : root.thread.state == "cancelling" ? Theme.warning
+        : root.thread.state == "failed" || root.thread.state == "disconnected" ? Theme.danger
+        : root.thread.state == "stopped" ? Theme.muted : Theme.faint;
+
+    height: root.main-height + (root.has-family ? 24px : 0px);
     border-radius: 7px;
-    background: selected ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
+    background: selected ? Theme.selected : root.row-hover ? Theme.hover : transparent;
     animate background { duration: 90ms; }
 
-    // Keep the row hovered while either action handles the pointer.
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.select(); }
-        double-clicked => { root.edit(); }
+    accessible-role: button;
+    accessible-label: root.thread.title;
+    accessible-action-default => { root.select(); }
 
-        HorizontalLayout {
-            padding-left: 10px;
-            padding-right: 6px;
-            spacing: 10px;
+    VerticalLayout {
+        alignment: start;
 
-            // Agent avatar
-            Rectangle {
-                y: (parent.height - self.height) / 2;
-                width: 26px;
-                height: 26px;
-                border-radius: 7px;
-                background: AgentColors.of(root.thread.agent-template).with-alpha(18%);
-                Text {
-                    text: Logic.initial(root.thread.agent);
-                    font-size: Theme.font-size-md;
-                    font-weight: 700;
-                    color: AgentColors.of(root.thread.agent-template);
-                }
-                if root.thread.running: agent-spinner := Path {
-                    width: 22px;
-                    height: 22px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    // Keep the arc centered without a renderer-dependent stroke offset.
-                    fit: preserve;
-                    commands: "M11 1.5 A9.5 9.5 0 1 1 1.5 11";
-                    transform-rotation: mod(Motion.phase, 12) * 30deg;
-                    stroke: AgentColors.of(root.thread.agent-template);
-                    stroke-width: 1.4px;
+        Rectangle {
+            height: root.main-height;
+
+            // Keep the row hovered while either action handles the pointer.
+            ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.select(); }
+                double-clicked => { root.edit(); }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    spacing: 10px;
+
+                    // Agent avatar
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: 26px;
+                        height: 26px;
+                        border-radius: 7px;
+                        background: AgentColors.of(root.thread.agent-template).with-alpha(18%);
+                        Text {
+                            text: Logic.initial(root.thread.agent);
+                            font-size: Theme.font-size-md;
+                            font-weight: 700;
+                            color: AgentColors.of(root.thread.agent-template);
+                        }
+                        if root.thread.running: agent-spinner := Path {
+                            width: 22px;
+                            height: 22px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            // Keep the arc centered without a renderer-dependent stroke offset.
+                            fit: preserve;
+                            commands: "M11 1.5 A9.5 9.5 0 1 1 1.5 11";
+                            transform-rotation: mod(Motion.phase, 12) * 30deg;
+                            stroke: AgentColors.of(root.thread.agent-template);
+                            stroke-width: 1.4px;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 3px;
+                        horizontal-stretch: 1;
+
+                        Text {
+                            text: root.thread.title;
+                            font-size: Theme.font-size-lg;
+                            font-weight: root.thread.subagent ? 600 : root.selected ? 600 : 500;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: root.thread.subagent ? root.child-status
+                                    : root.thread.running ? (root.thread.state == "cancelling" ? "Cancelling…" : "Running…")
+                                    : root.thread.state == "stopped" ? "Stopped" : root.thread.agent;
+                                font-size: Theme.font-size-sm;
+                                font-weight: root.thread.subagent ? 600 : 400;
+                                color: root.thread.subagent ? root.child-status-color
+                                    : root.thread.running ? Theme.success : Theme.faint;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            if !root.thread.subagent: Text {
+                                text: root.thread.time;
+                                font-size: Theme.font-size-sm;
+                                color: Theme.faint;
+                            }
+                        }
+                    }
+
+                    if ta.has-hover: HorizontalLayout {
+                        alignment: center;
+                        spacing: 0;
+                        if !root.thread.subagent: IconButton {
+                            size: 24px;
+                            icon-size: 13px;
+                            icon: @image-url("icons/pencil.svg");
+                            clicked => { root.edit(); }
+                        }
+                        IconButton {
+                            size: 24px;
+                            icon-size: 13px;
+                            icon: @image-url("icons/trash.svg");
+                            clicked => { root.remove(); }
+                        }
+                    }
                 }
             }
+        }
 
-            VerticalLayout {
-                alignment: center;
-                spacing: 3px;
-                horizontal-stretch: 1;
+        // One button replaces the old stacked-stripes hint. The running dot is
+        // the only animated part and is not instantiated for idle families.
+        if root.has-family: Rectangle {
+            height: 24px;
 
-                Text {
-                    text: root.thread.title;
-                    font-size: Theme.font-size-lg;
-                    font-weight: root.selected ? 600 : 500;
-                    color: Theme.text;
+            subagent-pill := Rectangle {
+                x: 46px;
+                y: 2px;
+                // Keep the chevron on screen when the sidebar is narrow.
+                width: min(pill-label.preferred-width + (root.subagents-running ? 43px : 32px),
+                    max(0px, parent.width - 46px - 6px));
+                height: 20px;
+                border-radius: 10px;
+                background: pill-ta.has-hover ? Theme.elevated : Theme.surface;
+                border-width: 1px;
+                border-color: pill-ta.has-hover ? Theme.border-strong : Theme.border;
+                animate background { duration: 90ms; }
+                accessible-role: button;
+                accessible-label: root.pill-label;
+                accessible-expanded: root.children-open;
+                accessible-action-default => { root.toggle-children(); }
+
+                pill-label := Text {
+                    x: 9px;
+                    y: 0;
+                    width: max(0px, parent.width - (root.subagents-running ? 43px : 32px));
+                    height: parent.height;
+                    text: root.pill-label;
+                    font-size: Theme.font-size-sm;
+                    font-weight: 600;
+                    color: Theme.muted;
+                    vertical-alignment: center;
                     overflow: elide;
                 }
-                HorizontalLayout {
-                    spacing: 6px;
-                    Text {
-                        text: root.thread.running ? "Running…" : root.thread.state == "stopped" ? "Stopped" : root.thread.agent;
-                        font-size: Theme.font-size-sm;
-                        color: root.thread.running ? Theme.success : Theme.faint;
-                        overflow: elide;
-                        horizontal-stretch: 1;
-                    }
-                    Text {
-                        text: root.thread.time;
-                        font-size: Theme.font-size-sm;
-                        color: Theme.faint;
-                    }
+                if root.subagents-running: subagent-running-dot := Rectangle {
+                    x: 9px + pill-label.width + 5px;
+                    y: (parent.height - self.height) / 2;
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Theme.success;
+                    opacity: 0.35 + 0.65 * abs(sin(Motion.phase * 30deg));
+                }
+                pill-chevron := Image {
+                    x: pill-label.width + (root.subagents-running ? 25px : 14px);
+                    y: (parent.height - self.height) / 2;
+                    width: 11px;
+                    height: 11px;
+                    source: root.children-open ? @image-url("icons/chevron-up.svg")
+                        : @image-url("icons/chevron-down.svg");
+                    colorize: Theme.faint;
+                }
+
+                pill-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-children(); }
                 }
             }
-
-            if ta.has-hover: HorizontalLayout {
-                alignment: center;
-                spacing: 0;
-                if !root.thread.subagent: IconButton {
-                    size: 24px;
-                    icon-size: 13px;
-                    icon: @image-url("icons/pencil.svg");
-                    clicked => { root.edit(); }
-                }
-                IconButton {
-                    size: 24px;
-                    icon-size: 13px;
-                    icon: @image-url("icons/trash.svg");
-                    clicked => { root.remove(); }
-                }
-            }
-        }
-    }
-}
-
-// Stacked-card hint shown instead of collapsed subagent rows. Only the running
-// branch reads the shared animation phase, so idle families do not repaint.
-component CollapsedSubagents inherits Rectangle {
-    in property <bool> running;
-    height: 12px;
-
-    if root.running: Rectangle {
-        Rectangle {
-            x: 8px;
-            y: 1px;
-            width: parent.width - 16px;
-            height: 3px;
-            border-radius: 2px;
-            background: Theme.faint.mix(Theme.accent, 0.15 + 0.55 * (0.5 + 0.5 * sin(Motion.phase * 360deg / 15)));
-        }
-        Rectangle {
-            x: 16px;
-            y: 5px;
-            width: parent.width - 32px;
-            height: 3px;
-            border-radius: 2px;
-            background: Theme.faint.mix(Theme.accent, 0.05 + 0.4 * (0.5 + 0.5 * sin(Motion.phase * 360deg / 15 + 90deg)));
-        }
-    }
-    if !root.running: Rectangle {
-        Rectangle {
-            x: 8px;
-            y: 1px;
-            width: parent.width - 16px;
-            height: 3px;
-            border-radius: 2px;
-            background: Theme.faint;
-        }
-        Rectangle {
-            x: 16px;
-            y: 5px;
-            width: parent.width - 32px;
-            height: 3px;
-            border-radius: 2px;
-            background: Theme.faint.with-alpha(55%);
         }
     }
 }
@@ -365,36 +416,20 @@ export component Sidebar inherits Rectangle {
                         ThreadRow {
                             thread: root.threads[index];
                             selected: index == root.current;
+                            subagent-count: thread-family.child-rows.length;
+                            children-open: thread-family.children-open;
+                            subagents-running: thread-family.subagents-running;
+                            // A parent row only selects; the pill owns expansion.
                             select => {
-                                if root.current == index && thread-family.child-rows.length > 0 {
-                                    thread-family.children-open = !thread-family.children-open;
-                                } else {
-                                    thread-family.children-open = true;
-                                }
                                 root.current = index;
                                 root.select(index);
                             }
+                            toggle-children => { thread-family.children-open = !thread-family.children-open; }
                             edit => { root.edit(index); }
                             remove => { root.remove(index); }
                         }
-                        if thread-family.child-rows.length > 0 && !thread-family.children-open: CollapsedSubagents {
-                            running: thread-family.subagents-running;
-                        }
-                        for child[position] in (thread-family.children-open ? thread-family.child-rows : []): Rectangle {
-                            height: 36px;
-                            Rectangle {
-                                x: 16px;
-                                width: 1px;
-                                height: position == thread-family.child-rows.length - 1 ? parent.height / 2 : parent.height;
-                                background: Theme.faint;
-                            }
-                            Rectangle {
-                                x: 16px;
-                                y: parent.height / 2;
-                                width: 9px;
-                                height: 1px;
-                                background: Theme.faint;
-                            }
+                        for child in (thread-family.children-open ? thread-family.child-rows : []): Rectangle {
+                            height: 42px;
                             subagent-row := ThreadRow {
                                 x: 25px;
                                 width: parent.width - self.x;

@@ -192,6 +192,22 @@ export component ChatPane inherits Rectangle {
 
     // Following only happens when the user is already reading the tail.
     property <bool> follow-bottom: true;
+    // Keep the floating tail button around while it fades out.
+    property <bool> show-scroll-to-bottom: root.transcript-overflows
+        && !root.follow-bottom && !root.at-bottom();
+    property <bool> scroll-bottom-shown: false;
+    changed show-scroll-to-bottom => {
+        if root.show-scroll-to-bottom {
+            scroll-bottom-hide.stop();
+            root.scroll-bottom-shown = true;
+        } else if root.scroll-bottom-shown {
+            if scroll-bottom-hide.running {
+                scroll-bottom-hide.restart();
+            } else {
+                scroll-bottom-hide.start();
+            }
+        }
+    }
     // Transient confirmation shown after copying whole messages.
     property <bool> copied: false;
     function show-copied() {
@@ -252,6 +268,14 @@ export component ChatPane inherits Rectangle {
             if root.follow-bottom {
                 root.scroll-to-bottom();
             }
+        }
+    }
+    scroll-bottom-hide := Timer {
+        interval: 130ms;
+        running: false;
+        triggered => {
+            self.stop();
+            root.scroll-bottom-shown = false;
         }
     }
     scroll-timer := Timer {
@@ -609,6 +633,39 @@ export component ChatPane inherits Rectangle {
                     clicked => { TranscriptSelection.quote(); }
                 }
             }
+            // Floating tail control above the composer, clear of the scrollbar.
+            scroll-bottom-button := Rectangle {
+                x: parent.width - self.width - 22px;
+                y: parent.height - self.height - 14px;
+                width: 34px;
+                height: 34px;
+                border-radius: 17px;
+                background: scroll-bottom-ta.has-hover ? Theme.elevated : Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                drop-shadow-blur: 10px;
+                drop-shadow-offset-y: 3px;
+                drop-shadow-color: Theme.dark ? #00000050 : #00000018;
+                visible: root.scroll-bottom-shown;
+                opacity: root.show-scroll-to-bottom ? 1 : 0;
+                animate opacity { duration: 120ms; }
+                animate background { duration: 90ms; }
+                accessible-role: button;
+                accessible-label: "Scroll to bottom";
+                accessible-action-default => { root.open-transcript-tail(); }
+
+                Icon {
+                    source: @image-url("icons/arrow-down.svg");
+                    size: 16px;
+                    colorize: scroll-bottom-ta.has-hover ? Theme.text : Theme.muted;
+                }
+                scroll-bottom-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.open-transcript-tail(); }
+                }
+                Tooltip { text: @markdown("Scroll to bottom"); }
+            }
+
             select-mode-focus := FocusScope {
                 x: 0px;
                 y: 0px;

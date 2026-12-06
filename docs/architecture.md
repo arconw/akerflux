@@ -36,6 +36,8 @@ Module boundaries follow responsibility. Keep leaf helpers in their owning block
 
 A thread owns its display title, workspace, transcript, queue and session segments. A segment binds one adapter to an optional opaque ACP session ID and has its own lifecycle generation. Keep completed turns as branch anchors. Route new events by connection, session and turn identity, including replay that arrives before load completes. Persist user messages, agent transcript and pending work. Restore interrupted turns as interrupted and leave pending work under user control. Adapters may also work between prompts: ticketless transcript updates open an agent-initiated turn that completes after four seconds of silence.
 
+A workspace is fixed after the first session except when its folder disappears. The controller then refuses to spawn the adapter, asks for a replacement folder and retries `session/load` or `session/resume` from the new cwd. The cached transcript stays available. Import uses the same relocation step before loading a listed session. If an adapter cannot reopen a bound session from another folder, the failure names that limit instead of showing a transport error.
+
 ```mermaid
 stateDiagram-v2
     [*] --> Idle

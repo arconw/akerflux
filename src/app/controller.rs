@@ -16,12 +16,14 @@ mod session_config;
 mod threads;
 mod updates;
 mod worker;
+mod workspace;
 
 #[cfg(test)]
 mod tests;
 
-use connection::{ExistingSession, WorkerSetup};
+use connection::{ExistingSession, SetupError, WorkerSetup};
 use worker::worker_main;
+use workspace::workspace_missing_message;
 
 use super::handoff::{self, HandoffPrompt};
 use super::opencode_sessions::SessionServer;
@@ -487,7 +489,7 @@ enum WorkerEventKind {
     },
     SetupFailed {
         ticket: Option<TurnTicket>,
-        message: String,
+        error: SetupError,
     },
 }
 
@@ -510,6 +512,22 @@ enum RuntimeState {
 pub enum ReconnectOutcome {
     AlreadyConnected,
     Reopening,
+}
+
+/// What the user can relocate after a workspace folder disappeared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceTarget {
+    Thread(ThreadId),
+    Import { index: usize, agent_created: bool },
+}
+
+/// A missing workspace that the user can replace before the next attempt. A
+/// bound session keeps its cached transcript; only the working directory moves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceProblem {
+    pub target: WorkspaceTarget,
+    pub path: PathBuf,
+    pub message: String,
 }
 
 struct WorkerHandle {
@@ -602,6 +620,7 @@ pub struct Controller {
     permissions: Vec<PendingPermission>,
     pending_cli: HashMap<ThreadId, PendingCliChange>,
     cli_errors: HashMap<ThreadId, String>,
+    workspace_problem: Option<WorkspaceProblem>,
     handoff_dir: Option<PathBuf>,
     configs: HashMap<ThreadId, SessionConfigState>,
     config_seq: HashMap<ThreadId, u64>,
@@ -714,6 +733,7 @@ impl Controller {
             permissions: Vec::new(),
             pending_cli: HashMap::new(),
             cli_errors: HashMap::new(),
+            workspace_problem: None,
             handoff_dir: None,
             configs: HashMap::new(),
             config_seq: HashMap::new(),
@@ -1349,9 +1369,15 @@ impl Controller {
         initial: Option<WorkerPrompt>,
         existing: Option<ExistingSession>,
     ) -> Result<(), String> {
+        let thread_id = self.thread_for_segment(segment);
+        if !workspace.is_dir() {
+            if let Some(thread) = thread_id {
+                self.report_workspace_problem(WorkspaceTarget::Thread(thread), &workspace);
+            }
+            return Err(workspace_missing_message(&workspace));
+        }
         // Command advertisements belong to the current connection, including
         // when a stored session is reopened under the same segment.
-        let thread_id = self.thread_for_segment(segment);
         if let Some(thread) = thread_id {
             self.commands.remove(&(thread, segment));
         }

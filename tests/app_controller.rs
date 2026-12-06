@@ -2,7 +2,7 @@
 
 use akerflux::acp::Launch;
 use akerflux::agents::AgentId;
-use akerflux::app::{ConfigControl, ConfigSelection, Controller, LaunchProvider};
+use akerflux::app::{ConfigControl, ConfigSelection, Controller, LaunchProvider, WorkspaceTarget};
 use akerflux::domain::{MessageKind, Screenshot, TurnOutcome};
 use akerflux::store::{AgentSetting, AgentSettings, PersistedState, Store, UiSettings};
 use std::ffi::OsString;
@@ -4329,6 +4329,233 @@ fn changing_the_workspace_replaces_the_diff_snapshot() {
             .files
             .iter()
             .all(|file| file.path != "old-only.txt")
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn missing_workspace_connect_offers_relocation_without_spawning() {
+    let dir = temp_dir();
+    let missing = dir.path().join("deleted-workspace");
+    let marker = dir.path().join("missing-connect-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_marker("resume", marker.clone()),
+    );
+    let thread = controller.create_thread(AgentId::OpenCode, missing.clone());
+    let error = controller.connect(thread).expect_err("missing workspace");
+    assert_eq!(
+        error,
+        format!("Workspace folder not found: {}", missing.display())
+    );
+    let problem = controller.workspace_problem().expect("workspace problem");
+    assert_eq!(problem.target, WorkspaceTarget::Thread(thread));
+    assert_eq!(problem.path, missing);
+    assert!(
+        !marker.exists(),
+        "the adapter must not be spawned for a missing workspace"
+    );
+    assert!(
+        controller
+            .thread(thread)
+            .expect("thread")
+            .active_segment
+            .is_none()
+    );
+
+    let replacement = workspace(&dir, "replacement");
+    controller
+        .relocate_workspace(replacement.clone())
+        .expect("relocate workspace");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller
+            .thread(thread)
+            .and_then(|thread| thread.current_segment())
+            .is_some_and(|segment| segment.session_id.is_some())
+    });
+    assert!(controller.workspace_problem().is_none());
+    assert_eq!(
+        controller.thread(thread).expect("thread").workspace,
+        replacement
+    );
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(log.contains("session/new"), "{log}");
+    controller.shutdown();
+}
+
+#[test]
+fn missing_workspace_reconnect_relocates_and_resumes_from_new_folder() {
+    let dir = temp_dir();
+    let original = workspace(&dir, "resume-original");
+    let marker = dir.path().join("resume-relocate-marker");
+    let store = Store::new(dir.path().join("state.json"));
+    let launch = || {
+        Controller::load(
+            Some(store.clone()),
+            fixture_with_marker("resume", marker.clone()),
+        )
+    };
+    let mut controller = launch();
+    let thread = controller.create_thread(AgentId::OpenCode, original.clone());
+    assert!(controller.send(thread, "first"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent).contains("resume-reply:first")
+    });
+    let session = controller
+        .thread(thread)
+        .and_then(|thread| thread.current_segment())
+        .and_then(|segment| segment.session_id.clone())
+        .expect("session id");
+    assert!(controller.save().expect("save resumed transcript"));
+    controller.shutdown();
+    drop(controller);
+    std::fs::remove_dir_all(&original).expect("remove original workspace");
+    std::fs::remove_file(&marker).expect("clear fixture marker");
+
+    let mut controller = launch();
+    let error = controller
+        .reconnect(thread)
+        .expect_err("missing workspace reconnect");
+    assert!(error.contains("Workspace folder not found"), "{error}");
+    assert_eq!(
+        controller.workspace_problem().map(|problem| problem.target),
+        Some(WorkspaceTarget::Thread(thread))
+    );
+
+    let replacement = workspace(&dir, "resume-replacement");
+    controller
+        .relocate_workspace(replacement.clone())
+        .expect("relocate workspace");
+    assert!(controller.send(thread, "second"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent).contains("resume-reply:second")
+    });
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(log.contains("session/resume"), "{log}");
+    assert!(
+        log.contains(&format!("session/resume cwd:{}", replacement.display())),
+        "{log}"
+    );
+    assert!(!log.contains("session/new"), "{log}");
+    let saved = controller.thread(thread).expect("thread");
+    assert_eq!(saved.workspace, replacement);
+    assert_eq!(
+        saved
+            .current_segment()
+            .and_then(|segment| segment.session_id.as_deref()),
+        Some(session.as_str())
+    );
+    assert!(saved.relocated_from.is_none());
+    assert!(controller.save().expect("persist relocated workspace"));
+    let mut restored = Controller::load(Some(store.clone()), fixture("basic"));
+    assert_eq!(
+        restored.thread(thread).expect("restored thread").workspace,
+        replacement
+    );
+    restored.shutdown();
+    controller.shutdown();
+}
+
+#[test]
+fn import_with_missing_workspace_relocates_before_loading() {
+    let dir = temp_dir();
+    let missing = dir.path().join("imported-folder-gone");
+    let marker = dir.path().join("import-relocate-marker");
+    let mut controller = Controller::load(
+        Some(Store::new(dir.path().join("state.json"))),
+        fixture_with_list_cwd_marker("list-load", missing.clone(), marker.clone()),
+    );
+    assert!(controller.start_import_in(AgentId::OpenCode, Some(missing.clone())));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        let state = controller.import_state();
+        state.status() == "ready" && state.sessions.len() == 2
+    });
+
+    let error = controller
+        .select_import(0)
+        .expect_err("imported workspace is missing");
+    assert!(error.contains("Workspace folder not found"), "{error}");
+    assert_eq!(
+        controller.workspace_problem().map(|problem| problem.target),
+        Some(WorkspaceTarget::Import {
+            index: 0,
+            agent_created: false
+        })
+    );
+    assert!(
+        controller.threads().is_empty(),
+        "no thread is created before the folder is chosen"
+    );
+
+    let replacement = workspace(&dir, "imported-folder-new");
+    controller
+        .relocate_workspace(replacement.clone())
+        .expect("relocate imported session");
+    let load = format!("session/load cwd:{}", replacement.display());
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.threads().len() == 1
+            && std::fs::read_to_string(&marker).is_ok_and(|log| log.contains(&load))
+    });
+    let thread = controller.threads()[0].clone();
+    assert_eq!(thread.workspace, replacement);
+    assert!(controller.import_state().sessions.is_empty());
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(log.contains(&load), "{log}");
+    assert!(!log.contains("session/new"), "{log}");
+    controller.shutdown();
+}
+
+#[test]
+fn relocated_reopen_failure_explains_the_new_folder_limit() {
+    let dir = temp_dir();
+    let original = workspace(&dir, "no-reconnect-original");
+    let marker = dir.path().join("no-reconnect-relocate-marker");
+    let store = Store::new(dir.path().join("state.json"));
+    let launch = || {
+        Controller::load(
+            Some(store.clone()),
+            fixture_with_marker("no-reconnect", marker.clone()),
+        )
+    };
+    let mut controller = launch();
+    let thread = controller.create_thread(AgentId::OpenCode, original.clone());
+    assert!(controller.send(thread, "first"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+            && joined(controller, thread, MessageKind::Agent).contains("no-reconnect-reply:first")
+    });
+    assert!(controller.save().expect("save cached transcript"));
+    controller.shutdown();
+    drop(controller);
+    std::fs::remove_dir_all(&original).expect("remove original workspace");
+    std::fs::remove_file(&marker).expect("clear fixture marker");
+
+    let mut controller = launch();
+    assert!(
+        controller.reconnect(thread).is_err(),
+        "the old folder is gone"
+    );
+    let replacement = workspace(&dir, "no-reconnect-replacement");
+    controller
+        .relocate_workspace(replacement)
+        .expect("relocate workspace");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "failed"
+    });
+    let errors = joined(&controller, thread, MessageKind::Error);
+    assert!(
+        errors.contains("cannot reopen the session from a new folder"),
+        "{errors}"
+    );
+    assert!(
+        errors.contains("cached transcript stays available"),
+        "{errors}"
+    );
+    assert!(
+        joined(&controller, thread, MessageKind::Agent).contains("no-reconnect-reply:first"),
+        "the cached transcript must stay available"
     );
     controller.shutdown();
 }
