@@ -1,7 +1,7 @@
 import "fonts/AdwaitaSans-Regular.ttf";
 import "fonts/AdwaitaMono-Regular.ttf";
 import { Palette } from "std-widgets.slint";
-import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, ThreadGroup, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow } from "theme.slint";
+import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, ThreadGroup, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow, TerminalColors, VoiceProviderRow, VoiceModelRow } from "theme.slint";
 import { DraftAttachment, DraftSelection, ThreadChildren } from "theme.slint";
 import { AgentPane } from "agent.slint";
 import { Sidebar } from "sidebar.slint";
@@ -14,9 +14,11 @@ import { NewThreadDialog, ThreadDialog, ForkDialog } from "edit.slint";
 import { PluginViewDialog } from "plugin_view.slint";
 import { AttachmentPreviewDialog } from "attachment_preview.slint";
 import { WorkspaceRelocateDialog } from "workspace_relocate.slint";
+import { TerminalPane } from "terminal.slint";
 import { Divider, NativePicker, Segmented } from "widgets.slint";
 
-export { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow }
+export { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow, TerminalColors }
+export { VoiceProviderRow, VoiceModelRow }
 export { MarkdownSelection, SelectionSpan, TranscriptSelection }
 export { NativePicker }
 export { GitPanelModel, GitFileRow, GitCommitRow }
@@ -112,6 +114,21 @@ export component AppWindow inherits Window {
     in property <string> plugin-view-error;
     in property <bool> plugin-view-can-message;
     in-out property <string> plugin-view-message;
+
+    // Voice input. The microphone is only shown when the default provider is
+    // configured and ready. Settings rows live on the Settings dialog.
+    in property <[VoiceProviderRow]> voice-providers;
+    in property <[VoiceModelRow]> voice-models;
+    in property <[string]> voice-model-names;
+    in property <[string]> voice-language-names;
+    in property <int> voice-language-index;
+    in property <string> voice-notice;
+    in property <string> voice-settings-error;
+    in property <bool> voice-available;
+    // "idle" | "recording" | "transcribing" | "error"
+    in property <string> voice-state;
+    in property <int> voice-seconds;
+    in property <string> voice-error;
 
     in property <[ConfigOption]> config-options;
     in property <string> context-usage;
@@ -230,6 +247,18 @@ export component AppWindow inherits Window {
     callback plugin-view-close;
     callback plugin-view-send(string);
     callback plugin-view-browse;
+    callback voice-add(string, string);
+    callback voice-remove(string);
+    callback voice-default(string);
+    callback voice-edit(string, string, string);
+    callback voice-language-changed(int);
+    callback voice-download(string);
+    callback voice-cancel-download(string);
+    callback voice-delete-model(string);
+    callback voice-save-key(string, string);
+    callback voice-toggle;
+    callback voice-cancel;
+    callback voice-shortcut;
     callback scale-changed(int);
     callback layout-changed;
 
@@ -238,9 +267,25 @@ export component AppWindow inherits Window {
     in-out property <length> right-width: 420px;
     in-out property <length> sidebar-width: 272px;
     changed right-visible => { root.layout-changed(); }
-    changed right-tab => { root.layout-changed(); }
+    changed right-tab => {
+        root.layout-changed();
+        // Leaving the terminal must not leave an invisible FocusScope holding
+        // typed keys; the composer gets focus back.
+        if root.right-tab != 2 { chat.focus-composer(); }
+    }
     changed right-width => { root.layout-changed(); }
     changed sidebar-width => { root.layout-changed(); }
+    // Bitmap and status line for the terminal tab. Rust owns the shell and
+    // only paints a new image when the grid changes.
+    in property <image> terminal-image;
+    in property <string> terminal-message;
+    callback terminal-resized(length, length);
+    callback terminal-key(string, bool, bool, bool, bool) -> bool;
+    callback terminal-mouse-pressed(int, length, length, bool, bool, bool);
+    callback terminal-mouse-moved(length, length);
+    callback terminal-mouse-released(length, length);
+    callback terminal-mouse-cancelled;
+    callback terminal-wheel(length, length, length);
     // Keep both side panes reachable at high zoom in a small window.
     property <length> compact-inset: max(0px, root.chat-min + 470px - content.width) / 2;
     property <length> right-min: max(170px, 260px - compact-inset);
@@ -265,6 +310,11 @@ export component AppWindow inherits Window {
 
     public function open-transcript-tail() {
         chat.open-transcript-tail();
+    }
+
+    // Called from the UI bridge with the result of dictation.
+    public function insert-voice-text(text: string) {
+        chat.insert-draft(text);
     }
 
     public function append-quote(text: string) {
@@ -329,6 +379,10 @@ export component AppWindow inherits Window {
                 config-options: root.config-options;
                 context-usage: root.context-usage;
                 activity: root.chat-activity;
+                voice-available: root.voice-available;
+                voice-state: root.voice-state;
+                voice-seconds: root.voice-seconds;
+                voice-error: root.voice-error;
                 workspace: root.workspace;
                 workspace-error: root.workspace-error;
                 permission-open: root.permission-open;
@@ -358,6 +412,9 @@ export component AppWindow inherits Window {
                 }
                 draft-edited => { root.draft-edited(); }
                 stop => { root.stop(); }
+                voice-toggle => { root.voice-toggle(); }
+                voice-cancel => { root.voice-cancel(); }
+                voice-shortcut => { root.voice-shortcut(); }
                 fork => { root.fork(); }
                 compact => { root.compact(); }
                 toggle-right-panel => { root.right-visible = !root.right-visible; }
@@ -388,7 +445,8 @@ export component AppWindow inherits Window {
                         right-tabs := Segmented {
                             y: (parent.height - self.height) / 2;
                             options: ["Agent", !Settings.git-manager-enabled ? "File Diff"
-                                : GitPanelModel.change-count > 0 ? "Git  " + GitPanelModel.change-count : "Git"];
+                                : GitPanelModel.change-count > 0 ? "Git  " + GitPanelModel.change-count : "Git",
+                                "Terminal"];
                             index <=> root.right-tab;
                         }
                     }
@@ -427,6 +485,23 @@ export component AppWindow inherits Window {
                             }
                             ask-reference(reference) => { chat.append-draft(reference); }
                         }
+                        if root.right-tab == 2: TerminalPane {
+                            width: parent.width;
+                            height: parent.height;
+                            terminal-image: root.terminal-image;
+                            message: root.terminal-message;
+                            resized(w, h) => { root.terminal-resized(w, h); }
+                            key-pressed(text, control, shift, alt, meta) => {
+                                return root.terminal-key(text, control, shift, alt, meta);
+                            }
+                            mouse-pressed(button, x, y, shift, control, alt) => {
+                                root.terminal-mouse-pressed(button, x, y, shift, control, alt);
+                            }
+                            mouse-moved(x, y) => { root.terminal-mouse-moved(x, y); }
+                            mouse-released(x, y) => { root.terminal-mouse-released(x, y); }
+                            mouse-cancelled => { root.terminal-mouse-cancelled(); }
+                            wheel(x, y, delta) => { root.terminal-wheel(x, y, delta); }
+                        }
                     }
                 }
             }
@@ -458,6 +533,13 @@ export component AppWindow inherits Window {
             plugin-confirm-detail: root.plugin-confirm-detail;
             terminal-groups: root.terminal-groups;
             terminal-error: root.terminal-policy-error;
+            voice-providers: root.voice-providers;
+            voice-models: root.voice-models;
+            voice-model-names: root.voice-model-names;
+            voice-language-names: root.voice-language-names;
+            voice-language-index: root.voice-language-index;
+            voice-notice: root.voice-notice;
+            voice-error: root.voice-settings-error;
             close => { root.settings-open = false; }
             agent-edited(i, f, v) => { root.agent-edited(i, f, v); }
             connector-added(template, name) => { return root.connector-added(template, name); }
@@ -481,6 +563,15 @@ export component AppWindow inherits Window {
             plugin-cancel-confirm => { root.plugin-cancel-confirm(); }
             plugin-open-view(id) => { root.plugin-open-view(id); }
             plugin-run-command(plugin, id) => { root.plugin-run-command(plugin, id); }
+            voice-add(kind, name) => { root.voice-add(kind, name); }
+            voice-remove(id) => { root.voice-remove(id); }
+            voice-default(id) => { root.voice-default(id); }
+            voice-edit(id, field, value) => { root.voice-edit(id, field, value); }
+            voice-language-changed(i) => { root.voice-language-changed(i); }
+            voice-download(id) => { root.voice-download(id); }
+            voice-cancel-download(id) => { root.voice-cancel-download(id); }
+            voice-delete-model(id) => { root.voice-delete-model(id); }
+            voice-save-key(id, key) => { root.voice-save-key(id, key); }
         }
 
         if root.plugin-view-open: PluginViewDialog {

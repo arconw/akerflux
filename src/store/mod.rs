@@ -15,6 +15,7 @@ pub use settings::{
 
 use crate::domain::{ChatState, IdGenerator, Thread, ThreadId};
 use crate::managed::ManagedSettings;
+use crate::voice::VoiceSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -39,6 +40,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub managed: ManagedSettings,
     #[serde(default)]
+    pub voice: VoiceSettings,
+    #[serde(default)]
     pub policy: PolicySettings,
     #[serde(default)]
     pub ui: UiSettings,
@@ -54,6 +57,7 @@ impl PersistedState {
             ids: IdGenerator::new(),
             agents: AgentSettings::default(),
             managed: ManagedSettings::default(),
+            voice: VoiceSettings::default(),
             policy: PolicySettings::default(),
             ui,
         }
@@ -78,6 +82,7 @@ impl PersistedState {
             ids: chat.ids.clone(),
             agents,
             managed,
+            voice: VoiceSettings::default(),
             policy: PolicySettings::default(),
             ui,
         }
@@ -124,6 +129,7 @@ impl PersistedState {
         ChatState::validate_threads(&self.threads, self.selection)?;
         self.agents.validate()?;
         self.managed.validate()?;
+        self.voice.validate()?;
         self.policy.validate()?;
         self.ui.validate()
     }
@@ -272,6 +278,7 @@ impl Store {
             ids,
             agents,
             managed,
+            voice,
             policy,
             ui,
             ..
@@ -285,6 +292,7 @@ impl Store {
             ids: chat.ids,
             agents,
             managed,
+            voice,
             policy,
             ui,
         })

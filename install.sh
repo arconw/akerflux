@@ -15,15 +15,44 @@ case "$platform" in
     *) printf 'Akerflux installation is supported on Linux and macOS.\n' >&2; exit 1 ;;
 esac
 
+# Voice input is optional at build time. Local whisper.cpp inference needs
+# cmake, a C++ compiler and libclang; microphone capture needs ALSA headers.
+# Missing pieces only drop those features, the install never fails on them.
+features=
+if [ "$platform" = Linux ]; then
+    voice_missing=
+    if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists alsa 2>/dev/null; then
+        features=voice-capture
+        command -v cmake >/dev/null 2>&1 || voice_missing="$voice_missing cmake"
+        command -v c++ >/dev/null 2>&1 || voice_missing="$voice_missing c++"
+        command -v clang >/dev/null 2>&1 || voice_missing="$voice_missing clang"
+        if [ -z "$voice_missing" ]; then
+            features="$features,voice-local"
+        fi
+    else
+        voice_missing=" alsa-headers cmake c++ clang"
+    fi
+    if [ -n "$voice_missing" ]; then
+        printf 'Note: building with reduced voice input (missing:%s).\n' "$voice_missing" >&2
+        printf '  Fedora: sudo dnf install alsa-lib-devel cmake clang clang-devel gcc-c++ pkgconf-pkg-config\n' >&2
+        printf '  Arch:   sudo pacman -S alsa-lib cmake clang pkgconf\n' >&2
+    fi
+else
+    features=voice-capture,voice-local
+fi
+
 bin_dir="$HOME/.local/bin"
 icon="$repo_dir/ui/icons/akerflux.png"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-"$repo_dir/target"}"
 mkdir -p "$repo_dir/.tmp"
-set --
 if [ "$platform" = Linux ] && [ -z "${SLINT_NO_QT+x}" ] &&
     command -v qmake6 >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 &&
     pkg-config --exists Qt6Widgets Qt6WaylandClient; then
-    set -- --features wayland-file-drop
+    features="${features:+$features,}wayland-file-drop"
+fi
+set -- --no-default-features
+if [ -n "$features" ]; then
+    set -- "$@" --features "$features"
 fi
 TMPDIR="$repo_dir/.tmp" cargo build --locked --release --bin akerflux "$@"
 binary="$CARGO_TARGET_DIR/release/akerflux"

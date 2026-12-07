@@ -105,6 +105,17 @@ export struct ThreadChildren {
     rows: [int],
 }
 
+// Colors the terminal rasterizer uses for cells, cursor and selection.
+export struct TerminalColors {
+    foreground: color,
+    background: color,
+    cursor: color,
+    selection-background: color,
+    selection-foreground: color,
+    // ANSI 0-15.
+    ansi: [color],
+}
+
 // `id` is the stable QueueEntryId; editing state must survive model updates.
 export struct Queued { id: string, text: string, preview: string, screenshot-count: int, host: bool }
 
@@ -151,6 +162,47 @@ export struct ConfigOption {
     labels: [string],
     groups: [string],
     group-count: int,
+}
+
+// One configured speech-to-text provider in Settings → Voice input.
+export struct VoiceProviderRow {
+    id: string,
+    name: string,
+    // "download" | "own" | "api"
+    kind: string,
+    kind-label: string,
+    is-default: bool,
+    ready: bool,
+    detail: string,
+    // Model index in the shared catalog list for a downloaded model provider.
+    model-index: int,
+    installed: bool,
+    // "idle" | "downloading" | "installed" | "failed" | "cancelled"
+    download-state: string,
+    // -1 when unknown, otherwise 0..100.
+    download-progress: int,
+    download-detail: string,
+    // Own model file.
+    path: string,
+    // OpenAI-compatible API.
+    base-url: string,
+    api-model: string,
+    key-hint: string,
+}
+
+// One pinned local model shown in Settings.
+export struct VoiceModelRow {
+    key: string,
+    name: string,
+    size: string,
+    languages: string,
+    installed: bool,
+}
+
+export struct TextInsertion {
+    text: string,
+    anchor: int,
+    cursor: int,
 }
 
 // One installed plugin row in the Settings plugin manager.
@@ -290,6 +342,34 @@ export global Theme {
     out property <color> info: pick(#7cc7ff, #1b7fc4, #8cc4e8);
     out property <color> scrim: pick(#00000099, #1e222859, #00000099);
 
+    // Terminal palette. The ANSI slots stay close to the theme accents so
+    // colored output, diffs and prompts remain distinguishable in all themes.
+    out property <TerminalColors> terminal: {
+        foreground: pick(#dfe3ea, #1e2228, #eee6dd),
+        background: pick(#181a1f, #ffffff, #1a1715),
+        cursor: pick(#74a7ff, #2d6be0, #f2a65e),
+        selection-background: pick(#74a7ff, #2d6be0, #f2a65e),
+        selection-foreground: pick(#0f1520, #ffffff, #1d140b),
+        ansi: [
+            pick(#3b404a, #24292f, #4b4239),
+            pick(#f07178, #cf222e, #ef7a68),
+            pick(#7fd48f, #1a7f37, #a9d68c),
+            pick(#e8c27a, #9a6700, #ebc36f),
+            pick(#74a7ff, #0969da, #8cc4e8),
+            pick(#c792ea, #8250df, #d9a3e0),
+            pick(#7cc7ff, #1b7fc4, #7fd0c5),
+            pick(#dfe3ea, #6e7781, #eee6dd),
+            pick(#5c6470, #57606a, #6a5c4e),
+            pick(#ff8a90, #b3261e, #ff9a87),
+            pick(#9ee6ab, #116329, #c3e8a8),
+            pick(#f2d59c, #7d4e00, #f5d891),
+            pick(#9cbeff, #1f4fb8, #abd8f5),
+            pick(#d9b0f5, #6b3bbf, #e8bdee),
+            pick(#a6dcff, #146c94, #9fe3da),
+            pick(#ffffff, #d0d7de, #fff8ef),
+        ],
+    };
+
     // Typography. UI chrome uses these tokens; the transcript and input
     // content sizes are user-adjustable through Settings.
     out property <string> font-sans: "Adwaita Sans";
@@ -356,4 +436,7 @@ export global Logic {
     pure callback line-count(string) -> int;
     // First letter, uppercased.
     pure callback initial(string) -> string;
+    // Inserts `insertion` into `text` between byte offsets `anchor` and
+    // `cursor`, returning the new text and the collapsed caret position.
+    pure callback insert-text(string, int, int, string) -> TextInsertion;
 }

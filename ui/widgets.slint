@@ -1,9 +1,10 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Theme, Motion } from "theme.slint";
 
 export global NativePicker {
     callback folder(string) -> string;
     callback archive(string) -> string;
+    callback file(string) -> string;
 }
 
 export component Icon inherits Image {
@@ -38,6 +39,75 @@ export component IconButton inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+    }
+}
+
+// Stepped pixel-art activity indicator. Cell levels are pure functions of the
+// shared Motion tick and the cell index. Instantiate it only while something
+// runs; the tick stops and resets when no indicator is visible.
+export component PixelActivity inherits Rectangle {
+    in property <int> columns: 2;
+    in property <int> rows: 2;
+    in property <length> cell-size: 3px;
+    in property <length> gap: 1px;
+    in property <color> tint: Theme.accent;
+    // "dot": one clockwise head around a 2x2 grid.
+    // "orbit": two sparks up the right column and down the left one.
+    in property <string> pattern: "dot";
+
+    width: root.columns * root.cell-size + (root.columns - 1) * root.gap;
+    height: root.rows * root.cell-size + (root.rows - 1) * root.gap;
+
+    // The 2x2 head advances every second tick, clockwise:
+    // 0 1
+    // 3 2
+    pure function dot-step() -> int {
+        let tick = mod(Motion.phase, 8);
+        return tick < 2 ? 0 : tick < 4 ? 1 : tick < 6 ? 2 : 3;
+    }
+
+    pure function dot-level(index: int) -> int {
+        let position = index == 2 ? 3 : index == 3 ? 2 : index;
+        let distance = mod(root.dot-step() - position + 4, 4);
+        return distance == 0 ? 3 : distance == 1 ? 2 : distance == 2 ? 1 : 0;
+    }
+
+    // Path: right column bottom to top, then left column top to bottom.
+    pure function orbit-position(row: int, column: int) -> int {
+        return column >= root.columns - 1 ? root.rows - 1 - row : root.rows + row;
+    }
+
+    pure function orbit-level(position: int) -> int {
+        let length = 2 * root.rows;
+        let first = 3 - mod(Motion.phase + length - position, length);
+        let second = 3 - mod(Motion.phase + root.rows + length - position, length);
+        return max(0, max(first, second));
+    }
+
+    pure function cell-level(row: int, column: int) -> int {
+        return root.pattern == "orbit"
+            ? root.orbit-level(root.orbit-position(row, column))
+            : root.dot-level(row * root.columns + column);
+    }
+
+    pure function shade(value: int) -> color {
+        return value == 0 ? Theme.faint
+            : value == 1 ? root.tint.mix(Theme.faint, 0.35)
+            : value == 2 ? root.tint.mix(Theme.faint, 0.65)
+            : root.tint;
+    }
+
+    for index in root.columns * root.rows: Rectangle {
+        property <int> cell-row: floor(index / root.columns);
+        property <int> cell-column: mod(index, root.columns);
+        property <int> level: root.cell-level(self.cell-row, self.cell-column);
+
+        x: self.cell-column * (root.cell-size + root.gap);
+        y: self.cell-row * (root.cell-size + root.gap);
+        width: root.cell-size;
+        height: root.cell-size;
+        background: root.shade(self.level);
+        opacity: self.level == 0 ? 0.18 : 1;
     }
 }
 
@@ -511,6 +581,7 @@ export component SingleLineInput inherits Flickable {
     in property <string> font-family <=> input.font-family;
     in property <length> font-size <=> input.font-size;
     in property <bool> enabled <=> input.enabled;
+    in property <InputType> input-type <=> input.input-type;
     out property <bool> has-focus: input.has-focus;
     callback edited;
     callback accepted;
@@ -543,6 +614,7 @@ export component Field inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder;
     in property <bool> mono;
+    in property <bool> password: false;
     callback edited(string);
     callback focused;
     out property <bool> field-focused: input.has-focus;
@@ -564,6 +636,7 @@ export component Field inherits Rectangle {
         height: 100%;
         text <=> root.text;
         font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+        input-type: root.password ? InputType.password : InputType.text;
         edited => { root.edited(self.text); }
     }
     if root.text == "": Text {

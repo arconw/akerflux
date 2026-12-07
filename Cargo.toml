@@ -4,18 +4,28 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+default = ["voice-local", "voice-capture"]
 wayland-file-drop = ["slint/backend-qt", "dep:i-slint-backend-qt", "dep:qttypes"]
+# Local whisper.cpp inference needs cmake, a C/C++ toolchain and libclang at
+# build time. API transcription keeps working when this feature is disabled.
+voice-local = ["dep:whisper-rs"]
+# Microphone capture through cpal needs ALSA development files on Linux.
+voice-capture = ["dep:cpal"]
 
 [dependencies]
 agent-client-protocol-schema = { version = "1.22", default-features = false, features = ["unstable_session_set_title"] }
+alacritty_terminal = { version = "0.26", default-features = false }
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+cpal = { version = "0.18", optional = true }
 flate2 = "1"
+fontdue = { version = "0.9", default-features = false, features = ["std"] }
 getrandom = "0.4"
 # Markdown selection shares Slint's glyph hit testing across blocks.
 i-slint-core = { version = "=1.19.1", default-features = false, features = ["shared-parley"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+keyring = { version = "4.2", default-features = false, features = ["v1"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 rmcp = { version = "3", default-features = false, features = ["server", "transport-io"] }
 semver = "1"
@@ -30,7 +40,9 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
 unicode-segmentation = "1"
+unicode-width = "0.2"
 url = "2"
+whisper-rs = { version = "0.16", optional = true }
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
 [build-dependencies]

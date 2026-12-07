@@ -25,10 +25,12 @@ flowchart LR
 | `src/shell_env.rs` | One-time login-shell PATH import for desktop and host launches. |
 | `src/markdown.rs` | CommonMark block parsing and normalization for styled chat paragraphs, headings, tables, quotes, lists and code blocks. |
 | `src/managed/` | Pinned ACP distribution catalog, bounded verified downloads, staged installation, rollback and persisted managed selection. |
+| `src/voice/`, `src/ui/voice.rs` | Voice provider settings, pinned GGML model downloads, microphone capture, local and API transcription workers, and the composer microphone. |
 | `src/store/` | Versioned local application state, atomic writes and restoration. ACP session IDs are scoped to agent identity and workspace. |
 | `src/git_diff.rs` | Read-only Git status and diff projection for an explicit workspace. |
 | `src/git_panel.rs`, `src/ui/git_panel.rs` | Repository status, history and explicit desktop Git actions. Workers keep Git I/O off the UI thread, and the bridge scopes results to the selected workspace. |
 | `src/ui_scale.rs` | Platform window scaling. The settings store owns the persisted scale value. |
+| `src/ui/terminal.rs`, `ui/terminal.slint` | Native terminal tab: `alacritty_terminal` grid and pty, damage-only bitmap rasterization, key and pointer translation, one shell per workspace. |
 
 Module boundaries follow responsibility. Keep leaf helpers in their owning block and compose use cases in the controller.
 
@@ -50,6 +52,22 @@ stateDiagram-v2
 ```
 
 Queue dispatch uses one prompt at a time per session. A pending approval is associated with its session, and cancellation resolves or clears it. An explicit stop pauses the queue. Send now cancels the active prompt, waits for completion and starts the chosen entry. A failed or disconnected turn leaves pending work recoverable.
+
+## Voice input
+
+Dictation is optional and stays outside the transcript until the user accepts it. Settings persist provider metadata, but API keys never enter `state.json`: the Secret Service is tried first, then a private 0600 key file outside the repository. Pinned GGML models install under `<profile>/managed/voice/` after SHA-256 verification.
+
+```mermaid
+flowchart LR
+    Mic[cpal capture thread] --> Buffer[5 minute mono buffer]
+    Buffer --> Worker[transcription worker]
+    Worker --> Local[whisper.cpp GGML]
+    Worker --> Api[OpenAI-compatible API]
+    Local --> Caret[composer caret]
+    Api --> Caret
+```
+
+The microphone button is a layout sibling of the composer input and the stop/send buttons, so the draft never runs underneath it. Recording is capped at five minutes; `Ctrl+Shift+Space` toggles it and `Esc` cancels without inserting text.
 
 ## Switching and forking
 

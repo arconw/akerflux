@@ -888,11 +888,18 @@ fn finished_child_turn_wakes_an_idle_parent_with_a_host_notice() {
         .unwrap();
     assert_eq!(notice["kind"], "user");
     assert_eq!(notice["host"], true);
-    let log = std::fs::read_to_string(&marker).expect("parent marker");
-    assert!(
-        log.contains("prompt:[Akerflux] Subagent update:"),
-        "the full notification prompt must reach the agent: {log}"
-    );
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let log = std::fs::read_to_string(&marker).unwrap_or_default();
+        if log.contains("prompt:[Akerflux] Subagent update:") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the full notification prompt must reach the agent: {log}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

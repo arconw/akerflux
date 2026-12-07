@@ -9,6 +9,7 @@ use akerflux::agents::AgentId;
 use akerflux::app::{Controller, LaunchProvider};
 use akerflux::domain::{MessageKind, ThreadId, TurnOutcome};
 use akerflux::store::{AgentSetting, PersistedState, Store, UiSettings};
+use akerflux::voice::{VoiceProvider, VoiceProviderKind, VoiceSettings};
 use akerflux::ui::{
     AgentConfig, AppBridge, AppWindow, ChatItem, ConfigOption, DiffFile, DiffLine, GitPanelModel,
     ItemKind, MarkdownBlock, NativePicker, Settings, Thread,
@@ -184,6 +185,7 @@ fn slint_callbacks_cover_persistence_queue_edit_handoff_fork_and_diff() {
     composer_keyboard_shortcuts();
     composer_long_text_attachment();
     composer_layout();
+    voice_input_layout_and_shortcut();
     right_panel_fills_the_window();
     sidebar_groups_and_sorts_threads();
     persistence_and_rename();
@@ -300,6 +302,64 @@ fn named_connectors_in_the_chat_picker() {
     }
     assert!((input.absolute_position().x - home_x).abs() <= 1.0);
     add.mock_single_click(PointerEventButton::Left);
+
+    // The template picker must create the chosen template, not the first one.
+    add.mock_single_click(PointerEventButton::Left);
+    let picker = ElementHandle::find_by_element_id(&ui, "AgentsPage::template-dropdown")
+        .next()
+        .expect("template dropdown");
+    picker.mock_single_click(PointerEventButton::Left);
+    // Popup item positions are popup-relative; the popup opens 6px above the
+    // dropdown with 4 rows of 30px plus 10px padding.
+    let option = ElementHandle::find_by_element_id(&ui, "Dropdown::item-ta")
+        .nth(2)
+        .expect("OpenCode template option");
+    let popup_y = picker.absolute_position().y - (4.0 * 30.0 + 10.0) - 6.0;
+    let at = LogicalPosition::new(
+        picker.absolute_position().x + option.absolute_position().x + option.size().width / 2.0,
+        popup_y + option.absolute_position().y + option.size().height / 2.0,
+    );
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: at,
+        button: PointerEventButton::Left,
+    });
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: at,
+        button: PointerEventButton::Left,
+    });
+    let before = ui.get_agent_configs().row_count();
+    // Click the left edge: the page is slightly wider than the settings
+    // viewport, so the button's center sits under the vertical scrollbar.
+    let confirm = ElementHandle::find_by_element_id(&ui, "AgentsPage::add-confirm")
+        .next()
+        .expect("Add button");
+    let at = LogicalPosition::new(
+        confirm.absolute_position().x + 6.0,
+        confirm.absolute_position().y + confirm.size().height / 2.0,
+    );
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: at,
+        button: PointerEventButton::Left,
+    });
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: at,
+        button: PointerEventButton::Left,
+    });
+    let configs = ui.get_agent_configs();
+    assert_eq!(configs.row_count(), before + 1);
+    assert!(
+        configs
+            .iter()
+            .any(|config| config.id.starts_with("opencode:") && config.name == "OpenCode"),
+        "the OpenCode template must create an OpenCode connector: {:?}",
+        configs.iter().map(|config| (config.id, config.name)).collect::<Vec<_>>()
+    );
+    let added = configs
+        .iter()
+        .position(|config| config.id.starts_with("opencode:"))
+        .expect("added connector row");
+    ui.invoke_connector_removed(added as i32);
+    assert_eq!(ui.get_agent_configs().row_count(), before);
 
     ElementHandle::find_by_element_id(&ui, "AgentCard::enabled-switch")
         .next()
@@ -831,6 +891,157 @@ fn composer_layout() {
     );
 }
 
+fn voice_input_layout_and_shortcut() {
+    // The microphone is hidden until a default provider is ready.
+    let ui = AppWindow::new().expect("headless Slint window");
+    ui.window().set_size(LogicalSize::new(960.0, 700.0));
+    ui.set_current_thread(0);
+    ui.set_voice_available(false);
+    let idle = Thread {
+        id: "voice-thread".into(),
+        title: "Voice".into(),
+        state: "idle".into(),
+        ..Default::default()
+    };
+    ui.set_threads(ModelRc::new(VecModel::from(vec![idle.clone()])));
+    assert!(
+        ElementHandle::find_by_element_id(&ui, "ChatPane::voice-action")
+            .next()
+            .is_none(),
+        "no microphone without a default provider"
+    );
+
+    // At the minimum window width the mic, stop and send stay layout siblings
+    // of the input, so the draft never runs underneath a button.
+    let running = Thread {
+        running: true,
+        state: "running".into(),
+        ..idle.clone()
+    };
+    ui.set_threads(ModelRc::new(VecModel::from(vec![running.clone()])));
+    ui.set_voice_available(true);
+    ui.set_voice_state("idle".into());
+    ui.set_draft_text("long draft ".repeat(200).into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+
+    let voice = ElementHandle::find_by_element_id(&ui, "ChatPane::voice-action")
+        .next()
+        .expect("voice action");
+    let stop = ElementHandle::find_by_element_id(&ui, "ChatPane::stop-action")
+        .next()
+        .expect("stop action");
+    let send = ElementHandle::find_by_element_id(&ui, "ChatPane::send-action")
+        .next()
+        .expect("send action");
+    let input = ElementHandle::find_by_element_id(&ui, "ChatPane::input")
+        .next()
+        .expect("composer input");
+    let scrollbar = ElementHandle::find_by_element_id(&ui, "ChatPane::composer-scrollbar")
+        .next()
+        .expect("composer scrollbar");
+    let voice_position = voice.absolute_position();
+    let stop_position = stop.absolute_position();
+    let send_position = send.absolute_position();
+    assert!(
+        voice_position.x + voice.size().width <= stop_position.x + 0.5,
+        "the microphone sits left of stop"
+    );
+    assert!(
+        stop_position.x + stop.size().width <= send_position.x + 0.5,
+        "stop sits left of send"
+    );
+    assert!(
+        input.absolute_position().x + input.size().width <= voice_position.x + 0.5,
+        "composer text never runs under the microphone"
+    );
+    assert!(
+        scrollbar.absolute_position().x + scrollbar.size().width <= voice_position.x + 0.5,
+        "the composer scrollbar never runs under the microphone"
+    );
+
+    ui.set_voice_state("recording".into());
+    ui.set_voice_seconds(12);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    let voice = ElementHandle::find_by_element_id(&ui, "ChatPane::voice-action")
+        .next()
+        .expect("recording action");
+    let activity = ElementHandle::find_by_element_id(&ui, "ChatPane::voice-recording-activity")
+        .next()
+        .expect("recording activity");
+    assert!(activity.size().width > 0.0);
+    assert!(voice.size().width > 30.0, "the elapsed label widens the action");
+    let stop = ElementHandle::find_by_element_id(&ui, "ChatPane::stop-action")
+        .next()
+        .expect("stop action");
+    assert!(
+        voice.absolute_position().x + voice.size().width <= stop.absolute_position().x + 0.5,
+        "the recording pill stays left of stop at the minimum width"
+    );
+
+    // A deterministic fake microphone exercises the shortcut, the pipeline and
+    // caret insertion without touching a real device.
+    let dir = scratch();
+    let mut controller = Controller::load(None, fixture());
+    let thread = controller.create_thread(AgentId::OpenCode, dir.path());
+    let mut settings = VoiceSettings::default();
+    settings.providers.push(VoiceProvider {
+        id: "voice-1".into(),
+        name: "Fixture API".into(),
+        kind: VoiceProviderKind::Api {
+            base_url: "http://127.0.0.1:9".into(),
+            model: "whisper-1".into(),
+            key_file: None,
+            keyring: false,
+        },
+    });
+    settings.default = Some("voice-1".into());
+    assert!(controller.set_voice_settings(settings));
+    let (ui, bridge) = window(controller);
+    ui.window().set_size(LogicalSize::new(960.0, 700.0));
+    bridge.set_voice_test_input(vec![0.2f32; 48_000], 48_000, 2, "dictated text");
+    bridge.refresh(&ui);
+    assert!(ui.get_voice_available(), "the API provider is ready");
+
+    let input = ElementHandle::find_by_element_id(&ui, "ChatPane::input")
+        .next()
+        .expect("composer input");
+    input.mock_single_click(PointerEventButton::Left);
+    shortcut(&ui, ' ', true);
+    assert_eq!(ui.get_voice_state().as_str(), "recording");
+    shortcut(&ui, ' ', true);
+    let deadline = Instant::now() + TIMEOUT;
+    while ui.get_voice_state().as_str() != "idle" {
+        bridge.pump(&ui);
+        assert!(Instant::now() < deadline, "timed out transcribing fake audio");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        input.accessible_value().as_deref(),
+        Some("dictated text"),
+        "the transcript is inserted, not sent"
+    );
+    assert!(
+        bridge
+            .controller
+            .borrow()
+            .thread(thread)
+            .is_some_and(|thread| thread.messages.is_empty()),
+        "dictation never sends the prompt"
+    );
+
+    // Esc cancels an active recording without touching the draft.
+    ui.invoke_voice_shortcut();
+    assert_eq!(ui.get_voice_state().as_str(), "recording");
+    key_event(&ui, Key::Escape.into(), true);
+    key_event(&ui, Key::Escape.into(), false);
+    assert_eq!(ui.get_voice_state().as_str(), "idle");
+    assert_eq!(
+        input.accessible_value().as_deref(),
+        Some("dictated text"),
+        "cancel keeps the existing draft"
+    );
+}
+
 fn working_badge_overlays_transcript() {
     let ui = AppWindow::new().expect("headless Slint window");
     ui.window().set_size(LogicalSize::new(1480.0, 900.0));
@@ -1110,7 +1321,7 @@ fn composer_long_text_attachment() {
             .any(|message| message.kind == MessageKind::Agent)
     });
     assert!(
-        ElementHandle::find_by_element_id(&ui, "ThreadRow::agent-spinner")
+        ElementHandle::find_by_element_id(&ui, "ThreadRow::activity-column")
             .next()
             .is_some()
     );

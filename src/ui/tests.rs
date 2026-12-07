@@ -153,6 +153,97 @@ fn qt_native_chat_wheel_counts_full_and_fractional_detents() {
 }
 
 #[test]
+fn terminal_tab_is_created_only_for_the_third_segment() {
+    use i_slint_backend_testing::ElementHandle;
+
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    ui.set_right_visible(true);
+    ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 800.0));
+    ui.set_right_tab(0);
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+    let terminal = || {
+        ElementHandle::find_by_element_id(&ui, "TerminalPane::terminal-root")
+            .next()
+            .is_some()
+    };
+    assert!(!terminal(), "the agent tab must not instantiate the terminal");
+    ui.set_right_tab(2);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+    assert!(terminal(), "the terminal tab must instantiate the terminal");
+    ui.set_right_visible(false);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+    assert!(!terminal(), "a hidden right pane must drop the terminal");
+    ui.set_right_visible(true);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+    ui.set_right_tab(1);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+    assert!(!terminal(), "the diff tab must not instantiate the terminal");
+}
+
+#[test]
+fn dictation_inserts_at_the_byte_caret_without_splitting_characters() {
+    let insertion = insert_at_selection("abc def", 3, 3, "XYZ ");
+    assert_eq!(insertion.text.as_str(), "abcXYZ  def");
+    assert_eq!(insertion.cursor, 7);
+
+    let selection = insert_at_selection("abc def", 6, 2, ">");
+    assert_eq!(selection.text.as_str(), "ab>f");
+    assert_eq!(selection.cursor, 3);
+
+    let multibyte = insert_at_selection("Привет", 4, 7, "X");
+    assert_eq!(multibyte.text.as_str(), "ПрXет");
+    assert_eq!(multibyte.cursor, 5);
+
+    let clamped = insert_at_selection("ok", 99, 99, "!");
+    assert_eq!(clamped.text.as_str(), "ok!");
+    assert_eq!(clamped.cursor, 3);
+
+    let invalid = insert_at_selection("ok", -4, -4, "!");
+    assert_eq!(invalid.text.as_str(), "!ok");
+    assert_eq!(invalid.cursor, 1);
+}
+
+#[test]
+fn terminal_focus_routes_keys_and_leaves_with_the_tab() {
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let keys = Rc::new(RefCell::new(Vec::<String>::new()));
+    {
+        let keys = keys.clone();
+        ui.on_terminal_key(move |text, _control, _shift, _alt, _meta| {
+            keys.borrow_mut().push(text.to_string());
+            true
+        });
+    }
+    ui.set_right_visible(true);
+    ui.set_right_tab(2);
+    ui.window()
+        .set_size(slint::LogicalSize::new(1280.0, 800.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+
+    let press = |text: &str| {
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: text.into(),
+            });
+    };
+    press("x");
+    assert_eq!(keys.borrow().as_slice(), ["x"]);
+    ui.set_right_tab(0);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+    press("y");
+    assert_eq!(
+        keys.borrow().as_slice(),
+        ["x"],
+        "leaving the terminal tab must release keyboard focus"
+    );
+}
+
+#[test]
 fn queue_snapshots_compare_stable_ids_and_text() {
     let queue = QueueEntry {
         id: crate::domain::QueueEntryId::new(1),
@@ -2228,6 +2319,173 @@ fn sidebar_subagent_pill_reports_the_family_and_toggles_it() {
     ui.set_thread_children(sidebar_children(&[], 3));
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
     assert!(pill().is_none(), "a family without children has no pill");
+}
+
+#[test]
+fn running_rows_show_pixel_indicators_with_expected_geometry() {
+    use i_slint_backend_testing::ElementHandle;
+    use std::time::Duration;
+
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    // Keep the manually seeded sidebar models instead of refreshing an empty controller.
+    ui.on_select_thread(|_| {});
+    ui.set_threads(ModelRc::new(VecModel::from(vec![
+        Thread {
+            running: true,
+            subagents_running: true,
+            ..sidebar_thread("parent", "Parent chat", false, "running")
+        },
+        sidebar_thread("child-1", "Child one", true, "running"),
+    ])));
+    ui.set_thread_groups(ModelRc::new(VecModel::from(vec![ThreadGroup {
+        key: "".into(),
+        title: "".into(),
+        path: "".into(),
+        collapsed: false,
+        rows: ModelRc::new(VecModel::from(vec![0])),
+    }])));
+    ui.set_thread_children(sidebar_children(&[1], 2));
+    ui.set_current_thread(0);
+    ui.set_right_visible(false);
+    ui.window().set_size(slint::LogicalSize::new(900.0, 700.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(100));
+
+    let rows = || {
+        ElementHandle::find_by_element_type_name(&ui, "ThreadRow").collect::<Vec<_>>()
+    };
+    let row = |label: &str| {
+        rows()
+            .into_iter()
+            .find(|handle| handle.accessible_label().as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("row {label}"))
+    };
+    let columns = || {
+        ElementHandle::find_by_element_id(&ui, "ThreadRow::activity-column").collect::<Vec<_>>()
+    };
+    let center = |handle: &ElementHandle| {
+        handle.absolute_position().y + handle.size().height / 2.0
+    };
+
+    assert_eq!(
+        ElementHandle::find_by_element_id(&ui, "ThreadRow::agent-spinner").count(),
+        0,
+        "the rotating avatar arc is gone"
+    );
+    assert_eq!(columns().len(), 2, "parent and running child columns");
+    assert_eq!(
+        ElementHandle::find_by_element_id(&ui, "ThreadRow::subagent-running-dot").count(),
+        1,
+        "the family pill keeps one running indicator"
+    );
+
+    let working = ElementHandle::find_by_element_id(&ui, "ChatPane::working-activity")
+        .next()
+        .expect("working indicator");
+    assert_eq!(working.size().width, 7.0, "2x2 cells plus a 1px gap");
+    assert_eq!(working.size().height, 7.0);
+    assert!(
+        working.size().width <= 8.0,
+        "the grid fits the old 8px dot box"
+    );
+
+    for (label, main_height, row_center) in
+        [("Parent chat", 52.0, 26.0), ("Child one", 42.0, 21.0)]
+    {
+        let row = row(label);
+        let top = row.absolute_position().y;
+        let bottom = top + row.size().height;
+        let column = columns()
+            .into_iter()
+            .find(|handle| (top..=bottom).contains(&center(handle)))
+            .unwrap_or_else(|| panic!("column for {label}"));
+        let relative = center(&column) - top;
+        assert!(
+            (relative - row_center).abs() <= 2.0,
+            "{label} column is vertically centered: {relative}"
+        );
+        let ratio = column.size().height / main_height;
+        assert!(
+            (0.7..=0.9).contains(&ratio),
+            "{label} column is about 80% of the main area: {ratio}"
+        );
+        assert_eq!(column.size().width, 5.0, "two 2px cells plus a 1px gap");
+    }
+
+    let parent = row("Parent chat");
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(
+                parent.absolute_position().x + parent.size().width / 2.0,
+                parent.absolute_position().y + 26.0,
+            ),
+        });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+    assert_eq!(
+        columns().len(),
+        1,
+        "hover actions replace the parent column instead of overlapping it"
+    );
+
+    ui.set_threads(ModelRc::new(VecModel::from(vec![
+        sidebar_thread("parent", "Parent chat", false, "idle"),
+        sidebar_thread("child-1", "Child one", true, "idle"),
+    ])));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    assert_eq!(
+        ElementHandle::find_by_element_id(&ui, "ThreadRow::activity-column").count(),
+        0
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&ui, "ThreadRow::subagent-running-dot").count(),
+        0
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&ui, "ChatPane::working-activity").count(),
+        0,
+        "idle windows have no indicator cells or reserved space"
+    );
+}
+
+#[test]
+fn motion_tick_stops_when_no_indicator_is_visible() {
+    use std::time::Duration;
+
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let controller = transcript_controller();
+    let view = ViewState::new(&controller);
+    let timer = Timer::default();
+    let active = Cell::new(false);
+    let phase = || ui.global::<Motion>().get_phase();
+
+    sync_motion(&ui, &timer, &active, &view);
+    assert!(!active.get());
+    assert!(!timer.running());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(270));
+    assert_eq!(phase(), 0);
+
+    view.threads
+        .push(Thread {
+            id: "running".into(),
+            running: true,
+            state: "running".into(),
+            ..Default::default()
+        });
+    sync_motion(&ui, &timer, &active, &view);
+    assert!(active.get());
+    assert!(
+        timer.running(),
+        "the repeated 90 ms tick starts with a running row"
+    );
+
+    view.threads.set_vec(Vec::new());
+    sync_motion(&ui, &timer, &active, &view);
+    assert!(!active.get());
+    assert!(!timer.running());
+    assert_eq!(phase(), 0, "an idle window resets and stops the tick");
 }
 
 #[test]

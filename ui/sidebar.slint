@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Motion, Thread, ThreadGroup, ThreadChildren, Settings, Logic } from "theme.slint";
-import { Icon, IconButton, Divider, Segmented, SingleLineInput } from "widgets.slint";
+import { Theme, Thread, ThreadGroup, ThreadChildren, Settings, Logic } from "theme.slint";
+import { Icon, IconButton, Divider, Segmented, SingleLineInput, PixelActivity } from "widgets.slint";
 
 export global AgentColors {
     public pure function of(agent: string) -> color {
@@ -23,6 +23,9 @@ component ThreadRow inherits Rectangle {
     property <bool> has-family: !root.thread.subagent && root.subagent-count > 0;
     property <bool> row-hover: ta.has-hover;
     property <length> main-height: root.thread.subagent ? 42px : 52px;
+    property <length> activity-cell: 2px;
+    // About 80% of the row's main area, with a 1px gap between cells.
+    property <int> activity-rows: max(4, floor((root.main-height * 0.8 + 1px) / (root.activity-cell + 1px)));
     property <string> pill-label: root.subagent-count == 1 ? "1 subagent" : root.subagent-count + " subagents";
     property <string> child-status: root.thread.state == "running" ? "Running…"
         : root.thread.state == "cancelling" ? "Cancelling…"
@@ -73,18 +76,6 @@ component ThreadRow inherits Rectangle {
                             font-weight: 700;
                             color: AgentColors.of(root.thread.agent-template);
                         }
-                        if root.thread.running: agent-spinner := Path {
-                            width: 22px;
-                            height: 22px;
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                            // Keep the arc centered without a renderer-dependent stroke offset.
-                            fit: preserve;
-                            commands: "M11 1.5 A9.5 9.5 0 1 1 1.5 11";
-                            transform-rotation: mod(Motion.phase, 12) * 30deg;
-                            stroke: AgentColors.of(root.thread.agent-template);
-                            stroke-width: 1.4px;
-                        }
                     }
 
                     VerticalLayout {
@@ -118,6 +109,16 @@ component ThreadRow inherits Rectangle {
                                 color: Theme.faint;
                             }
                         }
+                    }
+
+                    // Running rows get an orbit column; hover actions replace it
+                    // so they never overlap and the title keeps its room back.
+                    if root.thread.running && !root.row-hover: activity-column := PixelActivity {
+                        y: (parent.height - self.height) / 2;
+                        pattern: "orbit";
+                        cell-size: root.activity-cell;
+                        rows: root.activity-rows;
+                        tint: AgentColors.of(root.thread.agent-template);
                     }
 
                     if ta.has-hover: HorizontalLayout {
@@ -174,14 +175,10 @@ component ThreadRow inherits Rectangle {
                     vertical-alignment: center;
                     overflow: elide;
                 }
-                if root.subagents-running: subagent-running-dot := Rectangle {
+                if root.subagents-running: subagent-running-dot := PixelActivity {
                     x: 9px + pill-label.width + 5px;
                     y: (parent.height - self.height) / 2;
-                    width: 6px;
-                    height: 6px;
-                    border-radius: 3px;
-                    background: Theme.success;
-                    opacity: 0.35 + 0.65 * abs(sin(Motion.phase * 30deg));
+                    tint: Theme.success;
                 }
                 pill-chevron := Image {
                     x: pill-label.width + (root.subagents-running ? 25px : 14px);

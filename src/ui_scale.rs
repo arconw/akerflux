@@ -122,6 +122,12 @@ pub(crate) fn init(ui: &AppWindow, percent: i32, qt: bool) {
             window.dispatch_event(event);
             return EventResult::PreventDefault;
         }
+        if shortcuts.voice_shortcut(event) {
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_voice_shortcut();
+            }
+            return EventResult::PreventDefault;
+        }
         if wheel.handle(&weak, window, event) {
             return EventResult::PreventDefault;
         }

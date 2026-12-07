@@ -1,0 +1,95 @@
+// Interactive shell rendered from a bitmap supplied by the Rust terminal.
+// Keys are only delivered while this pane's FocusScope has focus, so the
+// chat composer keeps its own shortcuts until the terminal is clicked.
+
+import { Theme } from "theme.slint";
+
+export component TerminalPane inherits Rectangle {
+    in property <image> terminal-image;
+    // Shown instead of the image when there is no shell or it has exited.
+    in property <string> message;
+
+    callback resized(length, length);
+    // text, control, shift, alt, meta; returns true when the key was consumed.
+    callback key-pressed(string, bool, bool, bool, bool) -> bool;
+    // button (0 left, 1 middle, 2 right), x, y, shift, control, alt.
+    callback mouse-pressed(int, length, length, bool, bool, bool);
+    callback mouse-moved(length, length);
+    callback mouse-released(length, length);
+    callback mouse-cancelled;
+    callback wheel(length, length, length);
+
+    background: Theme.bg;
+    clip: true;
+
+    init => { terminal-focus.focus(); }
+
+    changed width => { root.resized(root.width, root.height); }
+    changed height => { root.resized(root.width, root.height); }
+
+    public function focus-terminal() {
+        terminal-focus.focus();
+    }
+
+    terminal-root := Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.bg;
+
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.terminal-image;
+            image-fit: fill;
+        }
+
+        if root.message != "": Text {
+            width: parent.width - 24px;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            text: root.message;
+            color: Theme.muted;
+            font-size: Theme.font-size-md;
+        }
+
+        terminal-focus := FocusScope {
+            width: parent.width;
+            height: parent.height;
+            focus-on-click: true;
+            key-pressed(event) => {
+                if root.key-pressed(event.text, event.modifiers.control,
+                    event.modifiers.shift, event.modifiers.alt, event.modifiers.meta) {
+                    return accept;
+                }
+                return reject;
+            }
+
+            ta := TouchArea {
+                mouse-cursor: text;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        terminal-focus.focus();
+                        root.mouse-pressed(
+                            event.button == PointerEventButton.left ? 0
+                                : event.button == PointerEventButton.middle ? 1 : 2,
+                            self.mouse-x, self.mouse-y,
+                            event.modifiers.shift, event.modifiers.control, event.modifiers.alt);
+                    } else if event.kind == PointerEventKind.move {
+                        root.mouse-moved(self.mouse-x, self.mouse-y);
+                    } else if event.kind == PointerEventKind.up {
+                        root.mouse-released(self.mouse-x, self.mouse-y);
+                    } else if event.kind == PointerEventKind.cancel {
+                        root.mouse-cancelled();
+                    }
+                }
+                scroll-event(event) => {
+                    if event.delta-y == 0px { return reject; }
+                    root.wheel(self.mouse-x, self.mouse-y, event.delta-y);
+                    return accept;
+                }
+            }
+        }
+    }
+}

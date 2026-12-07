@@ -17,3 +17,4 @@ pub mod shell_env;
 pub mod store;
 pub mod ui;
 pub mod ui_scale;
+pub mod voice;

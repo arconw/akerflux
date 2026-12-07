@@ -38,6 +38,30 @@ impl EditingShortcuts {
         None
     }
 
+    /// The in-window dictation shortcut. Kept separate from editing chords so
+    /// Ctrl+Shift+Space never leaks into the composer as a plain space.
+    pub(crate) fn voice_shortcut(&self, event: &NativeEvent) -> bool {
+        let NativeEvent::KeyboardInput {
+            event,
+            is_synthetic,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        let PhysicalKey::Code(code) = event.physical_key else {
+            return false;
+        };
+        voice_shortcut_matches(
+            self.modifiers,
+            self.alt_graph,
+            code,
+            event.state == ElementState::Pressed,
+            event.repeat,
+            *is_synthetic,
+        )
+    }
+
     fn command_key(&self, key: PhysicalKey) -> Option<&'static str> {
         // Slint maps Command to Control on Apple platforms.
         let primary = if i_slint_core::is_apple_platform() {
@@ -68,9 +92,74 @@ impl EditingShortcuts {
     }
 }
 
+fn voice_shortcut_matches(
+    modifiers: ModifiersState,
+    alt_graph: bool,
+    code: KeyCode,
+    pressed: bool,
+    repeat: bool,
+    synthetic: bool,
+) -> bool {
+    pressed
+        && !repeat
+        && !synthetic
+        && !alt_graph
+        && code == KeyCode::Space
+        && modifiers.control_key()
+        && modifiers.shift_key()
+        && !modifiers.alt_key()
+        && !modifiers.super_key()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictation_shortcut_is_ctrl_shift_space_and_has_no_editing_conflict() {
+        assert!(voice_shortcut_matches(
+            ModifiersState::CONTROL | ModifiersState::SHIFT,
+            false,
+            KeyCode::Space,
+            true,
+            false,
+            false
+        ));
+        assert!(!voice_shortcut_matches(
+            ModifiersState::CONTROL,
+            false,
+            KeyCode::Space,
+            true,
+            false,
+            false
+        ));
+        assert!(!voice_shortcut_matches(
+            ModifiersState::CONTROL | ModifiersState::SHIFT | ModifiersState::ALT,
+            false,
+            KeyCode::Space,
+            true,
+            false,
+            false
+        ));
+        assert!(!voice_shortcut_matches(
+            ModifiersState::CONTROL | ModifiersState::SHIFT,
+            false,
+            KeyCode::Space,
+            true,
+            true,
+            false
+        ));
+
+        let shortcuts = EditingShortcuts {
+            modifiers: ModifiersState::CONTROL | ModifiersState::SHIFT,
+            ..Default::default()
+        };
+        assert_eq!(
+            shortcuts.command_key(PhysicalKey::Code(KeyCode::Space)),
+            None,
+            "the editing shortcut normalizer must ignore Ctrl+Shift+Space"
+        );
+    }
 
     #[test]
     fn editing_shortcuts_use_physical_keys_only_for_command_chords() {

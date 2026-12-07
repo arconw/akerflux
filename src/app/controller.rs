@@ -57,6 +57,7 @@ use crate::managed::{
 use crate::store::{
     AgentSetting, AgentSettings, PersistedState, PolicySettings, Store, UiSettings,
 };
+use crate::voice::{VoiceRoots, VoiceSettings};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -595,6 +596,9 @@ pub struct Controller {
     store: Option<Store>,
     background_save: Option<BackgroundSave>,
     ui: UiSettings,
+    voice: VoiceSettings,
+    voice_root: Option<PathBuf>,
+    voice_key_root: Option<PathBuf>,
     agents: AgentSettings,
     policy: PolicySettings,
     launch: LaunchProvider,
@@ -682,11 +686,20 @@ impl Controller {
         state.restore_legacy_connectors();
         let agents = state.agents.clone();
         let managed = state.managed.clone();
+        let voice = state.voice.clone();
         let policy = state.policy.clone();
         let managed_root = store
             .as_ref()
             .and_then(|store| store.path().parent())
             .map(|directory| directory.join("managed"));
+        let voice_root = store
+            .as_ref()
+            .and_then(|store| store.path().parent())
+            .map(|directory| directory.join("managed").join("voice"));
+        let voice_key_root = store
+            .as_ref()
+            .and_then(|store| store.path().parent())
+            .map(|directory| directory.join("voice-keys"));
         for thread in &mut state.threads {
             let Some(handoff) = thread.handoff.as_mut() else {
                 continue;
@@ -708,6 +721,9 @@ impl Controller {
             store,
             background_save: None,
             ui,
+            voice,
+            voice_root,
+            voice_key_root,
             agents,
             policy,
             launch,
@@ -941,6 +957,35 @@ impl Controller {
         self.ui = settings;
         self.touch();
         true
+    }
+
+    #[must_use]
+    pub fn voice_settings(&self) -> &VoiceSettings {
+        &self.voice
+    }
+
+    /// Replaces the persisted voice providers. The default provider is kept
+    /// consistent with the provider list before the change is applied.
+    pub fn set_voice_settings(&mut self, mut settings: VoiceSettings) -> bool {
+        settings.normalize();
+        if let Err(error) = settings.validate() {
+            eprintln!("[voice] ignoring invalid settings: {error}");
+            return false;
+        }
+        if self.voice == settings {
+            return false;
+        }
+        self.voice = settings;
+        self.touch();
+        true
+    }
+
+    #[must_use]
+    pub fn voice_roots(&self) -> VoiceRoots<'_> {
+        VoiceRoots {
+            voice: self.voice_root.as_deref(),
+            keys: self.voice_key_root.as_deref(),
+        }
     }
 
     /// The host-enforced limit on child chats per parent.

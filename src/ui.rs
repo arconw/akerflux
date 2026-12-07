@@ -35,9 +35,11 @@ mod plugins;
 use plugins::{PluginAction, PluginConfirm, refresh_plugins, run_pending_plugin_action};
 mod screenshots;
 pub(crate) mod shortcuts;
+mod terminal;
 mod thread_list;
 mod transcript;
 pub use transcript::TranscriptModel;
+mod voice;
 pub(crate) mod wheel;
 
 pub struct ViewState {
@@ -95,6 +97,8 @@ pub struct ViewState {
     terminal_synced: bool,
     terminal_expanded: HashSet<String>,
     terminal_error: String,
+    terminal: terminal::TerminalUi,
+    voice: voice::VoiceUi,
 }
 
 impl ViewState {
@@ -152,6 +156,8 @@ impl ViewState {
             terminal_synced: false,
             terminal_expanded: HashSet::new(),
             terminal_error: String::new(),
+            terminal: terminal::TerminalUi::new(),
+            voice: voice::VoiceUi::new(),
         }
     }
 }
@@ -764,8 +770,24 @@ fn restart_import(ui: &AppWindow, controller: &mut Controller, agent: AgentId) {
     }
 }
 
-fn pick_native_path(ui: &AppWindow, initial: &str, archive: bool) -> SharedString {
+/// File picker for an operator-supplied GGML whisper model.
+fn pick_model_file(ui: &AppWindow, initial: &str) -> SharedString {
     let path = std::path::Path::new(initial);
+    let mut dialog = rfd::FileDialog::new()
+        .set_parent(&ui.window().window_handle())
+        .set_title("Select a GGML whisper model")
+        .add_filter("GGML models", &["bin", "ggml"]);
+    if let Some(directory) = path.parent().filter(|parent| parent.is_dir()) {
+        dialog = dialog.set_directory(directory);
+    }
+    dialog
+        .pick_file()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_default()
+        .into()
+}
+
+fn pick_native_path(ui: &AppWindow, initial: &str, archive: bool) -> SharedString {    let path = std::path::Path::new(initial);
     let mut dialog = rfd::FileDialog::new()
         .set_parent(&ui.window().window_handle())
         .set_title(if archive {
@@ -905,8 +927,41 @@ fn submit_edit(
     }
 }
 
-fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings, max_subagents: usize) {
-    ui.set_new_thread_default_agent(
+/// Inserts `insertion` between the byte offsets `anchor` and `cursor`,
+/// collapsing the selection after the inserted text. Offsets are clamped to
+/// UTF-8 boundaries so dictation can never split a character.
+fn insert_at_selection(
+    text: &str,
+    anchor: i32,
+    cursor: i32,
+    insertion: &str,
+) -> TextInsertion {
+    let mut start = anchor.min(cursor).max(0) as usize;
+    let mut end = anchor.max(cursor).max(0) as usize;
+    start = start.min(text.len());
+    end = end.min(text.len());
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    while end < text.len() && !text.is_char_boundary(end) {
+        end += 1;
+    }
+    if end < start {
+        end = start;
+    }
+    let mut result = String::with_capacity(text.len() + insertion.len());
+    result.push_str(&text[..start]);
+    result.push_str(insertion);
+    result.push_str(&text[end..]);
+    let caret = start + insertion.len();
+    TextInsertion {
+        text: result.into(),
+        anchor: caret as i32,
+        cursor: caret as i32,
+    }
+}
+
+fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings, max_subagents: usize) {    ui.set_new_thread_default_agent(
         settings
             .default_agent
             .map(AgentId::as_str)
@@ -1053,13 +1108,28 @@ pub fn run() -> Result<(), slint::PlatformError> {
     result
 }
 
+/// Starts the terminal paint/pty pump only while the terminal tab is visible.
+fn start_terminal_timer(
+    ui: &AppWindow,
+    timer: &Timer,
+    controller: &Shared<Controller>,
+    view: &Shared<ViewState>,
+) {
+    let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+    timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        view.borrow_mut().terminal.tick(&ui, &controller.borrow());
+    });
+}
+
 /// Starts the shared low-rate animation tick only while a running indicator is
 /// visible, so an idle window has no periodic animation repaints.
 fn sync_motion(ui: &AppWindow, timer: &Timer, active: &Cell<bool>, view: &ViewState) {
     let needed = view
         .threads
         .iter()
-        .any(|thread| thread.running || thread.subagents_running);
+        .any(|thread| thread.running || thread.subagents_running)
+        || view.voice.animating();
     if active.get() == needed {
         return;
     }
@@ -1088,6 +1158,7 @@ pub struct AppBridge {
     _plugin_timer: Timer,
     _poll_timer: Timer,
     _save_timer: Timer,
+    _terminal_timer: Rc<Timer>,
     _motion_timer: Rc<Timer>,
     _motion_active: Rc<Cell<bool>>,
 }
@@ -1132,6 +1203,14 @@ impl AppBridge {
                 ui.global::<NativePicker>().on_folder(pick);
             }
         }
+        {
+            let weak = ui.as_weak();
+            ui.global::<NativePicker>().on_file(move |initial| {
+                weak.upgrade().map_or_else(SharedString::default, |ui| {
+                    pick_model_file(&ui, initial.as_str())
+                })
+            });
+        }
         let api: Shared<Option<ApiServer>> = Rc::new(RefCell::new(api));
         let logic = ui.global::<Logic>();
         logic.on_head_lines(|text, n| {
@@ -1156,6 +1235,9 @@ impl AppBridge {
                 .map(|c| c.to_uppercase().collect::<String>())
                 .unwrap_or_default()
                 .into()
+        });
+        logic.on_insert_text(|text, anchor, cursor, insertion| {
+            insert_at_selection(text.as_str(), anchor, cursor, insertion.as_str())
         });
 
         let selected = {
@@ -1214,7 +1296,7 @@ impl AppBridge {
 
         let motion_timer = Rc::new(Timer::default());
         let motion_active = Rc::new(Cell::new(false));
-        sync_motion(&ui, &motion_timer, &motion_active, &view.borrow());
+        sync_motion(ui, &motion_timer, &motion_active, &view.borrow());
 
         {
             let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
@@ -2040,7 +2122,77 @@ impl AppBridge {
             });
         }
 
+        {
+            let (weak, view) = (ui.as_weak(), view.clone());
+            ui.on_terminal_resized(move |width, height| {
+                if weak.upgrade().is_some() {
+                    view.borrow_mut().terminal.resized(width, height);
+                }
+            });
+        }
+        {
+            let (weak, view) = (ui.as_weak(), view.clone());
+            ui.on_terminal_key(move |text, control, shift, alt, meta| {
+                let Some(ui) = weak.upgrade() else { return false };
+                let modifiers = terminal::KeyModifiers {
+                    control,
+                    shift,
+                    alt,
+                    meta,
+                };
+                view.borrow_mut().terminal.key(&ui, text.as_str(), modifiers)
+            });
+        }
+        {
+            let (weak, view) = (ui.as_weak(), view.clone());
+            ui.on_terminal_mouse_pressed(move |_button, x, y, shift, control, alt| {
+                if weak.upgrade().is_none() {
+                    return;
+                }
+                let modifiers = terminal::KeyModifiers {
+                    control,
+                    shift,
+                    alt,
+                    meta: false,
+                };
+                view.borrow_mut().terminal.mouse_pressed(x, y, modifiers);
+            });
+        }
+        {
+            let (weak, view) = (ui.as_weak(), view.clone());
+            ui.on_terminal_mouse_moved(move |x, y| {
+                if weak.upgrade().is_some() {
+                    view.borrow_mut().terminal.mouse_moved(x, y);
+                }
+            });
+        }
+        {
+            let (weak, view) = (ui.as_weak(), view.clone());
+            ui.on_terminal_mouse_released(move |_x, _y| {
+                if weak.upgrade().is_some() {
+                    view.borrow_mut().terminal.mouse_released();
+                }
+            });
+        }
+        {
+            let (weak, view) = (ui.as_weak(), view.clone());
+            ui.on_terminal_mouse_cancelled(move || {
+                if weak.upgrade().is_some() {
+                    view.borrow_mut().terminal.mouse_cancelled();
+                }
+            });
+        }
+        {
+            let (weak, view) = (ui.as_weak(), view.clone());
+            ui.on_terminal_wheel(move |_x, _y, delta| {
+                if weak.upgrade().is_some() {
+                    view.borrow_mut().terminal.wheel(delta);
+                }
+            });
+        }
+
         plugins::bind(ui, &controller, &view);
+        voice::bind(ui, controller.clone(), &view);
 
         let plugin_timer = Timer::default();
         {
@@ -2056,12 +2208,16 @@ impl AppBridge {
         }
 
         let poll_timer = Timer::default();
+        let terminal_timer = Rc::new(Timer::default());
+        let terminal_active = Rc::new(Cell::new(false));
         {
             let (weak, controller, view, api) =
                 (ui.as_weak(), controller.clone(), view.clone(), api.clone());
             let cfgs = agent_configs.clone();
             let motion_timer = motion_timer.clone();
             let motion_active = motion_active.clone();
+            let terminal_timer = terminal_timer.clone();
+            let terminal_active = terminal_active.clone();
             poll_timer.start(TimerMode::Repeated, Duration::from_millis(40), move || {
                 let mut changed = {
                     let mut controller = controller.borrow_mut();
@@ -2075,16 +2231,36 @@ impl AppBridge {
                     return;
                 }
                 if let Some(ui) = weak.upgrade() {
-                    let controller = controller.borrow();
+                    let controller_guard = controller.borrow();
                     let mut state = view.borrow_mut();
                     if changed {
-                        sync_configs(&ui, &cfgs, &controller);
-                        refresh(&ui, &controller, &mut state);
+                        sync_configs(&ui, &cfgs, &controller_guard);
+                        refresh(&ui, &controller_guard, &mut state);
                     } else {
-                        state.git.sync(&ui, &controller);
+                        state.git.sync(&ui, &controller_guard);
                     }
                     sync_terminal_policy(&ui, api.borrow().as_ref(), &mut state);
                     drop(state);
+                    voice::tick(&ui, &controller_guard, &view);
+                    let terminal_needed = ui.get_right_visible() && ui.get_right_tab() == 2;
+                    if terminal_needed != terminal_active.get() {
+                        terminal_active.set(terminal_needed);
+                        if terminal_needed {
+                            start_terminal_timer(
+                                &ui,
+                                &terminal_timer,
+                                &controller,
+                                &view,
+                            );
+                        } else {
+                            terminal_timer.stop();
+                        }
+                    }
+                    if terminal_needed {
+                        view.borrow_mut().terminal.tick(&ui, &controller_guard);
+                    } else {
+                        view.borrow_mut().terminal.prune(&controller_guard);
+                    }
                     sync_motion(&ui, &motion_timer, &motion_active, &view.borrow());
                 }
             });
@@ -2109,6 +2285,7 @@ impl AppBridge {
             _plugin_timer: plugin_timer,
             _poll_timer: poll_timer,
             _save_timer: save_timer,
+            _terminal_timer: terminal_timer,
             _motion_timer: motion_timer,
             _motion_active: motion_active,
         }
@@ -2141,7 +2318,14 @@ impl AppBridge {
             view.git.sync(ui, &controller);
         }
         sync_terminal_policy(ui, self.api.borrow().as_ref(), &mut view);
+        let terminal_needed = ui.get_right_visible() && ui.get_right_tab() == 2;
+        if terminal_needed {
+            view.terminal.tick(ui, &controller);
+        } else {
+            view.terminal.prune(&controller);
+        }
         drop(view);
+        voice::tick(ui, &controller, &self.view);
         sync_motion(
             ui,
             &self._motion_timer,
@@ -2154,9 +2338,12 @@ impl AppBridge {
     /// Refreshes the window models from the current controller state.
     pub fn refresh(&self, ui: &AppWindow) {
         let controller = self.controller.borrow();
+        let settings = controller.voice_settings().clone();
+        let roots = controller.voice_roots().owned();
         let mut view = self.view.borrow_mut();
         refresh(ui, &controller, &mut view);
         sync_terminal_policy(ui, self.api.borrow().as_ref(), &mut view);
+        view.voice.sync(ui, &settings, roots.borrowed());
         drop(view);
         sync_motion(
             ui,
@@ -2164,6 +2351,22 @@ impl AppBridge {
             &self._motion_active,
             &self.view.borrow(),
         );
+    }
+
+    /// Test hook: installs deterministic audio and a canned transcript so the
+    /// voice pipeline can be exercised without a microphone or a model.
+    #[doc(hidden)]
+    pub fn set_voice_test_input(
+        &self,
+        samples: Vec<f32>,
+        sample_rate: u32,
+        channels: u16,
+        transcript: &str,
+    ) {
+        self.view
+            .borrow_mut()
+            .voice
+            .set_test_voice(samples, sample_rate, channels, transcript.to_owned());
     }
 
     /// Saves controller changes when there are any.

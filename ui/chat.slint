@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
-import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Queued, Thread, ConfigOption, DraftAttachment, DraftSelection } from "theme.slint";
-import { Icon, IconButton, Button, Dropdown, Badge, Divider, Switch, VerticalScrollbar, NativePicker } from "widgets.slint";
+import { Theme, Settings, Logic, ChatItem, ItemKind, Queued, Thread, ConfigOption, DraftAttachment, DraftSelection } from "theme.slint";
+import { Icon, IconButton, Button, Dropdown, Badge, Divider, Switch, VerticalScrollbar, NativePicker, PixelActivity } from "widgets.slint";
 import { AgentColors } from "sidebar.slint";
 import { QueueRow } from "chat_queue.slint";
 import { TranscriptRow, TranscriptText, MarkdownSelection, SelectionSpan, TranscriptSelection } from "chat_transcript.slint";
@@ -35,14 +35,6 @@ component ConfigToggle inherits Rectangle {
             toggled(on) => { root.toggled(root.option.id, on); }
         }
     }
-}
-
-component ActivityDot inherits Rectangle {
-    width: 8px;
-    height: 8px;
-    border-radius: 4px;
-    background: Theme.accent;
-    opacity: 0.35 + 0.65 * abs(sin(Motion.phase * 30deg));
 }
 
 // Small square action used by the floating transcript select controls.
@@ -91,6 +83,11 @@ export component ChatPane inherits Rectangle {
     in property <[ConfigOption]> config-options;
     in property <string> context-usage;
     in property <string> activity;
+    in property <bool> voice-available;
+    // "idle" | "recording" | "transcribing" | "error"
+    in property <string> voice-state;
+    in property <int> voice-seconds;
+    in property <string> voice-error;
     in property <bool> permission-open;
     in property <string> permission-title;
     in property <[string]> permission-options;
@@ -108,6 +105,9 @@ export component ChatPane inherits Rectangle {
     callback preview-thumbnail(string, int);
     callback draft-edited;
     callback stop;
+    callback voice-toggle;
+    callback voice-cancel;
+    callback voice-shortcut;
     callback fork;
     callback compact;
     callback toggle-right-panel;
@@ -127,6 +127,10 @@ export component ChatPane inherits Rectangle {
     // pane itself must still consume the space the window layout gives it.
     max-width: 100000px;
 
+    public function focus-composer() {
+        input.focus();
+    }
+
     // Appends a reference to the draft without sending it.
     public function append-draft(text: string) {
         if !root.has-thread || root.thread.subagent { return; }
@@ -141,6 +145,31 @@ export component ChatPane inherits Rectangle {
         input.text = input.text == "" ? text : input.text + "\n\n" + text;
         input.focus();
         input.set-selection-offsets(input.text.character-count * 4, input.text.character-count * 4);
+    }
+
+    // Inserts text at the current caret or replaces the current selection.
+    // Dictation must never send the prompt.
+    public function insert-draft(text: string) {
+        if !root.has-thread || root.thread.subagent { return; }
+        let insertion = Logic.insert-text(input.text,
+            input.anchor-position-byte-offset, input.cursor-position-byte-offset, text);
+        input.text = insertion.text;
+        input.focus();
+        input.set-selection-offsets(insertion.cursor, insertion.cursor);
+    }
+
+    // Elapsed recording time, formatted as M:SS.
+    pure function voice-elapsed() -> string {
+        let seconds = mod(root.voice-seconds, 60);
+        return (root.voice-seconds / 60) + ":" + (seconds < 10 ? "0" : "") + seconds;
+    }
+
+    pure function voice-hint() -> string {
+        return root.voice-state == "error" && root.voice-error != ""
+            ? root.voice-error
+            : root.voice-state == "recording" ? "Stop dictation (Esc cancels)"
+            : root.voice-state == "transcribing" ? "Transcribing..."
+            : "Dictate (Ctrl+Shift+Space)";
     }
 
     function submit() {
@@ -538,7 +567,9 @@ export component ChatPane inherits Rectangle {
                     spacing: 6px;
                     padding-left: 8px;
                     padding-right: 8px;
-                    ActivityDot { y: (parent.height - self.height) / 2; }
+                    working-activity := PixelActivity {
+                        y: (parent.height - self.height) / 2;
+                    }
                     Text {
                         text: root.thread.state == "cancelling" ? "Stopping…" : "Working…";
                         font-size: Theme.font-size-sm;
@@ -580,7 +611,9 @@ export component ChatPane inherits Rectangle {
                     padding-left: 12px;
                     padding-right: 12px;
                     spacing: 9px;
-                    ActivityDot { y: (parent.height - self.height) / 2; }
+                    progress-activity := PixelActivity {
+                        y: (parent.height - self.height) / 2;
+                    }
                     Text {
                         text: root.thread.state == "cancelling" ? "Stopping…" : root.activity;
                         font-size: Theme.font-size-lg;
@@ -822,6 +855,30 @@ export component ChatPane inherits Rectangle {
                 }
             }
 
+            // Dictation errors stay in the composer flow instead of covering
+            // the buttons or the transcript. Clicking the toast dismisses it.
+            if root.voice-state == "error" && root.voice-error != "": Rectangle {
+                height: 28px;
+                border-radius: 8px;
+                background: Theme.danger.with-alpha(12%);
+                border-width: 1px;
+                border-color: Theme.danger.with-alpha(35%);
+                Text {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    height: parent.height;
+                    text: root.voice-error;
+                    font-size: Theme.font-size-sm;
+                    color: Theme.danger;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.voice-cancel(); }
+                }
+            }
+
             // Input box
             composer-box := Rectangle {
                 visible: !root.thread.subagent;
@@ -953,6 +1010,15 @@ export component ChatPane inherits Rectangle {
                                                     return accept;
                                                 }
                                             }
+                                            if (event.modifiers.control || event.modifiers.meta)
+                                                && event.modifiers.shift && event.text == " " {
+                                                root.voice-shortcut();
+                                                return accept;
+                                            }
+                                            if event.text == Key.Escape && root.voice-state != "idle" {
+                                                root.voice-cancel();
+                                                return accept;
+                                            }
                                             if TranscriptSelection.active && event.text == Key.Escape {
                                                 TranscriptSelection.cancel();
                                                 return accept;
@@ -1025,6 +1091,60 @@ export component ChatPane inherits Rectangle {
                                 }
                             }
 
+                            if root.voice-available: VerticalLayout {
+                                width: root.voice-state == "recording" ? 58px : 30px;
+                                alignment: center;
+                                voice-action := Rectangle {
+                                    width: parent.width;
+                                    height: 30px;
+                                    border-radius: 8px;
+                                    background: root.voice-state == "recording"
+                                        ? Theme.danger.with-alpha(18%)
+                                        : voice-ta.has-hover ? Theme.hover : transparent;
+                                    accessible-role: button;
+                                    accessible-label: root.voice-state == "recording"
+                                        ? "Stop dictation" : "Dictate a message";
+                                    if root.voice-state == "recording": HorizontalLayout {
+                                        height: parent.height;
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        alignment: center;
+                                        spacing: 5px;
+                                        voice-recording-activity := PixelActivity {
+                                            tint: Theme.danger;
+                                            pattern: "dot";
+                                        }
+                                        Text {
+                                            text: root.voice-elapsed();
+                                            font-size: Theme.font-size-sm;
+                                            font-weight: 600;
+                                            color: Theme.danger;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    if root.voice-state == "transcribing": HorizontalLayout {
+                                        height: parent.height;
+                                        alignment: center;
+                                        voice-busy-activity := PixelActivity {
+                                            tint: Theme.accent;
+                                            pattern: "orbit";
+                                        }
+                                    }
+                                    if root.voice-state != "recording" && root.voice-state != "transcribing": Icon {
+                                        source: @image-url("icons/mic.svg");
+                                        size: 15px;
+                                        colorize: root.voice-state == "error" ? Theme.danger
+                                            : voice-ta.has-hover ? Theme.text : Theme.muted;
+                                    }
+                                    voice-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.voice-toggle(); }
+                                    }
+                                    Tooltip {
+                                        text: @markdown("\{root.voice-hint()}");
+                                    }
+                                }
+                            }
                             if root.thread.running: VerticalLayout {
                                 width: 30px;
                                 alignment: center;

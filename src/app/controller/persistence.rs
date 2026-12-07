@@ -91,6 +91,7 @@ impl Controller {
             self.ui.clone(),
         );
         state.policy = self.policy.clone();
+        state.voice = self.voice.clone();
         for thread in &mut state.threads {
             let Some(pending) = self.pending_cli.get(&thread.id) else {
                 continue;
