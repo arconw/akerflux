@@ -1,5 +1,7 @@
 # Terminal tab
 
+The terminal tab ships only in the alpha build: `cargo build --features alpha` or `./install.sh --alpha`. The alpha install replaces the stable one and keeps the same profile.
+
 The right pane has a third tab, `Terminal`. It is a native bitmap terminal:
 `alacritty_terminal` parses VT output and owns the grid, scrollback and pty
 loop; Akerflux rasterizes the grid with the bundled Adwaita Mono font and

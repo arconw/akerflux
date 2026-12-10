@@ -44,7 +44,11 @@ component Splitter inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    title: "Akerflux";
+    // Release channel label, e.g. "Alpha"; empty for the stable build.
+    in property <string> channel;
+    // The terminal tab ships only in the alpha build.
+    in property <bool> terminal-enabled: true;
+    title: root.channel == "" ? "Akerflux" : "Akerflux " + root.channel;
     icon: @image-url("icons/akerflux.svg");
     preferred-width: 1480px;
     preferred-height: 900px;
@@ -264,6 +268,10 @@ export component AppWindow inherits Window {
 
     in-out property <bool> right-visible: true;
     in-out property <int> right-tab: 1;
+    pure function diff-tab-label() -> string {
+        return !Settings.git-manager-enabled ? "File Diff"
+            : GitPanelModel.change-count > 0 ? "Git  " + GitPanelModel.change-count : "Git";
+    }
     in-out property <length> right-width: 420px;
     in-out property <length> sidebar-width: 272px;
     changed right-visible => { root.layout-changed(); }
@@ -444,9 +452,9 @@ export component AppWindow inherits Window {
                         padding-right: 10px;
                         right-tabs := Segmented {
                             y: (parent.height - self.height) / 2;
-                            options: ["Agent", !Settings.git-manager-enabled ? "File Diff"
-                                : GitPanelModel.change-count > 0 ? "Git  " + GitPanelModel.change-count : "Git",
-                                "Terminal"];
+                            options: root.terminal-enabled
+                                ? ["Agent", root.diff-tab-label(), "Terminal"]
+                                : ["Agent", root.diff-tab-label()];
                             index <=> root.right-tab;
                         }
                     }
@@ -485,7 +493,7 @@ export component AppWindow inherits Window {
                             }
                             ask-reference(reference) => { chat.append-draft(reference); }
                         }
-                        if root.right-tab == 2: TerminalPane {
+                        if root.terminal-enabled && root.right-tab == 2: TerminalPane {
                             width: parent.width;
                             height: parent.height;
                             terminal-image: root.terminal-image;

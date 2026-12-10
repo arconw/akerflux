@@ -11,6 +11,8 @@ wayland-file-drop = ["slint/backend-qt", "dep:i-slint-backend-qt", "dep:qttypes"
 voice-local = ["dep:whisper-rs"]
 # Microphone capture through cpal needs ALSA development files on Linux.
 voice-capture = ["dep:cpal"]
+# Alpha channel: features under personal testing, currently the terminal tab.
+alpha = []
 
 [dependencies]
 agent-client-protocol-schema = { version = "1.22", default-features = false, features = ["unstable_session_set_title"] }

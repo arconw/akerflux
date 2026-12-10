@@ -787,7 +787,8 @@ fn pick_model_file(ui: &AppWindow, initial: &str) -> SharedString {
         .into()
 }
 
-fn pick_native_path(ui: &AppWindow, initial: &str, archive: bool) -> SharedString {    let path = std::path::Path::new(initial);
+fn pick_native_path(ui: &AppWindow, initial: &str, archive: bool) -> SharedString {
+    let path = std::path::Path::new(initial);
     let mut dialog = rfd::FileDialog::new()
         .set_parent(&ui.window().window_handle())
         .set_title(if archive {
@@ -930,12 +931,7 @@ fn submit_edit(
 /// Inserts `insertion` between the byte offsets `anchor` and `cursor`,
 /// collapsing the selection after the inserted text. Offsets are clamped to
 /// UTF-8 boundaries so dictation can never split a character.
-fn insert_at_selection(
-    text: &str,
-    anchor: i32,
-    cursor: i32,
-    insertion: &str,
-) -> TextInsertion {
+fn insert_at_selection(text: &str, anchor: i32, cursor: i32, insertion: &str) -> TextInsertion {
     let mut start = anchor.min(cursor).max(0) as usize;
     let mut end = anchor.max(cursor).max(0) as usize;
     start = start.min(text.len());
@@ -961,7 +957,8 @@ fn insert_at_selection(
     }
 }
 
-fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings, max_subagents: usize) {    ui.set_new_thread_default_agent(
+fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings, max_subagents: usize) {
+    ui.set_new_thread_default_agent(
         settings
             .default_agent
             .map(AgentId::as_str)
@@ -1089,8 +1086,14 @@ pub fn run() -> Result<(), slint::PlatformError> {
         .borrow_mut()
         .set_mcp_servers(crate::mcp::acp_servers(&profile));
     controller.borrow_mut().refresh_selected_diff();
-    let initial_ui = controller.borrow().ui_settings().clone();
+    let mut initial_ui = controller.borrow().ui_settings().clone();
     let max_subagents = controller.borrow().max_subagents();
+    let alpha = cfg!(feature = "alpha");
+    ui.set_channel(if alpha { "Alpha" } else { "" }.into());
+    ui.set_terminal_enabled(alpha);
+    if !alpha && initial_ui.right_tab == 2 {
+        initial_ui.right_tab = 1;
+    }
     apply_ui_settings(&ui, &initial_ui, max_subagents);
     crate::ui_scale::init(&ui, initial_ui.scale_percent, qt);
     let agent_configs = Rc::new(VecModel::from(agent_defaults(&controller.borrow())));
@@ -2133,14 +2136,18 @@ impl AppBridge {
         {
             let (weak, view) = (ui.as_weak(), view.clone());
             ui.on_terminal_key(move |text, control, shift, alt, meta| {
-                let Some(ui) = weak.upgrade() else { return false };
+                let Some(ui) = weak.upgrade() else {
+                    return false;
+                };
                 let modifiers = terminal::KeyModifiers {
                     control,
                     shift,
                     alt,
                     meta,
                 };
-                view.borrow_mut().terminal.key(&ui, text.as_str(), modifiers)
+                view.borrow_mut()
+                    .terminal
+                    .key(&ui, text.as_str(), modifiers)
             });
         }
         {
@@ -2242,16 +2249,13 @@ impl AppBridge {
                     sync_terminal_policy(&ui, api.borrow().as_ref(), &mut state);
                     drop(state);
                     voice::tick(&ui, &controller_guard, &view);
-                    let terminal_needed = ui.get_right_visible() && ui.get_right_tab() == 2;
+                    let terminal_needed = ui.get_terminal_enabled()
+                        && ui.get_right_visible()
+                        && ui.get_right_tab() == 2;
                     if terminal_needed != terminal_active.get() {
                         terminal_active.set(terminal_needed);
                         if terminal_needed {
-                            start_terminal_timer(
-                                &ui,
-                                &terminal_timer,
-                                &controller,
-                                &view,
-                            );
+                            start_terminal_timer(&ui, &terminal_timer, &controller, &view);
                         } else {
                             terminal_timer.stop();
                         }
@@ -2318,7 +2322,8 @@ impl AppBridge {
             view.git.sync(ui, &controller);
         }
         sync_terminal_policy(ui, self.api.borrow().as_ref(), &mut view);
-        let terminal_needed = ui.get_right_visible() && ui.get_right_tab() == 2;
+        let terminal_needed =
+            ui.get_terminal_enabled() && ui.get_right_visible() && ui.get_right_tab() == 2;
         if terminal_needed {
             view.terminal.tick(ui, &controller);
         } else {
@@ -2363,10 +2368,12 @@ impl AppBridge {
         channels: u16,
         transcript: &str,
     ) {
-        self.view
-            .borrow_mut()
-            .voice
-            .set_test_voice(samples, sample_rate, channels, transcript.to_owned());
+        self.view.borrow_mut().voice.set_test_voice(
+            samples,
+            sample_rate,
+            channels,
+            transcript.to_owned(),
+        );
     }
 
     /// Saves controller changes when there are any.

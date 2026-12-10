@@ -137,7 +137,7 @@ impl UiSettings {
                 return Err(format!("{name} must be a positive finite number"));
             }
         }
-        if !(0..=1).contains(&self.right_tab) {
+        if !(0..=2).contains(&self.right_tab) {
             return Err(format!("right tab {} is out of range", self.right_tab));
         }
         if self.thinking_lines == 0 || self.tool_lines == 0 {

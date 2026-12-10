@@ -6,6 +6,20 @@ if ! command -v cargo >/dev/null 2>&1 && [ -r "$HOME/.cargo/env" ]; then
     . "$HOME/.cargo/env"
 fi
 
+# `--alpha` builds the personal testing channel (terminal tab and other
+# unfinished features). It replaces the stable install and keeps the profile.
+alpha=
+for argument in "$@"; do
+    case "$argument" in
+        --alpha) alpha=1 ;;
+        *) printf 'Usage: %s [--alpha]\n' "$0" >&2; exit 2 ;;
+    esac
+done
+app_name=Akerflux
+if [ -n "$alpha" ]; then
+    app_name="Akerflux Alpha"
+fi
+
 repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$repo_dir"
 
@@ -50,6 +64,9 @@ if [ "$platform" = Linux ] && [ -z "${SLINT_NO_QT+x}" ] &&
     pkg-config --exists Qt6Widgets Qt6WaylandClient; then
     features="${features:+$features,}wayland-file-drop"
 fi
+if [ -n "$alpha" ]; then
+    features="${features:+$features,}alpha"
+fi
 set -- --no-default-features
 if [ -n "$features" ]; then
     set -- "$@" --features "$features"
@@ -73,7 +90,7 @@ install_linux() {
     cat > "$desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=Akerflux
+Name=$app_name
 Comment=Manage coding agent conversations
 Exec="$exec_path"
 Icon=akerflux
@@ -126,4 +143,4 @@ case "$platform" in
     Linux) install_linux ;;
     Darwin) install_macos ;;
 esac
-printf 'Installed Akerflux. CLI: %s\n' "$bin_dir/akerflux"
+printf 'Installed %s. CLI: %s\n' "$app_name" "$bin_dir/akerflux"

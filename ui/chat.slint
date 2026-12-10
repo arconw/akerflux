@@ -1,5 +1,5 @@
 import { ListView } from "std-widgets.slint";
-import { Theme, Settings, Logic, ChatItem, ItemKind, Queued, Thread, ConfigOption, DraftAttachment, DraftSelection } from "theme.slint";
+import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Queued, Thread, ConfigOption, DraftAttachment, DraftSelection } from "theme.slint";
 import { Icon, IconButton, Button, Dropdown, Badge, Divider, Switch, VerticalScrollbar, NativePicker, PixelActivity } from "widgets.slint";
 import { AgentColors } from "sidebar.slint";
 import { QueueRow } from "chat_queue.slint";
@@ -161,7 +161,7 @@ export component ChatPane inherits Rectangle {
     // Elapsed recording time, formatted as M:SS.
     pure function voice-elapsed() -> string {
         let seconds = mod(root.voice-seconds, 60);
-        return (root.voice-seconds / 60) + ":" + (seconds < 10 ? "0" : "") + seconds;
+        return floor(root.voice-seconds / 60) + ":" + (seconds < 10 ? "0" : "") + seconds;
     }
 
     pure function voice-hint() -> string {
@@ -554,7 +554,7 @@ export component ChatPane inherits Rectangle {
                 }
 
             }
-            if root.thread.running && root.activity == "": working-badge := Rectangle {
+            if (root.thread.running || root.voice-state == "transcribing") && root.activity == "": working-badge := Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: max(0px, parent.height - self.height - 4px);
                 width: working-label.preferred-width;
@@ -570,8 +570,9 @@ export component ChatPane inherits Rectangle {
                     working-activity := PixelActivity {
                         y: (parent.height - self.height) / 2;
                     }
-                    Text {
-                        text: root.thread.state == "cancelling" ? "Stopping…" : "Working…";
+                    working-text := Text {
+                        text: root.voice-state == "transcribing" ? "Transcribing…"
+                            : root.thread.state == "cancelling" ? "Stopping…" : "Working…";
                         font-size: Theme.font-size-sm;
                         color: Theme.muted;
                         vertical-alignment: center;
@@ -1100,7 +1101,7 @@ export component ChatPane inherits Rectangle {
                                     border-radius: 8px;
                                     background: root.voice-state == "recording"
                                         ? Theme.danger.with-alpha(18%)
-                                        : voice-ta.has-hover ? Theme.hover : transparent;
+                                        : voice-ta.has-hover && root.voice-state != "transcribing" ? Theme.hover : transparent;
                                     accessible-role: button;
                                     accessible-label: root.voice-state == "recording"
                                         ? "Stop dictation" : "Dictate a message";
@@ -1110,11 +1111,18 @@ export component ChatPane inherits Rectangle {
                                         padding-right: 6px;
                                         alignment: center;
                                         spacing: 5px;
-                                        voice-recording-activity := PixelActivity {
-                                            tint: Theme.danger;
-                                            pattern: "dot";
+                                        // A round recording light, centered on the digits.
+                                        VerticalLayout {
+                                            alignment: center;
+                                            voice-recording-activity := Rectangle {
+                                                width: 7px;
+                                                height: 7px;
+                                                border-radius: 3.5px;
+                                                background: Theme.danger;
+                                                opacity: mod(Motion.phase, 12) < 7 ? 1.0 : 0.25;
+                                            }
                                         }
-                                        Text {
+                                        voice-elapsed-label := Text {
                                             text: root.voice-elapsed();
                                             font-size: Theme.font-size-sm;
                                             font-weight: 600;
@@ -1122,22 +1130,17 @@ export component ChatPane inherits Rectangle {
                                             vertical-alignment: center;
                                         }
                                     }
-                                    if root.voice-state == "transcribing": HorizontalLayout {
-                                        height: parent.height;
-                                        alignment: center;
-                                        voice-busy-activity := PixelActivity {
-                                            tint: Theme.accent;
-                                            pattern: "orbit";
-                                        }
-                                    }
-                                    if root.voice-state != "recording" && root.voice-state != "transcribing": Icon {
+                                    // Transcription progress shows in the working badge
+                                    // above the composer; the button stays a dimmed mic.
+                                    if root.voice-state != "recording": Icon {
                                         source: @image-url("icons/mic.svg");
                                         size: 15px;
                                         colorize: root.voice-state == "error" ? Theme.danger
+                                            : root.voice-state == "transcribing" ? Theme.faint
                                             : voice-ta.has-hover ? Theme.text : Theme.muted;
                                     }
                                     voice-ta := TouchArea {
-                                        mouse-cursor: pointer;
+                                        mouse-cursor: root.voice-state == "transcribing" ? default : pointer;
                                         clicked => { root.voice-toggle(); }
                                     }
                                     Tooltip {
