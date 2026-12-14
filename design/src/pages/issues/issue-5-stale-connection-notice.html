@@ -1,0 +1,232 @@
+<!-- @title: #5 Stale connection notice -->
+<p class="lead">A connection error notice that clears once its connector is healthy again, can be closed by hand, and hides on a timer that runs only while the user can see it. <b>Approved by Arcon as drawn.</b> The decisions at the end of this page are binding for implementation. Only the notice and the state surfaces that follow it are shown. Styles are inline; the chat frame uses the app’s own shared classes.</p>
+
+<div class="block">
+  <h2>What changes</h2>
+  <table class="table">
+    <tr><th>Element</th><th>Now</th><th>Approved</th><th>Source</th></tr>
+    <tr><td>Notice storage</td><td>One window-wide string. Set by connect, compact and store errors; cleared by opening the New chat or Fork dialog, a workspace relocate, a created chat or a compact.</td><td>Stored per thread, with the connector it came from. Cleared only by a healthy prompt or session load on that connector.</td><td class="source">ui/chat.slint:152, 604; src/ui.rs:1308, 1341, 1569, 1849 (set); 1517, 1571, 1687, 1734, 1851 (clear)</td></tr>
+    <tr><td>Notice text</td><td>The raw error string, for example “session/load timed out after 30 s”</td><td>Connector name first: “OpenCode · session/load timed out after 30 s”. Text is unchanged otherwise.</td><td class="source">src/app/controller/connection.rs:294, 347, 358</td></tr>
+    <tr><td>Close (×)</td><td>None</td><td>A close control on every error notice. Closing clears it at once. A closed notice returns as a new notice only when the error repeats.</td><td class="source">new</td></tr>
+    <tr><td>Visibility timer</td><td>None</td><td>Starts at the first frame where the notice is visible: thread selected and window focused. Pauses when either ends and resumes when both hold again. Hides the notice when the timeout ends.</td><td class="source">new</td></tr>
+    <tr><td>Transcript error line</td><td>“Disconnected from OpenCode: …” and “OpenCode prompt failed: …” stay in history</td><td>Unchanged. History is not removed; only the live state and the notice clear.</td><td class="source">src/app/controller/updates.rs:739, 978</td></tr>
+    <tr><td>Header and composer state</td><td>“failed” and “disconnected” badges; composer reads “Disconnected — create a new thread to continue”</td><td>Clear when the connector is healthy again. A successful turn clears “failed”.</td><td class="source">ui/chat.slint:462, 468, 1217; src/app/controller/threads.rs:8–38</td></tr>
+  </table>
+</div>
+
+<div class="block">
+  <h2>Placement at a realistic size</h2>
+  <p class="hint" style="margin:0 0 10px">Chat pane width in a 1480 px window: 1480 − 272 (sidebar) − 420 (right panel) ≈ 786 px. The notice sits between the chat header and the transcript, as <code>ui/chat.slint</code> lays it out today. It pushes the transcript down; the composer stays at the bottom.</p>
+  <div class="specimen" style="display:block">
+    <div class="frame frame--open" style="width:786px;max-width:100%">
+      <header class="chat-head">
+        <span class="chat-head__title">Orchestrator Akerflux</span>
+        <span class="badge badge--agent" style="--c:var(--agent-opencode)">OpenCode</span>
+        <span class="badge badge--danger">disconnected</span>
+        <span class="chat-head__spacer"></span>
+        <button class="btn btn--subtle" type="button">{{icon:fork}}Fork</button>
+        <button class="btn btn--subtle" type="button">{{icon:compact}}Compact</button>
+        <button class="icon-btn is-active" type="button" aria-label="Toggle right panel">{{icon:panel}}</button>
+      </header>
+      <div style="display:flex;align-items:center;gap:8px;min-height:26px;padding:4px 6px 4px 20px;background:color-mix(in srgb, var(--c-danger) 10%, transparent)">
+        <span style="flex:1;min-width:0;font-size:var(--fs-sm);color:var(--c-danger)">OpenCode · session/load timed out after 30 s</span>
+        <button type="button" aria-label="Close notice" style="width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:var(--c-danger)">{{icon:close}}</button>
+      </div>
+      <div class="transcript" style="max-height:200px;padding:12px 0">
+        <div class="transcript__inner" style="gap:8px">
+          <div class="msg-user">Summarize the review in thread 20.</div>
+          <div class="msg-error">Disconnected from OpenCode: read error: broken pipe</div>
+        </div>
+      </div>
+      <div class="composer" style="margin:0 12px 12px">
+        <div class="composer__input" style="color:var(--c-faint)">Disconnected — create a new thread to continue</div>
+        <div class="composer__bar"><span class="composer__spacer"></span><button class="composer__send" type="button" aria-label="Send" disabled>{{icon:send}}</button></div>
+      </div>
+    </div>
+    <p class="hint" style="margin:0">Approved text: the notice names the connector first, the transcript error line stays as history, and the composer shows the disconnected copy because the header badge reads “disconnected”.</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Notice states</h2>
+  <div class="specimen specimen--col">
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Visible, no recovery yet</b> · the notice shows with its connector name and the close control; the timer runs from the first visible frame</div>
+      <div class="frame" style="width:786px;max-width:100%">
+        <div style="display:flex;align-items:center;gap:8px;min-height:26px;padding:4px 6px 4px 20px;background:color-mix(in srgb, var(--c-danger) 10%, transparent)">
+          <span style="flex:1;min-width:0;font-size:var(--fs-sm);color:var(--c-danger)">OpenCode · session/load timed out after 30 s</span>
+          <button type="button" aria-label="Close notice" style="width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:var(--c-danger)">{{icon:close}}</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Cleared after a healthy prompt on the same connector</b> · the next prompt on OpenCode completes; the notice and the “disconnected” badge clear; the error line stays in history</div>
+      <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px;align-items:start">
+        <div class="cell-card">
+          <div class="cell-card__title">Before the prompt</div>
+          <div class="chip-row"><span class="badge badge--danger">disconnected</span></div>
+          <div style="display:flex;align-items:center;gap:8px;min-height:26px;padding:4px 6px 4px 20px;background:color-mix(in srgb, var(--c-danger) 10%, transparent)"><span style="flex:1;font-size:var(--fs-sm);color:var(--c-danger)">OpenCode · session/load timed out after 30 s</span></div>
+          <div class="msg-error">Disconnected from OpenCode: read error: broken pipe</div>
+        </div>
+        <div class="cell-card">
+          <div class="cell-card__title">After the healthy prompt</div>
+          <div class="chip-row"><span class="badge">idle</span></div>
+          <p class="hint" style="margin:0">Notice removed. Badge back to idle. Composer placeholder back to “Ask OpenCode anything…”.</p>
+          <div class="msg-error">Disconnected from OpenCode: read error: broken pipe</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Cleared after a session load on the same connector</b> · reopening the bound session succeeds; the same clearing applies, with no prompt needed</div>
+      <div class="msg-notice">Session reopened on OpenCode. Notice cleared.</div>
+    </div>
+
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Stays while another connector works</b> · a Claude Code turn finishes in another chat; the OpenCode notice does not clear</div>
+      <div class="frame" style="width:786px;max-width:100%">
+        <div style="display:flex;align-items:center;gap:8px;min-height:26px;padding:4px 6px 4px 20px;background:color-mix(in srgb, var(--c-danger) 10%, transparent)">
+          <span style="flex:1;min-width:0;font-size:var(--fs-sm);color:var(--c-danger)">OpenCode · session/load timed out after 30 s</span>
+          <button type="button" aria-label="Close notice" style="width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:var(--c-danger)">{{icon:close}}</button>
+        </div>
+        <div style="padding:10px 20px;font-size:var(--fs-sm);color:var(--c-faint)">Claude Code (Private) · turn finished in “Design”. Connector: claude-code. Not the OpenCode connector, so no change.</div>
+      </div>
+    </div>
+
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Close</b> · × clears the notice at once. Here no connector can report recovery (the connector was removed), so nothing else clears it early</div>
+      <div class="frame" style="width:786px;max-width:100%">
+        <div style="display:flex;align-items:center;gap:8px;min-height:26px;padding:4px 6px 4px 20px;background:color-mix(in srgb, var(--c-danger) 10%, transparent)">
+          <span style="flex:1;min-width:0;font-size:var(--fs-sm);color:var(--c-danger)">ACP connector is no longer configured</span>
+          <button type="button" aria-label="Close notice" style="width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:var(--c-danger)">{{icon:close}}</button>
+        </div>
+      </div>
+      <p class="hint" style="margin:8px 0 0">Click × and the notice is removed. The history line stays.</p>
+    </div>
+
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Closed, then the error repeats</b> · the closed notice does not come back by itself; the repeated error shows a new notice</div>
+      <div class="frame" style="width:786px;max-width:100%">
+        <div style="display:flex;align-items:center;gap:8px;min-height:26px;padding:4px 6px 4px 20px;background:color-mix(in srgb, var(--c-danger) 10%, transparent)">
+          <span style="flex:1;min-width:0;font-size:var(--fs-sm);color:var(--c-danger)">OpenCode · session/load timed out after 30 s</span>
+          <button type="button" aria-label="Close notice" style="width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:var(--c-danger)">{{icon:close}}</button>
+        </div>
+      </div>
+      <p class="hint" style="margin:8px 0 0">The new notice has its own timer, starting at its first visible frame.</p>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Close control states</h2>
+  <div class="specimen specimen--col">
+    <p class="hint" style="margin:0">The × is a 24 px icon button in the notice’s danger colour. Frozen states for review; the live button uses the app’s icon-button hover and focus behavior.</p>
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px">
+      <div class="cell-card">
+        <div class="cell-card__title">Default</div>
+        <div style="display:flex;align-items:center;gap:8px;min-height:26px;padding:4px 6px 4px 20px;background:color-mix(in srgb, var(--c-danger) 10%, transparent)"><span style="flex:1;font-size:var(--fs-sm);color:var(--c-danger)">ACP connector is no longer configured</span><button type="button" aria-label="Close notice" style="width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:var(--c-danger)">{{icon:close}}</button></div>
+      </div>
+      <div class="cell-card">
+        <div class="cell-card__title">Hover</div>
+        <div style="display:flex;align-items:center;gap:8px;min-height:26px;padding:4px 6px 4px 20px;background:color-mix(in srgb, var(--c-danger) 10%, transparent)"><span style="flex:1;font-size:var(--fs-sm);color:var(--c-danger)">ACP connector is no longer configured</span><button type="button" aria-label="Close notice" style="width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:var(--c-danger);background:var(--c-hover)">{{icon:close}}</button></div>
+      </div>
+      <div class="cell-card">
+        <div class="cell-card__title">Keyboard focus</div>
+        <div style="display:flex;align-items:center;gap:8px;min-height:26px;padding:4px 6px 4px 20px;background:color-mix(in srgb, var(--c-danger) 10%, transparent)"><span style="flex:1;font-size:var(--fs-sm);color:var(--c-danger)">ACP connector is no longer configured</span><button type="button" aria-label="Close notice" style="width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:var(--c-danger);outline:2px solid var(--c-accent);outline-offset:1px">{{icon:close}}</button></div>
+      </div>
+      <div class="cell-card">
+        <div class="cell-card__title">Pressed</div>
+        <div style="display:flex;align-items:center;gap:8px;min-height:26px;padding:4px 6px 4px 20px;background:color-mix(in srgb, var(--c-danger) 10%, transparent)"><span style="flex:1;font-size:var(--fs-sm);color:var(--c-danger)">ACP connector is no longer configured</span><button type="button" aria-label="Close notice" style="width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:var(--c-danger);background:var(--c-selected)">{{icon:close}}</button></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Visibility timer</h2>
+  <div class="specimen specimen--col">
+    <p class="hint" style="margin:0">The timer starts at the first frame in which the notice is visible to the user: its thread is selected and the window has focus. A notice created while the user is elsewhere starts its timer only when it first comes into view. The timer pauses when the thread is no longer selected or the window loses focus, and resumes when both hold again. The timeout length is not decided; the bar uses a placeholder.</p>
+    <div style="display:flex;gap:4px;align-items:stretch">
+      <div style="flex:1;padding:8px;border:1px dashed var(--c-border-strong);border-radius:6px;font-size:var(--fs-sm);color:var(--c-faint)">Not started</div>
+      <div style="flex:2;padding:8px;border-radius:6px;background:var(--c-accent-soft);font-size:var(--fs-sm);color:var(--c-text)">Running: first sight, thread selected, focused</div>
+      <div style="flex:1;padding:8px;border:1px dashed var(--c-border-strong);border-radius:6px;font-size:var(--fs-sm);color:var(--c-muted)">Paused</div>
+      <div style="flex:2;padding:8px;border-radius:6px;background:var(--c-accent-soft);font-size:var(--fs-sm);color:var(--c-text)">Running again</div>
+      <div style="flex:1;padding:8px;border-radius:6px;background:var(--c-panel);border:1px solid var(--c-border);font-size:var(--fs-sm);color:var(--c-faint)">Hidden</div>
+    </div>
+    <table class="table">
+      <tr><th>Situation</th><th>Thread</th><th>Window</th><th>Timer</th><th>Notice</th></tr>
+      <tr><td>Created while the user is in another chat</td><td>Not selected</td><td>Any</td><td>Not started</td><td>Stored, not shown</td></tr>
+      <tr><td>Thread selected, window in the background</td><td>Selected</td><td>Unfocused</td><td>Not started</td><td>Shown; timer waits for focus</td></tr>
+      <tr><td>Window focused on the thread (first sight)</td><td>Selected</td><td>Focused</td><td>Starts</td><td>Shown</td></tr>
+      <tr><td>Window loses focus</td><td>Selected</td><td>Unfocused</td><td>Paused</td><td>Shown; timer paused</td></tr>
+      <tr><td>User switches to another chat</td><td>Not selected</td><td>Any</td><td>Paused</td><td>Hidden in this thread; history line stays</td></tr>
+      <tr><td>User returns to the thread with the window focused</td><td>Selected</td><td>Focused</td><td>Resumes</td><td>Shown again</td></tr>
+      <tr><td>Timeout reached while visible and focused</td><td>Selected</td><td>Focused</td><td>Expires</td><td>Hidden; a repeat of the error shows a new notice</td></tr>
+    </table>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Layout when the notice appears</h2>
+  <div class="specimen specimen--col">
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>New chat whose connection failed on creation</b> · the empty state moves down under the notice; the header badge reads “disconnected”</div>
+      <div class="frame" style="width:786px;max-width:100%">
+        <header class="chat-head"><span class="chat-head__title">Orchestrator Akerflux</span><span class="badge badge--agent" style="--c:var(--agent-opencode)">OpenCode</span><span class="badge badge--danger">disconnected</span></header>
+        <div style="display:flex;align-items:center;gap:8px;min-height:26px;padding:4px 6px 4px 20px;background:color-mix(in srgb, var(--c-danger) 10%, transparent)"><span style="flex:1;font-size:var(--fs-sm);color:var(--c-danger)">OpenCode · session/load timed out after 30 s</span><button type="button" aria-label="Close notice" style="width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:var(--c-danger)">{{icon:close}}</button></div>
+        <div style="height:190px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;color:var(--c-faint)">{{icon:chat}}<span style="font-size:var(--fs-xl)">Start a conversation with OpenCode</span></div>
+        <div class="composer" style="margin:0 12px 12px"><div class="composer__input" style="color:var(--c-faint)">Disconnected — create a new thread to continue</div></div>
+      </div>
+    </div>
+
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Stacked with the workspace notice</b> · both strips show; the transcript moves down by their combined height (24 px + 26 px)</div>
+      <div class="frame" style="width:786px;max-width:100%">
+        <header class="chat-head"><span class="chat-head__title">Orchestrator Akerflux</span><span class="badge badge--agent" style="--c:var(--agent-opencode)">OpenCode</span><span class="badge badge--danger">disconnected</span></header>
+        <div style="min-height:24px;display:flex;align-items:center;padding:0 20px;background:color-mix(in srgb, var(--c-danger) 10%, transparent);font-size:var(--fs-sm);color:var(--c-danger)">Workspace folder not found</div>
+        <div style="display:flex;align-items:center;gap:8px;min-height:26px;padding:4px 6px 4px 20px;background:color-mix(in srgb, var(--c-danger) 10%, transparent)"><span style="flex:1;font-size:var(--fs-sm);color:var(--c-danger)">OpenCode · session/load timed out after 30 s</span><button type="button" aria-label="Close notice" style="width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:var(--c-danger)">{{icon:close}}</button></div>
+        <div class="transcript" style="max-height:120px;padding:10px 0"><div class="transcript__inner"><div class="msg-error">Disconnected from OpenCode: read error: broken pipe</div></div></div>
+      </div>
+    </div>
+
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Narrow chat pane</b> · a long notice wraps to two lines; the strip grows with the text and the × stays on the first line</div>
+      <div class="frame" style="width:300px;max-width:100%">
+        <div style="display:flex;align-items:flex-start;gap:8px;min-height:26px;padding:4px 6px 4px 20px;background:color-mix(in srgb, var(--c-danger) 10%, transparent)"><span style="flex:1;min-width:0;padding-top:1px;font-size:var(--fs-sm);line-height:1.35;color:var(--c-danger)">OpenCode · session/load disconnected: the event stream closed</span><button type="button" aria-label="Close notice" style="width:24px;height:24px;flex:none;border-radius:6px;display:grid;place-items:center;color:var(--c-danger)">{{icon:close}}</button></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Other surfaces on the same rule</h2>
+  <div class="specimen specimen--col">
+    <table class="table">
+      <tr><th>Surface</th><th>Now</th><th>Approved</th><th>Source</th></tr>
+      <tr><td>Header badge</td><td>“failed” and “disconnected”, derived from the worker or the last completed turn</td><td>Clears when the connector is healthy. A later successful turn clears “failed”; a successful session load clears “disconnected”.</td><td class="source">ui/chat.slint:462, 468; src/app/controller/threads.rs:8–38</td></tr>
+      <tr><td>Composer placeholder</td><td>“Disconnected — create a new thread to continue” while disconnected</td><td>Returns to “Ask OpenCode anything…” once healthy</td><td class="source">ui/chat.slint:1217</td></tr>
+      <tr><td>Sidebar child status</td><td>“Failed” or “Disconnected” on subagent rows only. Top-level rows show the agent name.</td><td>Same rule as the header badge</td><td class="source">ui/sidebar.slint:30–41, 97</td></tr>
+      <tr><td>Transcript error line</td><td>Stays in history</td><td>Stays. No “restored” line is added.</td><td class="source">src/app/controller/updates.rs:739, 978</td></tr>
+    </table>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Decisions (binding)</h2>
+  <ol class="open-questions">
+    <li><b>Scope.</b> The notice belongs to its thread. It shows only in that thread and reappears when the thread is selected again. It replaces the window-wide slot.</li>
+    <li><b>Connector binding.</b> The notice stores the connector it came from. Only a healthy prompt or session load on that connector clears it.</li>
+    <li><b>Timer start.</b> The timer starts at the first frame in which the notice is visible: thread selected and window focused. A notice created while the user is elsewhere waits until then.</li>
+    <li><b>Pause and resume.</b> The timer pauses when the thread is no longer selected or the window loses focus. It resumes when both hold again.</li>
+    <li><b>Close.</b> Every error notice has a close control. Closing clears it at once. A closed notice does not come back by itself; a repeat of the error shows a new notice.</li>
+    <li><b>Expiry.</b> When the timeout ends, the notice hides. A repeat of the error shows a new notice, as after close.</li>
+    <li><b>Layout.</b> The notice is a layout row. It pushes the transcript down.</li>
+    <li><b>Text.</b> The connector name is prefixed to the notice text.</li>
+    <li><b>Session load.</b> A successful session load clears “disconnected”. Implementation check: the reopen path must reset the worker state (<code>src/app/controller/threads.rs</code>). This is a requirement to verify, not a design choice.</li>
+  </ol>
+  <h2 style="margin-top:18px">Still open</h2>
+  <ol class="open-questions">
+    <li>Timeout length. Needed before implementation. The bar and the table show no value; the “30 s” in the sample text is a quoted error format, not the timer.</li>
+  </ol>
+</div>
