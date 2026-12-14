@@ -360,6 +360,16 @@ impl GrantStore {
         self.policy.allows(operation)
     }
 
+    /// Returns true only for an explicitly configured allow entry. An absent
+    /// profile allowlist does not bypass approval for parent thread reads.
+    #[must_use]
+    pub fn policy_explicitly_allows(&self, operation: &str) -> bool {
+        self.policy
+            .allow
+            .as_ref()
+            .is_some_and(|allow| allow.iter().any(|id| id == operation))
+    }
+
     #[must_use]
     pub fn policy_allow(&self) -> Vec<String> {
         self.policy.effective_allow()

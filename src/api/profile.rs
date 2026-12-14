@@ -82,6 +82,11 @@ impl Profile {
         self.dir.join("grants.json")
     }
 
+    #[must_use]
+    pub fn approvals_path(&self) -> PathBuf {
+        self.dir.join("approvals.json")
+    }
+
     /// Files written for pasted text too large to keep inline in a draft.
     #[must_use]
     pub fn pasted_text_dir(&self) -> PathBuf {

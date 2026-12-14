@@ -832,6 +832,92 @@ pub fn operations() -> Vec<OperationSpec> {
             true,
         ),
         spec(
+            "permissions.request",
+            "permissions",
+            "Submit or reuse an approval request for one exact authenticated scope.",
+            params(
+                json!({
+                    "capability": string(),
+                    "target": string(),
+                    "scope": string(),
+                    "reason": string()
+                }),
+                &["capability", "target", "scope", "reason"],
+            ),
+            result(json!({ "request": object() }), &["request"]),
+            false,
+            false,
+        ),
+        spec(
+            "permissions.requests",
+            "permissions",
+            "List approval requests belonging to the authenticated agent chat.",
+            empty_params(),
+            result(
+                json!({ "requests": json!({ "type": "array" }) }),
+                &["requests"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "permissions.status",
+            "permissions",
+            "Read one approval request if it belongs to the authenticated caller or owner.",
+            params(json!({ "request_id": string() }), &["request_id"]),
+            result(json!({ "request": object() }), &["request"]),
+            false,
+            false,
+        ),
+        spec(
+            "permissions.pending",
+            "permissions",
+            "List all user approval requests that are awaiting a decision.",
+            empty_params(),
+            result(
+                json!({ "requests": json!({ "type": "array" }) }),
+                &["requests"],
+            ),
+            false,
+            true,
+        ),
+        spec(
+            "permissions.approve",
+            "permissions",
+            "Approve one request at its exact requested scope and issue its grant.",
+            params(
+                json!({ "request_id": string(), "scope": string() }),
+                &["request_id", "scope"],
+            ),
+            result(
+                json!({ "request": object(), "grant": object() }),
+                &["request", "grant"],
+            ),
+            false,
+            true,
+        ),
+        spec(
+            "permissions.deny",
+            "permissions",
+            "Record a final denial for one pending approval request.",
+            params(
+                json!({ "request_id": string(), "scope": string() }),
+                &["request_id", "scope"],
+            ),
+            result(json!({ "request": object() }), &["request"]),
+            false,
+            true,
+        ),
+        spec(
+            "permissions.audit",
+            "permissions",
+            "List approval lifecycle audit events in recorded order.",
+            empty_params(),
+            result(json!({ "events": json!({ "type": "array" }) }), &["events"]),
+            false,
+            true,
+        ),
+        spec(
             "plugins.list",
             "plugins",
             "List installed plugins, versions, runtime state, capabilities and contributions.",
@@ -1015,8 +1101,8 @@ pub fn operations() -> Vec<OperationSpec> {
         spec(
             "grant.list",
             "grants",
-            "List persisted terminal grants without their tokens.",
-            empty_params(),
+            "List persisted terminal grants, or approval grants when requested.",
+            params(json!({ "approvals": boolean() }), &[]),
             result(json!({ "grants": json!({ "type": "array" }) }), &["grants"]),
             false,
             true,
@@ -1209,5 +1295,8 @@ pub fn error_codes() -> Vec<Value> {
         json!({ "code": codes::STORE_ERROR, "machine": "store_error", "summary": "Persisted state could not be read or written." }),
         json!({ "code": codes::HOOK_DENIED, "machine": "hook_denied", "summary": "A plugin pre-action hook denied the operation." }),
         json!({ "code": codes::CAPABILITY_REVIEW, "machine": "capability_review_required", "summary": "An update adds capabilities that must be accepted." }),
+        json!({ "code": codes::PERMISSION_REQUEST_PENDING, "machine": "permission_request_pending", "summary": "The requested exact scope is waiting for a user decision." }),
+        json!({ "code": codes::PERMISSION_REQUEST_DENIED, "machine": "permission_request_denied", "summary": "The user denied this exact requester and scope binding." }),
+        json!({ "code": codes::GRANT_REVOKED, "machine": "grant_revoked", "summary": "The exact-scope approval grant was revoked." }),
     ]
 }

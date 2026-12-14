@@ -1,6 +1,7 @@
 //! The local application API: one typed operation catalog, private IPC,
 //! authenticated callers, scoped events and terminal grants.
 
+pub mod approvals;
 pub mod catalog;
 pub mod error;
 pub mod grants;

@@ -19,6 +19,9 @@ pub mod codes {
     pub const STORE_ERROR: i32 = -32008;
     pub const HOOK_DENIED: i32 = -32009;
     pub const CAPABILITY_REVIEW: i32 = -32010;
+    pub const PERMISSION_REQUEST_PENDING: i32 = -32011;
+    pub const PERMISSION_REQUEST_DENIED: i32 = -32012;
+    pub const GRANT_REVOKED: i32 = -32013;
 }
 
 /// One application failure. `machine` is the stable code for scripts; the
@@ -28,6 +31,7 @@ pub struct ApiError {
     pub code: i32,
     pub machine: &'static str,
     pub message: String,
+    pub details: Value,
 }
 
 impl ApiError {
@@ -37,7 +41,44 @@ impl ApiError {
             code,
             machine,
             message: message.into(),
+            details: json!({}),
         }
+    }
+
+    #[must_use]
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = details;
+        self
+    }
+
+    #[must_use]
+    pub fn permission_request_pending(request_id: &str) -> Self {
+        Self::new(
+            codes::PERMISSION_REQUEST_PENDING,
+            "permission_request_pending",
+            "approval is pending",
+        )
+        .with_details(json!({ "request_id": request_id }))
+    }
+
+    #[must_use]
+    pub fn permission_request_denied(request_id: &str) -> Self {
+        Self::new(
+            codes::PERMISSION_REQUEST_DENIED,
+            "permission_request_denied",
+            "approval was denied",
+        )
+        .with_details(json!({ "request_id": request_id }))
+    }
+
+    #[must_use]
+    pub fn grant_revoked(request_id: &str, grant_id: &str) -> Self {
+        Self::new(
+            codes::GRANT_REVOKED,
+            "grant_revoked",
+            "approval grant was revoked",
+        )
+        .with_details(json!({ "request_id": request_id, "grant_id": grant_id }))
     }
 
     #[must_use]
@@ -70,6 +111,24 @@ impl ApiError {
             codes::PERMISSION_DENIED,
             "permission_denied",
             "permission denied",
+        )
+    }
+
+    #[must_use]
+    pub fn no_standing_grant() -> Self {
+        Self::new(
+            codes::PERMISSION_DENIED,
+            "permission_denied",
+            "no standing grant",
+        )
+    }
+
+    #[must_use]
+    pub fn permission_denied_by_rule(rule: &str, operation: &str) -> Self {
+        Self::new(
+            codes::PERMISSION_DENIED,
+            "permission_denied",
+            format!("permission denied: {operation} is blocked by the {rule} rule"),
         )
     }
 
@@ -122,8 +181,14 @@ impl ApiError {
         json!({
             "code": self.code,
             "message": self.message,
-            "data": { "code": self.machine }
+            "data": self.data_json()
         })
+    }
+
+    fn data_json(&self) -> Value {
+        let mut data = self.details.as_object().cloned().unwrap_or_default();
+        data.insert("code".into(), json!(self.machine));
+        Value::Object(data)
     }
 
     /// Maps controller errors to actionable JSON-RPC codes without claiming
@@ -163,7 +228,7 @@ impl Serialize for ApiError {
         let mut state = serializer.serialize_struct("ApiError", 3)?;
         state.serialize_field("code", &self.code)?;
         state.serialize_field("message", &self.message)?;
-        state.serialize_field("data", &json!({ "code": self.machine }))?;
+        state.serialize_field("data", &self.data_json())?;
         state.end()
     }
 }

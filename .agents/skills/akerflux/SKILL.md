@@ -107,17 +107,33 @@ blocking watch with a bounded timeout and close it when the task finishes.
 
 ## Permission and failure handling
 
+An explicit profile allowlist entry for `threads.read` allows the read without a
+prompt. Otherwise, when the chat has no standing grant for that exact thread,
+the first call returns `permission_request_pending` with a `request_id` and no
+thread content. Wait for the owner to decide, then retry the same `threads read`
+command; content is returned after approval, even when the profile allowlist
+omitted the operation. Use `akerflux --json permissions requests` to list
+requests for this chat and `akerflux --json permissions status REQUEST_ID` to
+inspect a known request. An implicit retry after denial returns
+`permission_request_denied`; after revocation it returns `grant_revoked`. These
+outcomes are final unless an explicit `permissions request` reopens the denied
+or revoked binding with a new request ID:
+
+```sh
+akerflux --json permissions request --capability threads.read --target 3 --scope thread --reason "Read thread 3"
+```
+
 Stable failures look like:
 
 ```json
 {"error":{"code":"permission_denied","message":"permission denied"}}
 ```
 
-Exit status `4` means `permission_denied`. Exit `2` is an argument or usage
-error, `3` means the host is unavailable, and `5` is an operation failure.
-When denied, no Akerflux state was changed. Tell the user which action was
-denied and ask an authorized operator to update the agent grant or the
-terminal policy. Do not retry with owner credentials.
+Exit status `4` covers permission denials and approval requests. Exit `2` is an
+argument or usage error, `3` means the host is unavailable, and `5` is an
+operation failure. A missing standing grant is a generic denial, not a named
+rule; only a profile allowlist miss names a rule. Report the decision and wait
+for the owner. Do not retry with owner credentials.
 
 If the host is unavailable, ask the user to start Akerflux or its headless host.
 Do not start one yourself from an agent context.

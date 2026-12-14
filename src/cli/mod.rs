@@ -33,6 +33,7 @@ impl CliError {
             Self::Unavailable(_) => 3,
             Self::Permission => 4,
             Self::Remote(failure) if failure.code == -32602 => 2,
+            Self::Remote(failure) if matches!(failure.code, -32001 | -32011 | -32012 | -32013) => 4,
             Self::Remote(_) => 5,
         }
     }
@@ -1053,7 +1054,7 @@ fn command_events(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
 fn command_permissions(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     let Some(action) = args.first().map(String::as_str) else {
         return Err(CliError::Usage(
-            "permissions requires list or resolve".into(),
+            "permissions requires list, resolve, request, requests, status, pending, approve, deny or audit".into(),
         ));
     };
     let mut rest = args[1..].to_vec();
@@ -1091,6 +1092,66 @@ fn command_permissions(globals: &Globals, args: &[String]) -> Result<i32, CliErr
             }
             let value = call(globals, "permissions.resolve", params)?;
             print_value(globals, "permissions.resolve", &value);
+        }
+        "request" => {
+            let capability = take_value(&mut rest, "--capability")?.ok_or_else(|| {
+                CliError::Usage("permissions request requires --capability".into())
+            })?;
+            let target = take_value(&mut rest, "--target")?
+                .ok_or_else(|| CliError::Usage("permissions request requires --target".into()))?;
+            let scope = take_value(&mut rest, "--scope")?
+                .ok_or_else(|| CliError::Usage("permissions request requires --scope".into()))?;
+            let reason = take_value(&mut rest, "--reason")?
+                .ok_or_else(|| CliError::Usage("permissions request requires --reason".into()))?;
+            ensure_positional(&rest, 0, "unexpected permissions request arguments")?;
+            let value = call(
+                globals,
+                "permissions.request",
+                json!({
+                    "capability": capability,
+                    "target": target,
+                    "scope": scope,
+                    "reason": reason
+                }),
+            )?;
+            print_value(globals, "permissions.request", &value);
+        }
+        "requests" | "pending" | "audit" => {
+            ensure_positional(&rest, 0, "unexpected permissions arguments")?;
+            let method = match action {
+                "requests" => "permissions.requests",
+                "pending" => "permissions.pending",
+                _ => "permissions.audit",
+            };
+            let value = call(globals, method, json!({}))?;
+            print_value(globals, method, &value);
+        }
+        "status" => {
+            let request_id = take_positional(&mut rest, "request ID")?;
+            ensure_positional(&rest, 0, "permissions status accepts one request ID")?;
+            let value = call(
+                globals,
+                "permissions.status",
+                json!({ "request_id": request_id }),
+            )?;
+            print_value(globals, "permissions.status", &value);
+        }
+        "approve" | "deny" => {
+            let scope = take_value(&mut rest, "--scope")?
+                .ok_or_else(|| CliError::Usage(format!("permissions {action} requires --scope")))?;
+            let request_id = take_positional(&mut rest, "request ID")?;
+            ensure_positional(&rest, 0, "unexpected permissions decision arguments")?;
+            let method = if action == "approve" {
+                "permissions.approve"
+            } else {
+                "permissions.deny"
+            };
+            let value = call(
+                globals,
+                method,
+                json!({ "request_id": request_id, "scope": scope }),
+            )?;
+            print_value(globals, method, &value);
         }
         other => {
             return Err(CliError::Usage(format!(
@@ -1337,8 +1398,9 @@ fn command_grant(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
             print_value(globals, "grant.issue", &value);
         }
         "list" => {
+            let approvals = take_switch(&mut rest, "--approvals");
             ensure_positional(&rest, 0, "grant list takes no arguments")?;
-            let value = call(globals, "grant.list", json!({}))?;
+            let value = call(globals, "grant.list", json!({ "approvals": approvals }))?;
             print_value(globals, "grant.list", &value);
         }
         "revoke" => {
@@ -1534,15 +1596,21 @@ fn grant_token(globals: &Globals) -> Result<Option<String>, CliError> {
 
 fn report(globals: &Globals, error: &CliError) {
     if globals.json {
-        println!(
-            "{}",
-            json!({
-                "error": {
-                    "code": error.machine(),
-                    "message": error.message()
+        let mut detail = json!({
+            "code": error.machine(),
+            "message": error.message()
+        });
+        if let CliError::Remote(failure) = error {
+            detail["rpc_code"] = json!(failure.code);
+            if let Some(data) = failure.data.as_deref() {
+                for field in ["request_id", "grant_id"] {
+                    if let Some(value) = data.get(field) {
+                        detail[field] = value.clone();
+                    }
                 }
-            })
-        );
+            }
+        }
+        println!("{}", json!({ "error": detail }));
         let _ = std::io::stdout().flush();
     }
     eprintln!("{}", error.message());
@@ -1929,7 +1997,9 @@ Commands:
   session options|configure         Live adapter session options
   preferences get|set               Persisted application preferences
   events watch                      Stream scoped change events as JSON
-  permissions list|resolve          List or explicitly resolve approvals
+  permissions list|resolve          List or explicitly resolve adapter approvals
+  permissions request|requests|status|pending|approve|deny|audit
+                                    Manage persisted exact-scope approvals
   grant issue|list|revoke           Manage scoped terminal grants
   terminal policy                   Show the agent terminal command policy
   terminal set [--all] [group|action ...]

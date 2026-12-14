@@ -1,5 +1,8 @@
 //! Private Unix-socket JSON-RPC host bound to authenticated callers.
 
+use super::approvals::{
+    ApprovalAttempt, ApprovalError, ApprovalGrantStatus, ApprovalStatus, ApprovalStore,
+};
 use super::catalog::{self, OperationSpec};
 use super::error::ApiError;
 use super::grants::{GrantStore, ParentGrants, random_token, set_owner_token, unix_now};
@@ -404,6 +407,7 @@ pub struct ApiServer {
     started_at: u64,
     owner_token: String,
     grants: GrantStore,
+    approvals: ApprovalStore,
     parent_grants: ParentGrants,
     peers: Vec<Peer>,
     next_peer_id: u64,
@@ -468,6 +472,13 @@ impl ApiServer {
                 return Err(HostStartError::Io(error));
             }
         };
+        let approvals = match ApprovalStore::load(profile.approvals_path()) {
+            Ok(approvals) => approvals,
+            Err(error) => {
+                cleanup_owned(profile, &lock, true);
+                return Err(HostStartError::Io(error));
+            }
+        };
         let (check_tx, check_rx) = mpsc::channel();
         Ok(Self {
             profile: profile.clone(),
@@ -479,6 +490,7 @@ impl ApiServer {
             started_at,
             owner_token,
             grants,
+            approvals,
             parent_grants: ParentGrants::default(),
             peers: Vec::new(),
             next_peer_id: 1,
@@ -519,6 +531,42 @@ impl ApiServer {
     }
 
     #[must_use]
+    pub fn approvals(&self) -> &ApprovalStore {
+        &self.approvals
+    }
+
+    fn approval_identity(&self, caller: &Caller) -> Option<(ThreadId, String)> {
+        let Caller::Parent { thread, grant } = caller else {
+            return None;
+        };
+        let grant = self.parent_grants.get(*thread, grant)?;
+        // Requester identity is the chat's agent identity; revisit this if a
+        // chat can hold several credentials.
+        Some((*thread, grant.agent.as_str().into_owned()))
+    }
+
+    fn approval_attempt(
+        &self,
+        caller: &Caller,
+        capability: String,
+        target: String,
+        scope: String,
+        reason: String,
+    ) -> Result<ApprovalAttempt, ApiError> {
+        let (owning_thread, requester) = self
+            .approval_identity(caller)
+            .ok_or_else(ApiError::permission_denied)?;
+        Ok(ApprovalAttempt {
+            owning_thread,
+            requester,
+            capability,
+            target,
+            scope,
+            reason,
+        })
+    }
+
+    #[must_use]
     pub fn shutdown_requested(&self) -> bool {
         self.shutdown
     }
@@ -534,6 +582,7 @@ impl ApiServer {
     /// gets no token and therefore only default-deny access.
     pub fn apply_launch_environment(&self, controller: &mut Controller) {
         controller.set_parent_grants(self.parent_grants.clone());
+        controller.set_approval_store(self.approvals.clone());
         controller.set_default_agent_launch_env(vec![
             (
                 "AKERFLUX_CLI".to_owned(),
@@ -1190,27 +1239,46 @@ impl ApiServer {
     fn authorize(&self, caller: &Caller, operation: &str) -> Result<OperationSpec, ApiError> {
         let spec = catalog::operation(operation).ok_or_else(ApiError::method_not_found)?;
         if let Caller::Parent { thread, grant } = caller {
-            if self.parent_grants.get(*thread, grant).is_none()
-                || !self.grants.policy_allows(spec.id)
-                || !(subagents::parent_operation(&spec)
-                    || self.parent_manual_allows(*thread, grant, &spec))
+            if self.parent_grants.get(*thread, grant).is_none() {
+                return Err(ApiError::no_standing_grant());
+            }
+            if matches!(
+                spec.id,
+                "permissions.request" | "permissions.requests" | "permissions.status"
+            ) {
+                return Ok(spec);
+            }
+            if spec.id == "threads.read" {
+                return Ok(spec);
+            }
+            if !self.grants.policy_allows(spec.id) {
+                return Err(ApiError::permission_denied_by_rule(
+                    "profile allowlist",
+                    spec.id,
+                ));
+            }
+            if !(subagents::parent_operation(&spec)
+                || self.parent_manual_allows(*thread, grant, &spec))
             {
-                return Err(ApiError::permission_denied());
+                return Err(ApiError::no_standing_grant());
             }
             return Ok(spec);
         }
         if !caller.is_owner() {
             let Caller::Agent { grant, .. } = caller else {
-                return Err(ApiError::permission_denied());
+                return Err(ApiError::no_standing_grant());
             };
             let Some(grant) = self.grants.get(grant) else {
-                return Err(ApiError::permission_denied());
+                return Err(ApiError::no_standing_grant());
             };
             if !grant.allows(spec.id, spec.group, spec.owner_only, unix_now()) {
-                return Err(ApiError::permission_denied());
+                return Err(ApiError::no_standing_grant());
             }
             if !self.grants.policy_allows(spec.id) {
-                return Err(ApiError::permission_denied());
+                return Err(ApiError::permission_denied_by_rule(
+                    "profile allowlist",
+                    spec.id,
+                ));
             }
         }
         if spec.owner_only && !caller.is_owner() {
@@ -1377,6 +1445,45 @@ impl ApiServer {
             }
             "threads.read" => {
                 let id = thread_id(&params)?;
+                if let Caller::Parent { thread, grant } = caller
+                    && !self.parent_manual_allows(*thread, grant, &spec)
+                    && !self.grants.policy_explicitly_allows("threads.read")
+                {
+                    let attempt = self.approval_attempt(
+                        caller,
+                        "threads.read".into(),
+                        id.get().to_string(),
+                        "thread".into(),
+                        format!("Read thread {}.", id.get()),
+                    )?;
+                    if !self.approvals.allows(&attempt) {
+                        let (request, _) = self
+                            .approvals
+                            .request(attempt)
+                            .map_err(approval_api_error)?;
+                        match (request.status, request.grant_status) {
+                            (ApprovalStatus::Pending, _) => {
+                                return Err(ApiError::permission_request_pending(&request.id));
+                            }
+                            (ApprovalStatus::Denied, _) => {
+                                return Err(ApiError::permission_request_denied(&request.id));
+                            }
+                            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Revoked)) => {
+                                return Err(ApiError::grant_revoked(
+                                    &request.id,
+                                    request.grant_id.as_deref().unwrap_or(""),
+                                ));
+                            }
+                            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Invalidated)) => {
+                                return Err(ApiError::permission_request_pending(&request.id));
+                            }
+                            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active)) => {}
+                            (ApprovalStatus::Approved, None) => {
+                                return Err(ApiError::permission_denied());
+                            }
+                        }
+                    }
+                }
                 thread_read(controller, id)
             }
             "threads.rename" => {
@@ -1789,6 +1896,81 @@ impl ApiServer {
                 };
                 Ok(json!({ "permissions": permissions }))
             }
+            "permissions.request" => {
+                let target = params.required_str("target")?;
+                let _target_id = target
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|id| *id > 0 && id.to_string() == target)
+                    .map(ThreadId::new)
+                    .ok_or_else(|| {
+                        ApiError::invalid_params("target must be a canonical thread ID")
+                    })?;
+                let capability = params.required_str("capability")?.to_owned();
+                if capability != "threads.read" {
+                    return Err(ApiError::invalid_params(
+                        "only threads.read approval requests are supported",
+                    ));
+                }
+                let attempt = self.approval_attempt(
+                    caller,
+                    capability,
+                    target.to_owned(),
+                    params.required_str("scope")?.to_owned(),
+                    params.required_str("reason")?.to_owned(),
+                )?;
+                let (request, _) = self
+                    .approvals
+                    .request_explicit(attempt)
+                    .map_err(approval_api_error)?;
+                Ok(json!({ "request": request }))
+            }
+            "permissions.requests" => {
+                let (owning_thread, requester) = self
+                    .approval_identity(caller)
+                    .ok_or_else(ApiError::permission_denied)?;
+                Ok(json!({
+                    "requests": self.approvals.requests_for(owning_thread, &requester)
+                }))
+            }
+            "permissions.status" => {
+                let request_id = params.required_str("request_id")?;
+                let request = self
+                    .approvals
+                    .request_record(request_id)
+                    .ok_or_else(|| ApiError::not_found("approval request does not exist"))?;
+                if !caller.is_owner()
+                    && self
+                        .approval_identity(caller)
+                        .is_none_or(|(thread, requester)| {
+                            request.owning_thread != thread || request.requester != requester
+                        })
+                {
+                    return Err(ApiError::not_found("approval request does not exist"));
+                }
+                Ok(json!({ "request": request }))
+            }
+            "permissions.pending" => Ok(json!({ "requests": self.approvals.pending() })),
+            "permissions.approve" | "permissions.deny" => {
+                let request_id = params.required_str("request_id")?;
+                let scope = params.required_str("scope")?;
+                let Caller::Owner { client } = caller else {
+                    return Err(ApiError::permission_denied());
+                };
+                let (request, grant) = self
+                    .approvals
+                    .decide(request_id, scope, spec.id == "permissions.approve", client)
+                    .map_err(approval_api_error)?;
+                if spec.id == "permissions.approve" {
+                    let grant = grant.ok_or_else(|| {
+                        ApiError::internal("approved request did not create its grant")
+                    })?;
+                    Ok(json!({ "request": request, "grant": grant }))
+                } else {
+                    Ok(json!({ "request": request }))
+                }
+            }
+            "permissions.audit" => Ok(json!({ "events": self.approvals.events() })),
             "permissions.resolve" => {
                 let thread = thread_id(&params)?;
                 let permission_id = params.required_u64("permission")?;
@@ -1968,9 +2150,25 @@ impl ApiServer {
                 self.apply_launch_environment(controller);
                 Ok(json!({ "grant": grant.summary(), "token": grant.token }))
             }
-            "grant.list" => Ok(json!({ "grants": self.grants.summaries() })),
+            "grant.list" => {
+                if params.optional_bool("approvals")?.unwrap_or(false) {
+                    Ok(json!({ "grants": self.approvals.grants() }))
+                } else {
+                    Ok(json!({ "grants": self.grants.summaries() }))
+                }
+            }
             "grant.revoke" => {
                 let id = params.required_str("grant")?;
+                if self.approvals.grant(id).is_some() {
+                    let Caller::Owner { client } = caller else {
+                        return Err(ApiError::permission_denied());
+                    };
+                    let grant = self
+                        .approvals
+                        .revoke(id, client)
+                        .map_err(approval_api_error)?;
+                    return Ok(json!({ "grant": grant }));
+                }
                 let grant = self.grants.revoke(id).map_err(|message| {
                     if message.contains("does not exist") {
                         ApiError::not_found(message)
@@ -2299,6 +2497,19 @@ impl Params {
                 .map(Some),
             Some(_) => Err(ApiError::invalid_params(format!("{key} must be an array"))),
         }
+    }
+}
+
+fn approval_api_error(error: ApprovalError) -> ApiError {
+    match error {
+        ApprovalError::Invalid(message) => ApiError::invalid_params(message),
+        ApprovalError::NotFound => ApiError::not_found("approval request or grant does not exist"),
+        ApprovalError::WrongScope => {
+            ApiError::invalid_params("decision scope does not match the request")
+        }
+        ApprovalError::Settled => ApiError::conflict("approval request is already settled"),
+        ApprovalError::PermissionDenied => ApiError::permission_denied(),
+        ApprovalError::Storage(message) => ApiError::store(message),
     }
 }
 
@@ -2895,6 +3106,263 @@ mod tests {
         );
         assert!(controller.delete(parent));
         assert!(server.authorize(&caller, "subagents.list").is_err());
+    }
+
+    #[test]
+    fn parent_read_waits_for_exact_user_approval_and_resumes_afterward() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("approval-lifecycle-")
+            .tempdir_in(root)
+            .unwrap();
+        let mut server = ApiServer::start(&Profile::new(directory.path())).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let parent = controller.create_thread(AgentId::OpenCode, directory.path());
+        controller.connect(parent).unwrap();
+        let target = controller.create_thread(AgentId::OpenCode, directory.path());
+        let token = server
+            .parent_grants
+            .cached_token(parent)
+            .expect("parent grant");
+        let (stream, _client) = UnixStream::pair().unwrap();
+        let index = server.peers.len();
+        server.peers.push(Peer::new(index as u64, stream));
+        assert!(
+            server
+                .authenticate(index, json!({"token":token}))
+                .0
+                .is_some()
+        );
+        let caller = server.peers[index].caller.clone().unwrap();
+        assert!(!server.grants.policy_explicitly_allows("threads.read"));
+        let pending_error = server
+            .dispatch(
+                &caller,
+                "threads.read",
+                json!({ "thread": target.get() }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(pending_error.machine, "permission_request_pending");
+        let pending_id = pending_error.details["request_id"]
+            .as_str()
+            .expect("request ID")
+            .to_owned();
+        let duplicate = server
+            .dispatch(
+                &caller,
+                "permissions.request",
+                json!({
+                    "capability": "threads.read",
+                    "target": target.get().to_string(),
+                    "scope": "thread",
+                    "reason": "A different explanation."
+                }),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(duplicate["request"]["id"], pending_id);
+        assert_eq!(server.approvals().requests_for(parent, "opencode").len(), 1);
+        let owner = Caller::Owner {
+            client: "owner".into(),
+        };
+        assert_eq!(
+            server
+                .dispatch(
+                    &caller,
+                    "permissions.approve",
+                    json!({ "request_id": pending_id, "scope": "thread" }),
+                    &mut controller,
+                )
+                .unwrap_err()
+                .machine,
+            "permission_denied"
+        );
+        let approved = server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({ "request_id": pending_id, "scope": "thread" }),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(approved["grant"]["status"], "active");
+        assert_eq!(
+            server
+                .dispatch(
+                    &caller,
+                    "threads.read",
+                    json!({ "thread": target.get() }),
+                    &mut controller,
+                )
+                .unwrap()["thread"]["id"],
+            target.get()
+        );
+        let grant_id = approved["grant"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            server
+                .dispatch(
+                    &owner,
+                    "threads.delete",
+                    json!({ "thread": target.get() }),
+                    &mut controller,
+                )
+                .unwrap()["deleted"],
+            true
+        );
+        let invalidated = server.approvals().grant(&grant_id).unwrap();
+        assert_eq!(invalidated.status, ApprovalGrantStatus::Invalidated);
+        assert!(invalidated.ended_at.is_some());
+
+        let after_delete = server
+            .dispatch(
+                &caller,
+                "threads.read",
+                json!({ "thread": target.get() }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(after_delete.machine, "permission_request_pending");
+        let replacement_id = after_delete.details["request_id"]
+            .as_str()
+            .expect("replacement request ID");
+        assert_ne!(replacement_id, pending_id);
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({ "request_id": replacement_id, "scope": "thread" }),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(
+            server
+                .dispatch(
+                    &caller,
+                    "threads.read",
+                    json!({ "thread": target.get() }),
+                    &mut controller,
+                )
+                .unwrap_err()
+                .machine,
+            "not_found"
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn profile_allowlist_block_creates_a_request_and_approval_satisfies_it() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("approval-policy-")
+            .tempdir_in(root)
+            .unwrap();
+        let mut server = ApiServer::start(&Profile::new(directory.path())).unwrap();
+        server.grants.set_policy(Vec::new()).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let parent = controller.create_thread(AgentId::OpenCode, directory.path());
+        controller.connect(parent).unwrap();
+        let target = controller.create_thread(AgentId::OpenCode, directory.path());
+        let token = server
+            .parent_grants
+            .cached_token(parent)
+            .expect("parent grant");
+        let (stream, _client) = UnixStream::pair().unwrap();
+        let index = server.peers.len();
+        server.peers.push(Peer::new(index as u64, stream));
+        server.authenticate(index, json!({ "token": token }));
+        let caller = server.peers[index].caller.clone().unwrap();
+
+        let pending = server
+            .dispatch(
+                &caller,
+                "threads.read",
+                json!({ "thread": target.get() }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(pending.machine, "permission_request_pending");
+        let request_id = pending.details["request_id"].as_str().unwrap();
+        let owner = Caller::Owner {
+            client: "owner".into(),
+        };
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({ "request_id": request_id, "scope": "thread" }),
+                &mut controller,
+            )
+            .unwrap();
+        let content = server
+            .dispatch(
+                &caller,
+                "threads.read",
+                json!({ "thread": target.get() }),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(content["thread"]["id"], target.get());
+        controller.shutdown();
+    }
+
+    #[test]
+    fn explicit_profile_allowlist_allows_parent_read_without_a_request() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("approval-policy-allow-")
+            .tempdir_in(root)
+            .unwrap();
+        let mut server = ApiServer::start(&Profile::new(directory.path())).unwrap();
+        server
+            .grants
+            .set_policy(vec!["threads.read".to_owned()])
+            .unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let parent = controller.create_thread(AgentId::OpenCode, directory.path());
+        controller.connect(parent).unwrap();
+        let target = controller.create_thread(AgentId::OpenCode, directory.path());
+        let token = server
+            .parent_grants
+            .cached_token(parent)
+            .expect("parent grant");
+        let (stream, _client) = UnixStream::pair().unwrap();
+        let index = server.peers.len();
+        server.peers.push(Peer::new(index as u64, stream));
+        server.authenticate(index, json!({ "token": token }));
+        let caller = server.peers[index].caller.clone().unwrap();
+
+        let content = server
+            .dispatch(
+                &caller,
+                "threads.read",
+                json!({ "thread": target.get() }),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(content["thread"]["id"], target.get());
+        assert!(
+            server
+                .approvals()
+                .requests_for(parent, "opencode")
+                .is_empty()
+        );
+        controller.shutdown();
     }
 
     #[test]

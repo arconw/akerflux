@@ -58,13 +58,34 @@ Queue entries are either user messages or host notices (`host`, e.g. subagent up
 - On a running user thread with a queued user message, the first such message is sent once the cancel resolves (the `pending_send_now` path).
 - Otherwise dispatch pauses (`dispatch_paused`). Host notices are never delivered by a stop, because they would restart a turn the user just stopped.
 - A child thread's queue holds parent prompts, so a stop always pauses it until the parent sends again.
-- A second stop while cancelling clears the delivery intent and keeps the queue paused. It never sends a duplicate cancel.
+- A repeat Stop while cancelling is a no-op that preserves the queue, pending intent, and dispatch state. It never sends a duplicate cancel.
 
 ## Subagents
 
 A child thread carries `Subagent { parent, model, effort, stopped_by }`. `stopped_by: agent | user` records who cancelled its last turn, separately from lifecycle status. Legacy `parent` attribution is read as `agent`; legacy `stopped` lock values are ignored. The child keeps its session, transcript, and queue, and the attribution clears when the next turn starts. `subagents.stop` (parent grant, own children only) records `agent`; a user stop records `user` and notifies the owner to await instructions.
 
 Stopping a parent cancels only its current turn. Its children keep running, and their coalesced host notices stay in the parent's paused queue until an explicit send resumes dispatch. An agent stop does not notify the owner that issued it. `subagents wait` blocks inside the parent's turn instead and returns as soon as the child stops.
+
+## Permission approval lifecycle
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Host
+    participant Owner
+    Agent->>Host: threads.read without a standing grant or explicit allow
+    Host-->>Agent: permission_request_pending with request_id
+    Owner->>Host: approve or deny request at its exact scope
+    alt approved
+        Host-->>Agent: exact-scope grant created
+        Agent->>Host: retry threads.read
+        Host-->>Agent: thread content
+    else denied
+        Host-->>Agent: permission_request_denied
+    end
+```
+
+Requests, grants, and audit events persist in the profile's `approvals.json` across restarts. Deleting a target thread invalidates its active grants, so a later read requires a fresh request.
 
 ## Voice input
 

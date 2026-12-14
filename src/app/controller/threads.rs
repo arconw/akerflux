@@ -52,6 +52,10 @@ impl Controller {
         self.parent_grants = Some(grants);
     }
 
+    pub(crate) fn set_approval_store(&mut self, approvals: crate::api::approvals::ApprovalStore) {
+        self.approval_store = Some(approvals);
+    }
+
     pub(crate) fn mark_agent_created(&mut self, id: ThreadId) {
         if let Some(thread) = self.chat.thread_mut(id) {
             thread.agent_created = true;
@@ -556,6 +560,16 @@ impl Controller {
 
     /// Deletes a thread locally, stops its workers and drops its permissions.
     pub fn delete(&mut self, id: ThreadId) -> bool {
+        if self.chat.thread(id).is_none() {
+            return false;
+        }
+        if self
+            .approval_store
+            .as_ref()
+            .is_some_and(|approvals| approvals.invalidate_target(id).is_err())
+        {
+            return false;
+        }
         let selected = self.chat.selection == Some(id);
         let Some(removed) = self.chat.remove_thread(id) else {
             return false;
