@@ -143,6 +143,44 @@ fn streaming_terminal_response_follows_its_updates() {
 }
 
 #[test]
+fn marker_gated_prompt_waits_for_release_then_completes() {
+    let scratch = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+    std::fs::create_dir_all(&scratch).expect("create fixture scratch root");
+    let directory = tempfile::Builder::new()
+        .prefix("acp-fixture-prompt-marker-")
+        .tempdir_in(scratch)
+        .expect("create fixture scratch directory");
+    let release_file = directory.path().join("release");
+    let release_path = release_file.to_str().expect("marker path is UTF-8");
+    let connection = initialized(&[
+        "--mode",
+        "prompt-marker",
+        "--prompt-release-file",
+        release_path,
+    ]);
+    let session = new_session(&connection);
+    let id = connection
+        .start_prompt_text(&session, "wait for release")
+        .expect("start prompt");
+
+    assert!(matches!(
+        connection.recv_event(Duration::from_millis(50)),
+        Err(EventRecvError::Timeout)
+    ));
+    std::fs::write(&release_file, "release").expect("release gated prompt");
+
+    assert_eq!(
+        update_text(connection.recv_event(TIMEOUT).expect("prompt update")),
+        "slow-reply:wait for release"
+    );
+    assert_eq!(
+        prompt_result(&connection, &id).stop_reason,
+        StopReason::EndTurn
+    );
+    connection.shutdown().expect("shutdown");
+}
+
+#[test]
 fn overlapping_requests_match_their_own_ids() {
     let connection = initialized(&["--mode", "correlate"]);
     let one = connection
