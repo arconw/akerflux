@@ -1124,7 +1124,9 @@ pub fn operations() -> Vec<OperationSpec> {
             result(
                 json!({
                     "allow": json!({ "type": "array", "items": string() }),
-                    "groups": json!({ "type": "array" })
+                    "groups": json!({ "type": "array" }),
+                    "entries": json!({ "type": "array" }),
+                    "default_deny": json!({ "type": "array" })
                 }),
                 &["allow", "groups"],
             ),
@@ -1183,6 +1185,25 @@ pub fn chat_authority_capability(id: &str) -> Option<&'static str> {
     operation(capability)
         .filter(|operation| !operation.owner_only)
         .map(|operation| operation.id)
+}
+
+/// Maps every dispatcher operation that may be requested to the stable
+/// capability key used by the shared approval store. Child-chat aliases keep
+/// the same canonical binding as their direct-thread equivalents.
+#[must_use]
+pub fn requestable_capability(id: &str) -> Option<&'static str> {
+    if matches!(
+        id,
+        "permissions.request"
+            | "permissions.requests"
+            | "permissions.status"
+            | "permissions.approve"
+            | "permissions.deny"
+            | "permissions.resolve"
+    ) {
+        return None;
+    }
+    chat_authority_capability(id).or_else(|| operation(id).map(|spec| spec.id))
 }
 
 /// Stable group names in catalog order.
@@ -1261,6 +1282,19 @@ pub fn catalog_json(group: Option<&str>) -> Value {
     let operations = operations()
         .into_iter()
         .filter(|operation| group.is_none_or(|group| operation.group == group))
+        .map(|operation| {
+            let requestable = requestable_capability(operation.id).is_some();
+            json!({
+                "id": operation.id,
+                "group": operation.group,
+                "summary": operation.summary,
+                "params": operation.params,
+                "result": operation.result,
+                "async": operation.asynchronous,
+                "owner_only": operation.owner_only,
+                "requestable": requestable
+            })
+        })
         .collect::<Vec<_>>();
     json!({
         "version": API_VERSION,

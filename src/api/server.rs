@@ -85,6 +85,30 @@ impl Caller {
     }
 }
 
+fn owner_action_required(operation: &str) -> ApiError {
+    ApiError::new(
+        crate::api::error::codes::PERMISSION_DENIED,
+        "permission_denied",
+        format!(
+            "{operation} requires owner authority; approval does not transfer identity, so the owner must run it separately"
+        ),
+    )
+    .with_details(json!({ "owner_only": true, "operation": operation }))
+}
+
+fn approval_decision_owner_only() -> ApiError {
+    ApiError::new(
+        crate::api::error::codes::PERMISSION_DENIED,
+        "permission_denied",
+        "approval and adapter permission decisions are owner-executed and cannot be requested",
+    )
+    .with_details(json!({
+        "owner_only": true,
+        "requestable": false,
+        "decision_operation": true
+    }))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct HostLock {
     instance: String,
@@ -537,14 +561,22 @@ impl ApiServer {
         &self.approvals
     }
 
-    fn approval_identity(&self, caller: &Caller) -> Option<(ThreadId, String)> {
-        let Caller::Parent { thread, grant } = caller else {
-            return None;
-        };
-        let grant = self.parent_grants.get(*thread, grant)?;
-        // Requester identity is the chat's agent identity; revisit this if a
-        // chat can hold several credentials.
-        Some((*thread, grant.agent.as_str().into_owned()))
+    fn approval_identity(&self, caller: &Caller) -> Option<(Option<ThreadId>, String)> {
+        match caller {
+            Caller::Parent { thread, grant } => {
+                let grant = self.parent_grants.get(*thread, grant)?;
+                // Requester identity is the chat's agent identity; revisit
+                // this if a chat can hold several credentials.
+                Some((Some(*thread), grant.agent.as_str().into_owned()))
+            }
+            Caller::Agent { grant, .. } => {
+                let grant = self.grants.get(grant)?;
+                grant
+                    .active(unix_now())
+                    .then(|| (None, format!("terminal:{}", grant.id)))
+            }
+            Caller::Owner { .. } => None,
+        }
     }
 
     fn approval_attempt(
@@ -611,6 +643,156 @@ impl ApiServer {
             }
             (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active)) => Ok(()),
             (ApprovalStatus::Approved, None) => Err(ApiError::permission_denied()),
+        }
+    }
+
+    fn operation_approval_attempt(
+        &self,
+        caller: &Caller,
+        spec: &OperationSpec,
+        params: &Params,
+    ) -> Result<ApprovalAttempt, ApiError> {
+        let capability = catalog::requestable_capability(spec.id)
+            .ok_or_else(|| ApiError::permission_denied_by_rule("approval capability", spec.id))?;
+        let owning_thread = self
+            .approval_identity(caller)
+            .and_then(|(thread, _)| thread);
+
+        let (target, scope) = if matches!(capability, "threads.create" | "workspace.set") {
+            let workspace = canonical_workspace_param(params.required_str("workspace")?)?;
+            if !workspace.is_dir() {
+                return Err(ApiError::invalid_params(
+                    "workspace must be an existing directory",
+                ));
+            }
+            (
+                owning_thread.map_or_else(|| "profile".to_owned(), |id| id.get().to_string()),
+                workspace_scope(&workspace)?,
+            )
+        } else if let Some(contribution) = params.get("contribution").and_then(Value::as_str) {
+            (
+                format!(
+                    "{}:{contribution}",
+                    params
+                        .get("plugin")
+                        .and_then(Value::as_str)
+                        .unwrap_or("plugin")
+                ),
+                "contribution".to_owned(),
+            )
+        } else if let Some(caller) = params.get("caller").and_then(Value::as_str) {
+            (caller.to_owned(), "agent".to_owned())
+        } else if let Some(thread) = params.get("thread").and_then(Value::as_u64) {
+            (thread.to_string(), "thread".to_owned())
+        } else if let Some(agent) = params.get("agent").and_then(Value::as_str) {
+            (agent.to_owned(), "agent".to_owned())
+        } else if let Some(plugin) = params.get("plugin").and_then(Value::as_str) {
+            (plugin.to_owned(), "plugin".to_owned())
+        } else if let Some(view) = params.get("view").and_then(Value::as_str) {
+            (view.to_owned(), "view".to_owned())
+        } else if let Some(source) = params.get("source").and_then(Value::as_str) {
+            (source.to_owned(), "plugin".to_owned())
+        } else if let Some(request) = params.get("request_id").and_then(Value::as_str) {
+            (request.to_owned(), "profile".to_owned())
+        } else {
+            ("profile".to_owned(), "profile".to_owned())
+        };
+
+        let reason = format!("Request access to {} on {target}.", spec.id);
+        self.approval_attempt(caller, capability.to_owned(), target, scope, reason)
+    }
+
+    fn require_operation_authority(
+        &self,
+        caller: &Caller,
+        spec: &OperationSpec,
+        params: &Params,
+    ) -> Result<(), ApiError> {
+        if caller.is_owner() {
+            return Ok(());
+        }
+        if matches!(
+            spec.id,
+            "permissions.approve" | "permissions.deny" | "permissions.resolve"
+        ) {
+            return Err(approval_decision_owner_only());
+        }
+        if spec.id == "events.unsubscribe" {
+            return Ok(());
+        }
+        let attempt = self.operation_approval_attempt(caller, spec, params)?;
+        if self.approvals.allows(&attempt) {
+            return if spec.owner_only {
+                Err(owner_action_required(spec.id))
+            } else {
+                Ok(())
+            };
+        }
+
+        let policy_allows = self.grants.policy_allows(spec.id);
+        let policy_explicitly_allows = self.grants.policy_explicitly_allows(spec.id);
+        let individually_allowed = match caller {
+            Caller::Parent { thread, grant } => {
+                self.parent_manual_allows(*thread, grant, spec)
+                    || spec.id == "threads.list"
+                    || subagents::parent_operation(spec)
+            }
+            Caller::Agent { grant, .. } => self.grants.get(grant).is_some_and(|grant| {
+                grant.allows(spec.id, spec.group, spec.owner_only, unix_now())
+            }),
+            Caller::Owner { .. } => true,
+        };
+        if !spec.owner_only && (policy_explicitly_allows || (policy_allows && individually_allowed))
+        {
+            return Ok(());
+        }
+
+        if let Some(request) = self.approvals.request_for_binding(&attempt) {
+            match (request.status, request.grant_status) {
+                (ApprovalStatus::Pending, _) => {
+                    return Err(ApiError::permission_request_pending(&request.id));
+                }
+                (ApprovalStatus::Denied, _) => {
+                    return Err(ApiError::permission_request_denied(&request.id));
+                }
+                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Revoked)) => {
+                    return Err(ApiError::grant_revoked(
+                        &request.id,
+                        request.grant_id.as_deref().unwrap_or(""),
+                    ));
+                }
+                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Invalidated))
+                | (ApprovalStatus::Approved, None) => {}
+                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active)) => {
+                    return if spec.owner_only {
+                        Err(owner_action_required(spec.id))
+                    } else {
+                        Ok(())
+                    };
+                }
+            }
+        }
+
+        let (request, _) = self
+            .approvals
+            .request(attempt)
+            .map_err(approval_api_error)?;
+        match (request.status, request.grant_status) {
+            (ApprovalStatus::Pending, _) => Err(ApiError::permission_request_pending(&request.id)),
+            (ApprovalStatus::Denied, _) => Err(ApiError::permission_request_denied(&request.id)),
+            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Revoked)) => Err(
+                ApiError::grant_revoked(&request.id, request.grant_id.as_deref().unwrap_or("")),
+            ),
+            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Invalidated) | None) => {
+                Err(ApiError::permission_request_pending(&request.id))
+            }
+            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active)) => {
+                if spec.owner_only {
+                    Err(owner_action_required(spec.id))
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -775,13 +957,38 @@ impl ApiServer {
         if self.approvals.allows(&attempt) {
             return true;
         }
-        if self.approvals.request_for_binding(&attempt).is_some() {
-            return false;
-        }
         let policy_allows = self.grants.policy_allows("events.subscribe");
         self.chat_target_in_scope(controller, *thread, target)
             && policy_allows
             && in_scope_auto_allowed("events.subscribe")
+    }
+
+    fn global_event_authorized(&self, caller: &Caller, manual: bool) -> bool {
+        let Some(spec) = catalog::operation("events.subscribe") else {
+            return false;
+        };
+        let Ok(attempt) =
+            self.operation_approval_attempt(caller, &spec, &Params { value: json!({}) })
+        else {
+            return false;
+        };
+        if self.approvals.allows(&attempt) {
+            return true;
+        }
+        match caller {
+            Caller::Parent { .. } => {
+                self.grants.policy_explicitly_allows("events.subscribe")
+                    || (manual && self.grants.policy_allows("events.subscribe"))
+            }
+            Caller::Agent { grant, .. } => {
+                self.grants.policy_explicitly_allows("events.subscribe")
+                    || self.grants.get(grant).is_some_and(|grant| {
+                        grant.allows("events.subscribe", "events", false, unix_now())
+                            && self.grants.policy_allows("events.subscribe")
+                    })
+            }
+            Caller::Owner { .. } => true,
+        }
     }
 
     fn require_transcript_access(
@@ -1344,14 +1551,19 @@ impl ApiServer {
                             first_scope_error.get_or_insert(error);
                         }
                     }
-                } else if manual {
-                    if !self.grants.policy_allows("events.subscribe") {
-                        return Err(ApiError::permission_denied_by_rule(
-                            "profile allowlist",
-                            "events.subscribe",
-                        ));
+                } else {
+                    match self.require_operation_authority(
+                        &caller,
+                        spec,
+                        &Params { value: json!({}) },
+                    ) {
+                        Ok(()) => {
+                            authorized.insert(scope.clone());
+                        }
+                        Err(error) => {
+                            first_scope_error.get_or_insert(error);
+                        }
                     }
-                    authorized.insert(scope.clone());
                 }
             }
             if authorized.is_empty()
@@ -1371,6 +1583,37 @@ impl ApiServer {
         } else {
             false
         };
+        if matches!(caller, Caller::Agent { .. }) {
+            let mut authorized = BTreeSet::new();
+            let mut first_scope_error = None;
+            for scope in &scopes {
+                let params = parse_event_thread_scope(scope)?
+                    .map(|thread| json!({"thread": thread.get()}))
+                    .unwrap_or_else(|| json!({}));
+                match self.require_operation_authority(&caller, spec, &Params { value: params }) {
+                    Ok(()) => {
+                        authorized.insert(scope.clone());
+                    }
+                    Err(error) => {
+                        first_scope_error.get_or_insert(error);
+                    }
+                }
+            }
+            if authorized.is_empty()
+                && let Some(error) = first_scope_error
+            {
+                return Err(error);
+            }
+            let allowed = authorized.into_iter().collect::<Vec<_>>();
+            return self.subscribe_authorized(
+                index,
+                params,
+                controller,
+                &allowed,
+                parent_scope,
+                manual_events,
+            );
+        }
         self.subscribe_authorized(
             index,
             params,
@@ -1542,34 +1785,8 @@ impl ApiServer {
 
     fn authorize(&self, caller: &Caller, operation: &str) -> Result<OperationSpec, ApiError> {
         let spec = catalog::operation(operation).ok_or_else(ApiError::method_not_found)?;
-        if spec.owner_only && !caller.is_owner() {
-            return Err(ApiError::permission_denied());
-        }
         if let Caller::Parent { thread, grant } = caller {
             if self.parent_grants.get(*thread, grant).is_none() {
-                return Err(ApiError::no_standing_grant());
-            }
-            if matches!(
-                spec.id,
-                "permissions.request" | "permissions.requests" | "permissions.status"
-            ) {
-                return Ok(spec);
-            }
-            if catalog::chat_authority_capability(spec.id).is_some() {
-                return Ok(spec);
-            }
-            if !self.grants.policy_allows(spec.id) {
-                return Err(ApiError::permission_denied_by_rule(
-                    "profile allowlist",
-                    spec.id,
-                ));
-            }
-            if spec.id == "threads.list" {
-                return Ok(spec);
-            }
-            if !(subagents::parent_operation(&spec)
-                || self.parent_manual_allows(*thread, grant, &spec))
-            {
                 return Err(ApiError::no_standing_grant());
             }
             return Ok(spec);
@@ -1581,14 +1798,8 @@ impl ApiServer {
             let Some(grant) = self.grants.get(grant) else {
                 return Err(ApiError::no_standing_grant());
             };
-            if !grant.allows(spec.id, spec.group, spec.owner_only, unix_now()) {
+            if !grant.active(unix_now()) {
                 return Err(ApiError::no_standing_grant());
-            }
-            if !self.grants.policy_allows(spec.id) {
-                return Err(ApiError::permission_denied_by_rule(
-                    "profile allowlist",
-                    spec.id,
-                ));
             }
         }
         Ok(spec)
@@ -1620,13 +1831,33 @@ impl ApiServer {
                 .filter(|scope| {
                     if let Ok(Some(id)) = parse_event_thread_scope(scope) {
                         self.chat_target_authorized(&caller, id, "events.subscribe", controller)
-                    } else if manual_events
-                        && self.grants.policy_allows("events.subscribe")
-                        && let Caller::Parent { thread, grant } = &caller
-                    {
-                        self.parent_manual_allows(*thread, grant, &_spec)
                     } else {
-                        false
+                        self.global_event_authorized(&caller, manual_events)
+                    }
+                })
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if let Some(peer) = self.peers.get_mut(index) {
+                peer.subscriptions = authorized.clone();
+            }
+            return !authorized.is_empty();
+        }
+        if matches!(caller, Caller::Agent { .. }) {
+            let authorized = subscriptions
+                .iter()
+                .filter(|scope| {
+                    if let Ok(Some(target)) = parse_event_thread_scope(scope) {
+                        self.approval_attempt(
+                            &caller,
+                            "events.subscribe".into(),
+                            target.get().to_string(),
+                            "thread".into(),
+                            format!("Subscribe to thread {} events.", target.get()),
+                        )
+                        .is_ok_and(|attempt| self.approvals.allows(&attempt))
+                            || self.global_event_authorized(&caller, false)
+                    } else {
+                        self.global_event_authorized(&caller, false)
                     }
                 })
                 .cloned()
@@ -1671,14 +1902,23 @@ impl ApiServer {
         let spec = self.authorize(caller, method)?;
         let params = Params::new(params)?;
         params.validate(&spec)?;
+        let parent_chat_operation = matches!(caller, Caller::Parent { .. })
+            && catalog::chat_authority_capability(spec.id).is_some();
+        let approval_lifecycle_read = matches!(
+            spec.id,
+            "permissions.request" | "permissions.requests" | "permissions.status"
+        );
+        if !parent_chat_operation && !approval_lifecycle_read {
+            self.require_operation_authority(caller, &spec, &params)?;
+        }
         if let Caller::Parent {
             thread: caller_thread,
             ..
         } = caller
         {
             let Some(_capability) = catalog::chat_authority_capability(spec.id) else {
-                // Non-targeted metadata routes are still governed by the
-                // profile allowlist in authorize().
+                // Non-targeted routes still pass through the shared operation
+                // authority and approval evaluator above.
                 return self.dispatch_authorized(caller, spec, params, controller);
             };
             if spec.id == "threads.create" {
@@ -2318,16 +2558,8 @@ impl ApiServer {
             }
             "permissions.request" => {
                 let target = params.required_str("target")?;
-                let _target_id = target
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|id| *id > 0 && id.to_string() == target)
-                    .map(ThreadId::new)
-                    .ok_or_else(|| {
-                        ApiError::invalid_params("target must be a canonical thread ID")
-                    })?;
                 let requested_capability = params.required_str("capability")?;
-                let capability = catalog::chat_authority_capability(requested_capability)
+                let capability = catalog::requestable_capability(requested_capability)
                     .ok_or_else(|| {
                         ApiError::invalid_params(format!(
                             "approval capability {requested_capability} is not supported"
@@ -2352,7 +2584,7 @@ impl ApiServer {
                     .approval_identity(caller)
                     .ok_or_else(ApiError::permission_denied)?;
                 Ok(json!({
-                    "requests": self.approvals.requests_for(owning_thread, &requester)
+                    "requests": self.approvals.requests_for_identity(owning_thread, &requester)
                 }))
             }
             "permissions.status" => {
@@ -3393,6 +3625,26 @@ fn preferences_json(controller: &Controller) -> Value {
 
 fn terminal_policy_json(allow: &[String]) -> Value {
     let allowed = allow.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    let entries = catalog::operations()
+        .into_iter()
+        .map(|operation| {
+            let policy_allows = allowed.contains(operation.id);
+            let default_deny = operation.owner_only || !policy_allows;
+            json!({
+                "id": operation.id,
+                "group": operation.group,
+                "owner_only": operation.owner_only,
+                "requestable": catalog::requestable_capability(operation.id).is_some(),
+                "allowed": policy_allows && !operation.owner_only,
+                "default_deny": default_deny
+            })
+        })
+        .collect::<Vec<_>>();
+    let default_deny = entries
+        .iter()
+        .filter(|entry| entry["default_deny"] == true)
+        .cloned()
+        .collect::<Vec<_>>();
     let groups = catalog::grantable_groups()
         .into_iter()
         .map(|group| {
@@ -3425,7 +3677,9 @@ fn terminal_policy_json(allow: &[String]) -> Value {
         .collect::<Vec<_>>();
     json!({
         "allow": allow,
-        "groups": groups
+        "groups": groups,
+        "entries": entries,
+        "default_deny": default_deny
     })
 }
 
@@ -3474,6 +3728,46 @@ mod tests {
             thread,
             grant: grant.id,
         }
+    }
+
+    #[test]
+    fn approval_bindings_prefer_contributions_and_grant_callers() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("approval-binding-priority-")
+            .tempdir_in(root)
+            .unwrap();
+        let server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        let caller = chat_caller(&server, ThreadId::new(41), AgentId::OpenCode);
+
+        let invoke = catalog::operation("plugins.invoke").unwrap();
+        let invoke_params = Params::new(json!({
+            "plugin": "dev.example.notes",
+            "contribution": "lookup",
+            "kind": "tool",
+            "input": {}
+        }))
+        .unwrap();
+        let invoke_attempt = server
+            .operation_approval_attempt(&caller, &invoke, &invoke_params)
+            .unwrap();
+        assert_eq!(invoke_attempt.target, "dev.example.notes:lookup");
+        assert_eq!(invoke_attempt.scope, "contribution");
+
+        let issue = catalog::operation("grant.issue").unwrap();
+        let issue_params = Params::new(json!({
+            "caller": "release-bot",
+            "agent": "opencode",
+            "allow": ["threads.list"]
+        }))
+        .unwrap();
+        let issue_attempt = server
+            .operation_approval_attempt(&caller, &issue, &issue_params)
+            .unwrap();
+        assert_eq!(issue_attempt.target, "release-bot");
+        assert_eq!(issue_attempt.scope, "agent");
+        assert!(server.approvals().pending().is_empty());
     }
 
     #[test]
@@ -3540,7 +3834,7 @@ mod tests {
         assert_eq!(pending.machine, "permission_request_pending");
         let request_id = pending.details["request_id"].as_str().unwrap();
         let request = server.approvals().request_record(request_id).unwrap();
-        assert_eq!(request.owning_thread, subchat_caller_id);
+        assert_eq!(request.owning_thread, Some(subchat_caller_id));
         assert_eq!(request.capability, "threads.stop");
         assert_eq!(request.target, subchat_target.get().to_string());
 
@@ -3689,7 +3983,7 @@ mod tests {
                 .request_record(child_request_id)
                 .unwrap()
                 .owning_thread,
-            agent_created
+            Some(agent_created)
         );
         controller.shutdown();
     }
@@ -4805,18 +5099,19 @@ mod tests {
         let owner = Caller::Owner {
             client: "owner".into(),
         };
-        assert_eq!(
-            server
-                .dispatch(
-                    &caller,
-                    "permissions.approve",
-                    json!({ "request_id": pending_id, "scope": "thread" }),
-                    &mut controller,
-                )
-                .unwrap_err()
-                .machine,
-            "permission_denied"
-        );
+        let audit_before_decision = server.approvals().events();
+        let self_approval = server
+            .dispatch(
+                &caller,
+                "permissions.approve",
+                json!({ "request_id": pending_id, "scope": "thread" }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(self_approval.machine, "permission_denied");
+        assert!(self_approval.message.contains("cannot be requested"));
+        assert_eq!(server.approvals().pending().len(), 1);
+        assert_eq!(server.approvals().events(), audit_before_decision);
         let approved = server
             .dispatch(
                 &owner,

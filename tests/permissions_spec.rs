@@ -455,17 +455,39 @@ fn blocked_read_creates_one_request_and_approval_grants_exact_scope() {
         agent_view.json
     );
 
-    // The agent cannot decide its own request.
-    for verb in ["approve", "deny"] {
-        let attempt = agent.call(&format!("permissions {verb} {id} --scope thread"));
-        assert_eq!(attempt.code, Some(4), "{verb} by an agent exits 4");
+    // The agent cannot decide its own request. Decisions are the exception to
+    // requestable owner-only operations: requesting a decision is circular, so
+    // approve, deny and resolve are denied outright and create no request.
+    let audit_before_decisions = host.audit();
+    let decisions = [
+        format!("permissions approve {id} --scope thread"),
+        format!("permissions deny {id} --scope thread"),
+        format!("call permissions.resolve '{{\"thread\":{chat},\"permission\":1,\"choice\":0}}'"),
+    ];
+    for decision in decisions {
+        let attempt = agent.call(&decision);
+        assert_eq!(
+            attempt.code,
+            Some(4),
+            "a decision by an agent exits 4: {decision}"
+        );
         assert_eq!(
             error_code(&attempt),
             "permission_denied",
-            "{verb} by an agent is denied: {}",
+            "a decision by an agent is denied: {decision} -> {}",
             attempt.json
         );
     }
+    assert_eq!(host.pending().len(), 1, "no decision request was created");
+    assert_eq!(
+        host.audit(),
+        audit_before_decisions,
+        "decision attempts create no approval audit events"
+    );
+    assert_eq!(
+        owner_json(&host.profile, &["permissions", "status", &id])["request"]["status"],
+        "pending"
+    );
 
     // Owner approval grants exactly the requested capability/target/scope.
     let approved = host.approve(&id, "thread");
@@ -490,6 +512,8 @@ fn blocked_read_creates_one_request_and_approval_grants_exact_scope() {
 
     // threads.read accepts only the thread scope; anything else is a usage error
     // and must not create a request.
+    let pending_before_bad_scope = host.pending();
+    let audit_before_bad_scope = host.audit();
     let bad_scope = agent.call(&format!(
         "permissions request --capability threads.read --target {target} --scope workspace --reason 'broader scope'"
     ));
@@ -500,9 +524,15 @@ fn blocked_read_creates_one_request_and_approval_grants_exact_scope() {
         bad_scope.json
     );
     assert_eq!(error_code(&bad_scope), "invalid_argument");
-    assert!(
-        host.pending().is_empty(),
+    assert_eq!(
+        host.pending(),
+        pending_before_bad_scope,
         "a rejected scope must not create a request"
+    );
+    assert_eq!(
+        host.audit(),
+        audit_before_bad_scope,
+        "a rejected scope must not add an audit event"
     );
 
     let grants = host.grants();

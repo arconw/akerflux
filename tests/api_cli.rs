@@ -334,6 +334,21 @@ fn host_cli_catalog_preferences_grants_events_and_profile_ownership() {
             .iter()
             .any(|operation| { operation["id"] == "agents.check" && operation["async"] == true })
     );
+    for decision in [
+        "permissions.approve",
+        "permissions.deny",
+        "permissions.resolve",
+    ] {
+        let operation = operations
+            .iter()
+            .find(|operation| operation["id"] == decision)
+            .unwrap_or_else(|| panic!("catalog includes {decision}"));
+        assert_eq!(operation["requestable"], false);
+        assert!(
+            operation.get("default_deny").is_none(),
+            "the catalog does not mislabel owner-only state as default deny"
+        );
+    }
     assert!(
         catalog["groups"]
             .as_array()
@@ -463,8 +478,9 @@ fn host_cli_catalog_preferences_grants_events_and_profile_ownership() {
 
     let denied = cli_failure(&profile, Some(&token_a), &["agents", "list"]);
     assert_eq!(denied.0, 4);
-    assert_eq!(denied.1["error"]["code"], "permission_denied");
-    assert!(denied.2.to_lowercase().contains("permission denied"));
+    assert_eq!(denied.1["error"]["code"], "permission_request_pending");
+    assert!(denied.1["error"]["request_id"].is_string());
+    assert!(denied.2.to_lowercase().contains("approval is pending"));
 
     let generic = cli_failure(
         &profile,
@@ -476,14 +492,14 @@ fn host_cli_catalog_preferences_grants_events_and_profile_ownership() {
         ],
     );
     assert_eq!(generic.0, 4);
-    assert_eq!(generic.1["error"]["code"], "permission_denied");
+    assert_eq!(generic.1["error"]["code"], "permission_request_pending");
     let still_ember = cli_json(&profile, None, &["preferences", "get"]);
     assert_eq!(still_ember["preferences"]["theme"], "ember");
 
     let (token_b, _) = issue_token(&profile, "agent-b", &["agents.list"]);
     let isolated = cli_failure(&profile, Some(&token_b), &["threads", "list"]);
     assert_eq!(isolated.0, 4);
-    assert_eq!(isolated.1["error"]["code"], "permission_denied");
+    assert_eq!(isolated.1["error"]["code"], "permission_request_pending");
 
     let mut replay = Watch::start(&profile, &["--scope", "threads", "--last-seq", "0"]);
     let replay_result = replay.next();
@@ -555,7 +571,10 @@ fn host_cli_catalog_preferences_grants_events_and_profile_ownership() {
         &["events", "watch", "--scope", "threads"],
     );
     assert_eq!(denied_subscribe.0, 4);
-    assert_eq!(denied_subscribe.1["error"]["code"], "permission_denied");
+    assert_eq!(
+        denied_subscribe.1["error"]["code"],
+        "permission_request_pending"
+    );
 
     let mut resync_watch = Watch::start(
         &profile,
@@ -696,8 +715,29 @@ fn cli_requires_explicit_owner_and_agent_context_cannot_escalate() {
         .expect("run owner-only CLI as agent");
     assert_eq!(owner_only.status.code(), Some(4));
     let owner_only: Value =
-        serde_json::from_slice(&owner_only.stdout).expect("owner-only denial JSON");
-    assert_eq!(owner_only["error"]["code"], "permission_denied");
+        serde_json::from_slice(&owner_only.stdout).expect("owner-only approval JSON");
+    assert_eq!(owner_only["error"]["code"], "permission_request_pending");
+    assert!(owner_only["error"]["request_id"].is_string());
+
+    let pending_before_resolve =
+        cli_json(&profile, None, &["permissions", "pending"])["requests"].clone();
+    let (resolve_code, resolve_error, _) = cli_failure(
+        &profile,
+        Some(&token),
+        &["permissions", "resolve", "1", "1", "--choice", "0"],
+    );
+    assert_eq!(resolve_code, 4);
+    assert_eq!(resolve_error["error"]["code"], "permission_denied");
+    assert!(
+        resolve_error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("cannot be requested"))
+    );
+    assert_eq!(
+        cli_json(&profile, None, &["permissions", "pending"])["requests"],
+        pending_before_resolve,
+        "an agent cannot request permission to resolve permissions"
+    );
 
     let agent_host_start = Command::new(BIN)
         .arg("--profile")

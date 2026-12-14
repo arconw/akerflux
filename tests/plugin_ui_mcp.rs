@@ -5,7 +5,7 @@
 use akerflux::acp::Launch;
 use akerflux::agents::AgentId;
 use akerflux::app::{Controller, LaunchProvider};
-use akerflux::store::Store;
+use akerflux::store::{AgentSetting, AgentSettings, PersistedState, Store, UiSettings};
 use akerflux::ui::{AgentConfig, AppBridge, AppWindow};
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, ReadResourceRequestParams};
@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use slint::{Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -393,7 +394,9 @@ async fn standard_mcp_client_sees_policy_tools_resources_and_dynamic_plugins() {
 
     let transport =
         TokioChildProcess::new(tokio::process::Command::new(BIN).configure(|command| {
-            command.args(["mcp", "serve", "--profile"]).arg(&profile);
+            command
+                .args(["--owner", "mcp", "serve", "--profile"])
+                .arg(&profile);
         }))
         .expect("spawn MCP server");
     let client = ().serve(transport).await.expect("MCP initialize");
@@ -614,7 +617,9 @@ async fn plugin_tool_names_are_not_retargeted_after_disable() {
 
     let transport =
         TokioChildProcess::new(tokio::process::Command::new(BIN).configure(|command| {
-            command.args(["mcp", "serve", "--profile"]).arg(&profile);
+            command
+                .args(["--owner", "mcp", "serve", "--profile"])
+                .arg(&profile);
         }))
         .expect("spawn MCP server");
     let client = ().serve(transport).await.expect("MCP initialize");
@@ -687,6 +692,8 @@ fn mcp_serve_keeps_stdout_clean_when_startup_fails() {
         .arg("--profile")
         .arg(&profile)
         .args(["mcp", "serve"])
+        .env_remove("AKERFLUX_CALLER")
+        .env_remove("AKERFLUX_GRANT")
         .output()
         .expect("run mcp serve without a host");
     assert_eq!(output.status.code(), Some(1));
@@ -695,7 +702,125 @@ fn mcp_serve_keeps_stdout_clean_when_startup_fails() {
         "stdout belongs to the MCP transport: {}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("host"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("AKERFLUX_GRANT"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_uses_an_inherited_chat_grant_when_caller_marker_is_unset() {
+    let scratch = scratch();
+    let root = scratch.path();
+    let profile = root.join("profile");
+    let owner_workspace = root.join("owner-workspace");
+    let outside_workspace = root.join("outside-workspace");
+    fs::create_dir_all(&profile).expect("profile");
+    fs::create_dir_all(&owner_workspace).expect("owner workspace");
+    fs::create_dir_all(&outside_workspace).expect("outside workspace");
+
+    let token_path = root.join("chat-grant");
+    let wrapper = root.join("agent-wrapper.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\numask 077\nprintf '%s' \"$AKERFLUX_GRANT\" > '{}'\nunset AKERFLUX_CALLER\nexec '{}' --mode cancel \"$@\"\n",
+            token_path.display(),
+            ACP_FIXTURE
+        ),
+    )
+    .expect("agent wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).expect("wrapper mode");
+
+    let mut state = PersistedState::empty(UiSettings::default());
+    state.agents = AgentSettings {
+        agents: vec![AgentSetting {
+            id: "opencode".into(),
+            enabled: true,
+            command: wrapper.display().to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    Store::new(profile.join("state.json"))
+        .save(&state)
+        .expect("agent state");
+
+    let host = HostProcess::start(&profile);
+    let parent = cli_json(
+        &profile,
+        &[
+            "threads",
+            "create",
+            "opencode",
+            owner_workspace.to_str().expect("owner workspace path"),
+        ],
+    )["thread"]["id"]
+        .as_u64()
+        .expect("parent chat ID");
+    cli_json(
+        &profile,
+        &["threads", "send", &parent.to_string(), "start the agent"],
+    );
+    let chat_grant = wait_for_file(&token_path);
+    assert!(!chat_grant.is_empty(), "the chat credential was injected");
+
+    let target = cli_json(
+        &profile,
+        &[
+            "threads",
+            "create",
+            "opencode",
+            outside_workspace.to_str().expect("outside workspace path"),
+        ],
+    )["thread"]["id"]
+        .as_u64()
+        .expect("outside chat ID");
+    fs::write(
+        profile.join("mcp.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "enabled": true,
+            "allow": ["catalog.list"],
+            "plugin_tools": false,
+            "resources": true
+        }))
+        .expect("MCP exposure policy"),
+    )
+    .expect("write MCP exposure policy");
+
+    let transport =
+        TokioChildProcess::new(tokio::process::Command::new(BIN).configure(|command| {
+            command
+                .args(["mcp", "serve", "--profile"])
+                .arg(&profile)
+                .env("AKERFLUX_GRANT", &chat_grant)
+                .env_remove("AKERFLUX_CALLER");
+        }))
+        .expect("spawn grant-authenticated MCP server");
+    let client = ().serve(transport).await.expect("MCP initialize");
+    let mut arguments = Map::new();
+    arguments.insert("thread".into(), json!(target));
+    let response = client
+        .call_tool(CallToolRequestParams::new("threads.read").with_arguments(arguments))
+        .await
+        .expect("unlisted operation reaches the host");
+    let error = response
+        .structured_content
+        .as_ref()
+        .expect("structured host error");
+    assert_eq!(error["code"], "permission_request_pending");
+    let request_id = error["request_id"].as_str().expect("pending request ID");
+
+    let requests = cli_json(&profile, &["permissions", "pending"])["requests"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let request = requests
+        .iter()
+        .find(|request| request["id"] == request_id)
+        .unwrap_or_else(|| panic!("the host recorded the MCP request: {requests:?}"));
+    assert_eq!(request["owning_thread"].as_u64(), Some(parent));
+    assert_eq!(request["requester"], "opencode");
+    client.cancel().await.expect("MCP shutdown");
+    drop(host);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -729,7 +854,9 @@ async fn mcp_thread_resources_follow_the_operation_policy() {
     .expect("write MCP policy");
     let transport =
         TokioChildProcess::new(tokio::process::Command::new(BIN).configure(|command| {
-            command.args(["mcp", "serve", "--profile"]).arg(&profile);
+            command
+                .args(["--owner", "mcp", "serve", "--profile"])
+                .arg(&profile);
         }))
         .expect("spawn MCP server");
     let client = ().serve(transport).await.expect("MCP initialize");
@@ -754,6 +881,18 @@ fn mcp_policy_cli_reports_the_profile_policy() {
     let scratch = scratch();
     let profile = scratch.path().join("profile");
     fs::create_dir_all(&profile).expect("profile");
+    fs::write(
+        profile.join("mcp.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "enabled": true,
+            "allow": ["threads.*", "plugins.*"],
+            "plugin_tools": false,
+            "resources": true
+        }))
+        .expect("MCP exposure policy"),
+    )
+    .expect("write MCP policy");
     let output = Command::new(BIN)
         .arg("--json")
         .arg("--profile")
@@ -764,11 +903,13 @@ fn mcp_policy_cli_reports_the_profile_policy() {
     assert!(output.status.success());
     let value: Value = serde_json::from_slice(&output.stdout).expect("policy JSON");
     assert_eq!(value["policy"]["version"], 1);
-    assert!(
-        value["policy"]["allow"]
-            .as_array()
-            .is_some_and(|allow| allow.iter().any(|entry| entry == "plugins.list"))
-    );
+    let allow = value["policy"]["allow"]
+        .as_array()
+        .expect("resolved MCP allow list");
+    assert!(allow.iter().any(|entry| entry == "plugins.list"));
+    assert!(allow.iter().any(|entry| entry == "threads.read"));
+    assert!(!allow.iter().any(|entry| entry == "threads.*"));
+    assert!(value["not_exposed"].is_array());
 }
 
 #[test]

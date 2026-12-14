@@ -4,7 +4,7 @@ pub(super) fn parent_operation(spec: &OperationSpec) -> bool {
     spec.group == "subagents"
         || matches!(
             spec.id,
-            "system.version" | "catalog.list" | "events.subscribe" | "events.unsubscribe"
+            "system.version" | "catalog.list" | "events.unsubscribe"
         )
 }
 

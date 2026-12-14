@@ -63,7 +63,12 @@ impl CliError {
     }
 
     fn from_rpc(failure: RpcFailure) -> Self {
-        if failure.is_permission_denied() {
+        let non_requestable_decision = failure.data.as_deref().is_some_and(|details| {
+            details["decision_operation"] == true && details["requestable"] == false
+        });
+        if non_requestable_decision {
+            Self::Remote(failure)
+        } else if failure.is_permission_denied() {
             Self::Permission
         } else {
             Self::Remote(failure)
@@ -1172,7 +1177,7 @@ fn command_mcp(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
                 return Err(CliError::Usage("mcp serve takes no arguments".into()));
             }
             let profile = resolve_profile(globals)?;
-            if let Err(error) = crate::mcp::serve(&profile) {
+            if let Err(error) = crate::mcp::serve(&profile, globals.owner) {
                 // stdout belongs to the MCP transport; startup diagnostics must
                 // never become a malformed protocol frame.
                 eprintln!("{error}");
@@ -1186,12 +1191,27 @@ fn command_mcp(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
             }
             let profile = resolve_profile(globals)?;
             let path = crate::mcp::McpConfig::path(&profile);
-            let policy = crate::mcp::McpConfig::load(&profile).map_err(CliError::Usage)?;
+            let mut policy = crate::mcp::McpConfig::load(&profile).map_err(CliError::Usage)?;
+            policy.allow = policy
+                .operations()
+                .into_iter()
+                .map(|operation| operation.id.to_owned())
+                .collect();
+            let exposed = policy
+                .allow
+                .iter()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>();
             print_value(
                 globals,
                 "mcp.policy",
                 &json!({
                     "path": path.display().to_string(),
+                    "not_exposed": crate::api::catalog::operations()
+                        .into_iter()
+                        .filter(|operation| !exposed.contains(operation.id))
+                        .map(|operation| operation.id)
+                        .collect::<Vec<_>>(),
                     "policy": policy
                 }),
             );
@@ -1643,6 +1663,16 @@ fn print_value(globals: &Globals, command: &str, value: &Value) {
                     serde_json::to_string_pretty(policy).unwrap_or_default()
                 );
             }
+            if let Some(not_exposed) = value.get("not_exposed").and_then(Value::as_array) {
+                println!(
+                    "not exposed: {}",
+                    not_exposed
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
         }
         "grant.issue" => {
             if let Some(token) = value.get("token").and_then(Value::as_str) {
@@ -1889,6 +1919,15 @@ fn print_terminal_policy(value: &Value) {
             }
         }
     }
+    if let Some(entries) = value.get("default_deny").and_then(Value::as_array) {
+        println!("default-deny entries:");
+        for entry in entries {
+            println!(
+                "  {}",
+                entry.get("id").and_then(Value::as_str).unwrap_or("")
+            );
+        }
+    }
 }
 
 fn json_scalar(value: &Value) -> String {
@@ -2032,6 +2071,7 @@ Examples:
   akerflux --owner --json plugins install /path/to/package --digest <sha256>
   akerflux --owner --json plugins enable dev.example.notes
   akerflux --owner --json mcp policy
+  akerflux --owner mcp serve
   akerflux mcp serve --profile ~/.config/akerflux
   akerflux --owner --json plugins update dev.example.notes /path/to/next \\
       --accept-capabilities

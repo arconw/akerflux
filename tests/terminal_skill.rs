@@ -282,8 +282,8 @@ fn host_cli_terminal_policy_controls_live_agents_and_persists() {
         &["threads", "rename", &thread.to_string(), "must not apply"],
     );
     assert_eq!(denied.0, 4);
-    assert_eq!(denied.1["error"]["code"], "permission_denied");
-    assert!(denied.2.to_lowercase().contains("permission denied"));
+    assert_eq!(denied.1["error"]["code"], "permission_request_pending");
+    assert!(denied.2.to_lowercase().contains("approval is pending"));
     let generic = cli_failure(
         &profile,
         Some(&token),
@@ -294,7 +294,7 @@ fn host_cli_terminal_policy_controls_live_agents_and_persists() {
         ],
     );
     assert_eq!(generic.0, 4);
-    assert_eq!(generic.1["error"]["code"], "permission_denied");
+    assert_eq!(generic.1["error"]["code"], "permission_request_pending");
     let unchanged = cli_json(&profile, None, &["threads", "read", &thread.to_string()]);
     assert_ne!(unchanged["thread"]["title"], "must not apply");
     assert_ne!(unchanged["thread"]["title"], "generic must not apply");
@@ -318,16 +318,19 @@ fn host_cli_terminal_policy_controls_live_agents_and_persists() {
     }
     let deny_all = cli_failure(&profile, Some(&token), &["threads", "list"]);
     assert_eq!(deny_all.0, 4);
-    assert_eq!(deny_all.1["error"]["code"], "permission_denied");
-    assert!(deny_all.2.to_lowercase().contains("permission denied"));
+    assert_eq!(deny_all.1["error"]["code"], "permission_request_pending");
+    assert!(deny_all.2.to_lowercase().contains("approval is pending"));
 
-    // Policy and grant administration stay owner-only.
+    // Policy and grant administration are requestable but remain owner-only.
     let agent_policy = cli_failure(&profile, Some(&token), &["terminal", "policy"]);
     assert_eq!(agent_policy.0, 4);
-    assert_eq!(agent_policy.1["error"]["code"], "permission_denied");
+    assert_eq!(
+        agent_policy.1["error"]["code"],
+        "permission_request_pending"
+    );
     let agent_set = cli_failure(&profile, Some(&token), &["terminal", "set", "--all"]);
     assert_eq!(agent_set.0, 4);
-    assert_eq!(agent_set.1["error"]["code"], "permission_denied");
+    assert_eq!(agent_set.1["error"]["code"], "permission_request_pending");
 
     // Restore one action for the persistence check.
     let mixed = cli_json(&profile, None, &["terminal", "set", "threads.list"]);

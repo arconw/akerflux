@@ -705,29 +705,65 @@ fn owner_and_terminal_gates_are_unchanged_by_authority() {
     host.approve(&request, "thread");
     assert_allowed(&agent.read(target), target, "approved outside read");
 
-    let grant_issue = agent.call("grant issue --caller probe --allow threads.read");
-    assert_eq!(
-        grant_issue.code,
-        Some(4),
-        "owner-only grant issuance stays denied: {}",
-        grant_issue.json
+    // Owner-only operations are requestable, but approval never transfers owner
+    // identity: after approval the agent still cannot perform them.
+    let grant_request = assert_pending(
+        &agent.call("grant issue --caller probe --allow threads.read"),
+        "owner-only grant issuance is requestable",
     );
-    assert_eq!(error_code(&grant_issue), "permission_denied");
-
-    let terminal = agent.call("terminal set --all");
-    assert_eq!(
-        terminal.code,
-        Some(4),
-        "owner-only terminal policy stays denied: {}",
-        terminal.json
+    let terminal_request = assert_pending(
+        &agent.call("terminal set --all"),
+        "owner-only terminal policy is requestable",
     );
-    assert_eq!(error_code(&terminal), "permission_denied");
+    assert_eq!(host.pending().len(), 2, "two owner-only requests");
+    let grant_scope = pending_scope(&host, &grant_request);
+    let terminal_scope = pending_scope(&host, &terminal_request);
+    host.approve(&grant_request, &grant_scope);
+    host.approve(&terminal_request, &terminal_scope);
+    for attempt in [
+        agent.call("grant issue --caller probe --allow threads.read"),
+        agent.call("terminal set --all"),
+    ] {
+        assert_eq!(
+            attempt.code,
+            Some(4),
+            "approval never transfers owner identity: {}",
+            attempt.json
+        );
+        assert_eq!(error_code(&attempt), "permission_denied");
+    }
 
-    // The owner still performs both.
+    // The owner still performs both separately.
+    let owner_grant = owner_json(
+        &host.profile,
+        &[
+            "grant",
+            "issue",
+            "--caller",
+            "probe",
+            "--allow",
+            "threads.read",
+        ],
+    );
+    assert!(owner_grant["grant"]["id"].is_string());
+    owner_json(
+        &host.profile,
+        &[
+            "terminal",
+            "set",
+            "threads.read",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ],
+    );
     let policy = owner_json(&host.profile, &["terminal", "policy"]);
-    assert!(policy["allow"].is_array());
-    let grants = host.grants();
-    assert!(grants.iter().any(|grant| grant["status"] == "active"));
+    assert!(
+        policy["allow"]
+            .as_array()
+            .is_some_and(|allow| allow.iter().any(|value| value == "threads.read")),
+        "the owner still sets the policy: {policy}"
+    );
 }
 
 #[test]
@@ -840,6 +876,8 @@ fn subchat_subagent_routes_follow_authority_and_depth_limit() {
             })
     });
     subchat_agent.wait_ready();
+    let pending_before_depth_check = host.pending();
+    let audit_before_depth_check = host.audit();
 
     // The depth-1 invariant stands: a subchat cannot create a subagent, and
     // approval cannot change that. It is ApiError::invalid_state: exit 5,
@@ -871,15 +909,15 @@ fn subchat_subagent_routes_follow_authority_and_depth_limit() {
         "the message says a subchat cannot create a subagent: {}",
         created.json
     );
-    assert!(
-        host.pending().is_empty(),
-        "the depth limit creates no request: {:?}",
-        host.pending()
+    assert_eq!(
+        host.pending(),
+        pending_before_depth_check,
+        "the depth limit creates no request"
     );
-    assert!(
-        host.audit().is_empty(),
-        "the depth limit records no approval event: {:?}",
-        host.audit()
+    assert_eq!(
+        host.audit(),
+        audit_before_depth_check,
+        "the depth limit records no approval event"
     );
 
     // Untargeted subagent routes work inside the subchat's own context.

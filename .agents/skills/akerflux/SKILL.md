@@ -43,9 +43,13 @@ Do not scrape human-formatted output when the JSON form is available.
   to unrelated processes.
 - Never pass `--owner`, read `owner.token`, or start a competing host.
 - Grant issuance, approval resolution, plugin lifecycle, MCP policy and the
-  terminal policy are owner-only. Do not attempt to grant yourself access.
-- A denial is final for the current task. Report it instead of retrying through
-  another route such as generic `call` or a plugin action.
+  terminal policy remain owner-only. If one is requestable, approval records
+  permission but does not let you execute it; the owner must run it separately.
+- `permissions.approve`, `permissions.deny` and `permissions.resolve` are
+  owner decisions and cannot be requested.
+- ACP-launched MCP inherits the same authenticated chat identity as the CLI.
+  MCP uses an inherited grant regardless of caller marker and fails closed if
+  the grant is missing. Never try another route to get broader authority.
 - The desktop chat controls the adapter's own mode, reasoning, permissions and
   sandbox. This CLI authority covers only Akerflux application operations.
 
@@ -107,21 +111,30 @@ blocking watch with a bounded timeout and close it when the task finishes.
 
 ## Permission and failure handling
 
-An explicit profile allowlist entry for `threads.read` allows the read without a
-prompt. Otherwise, when the chat has no standing grant for that exact thread,
-the first call returns `permission_request_pending` with a `request_id` and no
-thread content. Wait for the owner to decide, then retry the same `threads read`
-command; content is returned after approval, even when the profile allowlist
-omitted the operation. Use `akerflux --json permissions requests` to list
-requests for this chat and `akerflux --json permissions status REQUEST_ID` to
-inspect a known request. An implicit retry after denial returns
-`permission_request_denied`; after revocation it returns `grant_revoked`. These
-outcomes are final unless an explicit `permissions request` reopens the denied
-or revoked binding with a new request ID:
+For any requestable capability, a missing grant or policy entry returns
+`permission_request_pending` with a `request_id` and no protected result. Wait
+for the owner to decide, then retry the same operation. A matching approval
+grant allows that exact capability, target and scope; a profile allowlist miss
+does not override it. Workspace, transcript, terminal and owner gates remain
+separate. An approved owner-only operation still returns `permission_denied`
+with a message that the owner must execute it separately.
+
+Use `akerflux --json permissions requests` to list requests for this chat and
+`akerflux --json permissions status REQUEST_ID` to inspect a known request. An
+implicit retry after denial returns `permission_request_denied`; after
+revocation it returns `grant_revoked`. These outcomes are final unless an
+explicit `permissions request` reopens the denied or revoked binding with a
+new request ID:
 
 ```sh
 akerflux --json permissions request --capability threads.read --target 3 --scope thread --reason "Read thread 3"
 ```
+
+MCP policy controls tool discovery only. A supported operation called
+directly through MCP still reaches the host evaluator and may return
+`permission_request_pending`; `mcp policy` shows the resolved exposed tools.
+The catalog reports which operations are requestable and owner-only, and
+`terminal policy` shows the profile's default-deny entries.
 
 Stable failures look like:
 
@@ -131,9 +144,9 @@ Stable failures look like:
 
 Exit status `4` covers permission denials and approval requests. Exit `2` is an
 argument or usage error, `3` means the host is unavailable, and `5` is an
-operation failure. A missing standing grant is a generic denial, not a named
-rule; only a profile allowlist miss names a rule. Report the decision and wait
-for the owner. Do not retry with owner credentials.
+operation failure. A missing standing grant is generic; explicit configured
+policy denials name the rule. Report the decision and wait for the owner. Do
+not retry with owner credentials.
 
 If the host is unavailable, ask the user to start Akerflux or its headless host.
 Do not start one yourself from an agent context.

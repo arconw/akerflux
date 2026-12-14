@@ -1,4 +1,5 @@
-//! The profile-scoped MCP policy. It is independent from terminal grants.
+//! The profile-scoped MCP tool exposure policy. Runtime authority remains in
+//! the shared host evaluator and approval lifecycle.
 
 use crate::api::Profile;
 use crate::api::catalog;
@@ -37,8 +38,9 @@ fn default_version() -> u32 {
     CONFIG_VERSION
 }
 
-/// Operator policy for the stdio MCP bridge. Owner-only operations are never
-/// accepted even when listed: a tool cannot install plugins or issue grants.
+/// Operator policy for the stdio MCP bridge. Explicitly listing an owner-only
+/// operation exposes it for an approval request; it never transfers owner
+/// identity or lets the agent execute the operation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpConfig {
@@ -100,16 +102,9 @@ impl McpConfig {
             ));
         }
         for pattern in &self.allow {
-            let spec = resolve_pattern(pattern)?;
-            let spec = spec.ok_or_else(|| {
+            let _spec = resolve_pattern(pattern)?.ok_or_else(|| {
                 format!("MCP policy references unknown operation or group {pattern}")
             })?;
-            if spec.owner_only {
-                return Err(format!(
-                    "MCP policy cannot expose owner-only operation {}",
-                    spec.id
-                ));
-            }
         }
         Ok(())
     }
@@ -122,7 +117,7 @@ impl McpConfig {
         let mut operations = Vec::new();
         for pattern in &self.allow {
             for spec in resolve_operations(pattern) {
-                if spec.owner_only || !seen.insert(spec.id) {
+                if !seen.insert(spec.id) {
                     continue;
                 }
                 operations.push(spec);
@@ -150,7 +145,7 @@ fn resolve_pattern(pattern: &str) -> Result<Option<catalog::OperationSpec>, Stri
         }
         return Ok(catalog::operations()
             .into_iter()
-            .find(|spec| spec.group == group && !spec.owner_only));
+            .find(|spec| spec.group == group));
     }
     if let Some(spec) = catalog::operation(pattern) {
         return Ok(Some(spec));
@@ -158,7 +153,7 @@ fn resolve_pattern(pattern: &str) -> Result<Option<catalog::OperationSpec>, Stri
     if catalog::groups().contains(&pattern) {
         return Ok(catalog::operations()
             .into_iter()
-            .find(|spec| spec.group == pattern && !spec.owner_only));
+            .find(|spec| spec.group == pattern));
     }
     Ok(None)
 }
@@ -171,13 +166,10 @@ fn resolve_operations(pattern: &str) -> Vec<catalog::OperationSpec> {
     {
         return catalog::operations()
             .into_iter()
-            .filter(|spec| spec.group == group && !spec.owner_only)
+            .filter(|spec| spec.group == group)
             .collect();
     }
-    catalog::operation(pattern)
-        .filter(|spec| !spec.owner_only)
-        .into_iter()
-        .collect()
+    catalog::operation(pattern).into_iter().collect()
 }
 
 #[cfg(test)]
@@ -185,16 +177,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn owner_only_operations_never_enter_the_policy() {
+    fn explicitly_listed_owner_operations_are_exposed_for_approval() {
         let config = McpConfig {
             allow: vec![
                 "threads.list".into(),
                 "plugins.install".into(),
-                "grant.*".into(),
+                "grants.*".into(),
             ],
             ..McpConfig::default()
         };
-        assert!(config.validate().is_err());
+        assert!(config.validate().is_ok());
+        let ids = config
+            .operations()
+            .into_iter()
+            .map(|operation| operation.id)
+            .collect::<Vec<_>>();
+        assert!(ids.contains(&"plugins.install"));
+        assert!(ids.contains(&"grant.issue"));
 
         let config = McpConfig {
             allow: vec!["threads.*".into()],

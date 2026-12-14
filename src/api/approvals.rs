@@ -14,9 +14,11 @@ const APPROVALS_VERSION: u32 = 1;
 /// is stored separately so credentials from another chat cannot join a request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalAttempt {
-    pub owning_thread: ThreadId,
-    /// The parent credential is per chat, so this stable ACP agent ID names
-    /// the requester. Revisit if a chat can hold several credentials.
+    #[serde(default)]
+    pub owning_thread: Option<ThreadId>,
+    /// Stable authenticated identity for either a chat credential or a
+    /// profile terminal grant. Chat identity is per chat; revisit if a chat
+    /// can hold several credentials.
     pub requester: String,
     pub capability: String,
     pub target: String,
@@ -39,22 +41,14 @@ impl ApprovalAttempt {
                 )));
             }
         }
-        let target = self
-            .target
-            .parse::<u64>()
-            .map_err(|_| ApprovalError::Invalid("target must be a canonical thread ID".into()))?;
-        if target == 0 || target.to_string() != self.target {
-            return Err(ApprovalError::Invalid(
-                "target must be a canonical thread ID".into(),
-            ));
-        }
         validate_scope(&self.capability, &self.scope)?;
+        validate_target(&self.capability, &self.target, &self.scope)?;
         Ok(())
     }
 }
 
 fn validate_scope(capability: &str, scope: &str) -> Result<(), ApprovalError> {
-    if super::catalog::chat_authority_capability(capability).is_none() {
+    if super::catalog::requestable_capability(capability).is_none() {
         return Err(ApprovalError::Invalid(format!(
             "approval capability {capability} is not supported"
         )));
@@ -79,12 +73,71 @@ fn validate_scope(capability: &str, scope: &str) -> Result<(), ApprovalError> {
         }
         return Ok(());
     }
-    if scope != "thread" {
+    let allowed_scope = match capability {
+        "events.subscribe" if scope == "profile" => "profile",
+        _ if super::catalog::chat_authority_capability(capability).is_some() => "thread",
+        _ => match scope {
+            "profile" | "agent" | "plugin" | "view" | "contribution" | "thread" => scope,
+            _ => {
+                return Err(ApprovalError::Invalid(format!(
+                    "scope {scope} is not allowed for {capability}"
+                )));
+            }
+        },
+    };
+    if scope != allowed_scope {
         return Err(ApprovalError::Invalid(format!(
-            "scope {scope} is not allowed for {capability}; allowed scope: thread"
+            "scope {scope} is not allowed for {capability}; allowed scope: {allowed_scope}"
         )));
     }
     Ok(())
+}
+
+fn validate_target(capability: &str, target: &str, scope: &str) -> Result<(), ApprovalError> {
+    if scope.starts_with("workspace:") {
+        let destination = scope.strip_prefix("workspace:").unwrap_or_default();
+        let path = Path::new(destination);
+        let canonical = path.canonicalize().map_err(|_| {
+            ApprovalError::Invalid(format!(
+                "scope for {capability} must name an existing canonical workspace"
+            ))
+        })?;
+        if destination.is_empty() || !path.is_absolute() || canonical.to_str() != Some(destination)
+        {
+            return Err(ApprovalError::Invalid(format!(
+                "scope for {capability} must use a canonical absolute workspace path"
+            )));
+        }
+        return if target == "profile" {
+            Ok(())
+        } else {
+            validate_thread_target(target)
+        };
+    }
+    match scope {
+        "thread" => validate_thread_target(target),
+        "profile" if valid_resource_key(target) => Ok(()),
+        "agent" | "plugin" | "view" | "contribution" if valid_resource_key(target) => Ok(()),
+        _ => Err(ApprovalError::Invalid(format!(
+            "target is not valid for scope {scope}"
+        ))),
+    }
+}
+
+fn validate_thread_target(target: &str) -> Result<(), ApprovalError> {
+    let id = target
+        .parse::<u64>()
+        .map_err(|_| ApprovalError::Invalid("target must be a canonical thread ID".into()))?;
+    if id == 0 || id.to_string() != target {
+        return Err(ApprovalError::Invalid(
+            "target must be a canonical thread ID".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn valid_resource_key(target: &str) -> bool {
+    !target.is_empty() && target.len() <= 512 && !target.chars().any(char::is_control)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,7 +159,8 @@ pub enum ApprovalGrantStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub id: String,
-    pub owning_thread: ThreadId,
+    #[serde(default)]
+    pub owning_thread: Option<ThreadId>,
     pub requester: String,
     pub capability: String,
     pub target: String,
@@ -497,7 +551,9 @@ impl ApprovalStore {
             .iter()
             .enumerate()
             .filter(|(_, grant)| {
-                grant.status == ApprovalGrantStatus::Active && grant.target == target
+                grant.status == ApprovalGrantStatus::Active
+                    && grant.target == target
+                    && (grant.scope == "thread" || grant.scope.starts_with("workspace:"))
             })
             .map(|(index, grant)| {
                 let request_index = inner
@@ -603,6 +659,15 @@ impl ApprovalStore {
 
     #[must_use]
     pub fn requests_for(&self, owning_thread: ThreadId, requester: &str) -> Vec<ApprovalRequest> {
+        self.requests_for_identity(Some(owning_thread), requester)
+    }
+
+    #[must_use]
+    pub fn requests_for_identity(
+        &self,
+        owning_thread: Option<ThreadId>,
+        requester: &str,
+    ) -> Vec<ApprovalRequest> {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -754,7 +819,7 @@ mod tests {
 
     fn attempt() -> ApprovalAttempt {
         ApprovalAttempt {
-            owning_thread: ThreadId::new(10),
+            owning_thread: Some(ThreadId::new(10)),
             requester: "opencode".into(),
             capability: "threads.read".into(),
             target: "20".into(),

@@ -1,5 +1,5 @@
-//! Standard stdio MCP server that proxies approved operations to the active
-//! Akerflux host. Tool and resource exposure come from the profile policy.
+//! Standard stdio MCP server that proxies operations to the active Akerflux
+//! host. Tool and resource exposure come from the profile policy.
 
 use super::config::McpConfig;
 use crate::api::{Client, Profile, RpcFailure, read_owner_token};
@@ -22,8 +22,20 @@ struct Backend {
 }
 
 impl Backend {
-    fn connect(profile: &Profile) -> Result<Self, String> {
-        let token = read_owner_token(profile).map_err(|error| error.to_string())?;
+    fn connect(profile: &Profile, owner_mode: bool) -> Result<Self, String> {
+        // An inherited credential always wins, regardless of caller markers.
+        // Owner access requires an explicit operator flag and is unavailable
+        // to an ACP agent that has lost its injected chat credential.
+        let token = if let Ok(grant) = std::env::var("AKERFLUX_GRANT") {
+            grant
+        } else if owner_mode && std::env::var("AKERFLUX_CALLER").as_deref() != Ok("agent") {
+            read_owner_token(profile).map_err(|error| error.to_string())?
+        } else {
+            return Err(
+                "MCP requires an inherited AKERFLUX_GRANT or explicit operator --owner mode"
+                    .to_owned(),
+            );
+        };
         let mut client = Client::connect(profile).map_err(|error| error.to_string())?;
         client
             .authenticate(&token)
@@ -70,9 +82,9 @@ impl ServerHandler for AkerfluxMcp {
         )
         .with_server_info(Implementation::new("akerflux", env!("CARGO_PKG_VERSION")))
         .with_instructions(
-            "Akerflux tools proxy approved operations to the active desktop or headless host. \
-             MCP policy is independent from terminal grants; plugin tools appear only while the \
-             plugin is running and opted in.",
+            "Akerflux tools proxy operations to the active desktop or headless host. \
+             MCP policy controls tool exposure; the host applies caller authority and approvals. \
+             Plugin tools appear only while the plugin is running and opted in.",
         )
     }
 
@@ -98,26 +110,23 @@ impl ServerHandler for AkerfluxMcp {
         let tools =
             advertised_tools(&mut state).map_err(|error| McpError::internal_error(error, None))?;
         let name = request.name.as_ref();
-        let Some(advertised) = tools.into_iter().find(|entry| entry.tool.name == name) else {
-            return Err(McpError::invalid_params(
-                format!("unknown or disabled MCP tool {name}"),
-                None,
-            ));
-        };
+        let route =
+            if let Some(advertised) = tools.into_iter().find(|entry| entry.tool.name == name) {
+                advertised.route
+            } else if crate::api::catalog::operation(name).is_some() {
+                Route::Operation(name.to_owned())
+            } else {
+                return Err(McpError::invalid_params(
+                    format!("unknown or disabled MCP tool {name}"),
+                    None,
+                ));
+            };
         let arguments = request
             .arguments
             .map(Value::Object)
             .unwrap_or_else(|| json!({}));
-        let result = match advertised.route {
-            Route::Operation(operation) => {
-                if !state.config.allows(&operation) {
-                    return Err(McpError::invalid_params(
-                        format!("operation {operation} is not in the MCP policy"),
-                        None,
-                    ));
-                }
-                state.backend.call(&operation, arguments)
-            }
+        let result = match route {
+            Route::Operation(operation) => state.backend.call(&operation, arguments),
             Route::Plugin {
                 plugin,
                 contribution,
@@ -247,12 +256,6 @@ impl ServerHandler for AkerfluxMcp {
                 }
             },
         };
-        if !state.config.allows(operation) {
-            return Err(McpError::invalid_params(
-                format!("{operation} is not in the MCP policy"),
-                None,
-            ));
-        }
         let value = state
             .backend
             .call(operation, params)
@@ -418,20 +421,30 @@ fn plugin_tool_name(plugin_id: &str, contribution_id: &str) -> String {
 }
 
 fn failure_json(failure: &RpcFailure) -> Value {
-    json!({
+    let mut value = json!({
         "code": failure.machine.as_deref().unwrap_or("operation_failed"),
+        "rpc_code": failure.code,
         "message": failure.message
-    })
+    });
+    if let Some(data) = failure.data.as_deref() {
+        value["data"] = data.clone();
+        for field in ["request_id", "grant_id"] {
+            if let Some(detail) = data.get(field) {
+                value[field] = detail.clone();
+            }
+        }
+    }
+    value
 }
 
 /// Runs the stdio MCP bridge for one profile. It connects to the active host
 /// before speaking MCP, so a missing host fails fast on stderr.
-pub fn serve(profile: &Profile) -> Result<(), String> {
+pub fn serve(profile: &Profile, owner_mode: bool) -> Result<(), String> {
     let config = McpConfig::load(profile)?;
     if !config.enabled {
         return Err("MCP is disabled by the profile policy".into());
     }
-    let backend = Backend::connect(profile)?;
+    let backend = Backend::connect(profile, owner_mode)?;
     let handler = AkerfluxMcp {
         state: Mutex::new(State { config, backend }),
     };
