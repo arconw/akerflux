@@ -8,19 +8,10 @@ pub(super) fn parent_operation(spec: &OperationSpec) -> bool {
         )
 }
 
-pub(super) fn owned_child(
-    controller: &Controller,
-    parent: ThreadId,
-    id: ThreadId,
-) -> Result<&Thread, ApiError> {
+fn subagent_thread(controller: &Controller, id: ThreadId) -> Result<&Thread, ApiError> {
     controller
         .thread(id)
-        .filter(|thread| {
-            thread
-                .subagent
-                .as_ref()
-                .is_some_and(|child| child.parent == parent)
-        })
+        .filter(|thread| thread.subagent.is_some())
         .ok_or_else(ApiError::permission_denied)
 }
 
@@ -67,12 +58,12 @@ pub(super) fn dispatch(
         }
         "subagents.read" => {
             let id = thread_id(params)?;
-            owned_child(controller, parent, id)?;
+            subagent_thread(controller, id)?;
             thread_read(controller, id)
         }
         "subagents.send" => {
             let id = thread_id(params)?;
-            owned_child(controller, parent, id)?;
+            subagent_thread(controller, id)?;
             let text = params.required_str("text")?.to_owned();
             if !controller
                 .send_subagent(id, text)
@@ -121,7 +112,7 @@ pub(super) fn dispatch(
                 Ok(json!({"stopped": stopped_count, "results": results}))
             } else {
                 let id = thread_id(params)?;
-                owned_child(controller, parent, id)?;
+                subagent_thread(controller, id)?;
                 let before = expect_thread(controller, id)?.status;
                 let stopped = controller.stop_subagent(id, parent);
                 Ok(json!({"thread": id.get(), "status": stop_status(stopped, before)}))
@@ -129,7 +120,7 @@ pub(super) fn dispatch(
         }
         "subagents.delete" => {
             let id = thread_id(params)?;
-            owned_child(controller, parent, id)?;
+            subagent_thread(controller, id)?;
             Ok(json!({"deleted": controller.delete(id)}))
         }
         _ => Err(ApiError::method_not_found()),

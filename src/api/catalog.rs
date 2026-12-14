@@ -1162,6 +1162,29 @@ pub fn operation(id: &str) -> Option<OperationSpec> {
         .find(|operation| operation.id == id)
 }
 
+/// Maps per-chat control routes and their child-chat aliases to the canonical
+/// capability that an exact-scope chat approval can grant.
+#[must_use]
+pub fn chat_authority_capability(id: &str) -> Option<&'static str> {
+    let capability = match id {
+        "threads.create" | "threads.select" | "threads.read" | "threads.rename"
+        | "threads.edit" | "threads.switch" | "threads.fork" | "threads.delete"
+        | "threads.send" | "threads.stop" | "threads.compact" | "queue.list" | "queue.edit"
+        | "queue.remove" | "queue.send_now" | "workspace.set" | "diff.get" | "diff.refresh"
+        | "session.options" | "session.configure" | "sessions.reconnect" | "permissions.list" => id,
+        "subagents.create" => id,
+        "subagents.read" => "threads.read",
+        "subagents.send" => "threads.send",
+        "subagents.stop" => "threads.stop",
+        "subagents.delete" => "threads.delete",
+        "events.subscribe" => "events.subscribe",
+        _ => return None,
+    };
+    operation(capability)
+        .filter(|operation| !operation.owner_only)
+        .map(|operation| operation.id)
+}
+
 /// Stable group names in catalog order.
 #[must_use]
 pub fn groups() -> Vec<&'static str> {

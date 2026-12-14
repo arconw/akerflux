@@ -71,14 +71,15 @@ impl Controller {
         model: Option<String>,
         effort: Option<String>,
     ) -> Result<ThreadId, String> {
-        let root = self
-            .thread(parent)
-            .filter(|thread| {
-                !thread.agent_created
-                    && thread.subagent.is_none()
-                    && thread.status != ThreadStatus::Cancelling
-            })
-            .ok_or_else(|| "The parent chat is unavailable.".to_owned())?;
+        let Some(root) = self.thread(parent) else {
+            return Err("The parent chat is unavailable.".into());
+        };
+        if root.subagent.is_some() {
+            return Err("A subchat cannot create a subagent.".into());
+        }
+        if root.status == ThreadStatus::Cancelling {
+            return Err("The parent chat is unavailable.".into());
+        }
         let limit = self.policy.max_subagents;
         let children = self
             .chat

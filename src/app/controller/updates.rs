@@ -1083,7 +1083,16 @@ impl Controller {
                 ". Wait for the user's instructions; do not resend or recreate this subagent on your own.",
             );
         } else if outcome == SubagentOutcome::StoppedByAgent {
-            line.push_str(". The owner did not issue this stop; read the child before continuing.");
+            let issuer = issuer
+                .and_then(|id| {
+                    self.chat
+                        .thread(id)
+                        .map(|thread| format!("#{} \"{}\"", id.get(), thread.title))
+                })
+                .unwrap_or_else(|| "an agent chat".into());
+            line.push_str(&format!(
+                ". Agent chat {issuer} issued the stop; read the child before continuing."
+            ));
         }
         if matches!(
             outcome,
@@ -1477,6 +1486,7 @@ mod tests {
         assert_eq!(queue.len(), 1);
         assert!(queue[0].host);
         assert!(queue[0].text.contains("turn stopped by the agent"));
-        assert!(queue[0].text.contains("The owner did not issue this stop"));
+        assert!(queue[0].text.contains("Agent chat #"));
+        assert!(queue[0].text.contains("Other issuer"));
     }
 }

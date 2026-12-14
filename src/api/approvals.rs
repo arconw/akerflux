@@ -54,18 +54,34 @@ impl ApprovalAttempt {
 }
 
 fn validate_scope(capability: &str, scope: &str) -> Result<(), ApprovalError> {
-    let allowed = match capability {
-        "threads.read" => &["thread"][..],
-        _ => {
+    if super::catalog::chat_authority_capability(capability).is_none() {
+        return Err(ApprovalError::Invalid(format!(
+            "approval capability {capability} is not supported"
+        )));
+    }
+    if matches!(capability, "threads.create" | "workspace.set") {
+        let Some(destination) = scope.strip_prefix("workspace:") else {
             return Err(ApprovalError::Invalid(format!(
-                "approval capability {capability} is not supported"
+                "scope for {capability} must be workspace:<canonical absolute path>"
+            )));
+        };
+        let path = Path::new(destination);
+        let canonical = path.canonicalize().map_err(|_| {
+            ApprovalError::Invalid(format!(
+                "scope for {capability} must name an existing canonical workspace"
+            ))
+        })?;
+        if destination.is_empty() || !path.is_absolute() || canonical.to_str() != Some(destination)
+        {
+            return Err(ApprovalError::Invalid(format!(
+                "scope for {capability} must use a canonical absolute workspace path"
             )));
         }
-    };
-    if !allowed.contains(&scope) {
+        return Ok(());
+    }
+    if scope != "thread" {
         return Err(ApprovalError::Invalid(format!(
-            "scope {scope} is not allowed for {capability}; allowed scope: {}",
-            allowed.join(", ")
+            "scope {scope} is not allowed for {capability}; allowed scope: thread"
         )));
     }
     Ok(())
@@ -812,6 +828,64 @@ mod tests {
             store.decide(&request.id, "workspace", true, owner_decision()),
             Err(ApprovalError::Settled)
         );
+    }
+
+    #[test]
+    fn destination_scopes_are_canonical_and_separate_create_and_move_bindings() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let first = fs::canonicalize(first).unwrap();
+        let second = fs::canonicalize(second).unwrap();
+        let first_scope = format!("workspace:{}", first.to_str().unwrap());
+        let second_scope = format!("workspace:{}", second.to_str().unwrap());
+        let store = ApprovalStore::load(directory.path().join("approvals.json")).unwrap();
+
+        let mut create_a = attempt();
+        create_a.capability = "threads.create".into();
+        create_a.scope.clone_from(&first_scope);
+        let request_a = store.request(create_a.clone()).unwrap().0;
+        store
+            .decide(&request_a.id, &first_scope, false, owner_decision())
+            .unwrap();
+
+        let mut create_b = create_a.clone();
+        create_b.scope.clone_from(&second_scope);
+        assert!(store.request(create_b).unwrap().1);
+
+        let mut move_a = attempt();
+        move_a.capability = "workspace.set".into();
+        move_a.scope.clone_from(&first_scope);
+        let move_request = store.request(move_a.clone()).unwrap().0;
+        store
+            .decide(&move_request.id, &first_scope, true, owner_decision())
+            .unwrap();
+        assert!(store.allows(&move_a));
+        let mut move_b = move_a;
+        move_b.scope.clone_from(&second_scope);
+        assert!(!store.allows(&move_b));
+        assert!(store.request(move_b).unwrap().1);
+
+        for capability in ["threads.create", "workspace.set"] {
+            let missing = format!("workspace:{}", directory.path().join("missing").display());
+            for invalid in [
+                "thread",
+                "workspace:",
+                "workspace:relative",
+                "workspace:/tmp/../tmp",
+                missing.as_str(),
+            ] {
+                let mut attempt = attempt();
+                attempt.capability = capability.into();
+                attempt.scope = invalid.into();
+                assert!(matches!(
+                    store.request_explicit(attempt),
+                    Err(ApprovalError::Invalid(_))
+                ));
+            }
+        }
     }
 
     #[test]

@@ -1438,13 +1438,11 @@ impl Controller {
             .map(|(_, value)| value.to_string_lossy().into_owned());
         extra_env.retain(|(key, _)| key != "AKERFLUX_GRANT");
         let mut mention_subagents = false;
-        if let Some(thread) =
-            thread.filter(|thread| !thread.agent_created && thread.subagent.is_none())
-        {
+        if let Some(thread) = thread {
             if let Some(grants) = &self.parent_grants {
                 let token = grants.token(thread.id, agent, manual_token)?;
                 extra_env.push(("AKERFLUX_GRANT".into(), token.into()));
-                mention_subagents = true;
+                mention_subagents = !thread.agent_created && thread.subagent.is_none();
             } else if let Some(token) = manual_token {
                 extra_env.push(("AKERFLUX_GRANT".into(), token.into()));
             }

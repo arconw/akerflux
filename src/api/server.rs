@@ -20,7 +20,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
@@ -101,6 +101,7 @@ struct Peer {
     caller: Option<Caller>,
     subscriptions: BTreeSet<String>,
     parent_scoped_events: bool,
+    parent_manual_events: bool,
     last_seq: u64,
     resync_pending: bool,
     closed: bool,
@@ -117,6 +118,7 @@ impl Peer {
             caller: None,
             subscriptions: BTreeSet::new(),
             parent_scoped_events: false,
+            parent_manual_events: false,
             last_seq: 0,
             resync_pending: false,
             closed: false,
@@ -566,6 +568,249 @@ impl ApiServer {
         })
     }
 
+    fn require_approval(
+        &self,
+        caller: &Caller,
+        capability: &str,
+        target: ThreadId,
+        reason: String,
+    ) -> Result<(), ApiError> {
+        self.require_approval_scoped(caller, capability, target, "thread", reason)
+    }
+
+    fn require_approval_scoped(
+        &self,
+        caller: &Caller,
+        capability: &str,
+        target: ThreadId,
+        scope: &str,
+        reason: String,
+    ) -> Result<(), ApiError> {
+        let attempt = self.approval_attempt(
+            caller,
+            capability.to_owned(),
+            target.get().to_string(),
+            scope.to_owned(),
+            reason,
+        )?;
+        if self.approvals.allows(&attempt) {
+            return Ok(());
+        }
+        let (request, _) = self
+            .approvals
+            .request(attempt)
+            .map_err(approval_api_error)?;
+        match (request.status, request.grant_status) {
+            (ApprovalStatus::Pending, _) => Err(ApiError::permission_request_pending(&request.id)),
+            (ApprovalStatus::Denied, _) => Err(ApiError::permission_request_denied(&request.id)),
+            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Revoked)) => Err(
+                ApiError::grant_revoked(&request.id, request.grant_id.as_deref().unwrap_or("")),
+            ),
+            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Invalidated)) => {
+                Err(ApiError::permission_request_pending(&request.id))
+            }
+            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active)) => Ok(()),
+            (ApprovalStatus::Approved, None) => Err(ApiError::permission_denied()),
+        }
+    }
+
+    fn chat_target_in_scope(
+        &self,
+        controller: &Controller,
+        caller_thread: ThreadId,
+        target_thread: ThreadId,
+    ) -> bool {
+        let Some(caller) = controller.thread(caller_thread) else {
+            return false;
+        };
+        let Some(target) = controller.thread(target_thread) else {
+            return false;
+        };
+        if caller_thread == target_thread {
+            return true;
+        }
+        let Some(caller_workspace) = canonical_workspace(&caller.workspace) else {
+            return false;
+        };
+        let Some(target_workspace) = canonical_workspace(&target.workspace) else {
+            return false;
+        };
+        let strict_descendant =
+            target_workspace != caller_workspace && target_workspace.starts_with(&caller_workspace);
+        strict_descendant
+            || (same_directory_subchat_access(caller, target)
+                && target_workspace == caller_workspace)
+    }
+
+    fn workspace_path_in_scope(
+        &self,
+        controller: &Controller,
+        caller_thread: ThreadId,
+        target_thread: ThreadId,
+        workspace: &Path,
+    ) -> bool {
+        let Some(caller) = controller.thread(caller_thread) else {
+            return false;
+        };
+        let Some(target) = controller.thread(target_thread) else {
+            return false;
+        };
+        let Some(caller_workspace) = canonical_workspace(&caller.workspace) else {
+            return false;
+        };
+        let Some(workspace) = canonical_workspace(workspace) else {
+            return false;
+        };
+        (workspace != caller_workspace && workspace.starts_with(&caller_workspace))
+            || (workspace == caller_workspace
+                && (caller_thread == target_thread
+                    || same_directory_subchat_access(caller, target)))
+    }
+
+    fn require_chat_target_authority(
+        &self,
+        caller: &Caller,
+        target: ThreadId,
+        operation: &str,
+        controller: &Controller,
+    ) -> Result<(), ApiError> {
+        let in_scope = match caller {
+            Caller::Parent { thread, .. } => self.chat_target_in_scope(controller, *thread, target),
+            _ => true,
+        };
+        self.require_chat_target_authority_scoped(caller, target, operation, "thread", in_scope)
+    }
+
+    fn require_chat_target_authority_scoped(
+        &self,
+        caller: &Caller,
+        target: ThreadId,
+        operation: &str,
+        scope: &str,
+        in_scope: bool,
+    ) -> Result<(), ApiError> {
+        let Caller::Parent { .. } = caller else {
+            return Ok(());
+        };
+        let capability = catalog::chat_authority_capability(operation)
+            .ok_or_else(ApiError::permission_denied)?;
+        let reason = format!(
+            "Access {operation} on thread {} with scope {scope}.",
+            target.get()
+        );
+        let attempt = self.approval_attempt(
+            caller,
+            capability.to_owned(),
+            target.get().to_string(),
+            scope.to_owned(),
+            reason.clone(),
+        )?;
+
+        if self.approvals.allows(&attempt) {
+            return Ok(());
+        }
+        let request = self.approvals.request_for_binding(&attempt);
+        if let Some(request) = &request {
+            match (request.status, request.grant_status) {
+                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Revoked)) => {
+                    return Err(ApiError::grant_revoked(
+                        &request.id,
+                        request.grant_id.as_deref().unwrap_or(""),
+                    ));
+                }
+                (ApprovalStatus::Approved, None) => return Err(ApiError::permission_denied()),
+                _ => {}
+            }
+        }
+
+        // Check the configured profile allowlist before considering an
+        // in-scope automatic path. An exact approval above remains authoritative.
+        let policy_allows = self.grants.policy_allows(operation);
+        let auto_allowed = in_scope_auto_allowed(operation);
+        if in_scope && policy_allows && auto_allowed {
+            return Ok(());
+        }
+        if let Some(request) = request {
+            match (request.status, request.grant_status) {
+                (ApprovalStatus::Pending, _) => {
+                    return Err(ApiError::permission_request_pending(&request.id));
+                }
+                (ApprovalStatus::Denied, _) => {
+                    return Err(ApiError::permission_request_denied(&request.id));
+                }
+                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Revoked)) => {
+                    return Err(ApiError::grant_revoked(
+                        &request.id,
+                        request.grant_id.as_deref().unwrap_or(""),
+                    ));
+                }
+                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Invalidated)) => {}
+                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active)) => return Ok(()),
+                (ApprovalStatus::Approved, None) => return Err(ApiError::permission_denied()),
+            }
+        }
+        self.require_approval_scoped(caller, capability, target, scope, reason)
+    }
+
+    fn chat_target_authorized(
+        &self,
+        caller: &Caller,
+        target: ThreadId,
+        capability: &str,
+        controller: &Controller,
+    ) -> bool {
+        let Caller::Parent { thread, .. } = caller else {
+            return true;
+        };
+        let attempt = self.approval_attempt(
+            caller,
+            capability.to_owned(),
+            target.get().to_string(),
+            "thread".into(),
+            format!("Access {capability} on thread {}.", target.get()),
+        );
+        let Ok(attempt) = attempt else {
+            return false;
+        };
+        if self.approvals.allows(&attempt) {
+            return true;
+        }
+        if self.approvals.request_for_binding(&attempt).is_some() {
+            return false;
+        }
+        let policy_allows = self.grants.policy_allows("events.subscribe");
+        self.chat_target_in_scope(controller, *thread, target)
+            && policy_allows
+            && in_scope_auto_allowed("events.subscribe")
+    }
+
+    fn require_transcript_access(
+        &self,
+        caller: &Caller,
+        target: ThreadId,
+        spec: &OperationSpec,
+    ) -> Result<(), ApiError> {
+        let Caller::Parent { thread, grant } = caller else {
+            return Ok(());
+        };
+        let read_spec =
+            catalog::operation("threads.read").ok_or_else(ApiError::method_not_found)?;
+        if !transcript_gated_operation(spec.id) {
+            return Ok(());
+        }
+        if self.parent_manual_allows(*thread, grant, &read_spec)
+            || self.grants.policy_explicitly_allows("threads.read")
+        {
+            return Ok(());
+        }
+        self.require_approval(
+            caller,
+            "threads.read",
+            target,
+            format!("Read thread {}.", target.get()),
+        )
+    }
+
     #[must_use]
     pub fn shutdown_requested(&self) -> bool {
         self.shutdown
@@ -750,7 +995,7 @@ impl ApiServer {
             self.event_log.pop_front();
         }
         for index in 0..self.peers.len() {
-            if !self.peer_may_receive_events(index) {
+            if !self.peer_may_receive_events(index, controller) {
                 self.peers[index].subscriptions.clear();
                 continue;
             }
@@ -1072,22 +1317,79 @@ impl ApiServer {
         for scope in &scopes {
             validate_scope(scope)?;
         }
-        let parent_scope = if let Some(Caller::Parent { thread, grant }) =
-            self.peers[index].caller.as_ref()
-            && !self.parent_manual_allows(*thread, grant, spec)
-        {
+        let caller = self
+            .peers
+            .get(index)
+            .and_then(|peer| peer.caller.clone())
+            .ok_or_else(ApiError::permission_denied)?;
+        let parent_scope = matches!(&caller, Caller::Parent { .. });
+        let manual_events = if let Caller::Parent { thread, grant } = &caller {
+            let manual = self.parent_manual_allows(*thread, grant, spec);
+            let mut authorized = BTreeSet::new();
+            let mut first_scope_error = None;
             for scope in &scopes {
-                let id = scope
-                    .strip_prefix("thread:")
-                    .and_then(|id| id.parse().ok())
-                    .map(ThreadId::new)
-                    .ok_or_else(ApiError::permission_denied)?;
-                subagents::owned_child(controller, *thread, id)?;
+                if let Some(id) = parse_event_thread_scope(scope)? {
+                    // A failed target scope creates or reuses its approval
+                    // request, while other authorized scopes remain active.
+                    match self.require_chat_target_authority(
+                        &caller,
+                        id,
+                        "events.subscribe",
+                        controller,
+                    ) {
+                        Ok(()) => {
+                            authorized.insert(scope.clone());
+                        }
+                        Err(error) => {
+                            first_scope_error.get_or_insert(error);
+                        }
+                    }
+                } else if manual {
+                    if !self.grants.policy_allows("events.subscribe") {
+                        return Err(ApiError::permission_denied_by_rule(
+                            "profile allowlist",
+                            "events.subscribe",
+                        ));
+                    }
+                    authorized.insert(scope.clone());
+                }
             }
-            true
+            if authorized.is_empty()
+                && let Some(error) = first_scope_error
+            {
+                return Err(error);
+            }
+            let allowed = authorized.into_iter().collect::<Vec<_>>();
+            return self.subscribe_authorized(
+                index,
+                params,
+                controller,
+                &allowed,
+                parent_scope,
+                manual,
+            );
         } else {
             false
         };
+        self.subscribe_authorized(
+            index,
+            params,
+            controller,
+            &scopes,
+            parent_scope,
+            manual_events,
+        )
+    }
+
+    fn subscribe_authorized(
+        &mut self,
+        index: usize,
+        params: Params,
+        controller: &Controller,
+        scopes: &[String],
+        parent_scope: bool,
+        manual_events: bool,
+    ) -> Result<Value, ApiError> {
         let last_seq = params.optional_u64("last_seq")?;
         let requested_instance = params.optional_str("instance")?;
         let min_retained = self
@@ -1127,10 +1429,12 @@ impl ApiServer {
         if let Some(peer) = self.peers.get_mut(index) {
             peer.subscriptions = subscription.clone();
             peer.parent_scoped_events = parent_scope;
+            peer.parent_manual_events = manual_events;
             peer.last_seq = self.next_seq;
         }
         Ok(json!({
             "subscribed": true,
+            "scopes": subscription,
             "seq": self.next_seq,
             "instance": self.instance,
             "resync": resync,
@@ -1238,6 +1542,9 @@ impl ApiServer {
 
     fn authorize(&self, caller: &Caller, operation: &str) -> Result<OperationSpec, ApiError> {
         let spec = catalog::operation(operation).ok_or_else(ApiError::method_not_found)?;
+        if spec.owner_only && !caller.is_owner() {
+            return Err(ApiError::permission_denied());
+        }
         if let Caller::Parent { thread, grant } = caller {
             if self.parent_grants.get(*thread, grant).is_none() {
                 return Err(ApiError::no_standing_grant());
@@ -1248,7 +1555,7 @@ impl ApiServer {
             ) {
                 return Ok(spec);
             }
-            if spec.id == "threads.read" {
+            if catalog::chat_authority_capability(spec.id).is_some() {
                 return Ok(spec);
             }
             if !self.grants.policy_allows(spec.id) {
@@ -1256,6 +1563,9 @@ impl ApiServer {
                     "profile allowlist",
                     spec.id,
                 ));
+            }
+            if spec.id == "threads.list" {
+                return Ok(spec);
             }
             if !(subagents::parent_operation(&spec)
                 || self.parent_manual_allows(*thread, grant, &spec))
@@ -1281,9 +1591,6 @@ impl ApiServer {
                 ));
             }
         }
-        if spec.owner_only && !caller.is_owner() {
-            return Err(ApiError::permission_denied());
-        }
         Ok(spec)
     }
 
@@ -1295,18 +1602,39 @@ impl ApiServer {
             .is_some_and(|grant| grant.allows(spec.id, spec.group, spec.owner_only, unix_now()))
     }
 
-    fn peer_may_receive_events(&self, index: usize) -> bool {
+    fn peer_may_receive_events(&mut self, index: usize, controller: &Controller) -> bool {
         let Some(peer) = self.peers.get(index) else {
             return false;
         };
-        let Some(caller) = peer.caller.as_ref() else {
+        let Some(caller) = peer.caller.clone() else {
             return false;
         };
-        let Ok(spec) = self.authorize(caller, "events.subscribe") else {
+        let subscriptions = peer.subscriptions.clone();
+        let manual_events = peer.parent_manual_events;
+        let Ok(_spec) = self.authorize(&caller, "events.subscribe") else {
             return false;
         };
-        if let Caller::Parent { thread, grant } = caller {
-            return peer.parent_scoped_events || self.parent_manual_allows(*thread, grant, &spec);
+        if matches!(caller, Caller::Parent { .. }) {
+            let authorized = subscriptions
+                .iter()
+                .filter(|scope| {
+                    if let Ok(Some(id)) = parse_event_thread_scope(scope) {
+                        self.chat_target_authorized(&caller, id, "events.subscribe", controller)
+                    } else if manual_events
+                        && self.grants.policy_allows("events.subscribe")
+                        && let Caller::Parent { thread, grant } = &caller
+                    {
+                        self.parent_manual_allows(*thread, grant, &_spec)
+                    } else {
+                        false
+                    }
+                })
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if let Some(peer) = self.peers.get_mut(index) {
+                peer.subscriptions = authorized.clone();
+            }
+            return !authorized.is_empty();
         }
         true
     }
@@ -1343,10 +1671,135 @@ impl ApiServer {
         let spec = self.authorize(caller, method)?;
         let params = Params::new(params)?;
         params.validate(&spec)?;
+        if let Caller::Parent {
+            thread: caller_thread,
+            ..
+        } = caller
+        {
+            let Some(_capability) = catalog::chat_authority_capability(spec.id) else {
+                // Non-targeted metadata routes are still governed by the
+                // profile allowlist in authorize().
+                return self.dispatch_authorized(caller, spec, params, controller);
+            };
+            if spec.id == "threads.create" {
+                let workspace = canonical_workspace_param(params.required_str("workspace")?)?;
+                if !workspace.is_dir() {
+                    return Err(ApiError::invalid_params(
+                        "workspace must be an existing directory",
+                    ));
+                }
+                let in_scope = controller
+                    .thread(*caller_thread)
+                    .and_then(|thread| canonical_workspace(&thread.workspace))
+                    .zip(canonical_workspace(&workspace))
+                    .is_some_and(|(caller, workspace)| {
+                        workspace != caller && workspace.starts_with(&caller)
+                    });
+                let scope = workspace_scope(&workspace)?;
+                self.require_chat_target_authority_scoped(
+                    caller,
+                    *caller_thread,
+                    spec.id,
+                    &scope,
+                    in_scope,
+                )?;
+            } else if spec.id == "subagents.create" {
+                if controller
+                    .thread(*caller_thread)
+                    .is_some_and(|thread| thread.subagent.is_some())
+                {
+                    // This depth limit cannot be changed by approval, so
+                    // reject before creating an approval request.
+                    return Err(ApiError::invalid_state(
+                        "A subchat cannot create a subagent.",
+                    ));
+                }
+                self.require_chat_target_authority_scoped(
+                    caller,
+                    *caller_thread,
+                    spec.id,
+                    "thread",
+                    true,
+                )?;
+            } else if spec.id == "subagents.stop" && params.optional_bool("all")?.unwrap_or(false) {
+                let targets = controller
+                    .threads()
+                    .iter()
+                    .filter(|thread| {
+                        thread.status == crate::domain::ThreadStatus::Running
+                            && thread
+                                .subagent
+                                .as_ref()
+                                .is_some_and(|child| child.parent == *caller_thread)
+                    })
+                    .map(|thread| thread.id)
+                    .collect::<Vec<_>>();
+                for target in targets {
+                    self.require_chat_target_authority(caller, target, spec.id, controller)?;
+                }
+            } else if spec.id == "permissions.list" && params.get("thread").is_none() {
+                // Bind an untargeted listing to this chat so it follows the
+                // same profile allowlist and approval rules as a targeted call.
+                self.require_chat_target_authority(caller, *caller_thread, spec.id, controller)?;
+            } else if let Some(target) = params
+                .get("thread")
+                .and_then(Value::as_u64)
+                .map(ThreadId::new)
+            {
+                if spec.id == "workspace.set" {
+                    let workspace = canonical_workspace_param(params.required_str("workspace")?)?;
+                    if !workspace.is_dir() {
+                        return Err(ApiError::invalid_params(
+                            "workspace must be an existing directory",
+                        ));
+                    }
+                    let in_scope = self.workspace_path_in_scope(
+                        controller,
+                        *caller_thread,
+                        target,
+                        &workspace,
+                    );
+                    let scope = workspace_scope(&workspace)?;
+                    self.require_chat_target_authority_scoped(
+                        caller, target, spec.id, &scope, in_scope,
+                    )?;
+                } else {
+                    self.require_chat_target_authority(caller, target, spec.id, controller)?;
+                }
+                if transcript_gated_operation(spec.id) {
+                    self.require_transcript_access(caller, target, &spec)?;
+                }
+            }
+        }
+        self.dispatch_authorized(caller, spec, params, controller)
+    }
+
+    fn dispatch_authorized(
+        &mut self,
+        caller: &Caller,
+        spec: OperationSpec,
+        params: Params,
+        controller: &mut Controller,
+    ) -> Result<Value, ApiError> {
         if spec.group == "subagents" {
             let Caller::Parent { thread, .. } = caller else {
                 return Err(ApiError::permission_denied());
             };
+            if spec.id == "subagents.list" {
+                let threads = controller
+                    .threads()
+                    .iter()
+                    .filter(|target| {
+                        target
+                            .subagent
+                            .as_ref()
+                            .is_some_and(|child| child.parent == *thread)
+                            && self.chat_target_in_scope(controller, *thread, target.id)
+                    })
+                    .map(|target| thread_summary(controller, target))
+                    .collect::<Vec<_>>();
+                return Ok(json!({ "threads": threads }));
+            }
             return subagents::dispatch(controller, *thread, spec.id, &params);
         }
         if let Some(id) = params
@@ -1356,6 +1809,7 @@ impl ApiServer {
             && controller
                 .thread(id)
                 .is_some_and(|thread| thread.subagent.is_some())
+            && !matches!(caller, Caller::Parent { .. })
             && !matches!(
                 spec.id,
                 "threads.read"
@@ -1408,6 +1862,12 @@ impl ApiServer {
                 let threads = controller
                     .threads()
                     .iter()
+                    .filter(|target| match caller {
+                        Caller::Parent { thread, .. } => {
+                            self.chat_target_in_scope(controller, *thread, target.id)
+                        }
+                        _ => true,
+                    })
                     .map(|thread| thread_summary(controller, thread))
                     .collect::<Vec<_>>();
                 Ok(json!({
@@ -1423,8 +1883,7 @@ impl ApiServer {
                         "ACP connector is unavailable for new threads",
                     ));
                 }
-                let workspace = params.required_str("workspace")?;
-                let workspace = absolute_workspace(workspace)?;
+                let workspace = canonical_workspace_param(params.required_str("workspace")?)?;
                 if !workspace.is_dir() {
                     return Err(ApiError::invalid_params(
                         "workspace must be an existing directory",
@@ -1445,45 +1904,6 @@ impl ApiServer {
             }
             "threads.read" => {
                 let id = thread_id(&params)?;
-                if let Caller::Parent { thread, grant } = caller
-                    && !self.parent_manual_allows(*thread, grant, &spec)
-                    && !self.grants.policy_explicitly_allows("threads.read")
-                {
-                    let attempt = self.approval_attempt(
-                        caller,
-                        "threads.read".into(),
-                        id.get().to_string(),
-                        "thread".into(),
-                        format!("Read thread {}.", id.get()),
-                    )?;
-                    if !self.approvals.allows(&attempt) {
-                        let (request, _) = self
-                            .approvals
-                            .request(attempt)
-                            .map_err(approval_api_error)?;
-                        match (request.status, request.grant_status) {
-                            (ApprovalStatus::Pending, _) => {
-                                return Err(ApiError::permission_request_pending(&request.id));
-                            }
-                            (ApprovalStatus::Denied, _) => {
-                                return Err(ApiError::permission_request_denied(&request.id));
-                            }
-                            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Revoked)) => {
-                                return Err(ApiError::grant_revoked(
-                                    &request.id,
-                                    request.grant_id.as_deref().unwrap_or(""),
-                                ));
-                            }
-                            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Invalidated)) => {
-                                return Err(ApiError::permission_request_pending(&request.id));
-                            }
-                            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active)) => {}
-                            (ApprovalStatus::Approved, None) => {
-                                return Err(ApiError::permission_denied());
-                            }
-                        }
-                    }
-                }
                 thread_read(controller, id)
             }
             "threads.rename" => {
@@ -1660,8 +2080,7 @@ impl ApiServer {
             }
             "workspace.set" => {
                 let id = thread_id(&params)?;
-                let workspace = params.required_str("workspace")?;
-                let workspace = absolute_workspace(workspace)?;
+                let workspace = canonical_workspace_param(params.required_str("workspace")?)?;
                 if !workspace.is_dir() {
                     return Err(ApiError::invalid_params(
                         "workspace must be an existing directory",
@@ -1881,19 +2300,20 @@ impl ApiServer {
                 Ok(json!({ "preferences": preferences_json(controller) }))
             }
             "permissions.list" => {
-                let permissions = match params.optional_u64("thread")? {
-                    Some(thread) => controller
-                        .permission_for(ThreadId::new(thread))
-                        .map(permission_json)
-                        .into_iter()
-                        .collect::<Vec<_>>(),
-                    None => controller
-                        .threads()
-                        .iter()
-                        .filter_map(|thread| controller.permission_for(thread.id))
-                        .map(permission_json)
-                        .collect::<Vec<_>>(),
-                };
+                let requested = params.optional_u64("thread")?;
+                let permissions = controller
+                    .threads()
+                    .iter()
+                    .filter(|thread| requested.is_none_or(|id| thread.id.get() == id))
+                    .filter(|target| match caller {
+                        Caller::Parent { thread, .. } => {
+                            self.chat_target_in_scope(controller, *thread, target.id)
+                        }
+                        _ => true,
+                    })
+                    .filter_map(|thread| controller.permission_for(thread.id))
+                    .map(permission_json)
+                    .collect::<Vec<_>>();
                 Ok(json!({ "permissions": permissions }))
             }
             "permissions.request" => {
@@ -1906,12 +2326,14 @@ impl ApiServer {
                     .ok_or_else(|| {
                         ApiError::invalid_params("target must be a canonical thread ID")
                     })?;
-                let capability = params.required_str("capability")?.to_owned();
-                if capability != "threads.read" {
-                    return Err(ApiError::invalid_params(
-                        "only threads.read approval requests are supported",
-                    ));
-                }
+                let requested_capability = params.required_str("capability")?;
+                let capability = catalog::chat_authority_capability(requested_capability)
+                    .ok_or_else(|| {
+                        ApiError::invalid_params(format!(
+                            "approval capability {requested_capability} is not supported"
+                        ))
+                    })?
+                    .to_owned();
                 let attempt = self.approval_attempt(
                     caller,
                     capability,
@@ -2369,13 +2791,27 @@ fn validate_scope(scope: &str) -> Result<(), ApiError> {
         return Ok(());
     }
     if let Some(id) = scope.strip_prefix("thread:")
-        && id.parse::<u64>().is_ok_and(|id| id > 0)
+        && id
+            .parse::<u64>()
+            .is_ok_and(|parsed| parsed > 0 && parsed.to_string() == id)
     {
         return Ok(());
     }
     Err(ApiError::invalid_params(format!(
         "unknown event scope {scope}"
     )))
+}
+
+fn parse_event_thread_scope(scope: &str) -> Result<Option<ThreadId>, ApiError> {
+    let Some(value) = scope.strip_prefix("thread:") else {
+        return Ok(None);
+    };
+    let id = value
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id > 0 && id.to_string() == value)
+        .ok_or_else(|| ApiError::invalid_params(format!("invalid thread event scope {scope}")))?;
+    Ok(Some(ThreadId::new(id)))
 }
 
 fn matches_scopes(subscriptions: &BTreeSet<String>, scopes: &[String]) -> bool {
@@ -2615,6 +3051,69 @@ fn absolute_workspace(value: &str) -> Result<PathBuf, ApiError> {
     Ok(path)
 }
 
+fn canonical_workspace_param(value: &str) -> Result<PathBuf, ApiError> {
+    let path = absolute_workspace(value)?;
+    canonical_workspace(&path).ok_or_else(|| {
+        ApiError::invalid_params("workspace must exist and resolve to a canonical path")
+    })
+}
+
+fn workspace_scope(workspace: &Path) -> Result<String, ApiError> {
+    let canonical = canonical_workspace(workspace)
+        .ok_or_else(|| ApiError::invalid_params("workspace must be canonical"))?;
+    let path = canonical
+        .to_str()
+        .ok_or_else(|| ApiError::invalid_params("workspace path must be valid Unicode"))?;
+    Ok(format!("workspace:{path}"))
+}
+
+fn in_scope_auto_allowed(operation: &str) -> bool {
+    matches!(
+        operation,
+        "threads.list"
+            | "threads.read"
+            | "threads.send"
+            | "threads.stop"
+            | "subagents.create"
+            | "subagents.list"
+            | "subagents.connectors"
+            | "subagents.read"
+            | "subagents.send"
+            | "subagents.stop"
+            | "session.options"
+            | "permissions.list"
+            | "events.subscribe"
+    )
+}
+
+fn same_directory_subchat_access(caller: &Thread, target: &Thread) -> bool {
+    // Agent-created chats remain top-level workspace callers; only subchats
+    // lose the same-directory shortcut. Creation links do not grant access.
+    caller.subagent.is_none() && target.subagent.is_some()
+}
+
+fn transcript_gated_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "threads.read"
+            | "subagents.read"
+            | "threads.fork"
+            | "queue.list"
+            | "queue.edit"
+            | "queue.remove"
+            | "queue.send_now"
+            | "diff.get"
+    )
+}
+
+fn canonical_workspace(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    canonical.is_absolute().then_some(canonical)
+}
+
 fn thread_id(params: &Params) -> Result<ThreadId, ApiError> {
     Ok(ThreadId::new(params.required_u64("thread")?))
 }
@@ -2630,6 +3129,31 @@ fn queue_json(queue: &[crate::domain::QueueEntry]) -> Vec<Value> {
         .iter()
         .map(|entry| {
             let mut row = json!({ "id": entry.id, "text": entry.text });
+            let images = entry.screenshots.len()
+                + entry
+                    .attachments
+                    .iter()
+                    .filter(|item| item.image().is_some())
+                    .count();
+            if images > 0 {
+                row["screenshot_count"] = json!(images);
+            }
+            if !entry.attachments.is_empty() {
+                row["attachment_count"] = json!(entry.attachments.len());
+            }
+            if entry.host {
+                row["host"] = json!(true);
+            }
+            row
+        })
+        .collect()
+}
+
+fn queue_metadata_json(queue: &[crate::domain::QueueEntry]) -> Vec<Value> {
+    queue
+        .iter()
+        .map(|entry| {
+            let mut row = json!({ "id": entry.id });
             let images = entry.screenshots.len()
                 + entry
                     .attachments
@@ -2666,7 +3190,7 @@ fn thread_summary(controller: &Controller, thread: &Thread) -> Value {
         "agent": thread.agent.as_str(),
         "state": controller.thread_state(thread.id),
         "status": thread.status,
-        "queue": queue_json(&thread.queue),
+        "queue": queue_metadata_json(&thread.queue),
         "queued": thread.queue.len(),
         "messages": thread.messages.len(),
         "active_turn": thread.active_turn().map(|turn| turn.id.get()),
@@ -2943,6 +3467,260 @@ fn host_status(
 mod tests {
     use super::*;
 
+    fn chat_caller(server: &ApiServer, thread: ThreadId, agent: AgentId) -> Caller {
+        let token = server.parent_grants.token(thread, agent, None).unwrap();
+        let (_, grant) = server.parent_grants.authenticate(&token).unwrap();
+        Caller::Parent {
+            thread,
+            grant: grant.id,
+        }
+    }
+
+    #[test]
+    fn same_directory_subagent_stop_requires_exact_approval_from_subchat() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("same-directory-stop-authority-")
+            .tempdir_in(root)
+            .unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        server
+            .grants
+            .set_policy(vec!["subagents.stop".into()])
+            .unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let top_level = controller.create_thread(AgentId::OpenCode, &workspace);
+        let other_parent = controller.create_thread(AgentId::OpenCode, &workspace);
+        let connector = controller
+            .create_connector(crate::agents::ConnectorTemplate::Codex, "Reviewer".into())
+            .unwrap();
+        let top_level_target = controller
+            .create_subagent(other_parent, connector, "Top-level target", None, None)
+            .unwrap();
+        let top_level_caller = chat_caller(&server, top_level, AgentId::OpenCode);
+        let top_level_stop = server
+            .dispatch(
+                &top_level_caller,
+                "subagents.stop",
+                json!({"thread":top_level_target.get()}),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(top_level_stop["status"], "idle");
+        assert!(
+            server
+                .approvals()
+                .requests_for(top_level, "opencode")
+                .is_empty()
+        );
+
+        let subchat_caller_id = controller
+            .create_subagent(top_level, connector, "Subchat caller", None, None)
+            .unwrap();
+        let subchat_target = controller
+            .create_subagent(other_parent, connector, "Subchat target", None, None)
+            .unwrap();
+        let subchat_caller = chat_caller(&server, subchat_caller_id, connector);
+        let pending = server
+            .dispatch(
+                &subchat_caller,
+                "subagents.stop",
+                json!({"thread":subchat_target.get()}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(pending.machine, "permission_request_pending");
+        let request_id = pending.details["request_id"].as_str().unwrap();
+        let request = server.approvals().request_record(request_id).unwrap();
+        assert_eq!(request.owning_thread, subchat_caller_id);
+        assert_eq!(request.capability, "threads.stop");
+        assert_eq!(request.target, subchat_target.get().to_string());
+
+        let owner = Caller::Owner {
+            client: "owner".into(),
+        };
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({"request_id":request_id, "scope":"thread"}),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(
+            server
+                .dispatch(
+                    &subchat_caller,
+                    "subagents.stop",
+                    json!({"thread":subchat_target.get()}),
+                    &mut controller,
+                )
+                .unwrap()["status"],
+            "idle"
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn agent_created_chat_uses_its_own_workspace_authority_and_no_parent_approval() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("agent-created-authority-")
+            .tempdir_in(root)
+            .unwrap();
+        let base = directory.path().join("base");
+        let descendant = base.join("nested");
+        let outside = directory.path().join("outside");
+        for path in [&descendant, &outside] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        server
+            .grants
+            .set_policy(vec!["threads.read".into(), "subagents.stop".into()])
+            .unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let creator = controller.create_thread(AgentId::OpenCode, &base);
+        let agent_created = controller.create_thread(AgentId::OpenCode, &base);
+        controller.mark_agent_created(agent_created);
+        let descendant_target = controller.create_thread(AgentId::OpenCode, &descendant);
+        let outside_target = controller.create_thread(AgentId::OpenCode, &outside);
+        let connector = controller
+            .create_connector(crate::agents::ConnectorTemplate::Codex, "Reviewer".into())
+            .unwrap();
+        let same_directory_subchat = controller
+            .create_subagent(creator, connector, "Same-directory child", None, None)
+            .unwrap();
+        let creator_caller = chat_caller(&server, creator, AgentId::OpenCode);
+        let created_caller = chat_caller(&server, agent_created, AgentId::OpenCode);
+        let owner = Caller::Owner {
+            client: "owner".into(),
+        };
+
+        for target in [descendant_target, same_directory_subchat] {
+            assert_eq!(
+                server
+                    .dispatch(
+                        &created_caller,
+                        "threads.read",
+                        json!({"thread":target.get()}),
+                        &mut controller,
+                    )
+                    .unwrap()["thread"]["id"],
+                target.get()
+            );
+        }
+        assert_eq!(
+            server
+                .dispatch(
+                    &created_caller,
+                    "subagents.stop",
+                    json!({"thread":same_directory_subchat.get()}),
+                    &mut controller,
+                )
+                .unwrap()["status"],
+            "idle"
+        );
+        assert!(
+            server
+                .approvals()
+                .requests_for(agent_created, "opencode")
+                .is_empty()
+        );
+
+        let parent_pending = server
+            .dispatch(
+                &creator_caller,
+                "threads.read",
+                json!({"thread":outside_target.get()}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(parent_pending.machine, "permission_request_pending");
+        let parent_request_id = parent_pending.details["request_id"].as_str().unwrap();
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({"request_id":parent_request_id, "scope":"thread"}),
+                &mut controller,
+            )
+            .unwrap();
+        assert!(
+            server
+                .dispatch(
+                    &creator_caller,
+                    "threads.read",
+                    json!({"thread":outside_target.get()}),
+                    &mut controller,
+                )
+                .is_ok()
+        );
+
+        let child_pending = server
+            .dispatch(
+                &created_caller,
+                "threads.read",
+                json!({"thread":outside_target.get()}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(child_pending.machine, "permission_request_pending");
+        let child_request_id = child_pending.details["request_id"].as_str().unwrap();
+        assert_ne!(child_request_id, parent_request_id);
+        assert_eq!(
+            server
+                .approvals()
+                .request_record(child_request_id)
+                .unwrap()
+                .owning_thread,
+            agent_created
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn workspace_destinations_are_canonicalized_and_must_exist() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("canonical-workspace-")
+            .tempdir_in(root)
+            .unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let canonical = std::fs::canonicalize(&workspace).unwrap();
+
+        assert_eq!(
+            canonical_workspace_param(canonical.to_str().unwrap()).unwrap(),
+            canonical,
+        );
+        let noncanonical = workspace.join("..").join("workspace");
+        assert_eq!(
+            canonical_workspace_param(noncanonical.to_str().unwrap()).unwrap(),
+            std::fs::canonicalize(&workspace).unwrap(),
+        );
+        assert!(canonical_workspace_param("relative/workspace").is_err());
+        assert!(
+            canonical_workspace_param(directory.path().join("missing").to_str().unwrap()).is_err()
+        );
+    }
+
     #[test]
     fn repeated_stop_reports_the_cancelling_lifecycle_status() {
         assert_eq!(
@@ -2980,6 +3758,297 @@ mod tests {
             before.changes(&after),
             vec![format!("thread:{}", id.get()), "threads".to_owned()]
         );
+    }
+
+    #[test]
+    fn parent_summaries_hide_content_and_content_routes_keep_the_transcript_gate() {
+        use crate::domain::{IdGenerator, Message, MessageId, MessageKind};
+
+        let temp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("authority-transcript-gate-")
+            .tempdir_in(temp_root)
+            .unwrap();
+        let base = directory.path().join("base");
+        let nested = base.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let parent = controller.create_thread(AgentId::OpenCode, &base);
+        let target = controller.create_thread(AgentId::OpenCode, &nested);
+        let caller = chat_caller(&server, parent, AgentId::OpenCode);
+        let owner = Caller::Owner {
+            client: "owner".into(),
+        };
+
+        let mut summary_thread = Thread::new(
+            ThreadId::new(999_001),
+            "Summary target",
+            &nested,
+            AgentId::OpenCode,
+        );
+        summary_thread.status = crate::domain::ThreadStatus::Running;
+        let mut ids = IdGenerator::new();
+        summary_thread.send(&mut ids, "queued secret text");
+        summary_thread.messages.push(Message::new(
+            MessageId::new(1),
+            None,
+            MessageKind::Agent,
+            "transcript secret text".into(),
+        ));
+        let summary = thread_summary(&controller, &summary_thread).to_string();
+        assert!(!summary.contains("queued secret text"));
+        assert!(!summary.contains("transcript secret text"));
+        assert!(summary.contains("\"queued\":1"));
+        assert!(!summary.contains("\"text\""));
+
+        for (operation, params, capability) in [
+            ("queue.list", json!({"thread":target.get()}), "queue.list"),
+            (
+                "queue.send_now",
+                json!({"thread":target.get(), "entry":1}),
+                "queue.send_now",
+            ),
+            ("diff.get", json!({"thread":target.get()}), "diff.get"),
+            (
+                "threads.fork",
+                json!({"thread":target.get(), "anchor":1}),
+                "threads.fork",
+            ),
+        ] {
+            let operation_pending = server
+                .dispatch(&caller, operation, params.clone(), &mut controller)
+                .unwrap_err();
+            assert_eq!(operation_pending.machine, "permission_request_pending");
+            let operation_request = server
+                .approvals()
+                .request_record(operation_pending.details["request_id"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(operation_request.capability, capability);
+            server
+                .dispatch(
+                    &owner,
+                    "permissions.approve",
+                    json!({
+                        "request_id": operation_request.id,
+                        "scope": "thread"
+                    }),
+                    &mut controller,
+                )
+                .unwrap();
+            let transcript_pending = server
+                .dispatch(&caller, operation, params, &mut controller)
+                .unwrap_err();
+            assert_eq!(transcript_pending.machine, "permission_request_pending");
+            let transcript_request = server
+                .approvals()
+                .request_record(transcript_pending.details["request_id"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(transcript_request.capability, "threads.read");
+            assert_eq!(transcript_request.target, target.get().to_string());
+        }
+        assert!(transcript_gated_operation("queue.send_now"));
+        assert!(!transcript_gated_operation("threads.send"));
+        controller.shutdown();
+    }
+
+    #[test]
+    fn untargeted_permissions_list_obeys_policy_and_newly_allowed_operations_ignore_old_requests() {
+        let temp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("permissions-list-authority-")
+            .tempdir_in(temp_root)
+            .unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        server
+            .grants
+            .set_policy(vec![
+                "permissions.request".into(),
+                "permissions.requests".into(),
+                "permissions.status".into(),
+            ])
+            .unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let pending_thread = controller.create_thread(AgentId::OpenCode, &workspace);
+        let denied_thread = controller.create_thread(AgentId::OpenCode, &workspace);
+        let pending_caller = chat_caller(&server, pending_thread, AgentId::OpenCode);
+        let denied_caller = chat_caller(&server, denied_thread, AgentId::OpenCode);
+
+        let pending = server
+            .dispatch(
+                &pending_caller,
+                "permissions.list",
+                json!({}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(pending.machine, "permission_request_pending");
+        let pending_id = pending.details["request_id"].as_str().unwrap().to_owned();
+
+        let denied = server
+            .dispatch(
+                &denied_caller,
+                "permissions.list",
+                json!({}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(denied.machine, "permission_request_pending");
+        let denied_id = denied.details["request_id"].as_str().unwrap().to_owned();
+        let owner = Caller::Owner {
+            client: "owner".into(),
+        };
+        server
+            .dispatch(
+                &owner,
+                "permissions.deny",
+                json!({"request_id":denied_id, "scope":"thread"}),
+                &mut controller,
+            )
+            .unwrap();
+
+        server
+            .grants
+            .set_policy(vec![
+                "permissions.list".into(),
+                "permissions.request".into(),
+                "permissions.requests".into(),
+                "permissions.status".into(),
+            ])
+            .unwrap();
+        for caller in [&pending_caller, &denied_caller] {
+            let result = server
+                .dispatch(caller, "permissions.list", json!({}), &mut controller)
+                .unwrap();
+            assert!(result["permissions"].is_array());
+        }
+
+        assert_eq!(
+            server
+                .approvals()
+                .request_record(&pending_id)
+                .unwrap()
+                .status,
+            ApprovalStatus::Pending
+        );
+        assert_eq!(
+            server
+                .approvals()
+                .request_record(&denied_id)
+                .unwrap()
+                .status,
+            ApprovalStatus::Denied
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn parent_event_subscriptions_retain_each_still_authorized_scope() {
+        let temp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("authority-event-scopes-")
+            .tempdir_in(temp_root)
+            .unwrap();
+        let base = directory.path().join("base");
+        let first_workspace = base.join("first");
+        let second_workspace = base.join("second");
+        let outside = directory.path().join("outside");
+        for path in [&first_workspace, &second_workspace, &outside] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let parent = controller.create_thread(AgentId::OpenCode, &base);
+        let first = controller.create_thread(AgentId::OpenCode, &first_workspace);
+        let second = controller.create_thread(AgentId::OpenCode, &second_workspace);
+        let caller = chat_caller(&server, parent, AgentId::OpenCode);
+        let (stream, _client) = UnixStream::pair().unwrap();
+        let index = server.peers.len();
+        server.peers.push(Peer::new(index as u64, stream));
+        server.peers[index].caller = Some(caller);
+
+        let spec = catalog::operation("events.subscribe").unwrap();
+        let subscribed = server
+            .subscribe(
+                index,
+                json!({
+                    "scopes": [format!("thread:{}", first.get()), format!("thread:{}", second.get())]
+                }),
+                &controller,
+                &spec,
+            )
+            .unwrap();
+        assert_eq!(subscribed["scopes"].as_array().unwrap().len(), 2);
+
+        controller.set_workspace(second, &outside).unwrap();
+        assert!(server.peer_may_receive_events(index, &controller));
+        assert_eq!(
+            server.peers[index].subscriptions,
+            BTreeSet::from([format!("thread:{}", first.get())])
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn parent_event_subscription_reports_pending_when_all_thread_scopes_are_unauthorized() {
+        let temp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("authority-event-pending-")
+            .tempdir_in(temp_root)
+            .unwrap();
+        let base = directory.path().join("base");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let parent = controller.create_thread(AgentId::OpenCode, &base);
+        let target = controller.create_thread(AgentId::OpenCode, &outside);
+        let caller = chat_caller(&server, parent, AgentId::OpenCode);
+        let (stream, _client) = UnixStream::pair().unwrap();
+        let index = server.peers.len();
+        server.peers.push(Peer::new(index as u64, stream));
+        server.peers[index].caller = Some(caller);
+
+        let error = server
+            .subscribe(
+                index,
+                json!({"scopes":[format!("thread:{}", target.get())]}),
+                &controller,
+                &catalog::operation("events.subscribe").unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(error.machine, "permission_request_pending");
+        assert_eq!(
+            server.approvals().requests_for(parent, "opencode")[0].capability,
+            "events.subscribe"
+        );
+        assert!(server.peers[index].subscriptions.is_empty());
+        controller.shutdown();
     }
 
     #[test]
@@ -3021,6 +4090,9 @@ mod tests {
         let agent = controller
             .create_connector(agents::ConnectorTemplate::Codex, "Reviewer".into())
             .unwrap();
+        let owner = Caller::Owner {
+            client: "test".into(),
+        };
         let result = server
             .dispatch(
                 &caller,
@@ -3029,11 +4101,37 @@ mod tests {
                 &mut controller,
             )
             .unwrap();
+        assert!(
+            server
+                .approvals()
+                .requests_for(parent, "opencode")
+                .is_empty()
+        );
         let child = ThreadId::new(result["thread"]["id"].as_u64().unwrap());
         assert_eq!(controller.selection(), Some(other));
         assert_eq!(controller.thread(child).unwrap().agent, agent);
-        assert!(server.parent_grants.cached_token(child).is_none());
+        let child_token = server
+            .parent_grants
+            .cached_token(child)
+            .expect("subchat has its own chat credential");
+        assert_ne!(
+            child_token,
+            server.parent_grants.cached_token(parent).unwrap()
+        );
         let id = json!({"thread":child.get()});
+        let read_pending = server
+            .dispatch(&caller, "subagents.read", id.clone(), &mut controller)
+            .unwrap_err();
+        assert_eq!(read_pending.machine, "permission_request_pending");
+        let request_id = read_pending.details["request_id"].as_str().unwrap();
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({"request_id":request_id, "scope":"thread"}),
+                &mut controller,
+            )
+            .unwrap();
         assert!(
             server
                 .dispatch(&caller, "subagents.read", id.clone(), &mut controller)
@@ -3047,25 +4145,21 @@ mod tests {
         assert!(
             server
                 .dispatch(&caller, "threads.list", json!({}), &mut controller)
-                .is_err()
+                .is_ok()
         );
-        let owner = Caller::Owner {
-            client: "test".into(),
-        };
-        assert!(
-            server
-                .dispatch(
-                    &owner,
-                    "threads.send",
-                    json!({"thread":child.get(), "text":"blocked"}),
-                    &mut controller
-                )
-                .is_err()
-        );
+        let owner_send = server
+            .dispatch(
+                &owner,
+                "threads.send",
+                json!({"thread":child.get(), "text":"blocked"}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(owner_send.machine, "permission_denied");
         assert!(
             server
                 .dispatch(&outsider, "subagents.stop", id.clone(), &mut controller)
-                .is_err()
+                .is_ok()
         );
         assert!(
             server
@@ -3109,6 +4203,544 @@ mod tests {
     }
 
     #[test]
+    fn in_scope_subagent_creation_is_allowed_but_out_of_scope_thread_create_pends() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("subagent-create-authority-")
+            .tempdir_in(root)
+            .unwrap();
+        let workspace = directory.path().join("workspace");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        server
+            .grants
+            .set_policy(vec![
+                "subagents.create".into(),
+                "subagents.list".into(),
+                "subagents.connectors".into(),
+                "threads.create".into(),
+            ])
+            .unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let parent = controller.create_thread(AgentId::OpenCode, &workspace);
+        let caller = chat_caller(&server, parent, AgentId::OpenCode);
+        let connector = controller
+            .create_connector(crate::agents::ConnectorTemplate::Codex, "Reviewer".into())
+            .unwrap();
+
+        let created = server
+            .dispatch(
+                &caller,
+                "subagents.create",
+                json!({"agent":connector, "title":"Worker"}),
+                &mut controller,
+            )
+            .unwrap();
+        assert!(created["thread"]["id"].as_u64().is_some());
+        assert!(
+            server
+                .approvals()
+                .requests_for(parent, "opencode")
+                .is_empty()
+        );
+
+        let agent_created = controller.create_thread(AgentId::OpenCode, &workspace);
+        controller.mark_agent_created(agent_created);
+        let agent_created_caller = chat_caller(&server, agent_created, AgentId::OpenCode);
+        let created_from_agent_chat = server
+            .dispatch(
+                &agent_created_caller,
+                "subagents.create",
+                json!({"agent":connector, "title":"Agent-created worker"}),
+                &mut controller,
+            )
+            .unwrap();
+        assert!(created_from_agent_chat["thread"]["id"].as_u64().is_some());
+        assert!(
+            server
+                .approvals()
+                .requests_for(agent_created, "opencode")
+                .is_empty()
+        );
+        assert!(
+            server
+                .dispatch(
+                    &agent_created_caller,
+                    "subagents.list",
+                    json!({}),
+                    &mut controller
+                )
+                .is_ok()
+        );
+        assert!(
+            server
+                .dispatch(
+                    &agent_created_caller,
+                    "subagents.connectors",
+                    json!({}),
+                    &mut controller
+                )
+                .is_ok()
+        );
+
+        let outside_create = server
+            .dispatch(
+                &caller,
+                "threads.create",
+                json!({"agent":"opencode", "workspace":outside.to_string_lossy()}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(outside_create.machine, "permission_request_pending");
+        let request = server
+            .approvals()
+            .request_record(outside_create.details["request_id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(request.capability, "threads.create");
+        assert_eq!(
+            request.scope,
+            format!(
+                "workspace:{}",
+                std::fs::canonicalize(&outside).unwrap().display()
+            )
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn chat_authority_uses_strict_workspace_ancestry_and_approval() {
+        let temp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("chat-authority-")
+            .tempdir_in(temp_root)
+            .unwrap();
+        let workspaces = directory.path().join("workspaces");
+        let base = workspaces.join("base");
+        let descendant = base.join("nested");
+        let sibling = workspaces.join("sibling");
+        let prefix_sibling = workspaces.join("base-extra");
+        for path in [&descendant, &sibling, &prefix_sibling] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::create_dir_all(&base).unwrap();
+        let symlink = base.join("sibling-link");
+        std::os::unix::fs::symlink(&sibling, &symlink).unwrap();
+
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let root = controller.create_thread(AgentId::OpenCode, &base);
+        let strict_child = controller.create_thread(AgentId::OpenCode, &descendant);
+        let same_dir_sibling = controller.create_thread(AgentId::OpenCode, &base);
+        let sibling_thread = controller.create_thread(AgentId::OpenCode, &sibling);
+        let ancestor_thread = controller.create_thread(AgentId::OpenCode, &workspaces);
+        let prefix_thread = controller.create_thread(AgentId::OpenCode, &prefix_sibling);
+        let symlink_thread = controller.create_thread(AgentId::OpenCode, &symlink);
+        let root_caller = chat_caller(&server, root, AgentId::OpenCode);
+        let owner = Caller::Owner {
+            client: "owner".into(),
+        };
+
+        let rename_pending = server
+            .dispatch(
+                &root_caller,
+                "threads.rename",
+                json!({ "thread": strict_child.get(), "title": "Descendant" }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(rename_pending.machine, "permission_request_pending");
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({
+                    "request_id": rename_pending.details["request_id"],
+                    "scope": "thread"
+                }),
+                &mut controller,
+            )
+            .unwrap();
+        server
+            .dispatch(
+                &root_caller,
+                "threads.rename",
+                json!({ "thread": strict_child.get(), "title": "Descendant" }),
+                &mut controller,
+            )
+            .unwrap();
+
+        let other_root = controller.create_thread(AgentId::OpenCode, &base);
+        let connector = controller
+            .create_connector(crate::agents::ConnectorTemplate::Codex, "Reviewer".into())
+            .unwrap();
+        let unlinked_child = controller
+            .create_subagent(
+                other_root,
+                connector,
+                "Unlinked same-directory child",
+                None,
+                None,
+            )
+            .unwrap();
+        let rename_child = server
+            .dispatch(
+                &root_caller,
+                "threads.rename",
+                json!({ "thread": unlinked_child.get(), "title": "Allowed by path" }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(rename_child.machine, "permission_request_pending");
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({
+                    "request_id": rename_child.details["request_id"],
+                    "scope": "thread"
+                }),
+                &mut controller,
+            )
+            .unwrap();
+        let unlinked_read = server
+            .dispatch(
+                &root_caller,
+                "subagents.read",
+                json!({ "thread": unlinked_child.get() }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(unlinked_read.machine, "permission_request_pending");
+        let unlinked_read_id = unlinked_read.details["request_id"].as_str().unwrap();
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({ "request_id": unlinked_read_id, "scope": "thread" }),
+                &mut controller,
+            )
+            .unwrap();
+        assert!(
+            server
+                .dispatch(
+                    &root_caller,
+                    "subagents.read",
+                    json!({ "thread": unlinked_child.get() }),
+                    &mut controller,
+                )
+                .is_ok()
+        );
+
+        for target in [
+            same_dir_sibling,
+            sibling_thread,
+            ancestor_thread,
+            prefix_thread,
+            symlink_thread,
+        ] {
+            let pending = server
+                .dispatch(
+                    &root_caller,
+                    "threads.rename",
+                    json!({ "thread": target.get(), "title": "Needs approval" }),
+                    &mut controller,
+                )
+                .unwrap_err();
+            assert_eq!(pending.machine, "permission_request_pending");
+        }
+
+        let sibling_parent = controller.create_thread(AgentId::OpenCode, &sibling);
+        let linked_child = controller
+            .create_subagent(
+                sibling_parent,
+                connector,
+                "Linked outside child",
+                None,
+                None,
+            )
+            .unwrap();
+        let linked_pending = server
+            .dispatch(
+                &root_caller,
+                "subagents.read",
+                json!({ "thread": linked_child.get() }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(linked_pending.machine, "permission_request_pending");
+        let linked_request = linked_pending.details["request_id"].as_str().unwrap();
+        assert_eq!(
+            server
+                .approvals()
+                .request_record(linked_request)
+                .unwrap()
+                .capability,
+            "threads.read"
+        );
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({ "request_id": linked_request, "scope": "thread" }),
+                &mut controller,
+            )
+            .unwrap();
+        assert!(
+            server
+                .dispatch(
+                    &root_caller,
+                    "subagents.read",
+                    json!({ "thread": linked_child.get() }),
+                    &mut controller,
+                )
+                .is_ok()
+        );
+
+        let read_child = controller
+            .create_subagent(root, connector, "Transcript child", None, None)
+            .unwrap();
+        let alias_pending = server
+            .dispatch(
+                &root_caller,
+                "subagents.read",
+                json!({ "thread": read_child.get() }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(alias_pending.machine, "permission_request_pending");
+        let alias_request_id = alias_pending.details["request_id"].as_str().unwrap();
+        let direct_pending = server
+            .dispatch(
+                &root_caller,
+                "threads.read",
+                json!({ "thread": read_child.get() }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(direct_pending.machine, "permission_request_pending");
+        assert_eq!(
+            direct_pending.details["request_id"].as_str().unwrap(),
+            alias_request_id
+        );
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({ "request_id": alias_request_id, "scope": "thread" }),
+                &mut controller,
+            )
+            .unwrap();
+        assert!(
+            server
+                .dispatch(
+                    &root_caller,
+                    "threads.read",
+                    json!({ "thread": read_child.get() }),
+                    &mut controller,
+                )
+                .is_ok()
+        );
+
+        let child_caller = chat_caller(&server, read_child, connector);
+        let parent_pending = server
+            .dispatch(
+                &child_caller,
+                "threads.rename",
+                json!({ "thread": root.get(), "title": "Parent access" }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(parent_pending.machine, "permission_request_pending");
+        let requests = server
+            .dispatch(
+                &child_caller,
+                "permissions.requests",
+                json!({}),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(requests["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(requests["requests"][0]["owning_thread"], read_child.get());
+
+        server.grants.set_policy(Vec::new()).unwrap();
+        let child_requester = connector.as_str();
+        let prior_child_requests = server
+            .approvals()
+            .requests_for(read_child, child_requester.as_ref())
+            .len();
+        let nested_subchat = server
+            .dispatch(
+                &child_caller,
+                "subagents.create",
+                json!({"agent":connector, "title":"Nested"}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(nested_subchat.machine, "invalid_state");
+        assert!(nested_subchat.message.to_lowercase().contains("subchat"));
+        assert!(nested_subchat.message.to_lowercase().contains("cannot"));
+        assert!(nested_subchat.message.to_lowercase().contains("subagent"));
+        assert_eq!(
+            server
+                .approvals()
+                .requests_for(read_child, child_requester.as_ref())
+                .len(),
+            prior_child_requests
+        );
+
+        let create_outside = server
+            .dispatch(
+                &root_caller,
+                "threads.create",
+                json!({
+                    "agent": "opencode",
+                    "workspace": sibling.to_string_lossy()
+                }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(create_outside.machine, "permission_request_pending");
+        assert_eq!(
+            server
+                .approvals()
+                .request_record(create_outside.details["request_id"].as_str().unwrap())
+                .unwrap()
+                .scope,
+            format!(
+                "workspace:{}",
+                std::fs::canonicalize(&sibling).unwrap().display()
+            )
+        );
+
+        let create_request_id = create_outside.details["request_id"].as_str().unwrap();
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({
+                    "request_id": create_request_id,
+                    "scope": format!("workspace:{}", std::fs::canonicalize(&sibling).unwrap().display())
+                }),
+                &mut controller,
+            )
+            .unwrap();
+        let created = server
+            .dispatch(
+                &root_caller,
+                "threads.create",
+                json!({
+                    "agent": "opencode",
+                    "workspace": sibling.to_string_lossy()
+                }),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(
+            PathBuf::from(created["thread"]["workspace"].as_str().unwrap()),
+            std::fs::canonicalize(&sibling).unwrap()
+        );
+        let create_other_destination = server
+            .dispatch(
+                &root_caller,
+                "threads.create",
+                json!({
+                    "agent": "opencode",
+                    "workspace": prefix_sibling.to_string_lossy()
+                }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(
+            create_other_destination.machine,
+            "permission_request_pending"
+        );
+        assert_ne!(
+            create_other_destination.details["request_id"],
+            create_outside.details["request_id"]
+        );
+
+        let move_outside = server
+            .dispatch(
+                &root_caller,
+                "workspace.set",
+                json!({
+                    "thread": strict_child.get(),
+                    "workspace": sibling.to_string_lossy()
+                }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(move_outside.machine, "permission_request_pending");
+        assert_eq!(
+            server
+                .approvals()
+                .request_record(move_outside.details["request_id"].as_str().unwrap())
+                .unwrap()
+                .scope,
+            format!(
+                "workspace:{}",
+                std::fs::canonicalize(&sibling).unwrap().display()
+            )
+        );
+        let move_scope = format!(
+            "workspace:{}",
+            std::fs::canonicalize(&sibling).unwrap().display()
+        );
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({
+                    "request_id": move_outside.details["request_id"],
+                    "scope": move_scope
+                }),
+                &mut controller,
+            )
+            .unwrap();
+        server
+            .dispatch(
+                &root_caller,
+                "workspace.set",
+                json!({
+                    "thread": strict_child.get(),
+                    "workspace": sibling.to_string_lossy()
+                }),
+                &mut controller,
+            )
+            .unwrap();
+        let move_other_destination = server
+            .dispatch(
+                &root_caller,
+                "workspace.set",
+                json!({
+                    "thread": strict_child.get(),
+                    "workspace": prefix_sibling.to_string_lossy()
+                }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(move_other_destination.machine, "permission_request_pending");
+        assert_ne!(
+            move_other_destination.details["request_id"],
+            move_outside.details["request_id"]
+        );
+        controller.shutdown();
+    }
+
+    #[test]
     fn parent_read_waits_for_exact_user_approval_and_resumes_afterward() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
         std::fs::create_dir_all(&root).unwrap();
@@ -3124,7 +4756,9 @@ mod tests {
         server.apply_launch_environment(&mut controller);
         let parent = controller.create_thread(AgentId::OpenCode, directory.path());
         controller.connect(parent).unwrap();
-        let target = controller.create_thread(AgentId::OpenCode, directory.path());
+        let target_workspace = directory.path().join("read-target");
+        std::fs::create_dir_all(&target_workspace).unwrap();
+        let target = controller.create_thread(AgentId::OpenCode, &target_workspace);
         let token = server
             .parent_grants
             .cached_token(parent)
@@ -3272,7 +4906,9 @@ mod tests {
         server.apply_launch_environment(&mut controller);
         let parent = controller.create_thread(AgentId::OpenCode, directory.path());
         controller.connect(parent).unwrap();
-        let target = controller.create_thread(AgentId::OpenCode, directory.path());
+        let target_workspace = directory.path().join("read-target");
+        std::fs::create_dir_all(&target_workspace).unwrap();
+        let target = controller.create_thread(AgentId::OpenCode, &target_workspace);
         let token = server
             .parent_grants
             .cached_token(parent)
@@ -3336,7 +4972,9 @@ mod tests {
         server.apply_launch_environment(&mut controller);
         let parent = controller.create_thread(AgentId::OpenCode, directory.path());
         controller.connect(parent).unwrap();
-        let target = controller.create_thread(AgentId::OpenCode, directory.path());
+        let target_workspace = directory.path().join("read-target");
+        std::fs::create_dir_all(&target_workspace).unwrap();
+        let target = controller.create_thread(AgentId::OpenCode, &target_workspace);
         let token = server
             .parent_grants
             .cached_token(parent)
@@ -3414,6 +5052,25 @@ mod tests {
                 .count()
         };
         let create = |server: &mut ApiServer, controller: &mut Controller, title: &str| {
+            let result = server.dispatch(
+                &caller,
+                "subagents.create",
+                json!({"agent":agent, "title":title}),
+                controller,
+            );
+            let Err(error) = result else {
+                return result;
+            };
+            if error.machine != "permission_request_pending" {
+                return Err(error);
+            }
+            let request_id = error.details["request_id"].as_str().unwrap();
+            server.dispatch(
+                &owner,
+                "permissions.approve",
+                json!({"request_id":request_id, "scope":"thread"}),
+                controller,
+            )?;
             server.dispatch(
                 &caller,
                 "subagents.create",
@@ -3456,6 +5113,26 @@ mod tests {
             "a refused create adds no child"
         );
 
+        let delete_pending = server
+            .dispatch(
+                &caller,
+                "subagents.delete",
+                json!({"thread":first.get()}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(delete_pending.machine, "permission_request_pending");
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({
+                    "request_id": delete_pending.details["request_id"],
+                    "scope": "thread"
+                }),
+                &mut controller,
+            )
+            .unwrap();
         server
             .dispatch(
                 &caller,

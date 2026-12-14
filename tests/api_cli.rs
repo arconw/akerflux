@@ -185,6 +185,9 @@ fn cli_failure(profile: &Path, grant: Option<&str>, args: &[&str]) -> (i32, Valu
 fn wait_for(profile: &Path, mut condition: impl FnMut(&Value) -> bool, args: &[&str]) -> Value {
     let deadline = Instant::now() + TIMEOUT;
     loop {
+        // These lifecycle tests exercise the parent after an owner has
+        // approved its explicit in-scope subagent creation request.
+        approve_pending_subagent_creates(profile);
         let value = cli_json(profile, None, args);
         if condition(&value) {
             return value;
@@ -195,6 +198,37 @@ fn wait_for(profile: &Path, mut condition: impl FnMut(&Value) -> bool, args: &[&
             args
         );
         std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn approve_pending_subagent_creates(profile: &Path) {
+    let output = cli_raw(profile, None, &["permissions", "pending"]);
+    if !output.status.success() {
+        return;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&output.stdout) else {
+        return;
+    };
+    let Some(requests) = value["requests"].as_array() else {
+        return;
+    };
+    for request in requests {
+        if request["capability"] != "subagents.create" || request["status"] != "pending" {
+            continue;
+        }
+        let (Some(id), Some(scope)) = (request["id"].as_str(), request["scope"].as_str()) else {
+            continue;
+        };
+        let output = cli_raw(
+            profile,
+            None,
+            &["permissions", "approve", "--scope", scope, id],
+        );
+        assert!(
+            output.status.success(),
+            "test owner could not approve subagent creation {id}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 
@@ -772,7 +806,7 @@ fn acp_launch_marks_agent_identity_and_injects_a_grant() {
 }
 
 #[test]
-fn parent_adapter_can_run_a_child_on_another_connector_without_inheriting_its_grant() {
+fn subagent_is_bound_to_its_own_chat_without_inheriting_the_parent_credential() {
     let scratch = scratch();
     let profile = scratch.path().join("profile");
     let workspace = workspace(scratch.path(), "workspace");
@@ -820,8 +854,12 @@ fn parent_adapter_can_run_a_child_on_another_connector_without_inheriting_its_gr
         |value| value["thread"]["completed_turns"][0]["outcome"] == "completed",
         &["threads", "read", &child_id],
     );
+    let expected_identity = format!("api-caller=parent:chat={child_id}");
     assert!(read["thread"]["messages"].as_array().unwrap().iter().any(|message| {
-        message["text"].as_str().is_some_and(|text| text == "launch-auth:caller=agent:grant=false:endpoint=true:profile=true:model=claude-sonnet:effort=max")
+        message["text"].as_str().is_some_and(|text| {
+            text.contains("launch-auth:caller=agent:grant=true:endpoint=true:profile=true:model=claude-sonnet:effort=max")
+                && text.contains(&expected_identity)
+        })
     }));
     assert!(
         read["config"]["options"]

@@ -543,7 +543,7 @@ fn main() {
                     continue;
                 }
                 if mode == "subagent-parent" && prompt_count == 1 {
-                    let child = fixture_subagent_command(&[
+                    let child_result = fixture_subagent_command_result(&[
                         "subagents",
                         "create",
                         "codex",
@@ -552,14 +552,20 @@ fn main() {
                         "claude-sonnet",
                         "--effort",
                         "max",
-                    ])
-                    .and_then(|value| value["thread"]["id"].as_u64());
+                    ]);
+                    let child = child_result
+                        .as_ref()
+                        .ok()
+                        .and_then(|value| value["thread"]["id"].as_u64());
                     let Some(child) = child else {
+                        let detail = child_result
+                            .err()
+                            .unwrap_or_else(|| "subagent response had no thread ID".into());
                         respond_error(
                             &mut writer,
                             id,
                             -32000,
-                            "fixture could not create the subagent",
+                            &format!("fixture could not create the subagent: {detail}"),
                         );
                         continue;
                     };
@@ -746,13 +752,26 @@ fn main() {
                 }
                 if mode == "subagent-parent-pair" && prompt_count == 1 {
                     let mut children = Vec::new();
+                    let mut failure = None;
                     for title in ["Review A", "Review B"] {
-                        let child = fixture_subagent_command(&[
-                            "subagents", "create", "codex", title, "--model", "gpt-5", "--effort",
+                        let result = fixture_subagent_command_result(&[
+                            "subagents",
+                            "create",
+                            "codex",
+                            title,
+                            "--model",
+                            "gpt-5",
+                            "--effort",
                             "low",
-                        ])
-                        .and_then(|value| value["thread"]["id"].as_u64());
+                        ]);
+                        let child = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|value| value["thread"]["id"].as_u64());
                         let Some(child) = child else {
+                            failure = result
+                                .err()
+                                .or_else(|| Some("subagent response had no thread ID".into()));
                             break;
                         };
                         if fixture_subagent_command(&[
@@ -772,7 +791,10 @@ fn main() {
                             &mut writer,
                             id,
                             -32000,
-                            "fixture could not create or send to the subagents",
+                            &format!(
+                                "fixture could not create or send to the subagents: {}",
+                                failure.unwrap_or_else(|| "child send failed".into())
+                            ),
                         );
                         continue;
                     }
@@ -788,6 +810,19 @@ fn main() {
                     let grant = std::env::var_os("AKERFLUX_GRANT").is_some();
                     let endpoint = std::env::var_os("AKERFLUX_ENDPOINT").is_some();
                     let profile = std::env::var_os("AKERFLUX_PROFILE").is_some();
+                    let api_caller = fixture_cli_command(&["version"])
+                        .filter(|output| output.status.success())
+                        .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
+                        .map(|value| {
+                            format!(
+                                "api-caller={}:chat={}",
+                                value["caller"]["kind"].as_str().unwrap_or("unknown"),
+                                value["caller"]["thread"]
+                                    .as_u64()
+                                    .map_or_else(|| "none".into(), |id| id.to_string())
+                            )
+                        })
+                        .unwrap_or_else(|| "api-caller=unavailable:chat=none".into());
                     let model = if mode == "subagent-child" {
                         &config_model
                     } else {
@@ -796,7 +831,7 @@ fn main() {
                     send_update(
                         &mut writer,
                         &format!(
-                            "launch-auth:caller={caller}:grant={grant}:endpoint={endpoint}:profile={profile}:model={model}:effort={config_thought}"
+                            "launch-auth:caller={caller}:grant={grant}:endpoint={endpoint}:profile={profile}:model={model}:effort={config_thought}:{api_caller}"
                         ),
                     );
                     respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
@@ -1262,15 +1297,35 @@ fn wait_for_file(path: &Path, timeout: Duration) -> bool {
 }
 
 fn fixture_subagent_command(args: &[&str]) -> Option<Value> {
-    let output = std::process::Command::new(std::env::var_os("AKERFLUX_CLI")?)
+    fixture_subagent_command_result(args).ok()
+}
+
+fn fixture_subagent_command_result(args: &[&str]) -> Result<Value, String> {
+    let deadline = Instant::now() + PROMPT_MARKER_TIMEOUT;
+    loop {
+        let output = fixture_cli_command(args)
+            .ok_or_else(|| "could not run the CLI operation".to_owned())?;
+        let value: Value = serde_json::from_slice(&output.stdout)
+            .map_err(|error| format!("CLI returned invalid JSON: {error}"))?;
+        if output.status.success() {
+            return Ok(value);
+        }
+        if value["error"]["code"] != "permission_request_pending" {
+            return Err(format!("CLI rejected the request: {value}"));
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for the owner approval".into());
+        }
+        std::thread::sleep(PROMPT_MARKER_POLL_INTERVAL);
+    }
+}
+
+fn fixture_cli_command(args: &[&str]) -> Option<std::process::Output> {
+    std::process::Command::new(std::env::var_os("AKERFLUX_CLI")?)
         .arg("--json")
         .args(args)
         .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&output.stdout).ok()
+        .ok()
 }
 
 fn prompt_text(message: &Value) -> String {
@@ -1311,7 +1366,10 @@ fn mark_prompt_blocks(message: &Value, marker: Option<&str>) {
                 if text.contains("Akerflux supports subagents across connectors.") {
                     mark(
                         marker,
-                        &format!("prompt-hint:{}", serde_json::to_string(text).unwrap_or_default()),
+                        &format!(
+                            "prompt-hint:{}",
+                            serde_json::to_string(text).unwrap_or_default()
+                        ),
                     );
                 }
                 if text.contains("historical transcript from an earlier conversation") {

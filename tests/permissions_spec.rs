@@ -193,7 +193,11 @@ impl Host {
 
     fn create_thread(&self, agent: &str, name: &str) -> u64 {
         let workspace = self._dir.path().join(name);
-        std::fs::create_dir_all(&workspace).expect("workspace");
+        self.create_thread_at(agent, &workspace)
+    }
+
+    fn create_thread_at(&self, agent: &str, workspace: &Path) -> u64 {
+        std::fs::create_dir_all(workspace).expect("workspace");
         owner_json(
             &self.profile,
             &[
@@ -207,15 +211,15 @@ impl Host {
             .expect("thread id")
     }
 
+    fn workspace(&self, name: &str) -> PathBuf {
+        self._dir.path().join(name)
+    }
+
     fn send(&self, thread: u64, text: &str) -> Value {
         owner_json(
             &self.profile,
             &["threads", "send", &thread.to_string(), text],
         )
-    }
-
-    fn thread(&self, thread: u64) -> Value {
-        owner_json(&self.profile, &["threads", "read", &thread.to_string()])["thread"].clone()
     }
 
     fn pending(&self) -> Vec<Value> {
@@ -592,7 +596,9 @@ fn explicit_policy_allow_skips_the_prompt() {
     let dir = scratch();
     let host = Host::start(dir);
     let (agent, _chat) = Agent::start(&host, "opencode", "reader");
-    let target = host.create_thread("opencode", "allowed-target");
+    // #17: the target must be inside the caller's authority so this test
+    // isolates the explicit allowlist from the workspace boundary.
+    let target = host.create_thread_at("opencode", &host.workspace("reader").join("descendant"));
 
     // The profile allowlist explicitly includes threads.read, so the read is a
     // standing allow and must not prompt.

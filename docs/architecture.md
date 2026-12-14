@@ -62,9 +62,13 @@ Queue entries are either user messages or host notices (`host`, e.g. subagent up
 
 ## Subagents
 
-A child thread carries `Subagent { parent, model, effort, stopped_by }`. `stopped_by: agent | user` records who cancelled its last turn, separately from lifecycle status. Legacy `parent` attribution is read as `agent`; legacy `stopped` lock values are ignored. The child keeps its session, transcript, and queue, and the attribution clears when the next turn starts. `subagents.stop` (parent grant, own children only) records `agent`; a user stop records `user` and notifies the owner to await instructions.
+A child thread carries `Subagent { parent, model, effort, stopped_by }`. `stopped_by: agent | user` records who cancelled its last turn, separately from lifecycle status. Legacy `parent` attribution is read as `agent`; legacy `stopped` lock values are ignored. The child keeps its session, transcript, and queue, and the attribution clears when the next turn starts. A parent chat can stop an in-scope subchat; `subagents.stop --all` targets its direct running children. Agent stops record `agent`; a user stop records `user` and notifies the owner to await instructions.
 
 Stopping a parent cancels only its current turn. Its children keep running, and their coalesced host notices stay in the parent's paused queue until an explicit send resumes dispatch. An agent stop does not notify the owner that issued it. `subagents wait` blocks inside the parent's turn instead and returns as soon as the child stops.
+
+## Chat authority
+
+The API credential is bound to its chat, including subchats. A chat may act on itself and canonical strict workspace descendants; only a top-level chat also gets same-directory access to subchats. Parent links grant no authority. Agent-created chats receive workspace rules for their own chat type without inheriting the creating chat's approvals or authority. Create and move approvals bind `workspace:<canonical absolute path>` into the exact capability, target, requester, and scope. In-scope access still checks the profile allowlist, and actions beyond metadata, messaging, stopping, session options, and status reads require approval. Transcript, terminal, and owner gates remain separate.
 
 ## Permission approval lifecycle
 
