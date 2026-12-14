@@ -43,8 +43,8 @@ use crate::domain::attachment::{PromptPart, expanded_text, prompt_parts};
 use crate::domain::{
     Attachment, AttachmentContent, ChatState, ContextHandoff, FinishOutcome, HistoryEntry,
     HostPromptOutcome, IdGenerator, MessageKind, QueueEntryId, Screenshot, SegmentId,
-    SendNowOutcome, SendOutcome, StopOutcome, Thread, ThreadId, ThreadStatus, ToolStatus,
-    ToolUpdate, TurnEffect, TurnOutcome, TurnTicket,
+    SendNowOutcome, SendOutcome, StopOutcome, StoppedBy, Thread, ThreadId, ThreadStatus,
+    ToolStatus, ToolUpdate, TurnEffect, TurnOutcome, TurnTicket,
 };
 use crate::extensions::{
     ContributionKind, ExtensionHost, HookOutcome, PackageInspection, PluginSummary, PluginView,
@@ -633,6 +633,7 @@ pub struct Controller {
     commands: HashMap<(ThreadId, SegmentId), SessionCommands>,
     compactions: HashMap<ThreadId, CompactRun>,
     agent_turns: HashMap<ThreadId, AgentTurnWatch>,
+    stop_issuers: HashMap<ThreadId, ThreadId>,
     agent_turn_tails: HashMap<ThreadId, AgentTurnTail>,
     agent_turn_idle: Duration,
     diffs: HashMap<ThreadId, DiffSnapshot>,
@@ -758,6 +759,7 @@ impl Controller {
             commands: HashMap::new(),
             compactions: HashMap::new(),
             agent_turns: HashMap::new(),
+            stop_issuers: HashMap::new(),
             agent_turn_tails: HashMap::new(),
             agent_turn_idle: AGENT_TURN_IDLE,
             diffs: HashMap::new(),

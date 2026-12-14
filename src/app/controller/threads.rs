@@ -9,9 +9,6 @@ impl Controller {
         let Some(thread) = self.chat.thread(id) else {
             return "idle";
         };
-        if thread.subagent.as_ref().is_some_and(|child| child.stopped) {
-            return "stopped";
-        }
         match thread.status {
             ThreadStatus::Running => "running",
             ThreadStatus::Cancelling => "cancelling",
@@ -61,7 +58,8 @@ impl Controller {
         }
     }
 
-    pub(crate) fn create_subagent(
+    /// Creates a child chat for `parent`. The API checks the caller first.
+    pub fn create_subagent(
         &mut self,
         parent: ThreadId,
         agent: AgentId,
@@ -106,7 +104,7 @@ impl Controller {
             parent,
             model,
             effort,
-            stopped: false,
+            stopped_by: None,
         });
         self.chat.threads.insert(0, thread);
         if let Err(error) = self.connect(id) {
@@ -115,26 +113,6 @@ impl Controller {
         }
         self.touch();
         Ok(id)
-    }
-
-    pub(super) fn stop_subagents(&mut self, parent: ThreadId) -> bool {
-        let mut stopped = Vec::new();
-        for thread in &mut self.chat.threads {
-            if let Some(child) = thread.subagent.as_mut()
-                && child.parent == parent
-                && !child.stopped
-            {
-                child.stopped = true;
-                thread.pending_send_now = None;
-                thread.dispatch_paused = true;
-                stopped.push(thread.active_segment);
-            }
-        }
-        for &segment in stopped.iter().flatten() {
-            self.handle_closed(segment, "the parent chat stopped".into());
-            self.stop_worker(segment);
-        }
-        !stopped.is_empty()
     }
 
     pub fn select(&mut self, id: ThreadId) -> bool {
@@ -325,9 +303,6 @@ impl Controller {
         let Some(thread) = self.chat.thread(id) else {
             return Err("thread no longer exists".into());
         };
-        if thread.subagent.as_ref().is_some_and(|child| child.stopped) {
-            return Err("The subagent chat was stopped.".into());
-        }
         if self.agents.is_missing(thread.agent) {
             return Err(LaunchError::MissingConnector.to_string());
         }
@@ -613,6 +588,7 @@ impl Controller {
         }
         self.permissions.retain(|pending| pending.view.thread != id);
         self.pending_cli.remove(&id);
+        self.stop_issuers.remove(&id);
         self.cli_errors.remove(&id);
         if let Some(file) = removed.handoff.and_then(|handoff| handoff.file) {
             handoff::remove(&file);

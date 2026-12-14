@@ -116,9 +116,16 @@ impl ChatState {
         text: String,
         screenshots: Vec<Screenshot>,
         attachments: Vec<Attachment>,
+        resume_paused_idle_queue: bool,
     ) -> Option<SendOutcome> {
         let index = self.index_of(id)?;
-        Some(self.threads[index].send_prompt(&mut self.ids, text, screenshots, attachments))
+        Some(self.threads[index].send_prompt(
+            &mut self.ids,
+            text,
+            screenshots,
+            attachments,
+            resume_paused_idle_queue,
+        ))
     }
 
     pub fn stop(&mut self, id: ThreadId) -> Option<StopOutcome> {

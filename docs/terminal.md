@@ -2,18 +2,24 @@
 
 The terminal tab ships only in the alpha build: `cargo build --features alpha` or `./install.sh --alpha`. The alpha install replaces the stable one and keeps the same profile.
 
-The right pane has a third tab, `Terminal`. It is a native bitmap terminal:
+**Status:** the Slint text renderer below replaced the earlier `fontdue` bitmap
+renderer. It is not yet reviewed or checked on a real display. The tab moves to
+the stable build once the phantom selection, swallowed shortcuts and broken drag
+selection seen with the bitmap renderer are confirmed gone and `vim`, `htop`
+and fast output stay smooth.
+
+The right pane has a third tab, `Terminal`. It is a native terminal:
 `alacritty_terminal` parses VT output and owns the grid, scrollback and pty
-loop; Akerflux rasterizes the grid with the bundled Adwaita Mono font and
-handles Slint input and focus.
+loop; Akerflux renders visible rows as Slint text runs over a fixed cell grid
+and handles Slint input and focus.
 
 ```mermaid
 flowchart LR
     Pane[TerminalPane] -->|keys, pointer, size| Bridge[ui/terminal.rs]
-    Bridge -->|input, resize| Pty[pty event loop]
+    Bridge -->|input, resize, mouse reports| Pty[pty event loop]
     Pty -->|VT bytes| Term[alacritty Term]
-    Term -->|damage| Raster[damage-only raster rows]
-    Raster -->|Image| Pane
+    Term -->|damage rows| Rows[styled row models]
+    Rows -->|changed rows only| Pane
     Shell[$SHELL] <--> Pty
 ```
 
@@ -27,35 +33,48 @@ flowchart LR
   Enter starts a new shell in the same workspace.
 - The tab focuses the terminal when it is opened; switching away restores the
   composer focus. Clicking the terminal focuses it.
-- ANSI 0-15 come from `Theme.terminal`; 16-255 use the xterm cube and grayscale
-  ramp. The cursor is solid (no blinking), and drag selection uses the theme
-  selection colors.
-- Keys cover control/alt/meta combinations, arrows, Home/End, Insert/Delete,
-  PageUp/PageDown, F1-F12, Tab/Backtab, Escape, Return and Backspace.
-  Ctrl+Shift+C copies the selection and Ctrl+Shift+V pastes with bracketed
-  paste when the application enables it.
-- The wheel scrolls scrollback by about three lines per notch. Only damaged
-  rows are re-rasterized; a theme, font or size change repaints the full grid.
-- Wide characters occupy two cells. Monochrome emoji covered by Adwaita Mono
-  render; glyphs missing from the bundled font draw a box.
+- Cells use `Theme.font-mono`, the same Slint font fallback chain as the rest of
+  the UI, including color emoji and CJK. The cell size is measured from the
+  rendered font, so content zoom resizes the grid with the text.
+- Each visible row is a Slint `TerminalRow`: text runs carry foreground, bold
+  and italic; rectangles draw backgrounds, selection, the cursor, underlines
+  and strikeouts. ANSI 0-15 come from `Theme.terminal`; 16-255 use the xterm
+  cube and grayscale ramp. The cursor is solid (no blinking).
+- Drag selects text. A click without movement does not create a selection,
+  double-click selects a word, triple-click selects a line, and any terminal
+  input clears the selection. Ctrl+Shift+C copies, Ctrl+Shift+V pastes with
+  bracketed paste when the application enables it. On Linux a released
+  selection also goes to the primary clipboard, and middle-click pastes it.
+- The wheel scrolls scrollback by about three lines per notch. Only rows that
+  `alacritty_terminal` marks as damaged, plus rows whose selection or cursor
+  changed, are rebuilt; a theme, font or size change repaints the full grid.
+- Keys follow one rule: the terminal consumes a key only when it produces pty
+  bytes. Ctrl+Shift+C/V are handled by the terminal itself. Ctrl+Shift+Space
+  (voice), Ctrl+Tab (pane switching), every Super/Meta chord, and keys with no
+  terminal encoding pass through, so app and system shortcuts keep working.
+- When a TUI application enables SGR mouse reporting, pointer presses,
+  releases, motion and the wheel are sent to it as `\x1b[<...M/m` reports.
+  Shift+drag always selects text instead.
+- Wide characters occupy two cells. Glyphs missing from every fallback family
+  draw as tofu from Slint.
 
-Not implemented: mouse reporting to TUI applications (`vim`, `htop`), system
-CJK or color-emoji fallback, a blinking cursor, and IME preedit display
-(committed IME text is sent as UTF-8).
+Not implemented: a terminal context menu, a blinking cursor, and IME preedit
+display (committed IME text is sent as UTF-8). Mouse reporting only covers the
+SGR protocol.
 
 ## Performance
 
 Release-mode headless check with the Slint software testing backend, a
-120x40 grid and a 968x688 bitmap (2026-12-07):
+120x40 grid and 8x17 px cells (2026-12-10):
 
 | Scenario | Result |
 |---|---|
-| Full grid raster + full-window snapshot | 10.2 ms median, 11.0 ms p95 |
-| `seq 1 200000` (1.29 MB) | 74 ms parse, 20 frames at 9.7 ms/frame |
-| `yes \| head -c 5000000` (5 MB) | 636 ms parse, 77 frames at 10.6 ms/frame |
+| Full grid row build + full-window snapshot | 16.2 ms median, 16.9 ms p95 |
+| `seq 1 200000` (1.29 MB) | 58 ms parse, 20 frames at 7.6 ms/frame |
+| `yes \| head -c 5000000` (5 MB) | 411 ms parse, 77 frames at 7.5 ms/frame |
 | `seq 1 200000` through a pty | 65 ms to child exit |
-| `yes \| head -c 5000000` through a pty | 654 ms to child exit |
+| `yes \| head -c 5000000` through a pty | 586 ms to child exit |
 
-The per-frame figure includes rasterizing the full grid and taking a full
-software-rendered window snapshot. Normal output only repaints damaged rows.
-At the default right-pane width the bitmap is roughly half this stress size.
+The per-frame figure includes rebuilding the damaged rows and taking a full
+software-rendered window snapshot. Normal output only touches damaged rows.
+At the default right-pane width the grid is roughly half this stress size.

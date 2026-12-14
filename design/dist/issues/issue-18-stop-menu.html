@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>#18 Stop all in a parent chat · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div><div class="design-nav__group"><span class="design-nav__label">Issues</span><a href="../issues/issue-4-child-stop.html">#4 Stop a child and notify the parent</a><a href="../issues/issue-12-git-file-diff.html">#12 Git and File Diff tabs</a><a href="../issues/issue-16-chat-scripts.html">#16 Chat scripts</a><a href="../issues/issue-18-stop-menu.html" class="is-active" aria-current="page">#18 Stop all in a parent chat</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>#18 Stop all in a parent chat</h1></header>
+    <p class="lead">The header keeps one control: an action button left of the right-panel toggle. The stop button becomes this action button. Its menu holds Fork, Compact, Stop and Stop all. <b>Stop</b> ends this chat’s turn. <b>Stop all</b> ends running direct subagents. The live mock below follows the rules from the issue.</p>
+
+<div class="block">
+  <h2>What changes</h2>
+  <table class="table">
+    <tr><th>Element</th><th>Now</th><th>Proposed</th><th>Source</th></tr>
+    <tr><td>Fork and Compact</td><td>Text buttons in the header</td><td>Menu items. Compact keeps its disabled reason.</td><td class="source">ui/chat.slint:429, 438</td></tr>
+    <tr><td>Stop subagents</td><td>Icon-only, only while the parent is idle</td><td>Replaced by the action button. Stop all is a menu item.</td><td class="source">ui/chat.slint:444</td></tr>
+    <tr><td>Stop (this chat’s turn)</td><td>Composer square only</td><td>Menu item, shown while the parent runs. Cancels only the parent turn. Children keep running.</td><td class="source">ui/chat.slint:1164</td></tr>
+    <tr><td>Stop all</td><td>—</td><td>Menu item. Enabled with at least one running direct child. Stops those children only. Idle, cancelling and deeper descendants stay as they are.</td><td class="source">issue #18</td></tr>
+    <tr><td>Compact disabled reason</td><td>Tooltip on the Compact button</td><td>Shown under the Compact item while it is disabled. Example: “Wait for the active turn to finish or stop it before compacting.”</td><td class="source">ui/chat.slint:440, src/app/controller.rs</td></tr>
+  </table>
+  <p class="hint" style="margin-top:8px">Child chats do not get this menu: Fork and Compact are hidden for subagents today, and their Stop stays a labeled button (issue #4).</p>
+</div>
+
+<div class="block">
+  <h2>Actions menu · live mock</h2>
+  <div class="frame frame--open" data-stop-menu>
+    <div class="frame__head">
+      <span class="chat-head__title" style="font-size:13px">Orchestrator Akerflux</span>
+      <span class="badge badge--agent" style="--c:var(--agent-opencode)">OpenCode</span>
+      <span class="badge badge--ok" data-running-badge>● running</span>
+      <span class="hint" data-parent-status>Running…</span>
+      <span style="flex:1"></span>
+      <span style="position:relative;display:inline-flex">
+        <button class="icon-btn" type="button" data-actions-btn data-toggle="#actions-menu" aria-expanded="false" aria-label="Actions"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button>
+        <div class="menu" id="actions-menu" data-popover hidden style="top:34px;right:0">
+          <button class="menu-item" type="button" data-action="fork" data-close><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-12 3-12 8"/></svg><span><strong>Fork</strong><small>Start a new chat from this point.</small></span></button>
+          <button class="menu-item" type="button" data-item="compact" data-action="compact" data-close><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg><span><strong>Compact</strong><small data-item-hint="compact">Compact the conversation context.</small></span></button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" menu-item--danger type="button" data-item="stop" data-action="stop" data-close><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg><span><strong>Stop</strong><small>Ends this chat’s turn. Children keep running.</small></span></button>
+          <div class="menu-sep" data-sep></div>
+          <button class="menu-item" menu-item--danger type="button" data-item="stop-all" data-action="stop-all" data-close><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg><span><strong>Stop all</strong><small data-item-hint="stop-all">Ends 2 running direct subagents.</small></span></button>
+        </div>
+      </span>
+      <button class="icon-btn is-active" type="button" aria-label="Panel"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
+    </div>
+    <div style="padding:12px 18px;display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
+      <div class="sb-children" data-children style="width:272px;background:var(--c-panel);border:1px solid var(--c-border);border-radius:10px;padding:8px"></div>
+      <ul class="note" data-log style="margin:0;padding-left:18px;flex:1;min-width:240px"></ul>
+    </div>
+    <div class="frame__foot" style="gap:8px">
+      <button class="btn" type="button" data-action="start-parent">Start parent turn</button>
+      <button class="btn" type="button" data-action="start-child">Start an idle child</button>
+      <button class="btn" type="button" data-action="reset">Reset</button>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Actions menu states (static)</h2>
+  <div class="state state--open">
+    <div class="state__label"><span class="tag tag--new">New</span> <b>Parent and children running</b> · Compact disabled while the turn runs, Stop and Stop all enabled</div>
+    <div class="frame frame--open">
+      <div class="frame__head"><span class="chat-head__title" style="font-size:13px">Orchestrator Akerflux</span><span class="badge badge--ok">● running</span><span style="flex:1"></span><span class="icon-btn"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></span></div>
+      <div class="menu menu--static">
+        <button class="menu-item" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-12 3-12 8"/></svg><span><strong>Fork</strong><small>Start a new chat from this point.</small></span></button>
+        <button class="menu-item" type="button" disabled><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg><span><strong>Compact</strong><small>Wait for the active turn to finish or stop it before compacting.</small></span></button>
+        <div class="menu-sep"></div>
+        <button class="menu-item" menu-item--danger type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg><span><strong>Stop</strong><small>Ends this chat’s turn. Children keep running.</small></span></button>
+        <div class="menu-sep"></div>
+        <button class="menu-item" menu-item--danger type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg><span><strong>Stop all</strong><small>Ends 2 running direct subagents.</small></span></button>
+      </div>
+    </div>
+  </div>
+  <div class="state state--open">
+    <div class="state__label"><span class="tag tag--new">New</span> <b>Parent idle, child running</b> · Stop hidden, Compact enabled, Stop all enabled</div>
+    <div class="frame frame--open">
+      <div class="frame__head"><span class="chat-head__title" style="font-size:13px">Orchestrator Akerflux</span><span style="flex:1"></span><span class="icon-btn"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></span></div>
+      <div class="menu menu--static">
+        <button class="menu-item" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-12 3-12 8"/></svg><span><strong>Fork</strong><small>Start a new chat from this point.</small></span></button>
+        <button class="menu-item" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg><span><strong>Compact</strong><small>Compact the conversation context.</small></span></button>
+        <div class="menu-sep"></div>
+        <button class="menu-item" menu-item--danger type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg><span><strong>Stop all</strong><small>Ends 1 running direct subagent.</small></span></button>
+      </div>
+    </div>
+  </div>
+  <div class="state state--open">
+    <div class="state__label"><span class="tag tag--new">New</span> <b>Parent running, no running child</b> · Stop all disabled, Stop enabled</div>
+    <div class="frame frame--open">
+      <div class="frame__head"><span class="chat-head__title" style="font-size:13px">Orchestrator Akerflux</span><span class="badge badge--ok">● running</span><span style="flex:1"></span><span class="icon-btn"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></span></div>
+      <div class="menu menu--static">
+        <button class="menu-item" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-12 3-12 8"/></svg><span><strong>Fork</strong><small>Start a new chat from this point.</small></span></button>
+        <button class="menu-item" type="button" disabled><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg><span><strong>Compact</strong><small>Wait for the active turn to finish or stop it before compacting.</small></span></button>
+        <div class="menu-sep"></div>
+        <button class="menu-item" menu-item--danger type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg><span><strong>Stop</strong><small>Ends this chat’s turn. Children keep running.</small></span></button>
+        <div class="menu-sep"></div>
+        <button class="menu-item" menu-item--danger type="button" disabled><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg><span><strong>Stop all</strong><small>No running direct subagents.</small></span></button>
+      </div>
+    </div>
+  </div>
+  <div class="state">
+    <div class="state__label"><span class="tag tag--now">Now</span> <b>Parent idle, child running</b> · Fork and Compact as text buttons, icon-only “Stop subagents”</div>
+    <div class="frame">
+      <div class="frame__head"><span class="chat-head__title" style="font-size:13px">Orchestrator Akerflux</span><span style="flex:1"></span><button class="btn btn--subtle" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-12 3-12 8"/></svg>Fork</button><button class="btn btn--subtle" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>Compact</button><span class="icon-btn"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></span></div>
+    </div>
+  </div>
+</div>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

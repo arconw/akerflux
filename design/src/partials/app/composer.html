@@ -1,0 +1,40 @@
+<div class="composer-area">
+  <div class="usage-row"><span class="usage">583930 / 1000000 tokens</span></div>
+  <div class="voice-error" data-voice-error hidden title="Click to dismiss">No speech was recognized.</div>
+  <div class="composer">
+    <div class="composer__input">Ask Claude Code (Private) anything… (Enter to send, Shift+Enter for newline)</div>
+    <div class="composer__bar">
+      <button class="icon-btn" type="button" aria-label="Attach file" data-tip="Attach file">{{icon:paperclip}}</button>
+      <span class="hint">Model</span>
+      <div class="dropdown" data-dropdown>
+        <button class="dropdown__btn" type="button" data-toggle="#dd-model" aria-expanded="false"><span>Haiku 5.5</span>{{icon:chevron-down}}</button>
+        <div class="dropdown__menu" id="dd-model" data-popover hidden>
+          <button class="dropdown__item" type="button" data-value="default">Default (recommended)</button>
+          <button class="dropdown__item" type="button" data-value="opus-5-5">Opus 5.5</button>
+          <button class="dropdown__item" type="button" data-value="sonnet-5-5">Sonnet 5.5</button>
+          <button class="dropdown__item" type="button" data-value="fable-5-2">Fable 5.2</button>
+          <button class="dropdown__item is-active" type="button" data-value="haiku-5-5">Haiku 5.5</button>
+          <button class="dropdown__item" type="button" data-value="haiku-4-5">Haiku 4.5</button>
+        </div>
+      </div>
+      <span class="hint">Effort</span>
+      <div class="dropdown" data-dropdown>
+        <button class="dropdown__btn" type="button" data-toggle="#dd-effort" aria-expanded="false"><span>Xhigh</span>{{icon:chevron-down}}</button>
+        <div class="dropdown__menu" id="dd-effort" data-popover hidden>
+          <button class="dropdown__item is-active" type="button" data-value="xhigh">Xhigh</button>
+        </div>
+      </div>
+      <span class="hint"><span class="mode-dot"></span>Mode</span>
+      <div class="dropdown" data-dropdown>
+        <button class="dropdown__btn" type="button" data-toggle="#dd-mode" aria-expanded="false"><span>Bypass permissions</span>{{icon:chevron-down}}</button>
+        <div class="dropdown__menu" id="dd-mode" data-popover hidden>
+          <button class="dropdown__item is-active" type="button" data-value="bypass">Bypass permissions</button>
+        </div>
+      </div>
+      <span class="composer__spacer"></span>
+      <span class="rec" data-rec hidden data-tip="Stop dictation (Esc cancels)"><span class="rec__dot"></span><span data-rec-time>0:00</span></span>
+      <button class="icon-btn" type="button" data-mic aria-label="Dictate a message" data-tip="Dictate a message">{{icon:mic}}</button>
+      <button class="composer__send" type="button" aria-label="Send" data-tip="Send">{{icon:send}}</button>
+    </div>
+  </div>
+</div>

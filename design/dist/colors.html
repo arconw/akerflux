@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Colors · Akerflux design</title>
+<link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="index.html">Overview</a><a href="colors.html" class="is-active" aria-current="page">Colors</a><a href="typography.html">Typography</a><a href="components.html">Components</a><a href="app.html">App</a><a href="settings.html">Settings</a><a href="dialogs.html">Dialogs</a></div><div class="design-nav__group"><span class="design-nav__label">Issues</span><a href="issues/issue-4-child-stop.html">#4 Stop a child and notify the parent</a><a href="issues/issue-12-git-file-diff.html">#12 Git and File Diff tabs</a><a href="issues/issue-16-chat-scripts.html">#16 Chat scripts</a><a href="issues/issue-18-stop-menu.html">#18 Stop all in a parent chat</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>Colors</h1></header>
+    <p class="lead">Three palettes from <code>ui/theme.slint</code> (Midnight, Daylight, Ember). Swatches read the CSS variables that are compiled from <code>src/styles/_tokens.scss</code>, so the page always matches the build.</p>
+
+<div class="block">
+  <h2>Midnight (default)</h2>
+  <div class="theme-midnight palette-frame">
+    <div class="swatches" data-palette></div>
+    <div class="section-label">ANSI 0–15</div>
+    <div class="ansi" data-ansi></div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Daylight</h2>
+  <div class="theme-daylight palette-frame">
+    <div class="swatches" data-palette></div>
+    <div class="section-label">ANSI 0–15</div>
+    <div class="ansi" data-ansi></div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Ember</h2>
+  <div class="theme-ember palette-frame">
+    <div class="swatches" data-palette></div>
+    <div class="section-label">ANSI 0–15</div>
+    <div class="ansi" data-ansi></div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Agent colors (fixed in every theme)</h2>
+  <div class="swatches" data-agents></div>
+</div>
+
+  </main>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Typography · Akerflux design</title>
+<link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="index.html">Overview</a><a href="colors.html">Colors</a><a href="typography.html" class="is-active" aria-current="page">Typography</a><a href="components.html">Components</a><a href="app.html">App</a><a href="settings.html">Settings</a><a href="dialogs.html">Dialogs</a></div><div class="design-nav__group"><span class="design-nav__label">Issues</span><a href="issues/issue-4-child-stop.html">#4 Stop a child and notify the parent</a><a href="issues/issue-12-git-file-diff.html">#12 Git and File Diff tabs</a><a href="issues/issue-16-chat-scripts.html">#16 Chat scripts</a><a href="issues/issue-18-stop-menu.html">#18 Stop all in a parent chat</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>Typography</h1></header>
+    <p class="lead">Font families, the UI size scale, and the font settings from Settings → Appearance. The controls below change the live preview and every other design page. Values are saved in this browser.</p>
+
+<div class="block">
+  <h2>Families</h2>
+  <div class="grid-2">
+    <div class="type-sample">
+      <div class="type-sample__meta">UI · Adwaita Sans, fallback Cantarell, system-ui</div>
+      <div style="font-size:16px;font-weight:600">Threads · Orchestrator Akerflux</div>
+      <div style="font-size:12px;color:var(--c-muted)">Idle · Running… · 2 subagents</div>
+    </div>
+    <div class="type-sample">
+      <div class="type-sample__meta">Code · Adwaita Mono, fallback ui-monospace</div>
+      <div style="font-family:var(--font-mono);font-size:13px">/home/arcon/dev/akerflux</div>
+      <div style="font-family:var(--font-mono);font-size:12px;color:var(--c-muted)">akerflux --json subagents list</div>
+    </div>
+  </div>
+  <p class="hint" style="margin-top:8px">The app does not expose a font family setting. Families are fixed; only sizes, spacing and scale are user settings.</p>
+</div>
+
+<div class="block">
+  <h2>UI size scale (Theme)</h2>
+  <div class="specimen specimen--col">
+    <div style="font-size:var(--fs-xs)">xs · 10 px · Font size xs, tags</div>
+    <div style="font-size:var(--fs-sm)">sm · 11 px · Hints, badges, metadata</div>
+    <div style="font-size:var(--fs-md)">md · 12 px · Buttons, dropdown items, tables</div>
+    <div style="font-size:var(--fs-lg)">lg · 13 px · Body text, sidebar titles</div>
+    <div style="font-size:var(--fs-xl)">xl · 14 px · Input and dialog titles</div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Settings (live)</h2>
+  <div class="specimen specimen--col">
+    <div class="s-row"><div><div class="s-row__label">Chat</div><div class="s-row__hint">Thinking, tool calls, labels · 10–24 px, default 13</div></div>
+      <div class="s-row__control"><div class="stepper" data-setting="chat-font"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div></div>
+    <div class="s-row"><div><div class="s-row__label">Input</div><div class="s-row__hint">Composer · 10–24 px, default 14</div></div>
+      <div class="s-row__control"><div class="stepper" data-setting="input-font"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div></div>
+    <div class="s-row"><div><div class="s-row__label">Agent messages</div><div class="s-row__hint">10–24 px, default 14</div></div>
+      <div class="s-row__control"><div class="stepper" data-setting="agent-font"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div></div>
+    <div class="s-row"><div><div class="s-row__label">User messages</div><div class="s-row__hint">10–24 px, default 14</div></div>
+      <div class="s-row__control"><div class="stepper" data-setting="user-font"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div></div>
+    <div class="s-row"><div><div class="s-row__label">Text spacing</div><div class="s-row__hint">Line height and spacing between blocks · 100–160 %, step 5, default 120</div></div>
+      <div class="s-row__control"><div class="stepper" data-setting="text-spacing"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div></div>
+    <div class="s-row"><div><div class="s-row__label">Interface scale</div><div class="s-row__hint">Whole UI zoom · 75–150 %, step 5, default 100</div></div>
+      <div class="s-row__control"><div class="stepper" data-setting="scale"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div></div>
+    <div class="row" style="justify-content:flex-end"><button class="btn" type="button" data-reset-settings>Reset to defaults</button></div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Preview</h2>
+  <div class="frame" style="max-width:none">
+    <div class="transcript" style="max-height:none">
+      <div class="transcript__inner">
+        <div class="msg-user">Make the stop control a small button with a popup.</div>
+        <div class="msg-agent"><p>One small button left of the right panel toggle. It opens a popup with <code>Stop</code> and <code>Stop all</code>.</p></div>
+        <div class="expandable msg-thinking is-open"><span class="hint">Thinking</span><div class="msg-thinking__text">Compare the stop states of the parent and its children. Stop cancels only the parent turn. Stop all stops running direct children and leaves their sessions resumable.</div></div>
+      </div>
+    </div>
+    <div class="composer" style="margin-top:0"><div class="composer__input">Ask Claude Code (Private) anything…</div></div>
+  </div>
+</div>
+
+  </main>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

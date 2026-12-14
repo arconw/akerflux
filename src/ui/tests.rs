@@ -688,6 +688,7 @@ fn tool_details_show_the_full_command_once_and_keep_other_fields() {
 
 #[test]
 fn first_line_skips_blank_lines_and_marks_more_content() {
+    ensure_testing_backend();
     let ui = AppWindow::new().unwrap();
     let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
     let first_line = |text: &str| ui.global::<Logic>().invoke_first_line(text.into());

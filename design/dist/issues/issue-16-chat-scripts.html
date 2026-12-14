@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>#16 Chat scripts · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div><div class="design-nav__group"><span class="design-nav__label">Issues</span><a href="../issues/issue-4-child-stop.html">#4 Stop a child and notify the parent</a><a href="../issues/issue-12-git-file-diff.html">#12 Git and File Diff tabs</a><a href="../issues/issue-16-chat-scripts.html" class="is-active" aria-current="page">#16 Chat scripts</a><a href="../issues/issue-18-stop-menu.html">#18 Stop all in a parent chat</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>#16 Chat scripts</h1></header>
+    <p class="lead">Named shell commands, called scripts, managed from the chat and run in the current workspace. A two-button panel sits under the chat header: <b>Manage</b> is always there for an active chat, <b>Run</b> appears only when a script applies to the workspace. The Manage dialog edits scripts, and the Run popup filters and runs them.</p>
+
+<div class="block">
+  <h2>What changes</h2>
+  <table class="table">
+    <tr><th>Element</th><th>Now</th><th>Proposed</th><th>Source</th></tr>
+    <tr><td>Scripts panel</td><td>—</td><td>Two square buttons under the chat header, top left of the transcript: Manage (always for an active chat) and Run (only when a script applies)</td><td class="source">new, ui/chat.slint</td></tr>
+    <tr><td>Manage dialog</td><td>—</td><td>All scripts from both scopes. Add, edit, delete, multi-select and delete selected with confirmation.</td><td class="source">new</td></tr>
+    <tr><td>Script fields</td><td>—</td><td>name, description, command (multiline, composer height), scope global or folder, folder (for folder scope)</td><td class="source">new</td></tr>
+    <tr><td>Run popup</td><td>—</td><td>Filter at the top, list of scripts for this workspace, click runs. Esc or click outside closes. Filter is focused on open.</td><td class="source">new</td></tr>
+    <tr><td>Execution</td><td>—</td><td>Runs in the chat workspace terminal. Opens and focuses the terminal tab if it is closed.</td><td class="source">ui/app.slint (terminal tab)</td></tr>
+    <tr><td>Agent access</td><td>—</td><td><code>akerflux scripts list|add|edit|remove|run</code> and a skill update</td><td class="source">src/cli, src/api/catalog.rs</td></tr>
+    <tr><td>Persistence</td><td>—</td><td>Global scripts in the profile, folder scripts in the workspace. Schema-versioned, a bad file is reported.</td><td class="source">new</td></tr>
+  </table>
+</div>
+
+<div class="block">
+  <h2>Transcript panel</h2>
+  <div class="specimen specimen--col">
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Scripts apply to this workspace</b> · Manage and Run</div>
+      <div class="frame" style="max-width:720px">
+        <div class="chat-head"><span class="chat-head__title">Orchestrator Akerflux</span><span class="chat-head__spacer"></span><span class="badge badge--agent" style="--c:var(--agent-opencode)">OpenCode</span></div>
+        <div class="scripts-panel">
+          <button class="square-btn" type="button" title="Manage scripts" aria-label="Manage scripts"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg></button>
+          <button class="square-btn" type="button" title="Run a script" aria-label="Run a script"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l4 4-4 4M12 17h7"/></svg></button>
+        </div>
+        <div class="transcript" style="max-height:120px"><div class="transcript__inner"><div class="msg-agent"><p>Transcript starts below the panel.</p></div></div></div>
+      </div>
+    </div>
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>No script applies</b> · Run is not rendered</div>
+      <div class="frame" style="max-width:720px">
+        <div class="chat-head"><span class="chat-head__title">Design</span><span class="chat-head__spacer"></span><span class="badge badge--agent" style="--c:var(--agent-claude)">Claude Code (Private)</span></div>
+        <div class="scripts-panel">
+          <button class="square-btn" type="button" title="Manage scripts" aria-label="Manage scripts"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg></button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Run popup · open states</h2>
+  <div class="specimen specimen--col">
+    <p class="hint" style="margin:0">The popup is closed until Run is clicked. These frames show it open.</p>
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Open, no filter</b> · every script for this workspace, filter focused</div>
+      <div class="frame frame--open" style="max-width:520px">
+        <div class="scripts-panel"><button class="square-btn" type="button" aria-label="Manage scripts"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg></button><button class="square-btn is-active" type="button" aria-label="Run a script"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l4 4-4 4M12 17h7"/></svg></button></div>
+        <div class="menu run-popup menu--static">
+          <div class="run-popup__filter"><input class="input" placeholder="Filter scripts" aria-label="Filter scripts"></div>
+          <div class="run-popup__list">
+            <button class="run-popup__item" type="button"><strong>build</strong><small>Compile the workspace</small></button>
+            <button class="run-popup__item" type="button"><strong>test</strong><small>Run unit and integration tests</small></button>
+            <button class="run-popup__item" type="button"><strong>fmt</strong><small>Format sources</small></button>
+            <button class="run-popup__item" type="button"><strong>dev-db</strong><small>Start the local database</small></button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Filter “db”</b> · matches name and description, case-insensitive</div>
+      <div class="frame frame--open" style="max-width:520px">
+        <div class="scripts-panel"><button class="square-btn" type="button" aria-label="Manage scripts"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg></button><button class="square-btn is-active" type="button" aria-label="Run a script"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l4 4-4 4M12 17h7"/></svg></button></div>
+        <div class="menu run-popup menu--static">
+          <div class="run-popup__filter"><input class="input" value="db" aria-label="Filter scripts"></div>
+          <div class="run-popup__list">
+            <button class="run-popup__item" type="button"><strong>dev-db</strong><small>Start the local database</small></button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>No match</b> · an empty state, not a blank popup</div>
+      <div class="frame frame--open" style="max-width:520px">
+        <div class="scripts-panel"><button class="square-btn" type="button" aria-label="Manage scripts"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg></button><button class="square-btn is-active" type="button" aria-label="Run a script"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l4 4-4 4M12 17h7"/></svg></button></div>
+        <div class="menu run-popup menu--static">
+          <div class="run-popup__filter"><input class="input" value="deploy" aria-label="Filter scripts"></div>
+          <div class="run-popup__empty">No scripts match “deploy”.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Run popup · live mock (click Run)</h2>
+  <div class="specimen" style="display:block">
+    <div class="scripts-mock" data-scripts-mock style="position:relative;max-width:720px">
+      <div class="scripts-panel" style="border:1px solid var(--c-border);border-radius:10px;position:relative">
+        <button class="square-btn" type="button" title="Manage scripts" aria-label="Manage scripts"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg></button>
+        <span style="position:relative;display:inline-flex">
+          <button class="square-btn" type="button" title="Run a script" aria-label="Run a script" data-run-btn data-toggle="#run-popup" aria-expanded="false"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l4 4-4 4M12 17h7"/></svg></button>
+          <div class="menu run-popup" id="run-popup" data-popover hidden style="top:34px;left:0">
+            <div class="run-popup__filter"><input class="input" placeholder="Filter scripts" aria-label="Filter scripts" data-filter></div>
+            <div class="run-popup__list">
+              <button class="run-popup__item" type="button" data-script data-name="build" data-search="build compile the workspace cargo build --workspace"><strong>build</strong><small>Compile the workspace</small></button>
+              <button class="run-popup__item" type="button" data-script data-name="test" data-search="test run unit and integration tests cargo test"><strong>test</strong><small>Run unit and integration tests</small></button>
+              <button class="run-popup__item" type="button" data-script data-name="fmt" data-search="fmt format sources cargo fmt"><strong>fmt</strong><small>Format sources</small></button>
+              <button class="run-popup__item" type="button" data-script data-name="dev-db" data-search="dev-db start local database docker compose up"><strong>dev-db</strong><small>Start the local database</small></button>
+            </div>
+            <div class="run-popup__empty" data-empty hidden></div>
+          </div>
+        </span>
+      </div>
+      <div class="run-status" data-run-status>Pick a script. Results appear in the workspace terminal.</div>
+    </div>
+    <p class="hint" style="margin-top:8px">Type to filter: matches name and description, case-insensitive. Click a script to run it in the terminal. Esc or a click outside closes the popup.</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Manage dialog</h2>
+  <div class="specimen" style="display:block">
+    <div class="dialog modal-wide">
+      <div class="dialog__head"><div><h3>Scripts</h3><p>Global scripts run in any workspace. Folder scripts apply to one exact folder.</p></div></div>
+      <div class="dialog__body" style="gap:8px">
+        <div class="row" style="justify-content:space-between">
+          <div class="row"><button class="btn btn--primary" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>Add script</button><button class="btn btn--subtle btn--danger" type="button" disabled><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>Delete selected</button></div>
+          <span class="hint">2 selected</span>
+        </div>
+        <div class="script-row"><span class="check" role="checkbox" aria-checked="true" aria-label="Select build"></span><div class="script-row__body"><div class="script-row__name">build</div><div class="script-row__desc">Compile the workspace</div></div><span class="badge badge--accent">global</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Edit"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></div>
+        <div class="script-row"><span class="check" role="checkbox" aria-checked="true" aria-label="Select dev-db"></span><div class="script-row__body"><div class="script-row__name">dev-db</div><div class="script-row__desc">Start the local database</div><div class="script-row__path">/home/arcon/dev/akerflux</div></div><span class="badge">folder</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Edit"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></div>
+        <div class="script-row"><span class="check" role="checkbox" aria-checked="false" aria-label="Select fmt"></span><div class="script-row__body"><div class="script-row__name">fmt</div><div class="script-row__desc">Format sources</div></div><span class="badge badge--accent">global</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Edit"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></div>
+      </div>
+      <div class="dialog__foot"><button class="btn" type="button">Close</button></div>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Script editor</h2>
+  <div class="specimen" style="display:block">
+    <div class="dialog modal-wide">
+      <div class="dialog__head"><div><h3>Edit script</h3><p>Name and command are required. A folder scope needs a folder.</p></div></div>
+      <div class="dialog__body">
+        <div class="editor-grid">
+          <span class="label">Name</span><input class="input" value="dev-db">
+          <span class="label">Description</span><input class="input" value="Start the local database">
+          <span class="label">Command</span><textarea class="textarea" aria-label="Command">docker compose up -d db
+docker compose logs -f db</textarea>
+          <span class="label">Scope</span>
+          <div class="segmented" data-segmented><button type="button" data-value="global">global</button><button type="button" class="is-active" data-value="folder">folder</button></div>
+          <span class="label">Folder</span>
+          <div class="row" style="flex-wrap:nowrap"><input class="input input--mono" value="/home/arcon/dev/akerflux" aria-label="Folder"><button class="btn" type="button">Browse…</button></div>
+        </div>
+        <p class="error-text">A script named “dev-db” already exists in this folder.</p>
+      </div>
+      <div class="dialog__foot"><button class="btn" type="button">Cancel</button><button class="btn btn--primary" type="button">Save</button></div>
+    </div>
+  </div>
+  <p class="hint">Folder defaults to the current workspace and can be changed. Validation runs on save; errors appear under the form.</p>
+</div>
+
+<div class="block">
+  <h2>Execution feedback</h2>
+  <div class="specimen specimen--col">
+    <div class="frame" style="max-width:560px">
+      <div class="frame__head"><span class="label" style="color:var(--c-text)">Terminal</span></div>
+      <div class="transcript" style="max-height:none;padding:10px 14px;gap:8px">
+        <div class="msg-error">No active thread or workspace. Open a chat to run a script.</div>
+        <div class="msg-error">Terminal unavailable. Check the terminal tab and try again.</div>
+        <div class="msg-error">Shell exited. Start the terminal and run the script again.</div>
+      </div>
+    </div>
+    <p class="hint">Errors are shown, not swallowed. A script run by an agent is a terminal command and follows the same terminal policy.</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Agent access</h2>
+  <div class="specimen specimen--col">
+    <div class="code-block">akerflux scripts list          # name: description, global and current folder
+akerflux scripts add --name NAME --command "..." --scope global|folder
+akerflux scripts edit NAME ...
+akerflux scripts remove NAME
+akerflux scripts run NAME</div>
+    <p class="hint">Agents get the same CRUD and run flow. The akerflux skill documents the commands. No extra approval step, the terminal grant applies.</p>
+  </div>
+</div>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

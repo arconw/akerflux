@@ -1,0 +1,30 @@
+<div class="dialog">
+  <div class="dialog__head"><div><h3>Fork</h3></div></div>
+  <div class="dialog__body">
+    <span class="label">Title</span><input class="input" placeholder="Fork title">
+    <span class="label">Branch from</span>
+    <div class="dropdown" data-dropdown>
+      <button class="dropdown__btn" type="button" data-toggle="#dd-fork-from" aria-expanded="false"><span>Latest message</span>{{icon:chevron-down}}</button>
+      <div class="dropdown__menu" id="dd-fork-from" data-popover hidden>
+        <button class="dropdown__item is-active" type="button">Latest message</button>
+      </div>
+    </div>
+    <span class="label">CLI</span>
+    <div class="dropdown" data-dropdown>
+      <button class="dropdown__btn" type="button" data-toggle="#dd-fork-cli" aria-expanded="false"><span>Claude Code (Private)</span>{{icon:chevron-down}}</button>
+      <div class="dropdown__menu" id="dd-fork-cli" data-popover hidden>
+        <button class="dropdown__item is-active" type="button">Claude Code (Private)</button>
+      </div>
+    </div>
+    <span class="label">Workspace</span>
+    <span class="input input--mono" style="display:flex;align-items:center">/home/arcon/dev/akerflux</span>
+    <div class="row" style="align-items:flex-start;flex-wrap:nowrap">
+      <span class="check" role="checkbox" aria-checked="true" style="margin-top:2px"></span>
+      <div><div class="label" style="color:var(--c-text)">Carry conversation context</div><div class="hint">Send the selected history to the new CLI before the first prompt.</div></div>
+    </div>
+  </div>
+  <div class="dialog__foot">
+    <button class="btn" type="button">Cancel</button>
+    <button class="btn btn--primary" type="button">Fork</button>
+  </div>
+</div>

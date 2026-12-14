@@ -1,0 +1,86 @@
+@use 'sass:list';
+@use 'sass:map';
+
+// Theme palettes mirror ui/theme.slint (Theme.pick: Midnight, Daylight, Ember).
+$themes: (
+  midnight: (
+    bg: #181a1f, panel: #1e2127, surface: #252932, elevated: #2c313b,
+    border: #2f343e, border-strong: #3e4552,
+    text: #dfe3ea, muted: #8e96a5, faint: #7c8492,
+    accent: #74a7ff, accent-fg: #0f1520, accent-soft: #74a7ff26,
+    hover: #ffffff0d, selected: #74a7ff1f,
+    selection-bg: #74a7ff, selection-fg: #0f1520,
+    add-bg: #3fb9501f, add-fg: #7fd48f, del-bg: #f851491f, del-fg: #f29191, hunk-bg: #74a7ff14,
+    success: #6fd08c, warning: #e8c27a, danger: #f07178, info: #7cc7ff, scrim: #00000099
+  ),
+  daylight: (
+    bg: #f6f7f9, panel: #eef0f3, surface: #ffffff, elevated: #ffffff,
+    border: #dde1e7, border-strong: #c9ced7,
+    text: #1e2228, muted: #5c6470, faint: #7b828d,
+    accent: #2d6be0, accent-fg: #ffffff, accent-soft: #2d6be01f,
+    hover: #0000000a, selected: #2d6be01a,
+    selection-bg: #2d6be0, selection-fg: #ffffff,
+    add-bg: #2ea0431f, add-fg: #1a7f37, del-bg: #cf222e17, del-fg: #b3261e, hunk-bg: #2d6be010,
+    success: #1f9d55, warning: #a76a00, danger: #d33a3a, info: #1b7fc4, scrim: #1e222859
+  ),
+  ember: (
+    bg: #1a1715, panel: #211d1a, surface: #29241f, elevated: #322c26,
+    border: #3a332d, border-strong: #4b4239,
+    text: #eee6dd, muted: #a69888, faint: #8d7f72,
+    accent: #f2a65e, accent-fg: #1d140b, accent-soft: #f2a65e26,
+    hover: #ffffff0d, selected: #f2a65e1f,
+    selection-bg: #f2a65e, selection-fg: #1d140b,
+    add-bg: #8fc76a1f, add-fg: #a9d68c, del-bg: #f0786a1f, del-fg: #f2a090, hunk-bg: #f2a65e14,
+    success: #9ccf7a, warning: #ebc36f, danger: #ef7a68, info: #8cc4e8, scrim: #00000099
+  )
+);
+
+// Terminal ANSI slots 0-15, same order as ui/theme.slint terminal.ansi.
+$ansi: (
+  midnight: (#3b404a, #f07178, #7fd48f, #e8c27a, #74a7ff, #c792ea, #7cc7ff, #dfe3ea,
+    #5c6470, #ff8a90, #9ee6ab, #f2d59c, #9cbeff, #d9b0f5, #a6dcff, #ffffff),
+  daylight: (#24292f, #cf222e, #1a7f37, #9a6700, #0969da, #8250df, #1b7fc4, #6e7781,
+    #57606a, #b3261e, #116329, #7d4e00, #1f4fb8, #6b3bbf, #146c94, #d0d7de),
+  ember: (#4b4239, #ef7a68, #a9d68c, #ebc36f, #8cc4e8, #d9a3e0, #7fd0c5, #eee6dd,
+    #6a5c4e, #ff9a87, #c3e8a8, #f5d891, #abd8f5, #e8bdee, #9fe3da, #fff8ef)
+);
+
+// Agent colors are fixed across themes (AgentColors in ui/sidebar.slint).
+$agents: (claude: #d97757, codex: #10a37f, opencode: #a78bfa);
+
+:root {
+  --font-sans: "Adwaita Sans", "Cantarell", system-ui, sans-serif;
+  --font-mono: "Adwaita Mono", ui-monospace, monospace;
+
+  // Font sizes from Theme (ui/theme.slint).
+  --fs-xs: 10px;
+  --fs-sm: 11px;
+  --fs-md: 12px;
+  --fs-lg: 13px;
+  --fs-xl: 14px;
+
+  // User settings (Settings in ui/theme.slint). Changed live from the Typography and Settings pages.
+  --font-chat: 13px;
+  --font-input: 14px;
+  --font-agent: 14px;
+  --font-user: 14px;
+  --text-spacing: 1.2;
+  --ui-scale: 1;
+  --thinking-lines: 3;
+  --tool-lines: 2;
+
+  @each $name, $agent in $agents {
+    --agent-#{$name}: #{$agent};
+  }
+}
+
+@each $name, $tokens in $themes {
+  html[data-theme='#{$name}'], .theme-#{$name} {
+    @each $key, $value in $tokens {
+      --c-#{$key}: #{$value};
+    }
+    @for $i from 1 through list.length(map.get($ansi, $name)) {
+      --ansi-#{$i - 1}: #{list.nth(map.get($ansi, $name), $i)};
+    }
+  }
+}

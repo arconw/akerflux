@@ -1,12 +1,15 @@
-// Interactive shell rendered from a bitmap supplied by the Rust terminal.
+// Interactive shell rendered as styled text runs over a fixed cell grid.
 // Keys are only delivered while this pane's FocusScope has focus, so the
 // chat composer keeps its own shortcuts until the terminal is clicked.
 
-import { Theme } from "theme.slint";
+import { Theme, Settings, TerminalRow } from "theme.slint";
 
 export component TerminalPane inherits Rectangle {
-    in property <image> terminal-image;
-    // Shown instead of the image when there is no shell or it has exited.
+    in property <[TerminalRow]> rows;
+    in property <length> cell-width: 8px;
+    in property <length> cell-height: 16px;
+    in property <length> font-size: Theme.font-size-lg * Settings.content-zoom;
+    // Shown instead of the grid when there is no shell or it has exited.
     in property <string> message;
 
     callback resized(length, length);
@@ -14,10 +17,10 @@ export component TerminalPane inherits Rectangle {
     callback key-pressed(string, bool, bool, bool, bool) -> bool;
     // button (0 left, 1 middle, 2 right), x, y, shift, control, alt.
     callback mouse-pressed(int, length, length, bool, bool, bool);
-    callback mouse-moved(length, length);
-    callback mouse-released(length, length);
+    callback mouse-moved(length, length, bool, bool, bool);
+    callback mouse-released(length, length, bool, bool, bool);
     callback mouse-cancelled;
-    callback wheel(length, length, length);
+    callback wheel(length, length, length, bool, bool, bool);
 
     background: Theme.bg;
     clip: true;
@@ -34,13 +37,44 @@ export component TerminalPane inherits Rectangle {
     terminal-root := Rectangle {
         width: parent.width;
         height: parent.height;
-        background: Theme.bg;
+        background: Theme.terminal.background;
 
-        Image {
-            width: parent.width;
-            height: parent.height;
-            source: root.terminal-image;
-            image-fit: fill;
+        for row[i] in root.rows: Rectangle {
+            x: 4px;
+            y: 4px + i * root.cell-height;
+            width: parent.width - 8px;
+            height: root.cell-height;
+            clip: true;
+
+            for fill in row.fills: Rectangle {
+                x: fill.x;
+                y: fill.y;
+                width: fill.width;
+                height: fill.height;
+                background: fill.color;
+            }
+
+            for run in row.runs: Text {
+                x: run.x;
+                y: 0;
+                height: parent.height;
+                text: run.text;
+                color: run.foreground;
+                font-family: Theme.font-mono;
+                font-size: root.font-size;
+                font-weight: run.bold ? 700 : 400;
+                font-italic: run.italic;
+                vertical-alignment: top;
+                wrap: no-wrap;
+            }
+
+            for rule in row.rules: Rectangle {
+                x: rule.x;
+                y: rule.y;
+                width: rule.width;
+                height: rule.height;
+                background: rule.color;
+            }
         }
 
         if root.message != "": Text {
@@ -77,16 +111,19 @@ export component TerminalPane inherits Rectangle {
                             self.mouse-x, self.mouse-y,
                             event.modifiers.shift, event.modifiers.control, event.modifiers.alt);
                     } else if event.kind == PointerEventKind.move {
-                        root.mouse-moved(self.mouse-x, self.mouse-y);
+                        root.mouse-moved(self.mouse-x, self.mouse-y,
+                            event.modifiers.shift, event.modifiers.control, event.modifiers.alt);
                     } else if event.kind == PointerEventKind.up {
-                        root.mouse-released(self.mouse-x, self.mouse-y);
+                        root.mouse-released(self.mouse-x, self.mouse-y,
+                            event.modifiers.shift, event.modifiers.control, event.modifiers.alt);
                     } else if event.kind == PointerEventKind.cancel {
                         root.mouse-cancelled();
                     }
                 }
                 scroll-event(event) => {
                     if event.delta-y == 0px { return reject; }
-                    root.wheel(self.mouse-x, self.mouse-y, event.delta-y);
+                    root.wheel(self.mouse-x, self.mouse-y, event.delta-y,
+                        event.modifiers.shift, event.modifiers.control, event.modifiers.alt);
                     return accept;
                 }
             }

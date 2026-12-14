@@ -1,0 +1,31 @@
+<!-- @title: Overview -->
+<p class="lead">Design source for the Akerflux UI. The default pages show the current app. Proposals for issues live under Issues, one file per issue, each showing only the part that changes.</p>
+
+<div class="block">
+  <h2>Pages</h2>
+  <div class="grid-2">
+    <a class="specimen specimen--col" href="colors.html" style="text-decoration:none"><span class="label" style="color:var(--c-text)">Colors</span><span class="hint">Midnight, Daylight, Ember palettes, terminal ANSI slots, agent colors. Read from the compiled CSS.</span></a>
+    <a class="specimen specimen--col" href="typography.html" style="text-decoration:none"><span class="label" style="color:var(--c-text)">Typography</span><span class="hint">Font families, size tokens, and live controls for chat, input, agent and user font sizes, text spacing and interface scale.</span></a>
+    <a class="specimen specimen--col" href="components.html" style="text-decoration:none"><span class="label" style="color:var(--c-text)">Components</span><span class="hint">Buttons, icon buttons, badges, segmented, dropdown, stepper, switch, check, inputs, pills, avatars, loaders, menus.</span></a>
+    <a class="specimen specimen--col" href="app.html" style="text-decoration:none"><span class="label" style="color:var(--c-text)">App</span><span class="hint">Main window: threads, chat header, transcript, composer, right panel with Agent, Git or File Diff, Terminal.</span></a>
+    <a class="specimen specimen--col" href="settings.html" style="text-decoration:none"><span class="label" style="color:var(--c-text)">Settings</span><span class="hint">General, Appearance, Agents, Plugins, Voice input.</span></a>
+    <a class="specimen specimen--col" href="dialogs.html" style="text-decoration:none"><span class="label" style="color:var(--c-text)">Dialogs</span><span class="hint">New chat, Fork, Import sessions, Workspace relocate, confirmation.</span></a>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Issues</h2>
+  <div class="grid-2">
+    <a class="specimen specimen--col" href="issues/issue-4-child-stop.html" style="text-decoration:none"><span class="issue-chip">#4</span><span class="label" style="color:var(--c-text)">Stop a child and notify the parent</span><span class="hint">Child header Stop, stopped states, sidebar status labels, resume.</span></a>
+    <a class="specimen specimen--col" href="issues/issue-18-stop-menu.html" style="text-decoration:none"><span class="issue-chip">#18</span><span class="label" style="color:var(--c-text)">Stop all in a parent chat</span><span class="hint">One stop-menu button left of the panel toggle, with Stop and Stop all.</span></a>
+  </div>
+</div>
+
+<div class="block">
+  <h2>How to read</h2>
+  <div class="specimen specimen--col">
+    <p class="note"><span class="tag tag--now">Now</span> current code. <span class="tag tag--new">New</span> a proposal from an issue. Source files are named next to each element.</p>
+    <p class="note">Sizes and colors come from <code>ui/theme.slint</code> and the component files. Behavior comes from the Rust controller, so states that screenshots miss (for example a cancelling child) are shown too.</p>
+    <p class="note">Mock data is sample text. Screens and copy that were read from screenshots, not from source, are noted on the page.</p>
+  </div>
+</div>

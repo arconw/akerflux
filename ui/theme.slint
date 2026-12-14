@@ -86,9 +86,11 @@ export struct Thread {
     subagent: bool,
     has-active-subagents: bool,
     subagents-running: bool,
+    stopped-by: string,
     // False once the chat owns an ACP session; the workspace is fixed then.
     workspace-editable: bool,
-    // "idle" | "running" | "cancelling" | "failed" | "disconnected"
+    // Lifecycle only: "idle" | "running" | "cancelling" | "failed" | "disconnected".
+    // `stopped-by` separately records "user" or "agent" for a cancelled child turn.
     state: string,
 }
 
@@ -105,7 +107,32 @@ export struct ThreadChildren {
     rows: [int],
 }
 
-// Colors the terminal rasterizer uses for cells, cursor and selection.
+// One rectangle in a terminal row: cell background, cursor, underline or rule.
+export struct TerminalRect {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    color: color,
+}
+
+// A run of same-styled text starting at a cell column.
+export struct TerminalRun {
+    x: length,
+    text: string,
+    foreground: color,
+    bold: bool,
+    italic: bool,
+}
+
+// One visible terminal row. Fills stay behind the text, rules above it.
+export struct TerminalRow {
+    fills: [TerminalRect],
+    runs: [TerminalRun],
+    rules: [TerminalRect],
+}
+
+// Colors the terminal renderer uses for cells, cursor and selection.
 export struct TerminalColors {
     foreground: color,
     background: color,

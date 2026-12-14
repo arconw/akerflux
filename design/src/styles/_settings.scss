@@ -1,0 +1,88 @@
+// Settings dialog: ui/settings.slint (nav with 5 pages, content with sections and rows).
+
+.settings {
+  display: flex;
+  width: 100%;
+  max-width: 1150px;
+  height: 720px;
+  border: 1px solid var(--c-border);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--c-bg);
+  zoom: var(--ui-scale);
+  &__nav {
+    width: 240px;
+    flex: none;
+    padding: 22px 12px;
+    background: var(--c-panel);
+    border-right: 1px solid var(--c-border);
+    h2 { margin: 0 8px 14px; font-size: 18px; font-weight: 700; }
+    button {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      height: 36px;
+      padding: 0 12px;
+      border-radius: 7px;
+      font-size: var(--fs-lg);
+      color: var(--c-muted);
+      text-align: left;
+      svg { width: 16px; height: 16px; }
+      &:hover { background: var(--c-hover); color: var(--c-text); }
+      &.is-active { background: var(--c-selected); color: var(--c-text); font-weight: 600; }
+    }
+  }
+  &__body { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  &__head {
+    height: 56px;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 18px 0 24px;
+    border-bottom: 1px solid var(--c-border);
+    font-size: 16px;
+    font-weight: 600;
+  }
+  &__scroll { flex: 1; min-height: 0; overflow: auto; padding: 0 24px 24px; }
+  &__page[hidden] { display: none; }
+}
+
+.s-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 46px;
+  padding: 6px 0;
+  &__label { font-size: var(--fs-lg); }
+  &__hint { font-size: var(--fs-sm); color: var(--c-faint); margin-top: 2px; }
+  &__control { flex: none; display: flex; align-items: center; gap: 8px; }
+}
+
+.card {
+  border: 1px solid var(--c-border);
+  border-radius: 10px;
+  background: var(--c-panel);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+  &__head { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  &__title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  &__actions { margin-left: auto; display: flex; gap: 6px; align-items: center; flex: none; }
+  &__status { font-size: var(--fs-md); }
+  &__status.is-ok { color: var(--c-success); }
+  &__status.is-warn { color: var(--c-warning); }
+  &__status.is-muted { color: var(--c-muted); }
+  &__mono { font-family: var(--font-mono); font-size: 11px; color: var(--c-muted); word-break: break-all; }
+  &__fields { display: grid; grid-template-columns: 90px 1fr; gap: 8px 12px; align-items: center; }
+  &__fields > span { font-size: var(--fs-md); color: var(--c-muted); }
+}
+
+.toolbar { display: flex; justify-content: flex-end; gap: 8px; margin: 12px 0; }
+
+.perm-row { display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 12px; border: 1px solid var(--c-border); border-radius: 8px; background: var(--c-panel); font-size: var(--fs-lg); font-weight: 600; cursor: pointer; }
+.perm-row svg { margin-left: auto; width: 14px; height: 14px; color: var(--c-faint); }

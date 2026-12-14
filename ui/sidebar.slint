@@ -28,14 +28,15 @@ component ThreadRow inherits Rectangle {
     property <int> activity-rows: max(4, floor((root.main-height * 0.8 + 1px) / (root.activity-cell + 1px)));
     property <string> pill-label: root.subagent-count == 1 ? "1 subagent" : root.subagent-count + " subagents";
     property <string> child-status: root.thread.state == "running" ? "Running…"
-        : root.thread.state == "cancelling" ? "Cancelling…"
+        : root.thread.state == "cancelling" ? "Stopping…"
         : root.thread.state == "failed" ? "Failed"
         : root.thread.state == "disconnected" ? "Disconnected"
-        : root.thread.state == "stopped" ? "Stopped" : "Idle";
+        : root.thread.state == "idle" && root.thread.stopped-by == "user" ? "Stopped by user"
+        : root.thread.state == "idle" && root.thread.stopped-by == "agent" ? "Stopped by agent" : "Idle";
     property <color> child-status-color: root.thread.state == "running" ? Theme.success
         : root.thread.state == "cancelling" ? Theme.warning
         : root.thread.state == "failed" || root.thread.state == "disconnected" ? Theme.danger
-        : root.thread.state == "stopped" ? Theme.muted : Theme.faint;
+        : root.thread.state == "idle" && root.thread.stopped-by != "" ? Theme.muted : Theme.faint;
 
     height: root.main-height + (root.has-family ? 24px : 0px);
     border-radius: 7px;
@@ -94,8 +95,8 @@ component ThreadRow inherits Rectangle {
                             spacing: 6px;
                             Text {
                                 text: root.thread.subagent ? root.child-status
-                                    : root.thread.running ? (root.thread.state == "cancelling" ? "Cancelling…" : "Running…")
-                                    : root.thread.state == "stopped" ? "Stopped" : root.thread.agent;
+                                    : root.thread.running ? (root.thread.state == "cancelling" ? "Stopping…" : "Running…")
+                                    : root.thread.agent;
                                 font-size: Theme.font-size-sm;
                                 font-weight: root.thread.subagent ? 600 : 400;
                                 color: root.thread.subagent ? root.child-status-color

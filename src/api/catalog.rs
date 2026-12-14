@@ -516,6 +516,36 @@ pub fn operations() -> Vec<OperationSpec> {
             false,
         ),
         spec(
+            "subagents.stop",
+            "subagents",
+            "Stop one child turn or all running direct child turns. Children stay alive and can be resumed with a later prompt.",
+            params(json!({ "thread": int(), "all": boolean() }), &[]),
+            result(
+                json!({
+                    "thread": int(),
+                    "status": string(),
+                    "stopped": int(),
+                    "results": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "thread": int(),
+                                "title": string(),
+                                "status_before": string(),
+                                "status_after": string()
+                            },
+                            "required": ["thread", "title", "status_before", "status_after"],
+                            "additionalProperties": false
+                        }
+                    }
+                }),
+                &[],
+            ),
+            true,
+            false,
+        ),
+        spec(
             "subagents.delete",
             "subagents",
             "Stop and delete one of the caller's child chats.",

@@ -1,0 +1,19 @@
+<div class="row" style="justify-content:space-between;align-items:flex-start;margin-bottom:12px">
+  <p class="note" style="max-width:560px">Plugins are native packages installed by the operator. Lifecycle changes update this list without restarting Akerflux.</p>
+  <button class="btn" type="button">{{icon:refresh}}Refresh</button>
+</div>
+<div class="row" style="justify-content:space-between">
+  <span class="hint" style="font-family:var(--font-mono)">No package selected</span>
+  <div class="row">
+    <button class="btn" type="button">Folder…</button>
+    <button class="btn" type="button">Archive…</button>
+    <button class="btn" type="button">Inspect</button>
+    <button class="btn btn--primary" type="button" data-plugin-install>Install</button>
+  </div>
+</div>
+<p class="error-text" data-plugin-error hidden style="margin-top:10px">Choose a package folder or archive file.</p>
+<p class="note" style="margin:14px 0">No plugins installed.</p>
+<div class="section-label">Contributed views</div>
+<p class="note">No live views. Enable a plugin that declares a UI surface.</p>
+<div class="section-label">Contributed commands</div>
+<p class="note">No live commands.</p>

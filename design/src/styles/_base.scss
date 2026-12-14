@@ -1,0 +1,17 @@
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body { margin: 0; min-height: 100%; }
+
+body {
+  background: var(--c-bg);
+  color: var(--c-text);
+  font: var(--fs-lg) / 1.4 var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; background: none; border: 0; padding: 0; }
+button:disabled { cursor: default; }
+[hidden] { display: none !important; }
+code, .mono { font-family: var(--font-mono); }
+svg { display: block; flex: none; width: 16px; height: 16px; }

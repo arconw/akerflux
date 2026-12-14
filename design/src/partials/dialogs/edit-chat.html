@@ -1,0 +1,28 @@
+<div class="dialog" id="edit-chat">
+  <div class="dialog__head">
+    <span class="badge badge--accent" style="margin-top:4px">●</span>
+    <div><h3>Edit chat</h3><p>Rename locally, or prepare another CLI before switching.</p></div>
+  </div>
+  <div class="dialog__body">
+    <span class="label">Title</span>
+    <input class="input" value="Orchestrator Cryonet" aria-label="Title">
+    <span class="label">CLI</span>
+    <div class="dropdown" data-dropdown>
+      <button class="dropdown__btn" type="button" data-toggle="#dd-edit-cli" aria-expanded="false"><span>OpenCode</span>{{icon:chevron-down}}</button>
+      <div class="dropdown__menu" id="dd-edit-cli" data-popover hidden>
+        <button class="dropdown__item is-active" type="button" data-value="opencode">OpenCode</button>
+        <button class="dropdown__item" type="button" data-value="claude">Claude Code (Private)</button>
+        <button class="dropdown__item" type="button" data-value="codex">Codex</button>
+      </div>
+    </div>
+    <div class="switch-row">
+      <div class="switch-row__text"><span class="label" style="color:var(--c-text)">Carry conversation context</span><small>Send the selected history to the new CLI before the first prompt.</small></div>
+      <button class="switch" type="button" role="switch" aria-checked="true" data-store="carry-context" aria-label="Carry conversation context"></button>
+    </div>
+    <span class="hint">The current CLI stays active until the target session is ready.</span>
+  </div>
+  <div class="dialog__foot">
+    <button class="btn" type="button" data-toggle="#edit-chat">Cancel</button>
+    <button class="btn btn--primary" type="button">Save</button>
+  </div>
+</div>

@@ -1,16 +1,18 @@
-//! Bitmap terminal for the right pane.
+//! Native terminal for the right pane.
 //!
 //! `alacritty_terminal` parses VT output, owns the grid and scrollback, and
-//! runs the pty event loop. This module maps grid cells to styled runs,
-//! rasterizes damaged rows into a `SharedPixelBuffer`, and translates Slint
-//! key and pointer events back into pty bytes.
+//! runs the pty event loop. This module turns visible grid cells into styled
+//! Slint text runs with rectangle fills and rules, and translates Slint key
+//! and pointer events back into pty bytes.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event as AlacrittyEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg, State as EventLoopState};
@@ -20,20 +22,22 @@ use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Term, TermDamage};
+use alacritty_terminal::term::{RenderableCursor, Term, TermDamage};
 use alacritty_terminal::tty::{self, Options as PtyOptions, Pty, Shell};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
-use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use unicode_width::UnicodeWidthChar;
 
-use super::{AppWindow, Settings, Theme};
+use super::{AppWindow, Settings, TerminalRect, TerminalRow, TerminalRun, Theme};
 
-/// Rasterized at this size at 100% content zoom.
+/// Terminal font size at 100% content zoom, in logical pixels.
 const FONT_SIZE: f32 = 13.0;
 /// Logical pixels around the cell grid.
 const PADDING: f32 = 4.0;
 /// A wheel step is about three cells tall.
 const WHEEL_STEP_PX: f32 = 36.0;
+/// Two presses closer than this select a word or a line.
+const CLICK_INTERVAL: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KeyModifiers {
@@ -61,6 +65,10 @@ impl Pixel {
             g: color.green(),
             b: color.blue(),
         }
+    }
+
+    fn color(self) -> slint::Color {
+        slint::Color::from_rgb_u8(self.r, self.g, self.b)
     }
 
     fn mix(self, other: Pixel, other_weight: u8) -> Pixel {
@@ -167,225 +175,12 @@ impl Palette {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct FontMetrics {
-    px: f32,
-    cell_width: f32,
-    cell_height: f32,
-    ascent: f32,
-}
-
-struct Glyph {
-    width: usize,
-    height: usize,
-    xmin: i32,
-    ymin: i32,
-    bitmap: Vec<u8>,
-}
-
-struct TerminalFont {
-    font: fontdue::Font,
-    metrics: FontMetrics,
-    glyphs: HashMap<char, Glyph>,
-}
-
-impl TerminalFont {
-    fn new(px: f32) -> Self {
-        let font = fontdue::Font::from_bytes(
-            include_bytes!("../../ui/fonts/AdwaitaMono-Regular.ttf").as_slice(),
-            fontdue::FontSettings::default(),
-        )
-        .expect("bundled Adwaita Mono parses");
-        let mut this = Self {
-            font,
-            metrics: FontMetrics {
-                px: 0.0,
-                cell_width: px,
-                cell_height: (px * 1.3).ceil(),
-                ascent: px,
-            },
-            glyphs: HashMap::new(),
-        };
-        this.set_px(px);
-        this
-    }
-
-    fn set_px(&mut self, px: f32) {
-        if (self.metrics.px - px).abs() < 0.01 {
-            return;
-        }
-        let line = self
-            .font
-            .horizontal_line_metrics(px)
-            .unwrap_or(fontdue::LineMetrics {
-                ascent: px,
-                descent: -px * 0.25,
-                line_gap: 0.0,
-                new_line_size: px * 1.25,
-            });
-        let advance = self.font.metrics('M', px).advance_width;
-        self.metrics = FontMetrics {
-            px,
-            cell_width: advance.ceil().max(1.0),
-            cell_height: line.new_line_size.ceil().max(px + 2.0),
-            ascent: line.ascent.ceil(),
-        };
-        self.glyphs.clear();
-    }
-
-    fn glyph(&mut self, character: char) -> &Glyph {
-        let px = self.metrics.px;
-        let font = &self.font;
-        let glyphs = &mut self.glyphs;
-        glyphs.entry(character).or_insert_with(|| {
-            let (metrics, bitmap) = font.rasterize(character, px);
-            Glyph {
-                width: metrics.width,
-                height: metrics.height,
-                xmin: metrics.xmin,
-                ymin: metrics.ymin,
-                bitmap,
-            }
-        })
-    }
-
-    fn has_glyph(&self, character: char) -> bool {
-        character == ' ' || self.font.lookup_glyph_index(character) != 0
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
 struct Geometry {
-    width: u32,
-    height: u32,
     cols: usize,
     rows: usize,
     cell_width: f32,
     cell_height: f32,
-    ascent: f32,
     padding: f32,
-}
-
-struct Frame {
-    buffer: SharedPixelBuffer<Rgba8Pixel>,
-    geometry: Geometry,
-}
-
-impl Frame {
-    fn new(geometry: Geometry) -> Self {
-        Self {
-            buffer: SharedPixelBuffer::new(geometry.width, geometry.height),
-            geometry,
-        }
-    }
-
-    fn paint<T: EventListener>(
-        &mut self,
-        term: &mut Term<T>,
-        font: &mut TerminalFont,
-        palette: &Palette,
-        force_full: bool,
-    ) -> Vec<usize> {
-        let damage = take_damage(term);
-        let full = force_full || matches!(damage, Damage::Full);
-        let rows = if full {
-            (0..self.geometry.rows).collect::<Vec<_>>()
-        } else {
-            match damage {
-                Damage::Rows(rows) => rows,
-                Damage::Full => unreachable!(),
-            }
-        };
-        if rows.is_empty() {
-            return rows;
-        }
-
-        let geometry = self.geometry;
-        let content = term.renderable_content();
-        let selection = content.selection;
-        let display_offset = content.display_offset;
-        let cursor = content.cursor;
-        let width = geometry.width as usize;
-        let pixels = self.buffer.make_mut_slice();
-        if full {
-            pixels.fill(Rgba8Pixel {
-                r: palette.background.r,
-                g: palette.background.g,
-                b: palette.background.b,
-                a: 255,
-            });
-        }
-
-        for &row in &rows {
-            if row >= geometry.rows {
-                continue;
-            }
-            fill_rect(
-                pixels,
-                width,
-                geometry.padding.round() as i32,
-                (geometry.padding + row as f32 * geometry.cell_height).round() as i32,
-                (geometry.padding + (row + 1) as f32 * geometry.cell_height).round() as i32,
-                (geometry.padding + geometry.cols as f32 * geometry.cell_width).round() as i32,
-                palette.background,
-            );
-            let model = build_row_model(term, row, display_offset, selection, palette);
-            for (column, cell) in model.cells.iter().enumerate() {
-                let x = geometry.padding + column as f32 * geometry.cell_width;
-                let y = geometry.padding + row as f32 * geometry.cell_height;
-                if cell.background != palette.background || cell.selected {
-                    fill_rect(
-                        pixels,
-                        width,
-                        x.round() as i32,
-                        y.round() as i32,
-                        (x + geometry.cell_width).round() as i32,
-                        (y + geometry.cell_height).round() as i32,
-                        cell.background,
-                    );
-                }
-                if cell.hidden || cell.width == 0 || cell.character == ' ' {
-                    continue;
-                }
-                draw_cell_text(
-                    pixels,
-                    width,
-                    font,
-                    cell,
-                    x,
-                    y,
-                    geometry.cell_width,
-                    geometry.cell_height,
-                );
-            }
-        }
-
-        paint_cursor(
-            pixels,
-            width,
-            &self.geometry,
-            term,
-            font,
-            palette,
-            selection,
-            display_offset,
-            cursor,
-        );
-        rows
-    }
-}
-
-fn take_damage<T>(term: &mut Term<T>) -> Damage {
-    let damage = match term.damage() {
-        TermDamage::Full => Damage::Full,
-        TermDamage::Partial(lines) => Damage::Rows(lines.map(|line| line.line).collect()),
-    };
-    term.reset_damage();
-    damage
-}
-
-enum Damage {
-    Full,
-    Rows(Vec<usize>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -394,6 +189,7 @@ pub(crate) struct CellModel {
     pub foreground: Pixel,
     pub background: Pixel,
     pub bold: bool,
+    pub italic: bool,
     pub underline: bool,
     pub double_underline: bool,
     pub strikeout: bool,
@@ -458,13 +254,14 @@ pub(crate) fn build_row_model<T>(
         let width = if spacer {
             0
         } else {
-            UnicodeWidthChar::width(cell.c).unwrap_or(1).min(2) as u8
+            UnicodeWidthChar::width(cell.c).unwrap_or(1).clamp(1, 2) as u8
         };
         cells.push(CellModel {
             character: if spacer { ' ' } else { cell.c },
             foreground,
             background,
             bold: cell.flags.contains(Flags::BOLD),
+            italic: cell.flags.contains(Flags::ITALIC),
             underline: cell.flags.contains(Flags::UNDERLINE),
             double_underline: cell.flags.contains(Flags::DOUBLE_UNDERLINE),
             strikeout: cell.flags.contains(Flags::STRIKEOUT),
@@ -491,292 +288,332 @@ fn brighten(color: Color, resolved: Pixel, palette: &Palette) -> Pixel {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_cell_text(
-    pixels: &mut [Rgba8Pixel],
-    stride: usize,
-    font: &mut TerminalFont,
-    cell: &CellModel,
-    x: f32,
-    row_top: f32,
+/// Converts a cell row into Slint fills, text runs and rules.
+pub(crate) fn terminal_row(
+    model: &RowModel,
+    palette: &Palette,
+    cursor: Option<(usize, CursorShape)>,
     cell_width: f32,
     cell_height: f32,
-) {
-    let clip_x0 = x.round() as i32;
-    let clip_x1 = if cell.width > 1 {
-        (x + cell_width * 2.0).round() as i32
-    } else {
-        (x + cell_width).round() as i32
-    };
-    let clip_y0 = row_top.round() as i32;
-    let clip_y1 = (row_top + cell_height).round() as i32;
-    let baseline = clip_y0 + font.metrics.ascent.round() as i32;
-    if font.has_glyph(cell.character) {
-        draw_glyph(
-            pixels,
-            stride,
-            font,
-            cell.character,
-            clip_x0,
-            baseline,
-            clip_x0,
-            clip_x1,
-            clip_y0,
-            clip_y1,
-            cell.foreground,
-            cell.bold,
-        );
-    } else {
-        draw_missing_glyph(
-            pixels,
-            stride,
-            clip_x0,
-            clip_y0,
-            clip_x1,
-            clip_y1,
-            cell.foreground,
-        );
-    }
-    for &mark in &cell.zerowidth {
-        draw_glyph(
-            pixels,
-            stride,
-            font,
-            mark,
-            clip_x0,
-            baseline,
-            clip_x0,
-            clip_x1,
-            clip_y0,
-            clip_y1,
-            cell.foreground,
-            false,
-        );
-    }
-    let thickness = (font.metrics.px / 13.0).round().max(1.0) as i32;
-    if cell.underline {
-        fill_rect(
-            pixels,
-            stride,
-            clip_x0,
-            clip_y1 - thickness,
-            clip_x1,
-            clip_y1,
-            cell.foreground,
-        );
-    }
-    if cell.double_underline {
-        fill_rect(
-            pixels,
-            stride,
-            clip_x0,
-            clip_y1 - thickness * 2,
-            clip_x1,
-            clip_y1 - thickness,
-            cell.foreground,
-        );
-    }
-    if cell.strikeout {
-        let y = clip_y0 + (clip_y1 - clip_y0) / 2;
-        fill_rect(
-            pixels,
-            stride,
-            clip_x0,
-            y,
-            clip_x1,
-            y + thickness,
-            cell.foreground,
-        );
-    }
-}
+) -> TerminalRow {
+    let mut fills = Vec::new();
+    let mut runs = Vec::new();
+    let mut rules = Vec::new();
+    let thickness = (cell_height / 14.0).max(1.0);
+    let cursor_column = cursor.map(|(column, _)| column);
+    let cursor_shape = cursor.map(|(_, shape)| shape);
 
-#[allow(clippy::too_many_arguments)]
-fn draw_glyph(
-    pixels: &mut [Rgba8Pixel],
-    stride: usize,
-    font: &mut TerminalFont,
-    character: char,
-    origin_x: i32,
-    baseline: i32,
-    clip_x0: i32,
-    clip_x1: i32,
-    clip_y0: i32,
-    clip_y1: i32,
-    color: Pixel,
-    bold: bool,
-) {
-    if character == ' ' || character.is_control() {
-        return;
-    }
-    let glyph = font.glyph(character);
-    if glyph.width == 0 || glyph.height == 0 {
-        return;
-    }
-    let glyph_x = origin_x + glyph.xmin;
-    let glyph_y = baseline - (glyph.ymin + glyph.height as i32);
-    let passes = if bold { 2 } else { 1 };
-    for pass in 0..passes {
-        let shift = pass;
-        for y in 0..glyph.height {
-            let py = glyph_y + y as i32;
-            if py < clip_y0 || py >= clip_y1 || py < 0 || py >= (pixels.len() / stride) as i32 {
-                continue;
+    // Backgrounds, selection and the block cursor are painted behind text.
+    let mut span: Option<(usize, usize, Pixel)> = None;
+    for (column, cell) in model.cells.iter().enumerate() {
+        if cell.width == 0 {
+            continue;
+        }
+        let mut background = cell.background;
+        if cursor_column == Some(column) && cursor_shape == Some(CursorShape::Block) {
+            background = palette.cursor;
+        }
+        if background == palette.background {
+            if let Some((start, end, color)) = span.take() {
+                push_fill(&mut fills, start, end, color, cell_width, cell_height);
             }
-            let row = py as usize * stride;
-            for x in 0..glyph.width {
-                let px = glyph_x + x as i32 + shift;
-                if px < clip_x0 || px >= clip_x1 {
-                    continue;
+            continue;
+        }
+        match span.as_mut() {
+            Some((_, end, color)) if *color == background && *end == column => {
+                *end = column + usize::from(cell.width);
+            }
+            _ => {
+                if let Some((start, end, color)) = span.take() {
+                    push_fill(&mut fills, start, end, color, cell_width, cell_height);
                 }
-                let coverage = glyph.bitmap[y * glyph.width + x];
-                if coverage == 0 {
-                    continue;
-                }
-                let index = row + px as usize;
-                let pixel = &mut pixels[index];
-                let inverse = 255 - u16::from(coverage);
-                pixel.r = ((u16::from(pixel.r) * inverse
-                    + u16::from(color.r) * u16::from(coverage))
-                    / 255) as u8;
-                pixel.g = ((u16::from(pixel.g) * inverse
-                    + u16::from(color.g) * u16::from(coverage))
-                    / 255) as u8;
-                pixel.b = ((u16::from(pixel.b) * inverse
-                    + u16::from(color.b) * u16::from(coverage))
-                    / 255) as u8;
-                pixel.a = 255;
+                span = Some((column, column + usize::from(cell.width), background));
             }
         }
     }
-}
+    if let Some((start, end, color)) = span.take() {
+        push_fill(&mut fills, start, end, color, cell_width, cell_height);
+    }
 
-fn draw_missing_glyph(
-    pixels: &mut [Rgba8Pixel],
-    stride: usize,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    color: Pixel,
-) {
-    let left = x0 + 1;
-    let right = x1 - 1;
-    let top = y0 + 2;
-    let bottom = y1 - 2;
-    if right <= left || bottom <= top {
-        return;
+    // Text runs skip spaces and break around wide glyphs so every run starts
+    // at the exact grid column.
+    let mut current: Option<(usize, usize, String, Pixel, bool, bool)> = None;
+    for (column, cell) in model.cells.iter().enumerate() {
+        if cell.width == 0 || cell.hidden || cell.character == ' ' || cell.character.is_control() {
+            flush_run(&mut runs, &mut current, cell_width);
+            continue;
+        }
+        let foreground =
+            if cursor_column == Some(column) && cursor_shape == Some(CursorShape::Block) {
+                palette.background
+            } else {
+                cell.foreground
+            };
+        let style = (foreground, cell.bold, cell.italic);
+        let width = usize::from(cell.width);
+        let extend = current
+            .as_ref()
+            .is_some_and(|(_, end, _, fg, bold, italic)| {
+                *end == column && (*fg, *bold, *italic) == style
+            });
+        if !extend {
+            flush_run(&mut runs, &mut current, cell_width);
+            current = Some((
+                column,
+                column + width,
+                String::new(),
+                foreground,
+                cell.bold,
+                cell.italic,
+            ));
+        }
+        if let Some((_, end, text, _, _, _)) = current.as_mut() {
+            text.push(cell.character);
+            text.extend(cell.zerowidth.iter());
+            *end = column + width;
+        }
+        if cell.width > 1 {
+            flush_run(&mut runs, &mut current, cell_width);
+        }
     }
-    fill_rect(pixels, stride, left, top, right, top + 1, color);
-    fill_rect(pixels, stride, left, bottom - 1, right, bottom, color);
-    fill_rect(pixels, stride, left, top, left + 1, bottom, color);
-    fill_rect(pixels, stride, right - 1, top, right, bottom, color);
-}
+    flush_run(&mut runs, &mut current, cell_width);
 
-#[allow(clippy::too_many_arguments)]
-fn paint_cursor<T: EventListener>(
-    pixels: &mut [Rgba8Pixel],
-    stride: usize,
-    geometry: &Geometry,
-    term: &Term<T>,
-    font: &mut TerminalFont,
-    palette: &Palette,
-    selection: Option<SelectionRange>,
-    display_offset: usize,
-    cursor: alacritty_terminal::term::RenderableCursor,
-) {
-    if cursor.shape == CursorShape::Hidden {
-        return;
-    }
-    let row = cursor.point.line.0 + display_offset as i32;
-    if row < 0 || row >= geometry.rows as i32 {
-        return;
-    }
-    let column = cursor.point.column.0;
-    if column >= geometry.cols {
-        return;
-    }
-    let x = geometry.padding + column as f32 * geometry.cell_width;
-    let y = geometry.padding + row as f32 * geometry.cell_height;
-    let x0 = x.round() as i32;
-    let y0 = y.round() as i32;
-    let x1 = (x + geometry.cell_width).round() as i32;
-    let y1 = (y + geometry.cell_height).round() as i32;
-    let thickness = (font.metrics.px / 13.0).round().max(1.0) as i32;
-    match cursor.shape {
-        CursorShape::Block => {
-            fill_rect(pixels, stride, x0, y0, x1, y1, palette.cursor);
-            let model = build_row_model(term, row as usize, display_offset, selection, palette);
-            if let Some(cell) = model.cells.get(column) {
-                let mut inverted = cell.clone();
-                inverted.foreground = palette.background;
-                draw_cell_text(
-                    pixels,
-                    stride,
-                    font,
-                    &inverted,
+    // Underlines and strikeouts sit above the text.
+    push_decorations(
+        &mut rules,
+        model,
+        cell_width,
+        cell_height,
+        |cell| cell.underline,
+        |_| cell_height - thickness,
+        thickness,
+    );
+    push_decorations(
+        &mut rules,
+        model,
+        cell_width,
+        cell_height,
+        |cell| cell.double_underline,
+        |_| cell_height - thickness * 2.0,
+        thickness,
+    );
+    push_decorations(
+        &mut rules,
+        model,
+        cell_width,
+        cell_height,
+        |cell| cell.double_underline,
+        |_| cell_height - thickness,
+        thickness,
+    );
+    push_decorations(
+        &mut rules,
+        model,
+        cell_width,
+        cell_height,
+        |cell| cell.strikeout,
+        |height| (height / 2.0).round() - thickness / 2.0,
+        thickness,
+    );
+
+    if let Some((column, shape)) = cursor {
+        let width = model
+            .cells
+            .get(column)
+            .map_or(cell_width, |cell| cell_width * f32::from(cell.width.max(1)));
+        let x = column as f32 * cell_width;
+        match shape {
+            CursorShape::Block | CursorShape::Hidden => {}
+            CursorShape::Underline => push_rule(
+                &mut rules,
+                x,
+                cell_height - thickness,
+                width,
+                thickness,
+                palette.cursor,
+            ),
+            CursorShape::Beam => {
+                push_rule(&mut rules, x, 0.0, thickness, cell_height, palette.cursor)
+            }
+            CursorShape::HollowBlock => {
+                push_rule(&mut rules, x, 0.0, width, thickness, palette.cursor);
+                push_rule(
+                    &mut rules,
                     x,
-                    y,
-                    geometry.cell_width,
-                    geometry.cell_height,
+                    cell_height - thickness,
+                    width,
+                    thickness,
+                    palette.cursor,
+                );
+                push_rule(&mut rules, x, 0.0, thickness, cell_height, palette.cursor);
+                push_rule(
+                    &mut rules,
+                    x + width - thickness,
+                    0.0,
+                    thickness,
+                    cell_height,
+                    palette.cursor,
                 );
             }
         }
-        CursorShape::Underline => {
-            fill_rect(pixels, stride, x0, y1 - thickness, x1, y1, palette.cursor);
-        }
-        CursorShape::Beam => {
-            fill_rect(pixels, stride, x0, y0, x0 + thickness, y1, palette.cursor);
-        }
-        CursorShape::HollowBlock => {
-            fill_rect(pixels, stride, x0, y0, x1, y0 + thickness, palette.cursor);
-            fill_rect(pixels, stride, x0, y1 - thickness, x1, y1, palette.cursor);
-            fill_rect(pixels, stride, x0, y0, x0 + thickness, y1, palette.cursor);
-            fill_rect(pixels, stride, x1 - thickness, y0, x1, y1, palette.cursor);
-        }
-        CursorShape::Hidden => {}
+    }
+
+    TerminalRow {
+        fills: ModelRc::new(VecModel::from(fills)),
+        runs: ModelRc::new(VecModel::from(runs)),
+        rules: ModelRc::new(VecModel::from(rules)),
     }
 }
 
-fn fill_rect(
-    pixels: &mut [Rgba8Pixel],
-    stride: usize,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
+fn push_fill(
+    fills: &mut Vec<TerminalRect>,
+    start: usize,
+    end: usize,
     color: Pixel,
+    cell_width: f32,
+    cell_height: f32,
 ) {
-    let x0 = x0.max(0);
-    let y0 = y0.max(0);
-    let x1 = x1.min(stride as i32);
-    let y1 = y1.min((pixels.len() / stride) as i32);
-    if x0 >= x1 || y0 >= y1 {
+    if start >= end {
         return;
     }
-    let pixel = Rgba8Pixel {
-        r: color.r,
-        g: color.g,
-        b: color.b,
-        a: 255,
-    };
-    for y in y0..y1 {
-        let start = y as usize * stride + x0 as usize;
-        let end = y as usize * stride + x1 as usize;
-        pixels[start..end].fill(pixel);
+    fills.push(TerminalRect {
+        x: start as f32 * cell_width,
+        y: 0.0,
+        width: (end - start) as f32 * cell_width,
+        height: cell_height,
+        color: color.color(),
+    });
+}
+
+fn push_rule(rules: &mut Vec<TerminalRect>, x: f32, y: f32, width: f32, height: f32, color: Pixel) {
+    if width <= 0.0 || height <= 0.0 {
+        return;
     }
+    rules.push(TerminalRect {
+        x,
+        y,
+        width,
+        height,
+        color: color.color(),
+    });
+}
+
+fn flush_run(
+    runs: &mut Vec<TerminalRun>,
+    current: &mut Option<(usize, usize, String, Pixel, bool, bool)>,
+    cell_width: f32,
+) {
+    let Some((column, _, text, foreground, bold, italic)) = current.take() else {
+        return;
+    };
+    if text.is_empty() {
+        return;
+    }
+    runs.push(TerminalRun {
+        x: column as f32 * cell_width,
+        text: SharedString::from(text),
+        foreground: foreground.color(),
+        bold,
+        italic,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_decorations(
+    rules: &mut Vec<TerminalRect>,
+    model: &RowModel,
+    cell_width: f32,
+    cell_height: f32,
+    enabled: impl Fn(&CellModel) -> bool,
+    top: impl Fn(f32) -> f32,
+    height: f32,
+) {
+    let mut span: Option<(usize, usize, Pixel)> = None;
+    for (column, cell) in model.cells.iter().enumerate() {
+        let active = cell.width > 0 && !cell.hidden && enabled(cell);
+        if active {
+            match span.as_mut() {
+                Some((_, end, color)) if *color == cell.foreground && *end == column => {
+                    *end = column + usize::from(cell.width);
+                }
+                _ => {
+                    if let Some((start, end, color)) = span.take() {
+                        push_decoration(
+                            &mut *rules,
+                            start,
+                            end,
+                            color,
+                            cell_width,
+                            top(cell_height),
+                            height,
+                        );
+                    }
+                    span = Some((column, column + usize::from(cell.width), cell.foreground));
+                }
+            }
+        } else if let Some((start, end, color)) = span.take() {
+            push_decoration(
+                &mut *rules,
+                start,
+                end,
+                color,
+                cell_width,
+                top(cell_height),
+                height,
+            );
+        }
+    }
+    if let Some((start, end, color)) = span {
+        push_decoration(
+            rules,
+            start,
+            end,
+            color,
+            cell_width,
+            top(cell_height),
+            height,
+        );
+    }
+}
+
+fn push_decoration(
+    rules: &mut Vec<TerminalRect>,
+    start: usize,
+    end: usize,
+    color: Pixel,
+    cell_width: f32,
+    top: f32,
+    height: f32,
+) {
+    push_rule(
+        rules,
+        start as f32 * cell_width,
+        top,
+        (end - start) as f32 * cell_width,
+        height,
+        color,
+    );
 }
 
 /// Maps the terminal modifier state to pty bytes. `None` means the key is
-/// reserved for the terminal widget (copy/paste) or is not printable.
+/// reserved for the app (copy/paste, voice), is a Super/Meta chord, or is not
+/// printable. Only `Some` is written to the terminal.
 pub(crate) fn encode_key(text: &str, modifiers: KeyModifiers, mode: TermMode) -> Option<Vec<u8>> {
-    if text.is_empty() {
+    if text.is_empty() || modifiers.meta {
         return None;
     }
     if modifiers.control && modifiers.shift {
         let lower = text.to_ascii_lowercase();
-        if lower == "c" || lower == "v" {
+        if lower == "c" || lower == "v" || lower == " " {
             return None;
         }
+    }
+    // Ctrl+Tab is the app's pane switching chord, not terminal input.
+    if modifiers.control
+        && (text == char::from(slint::platform::Key::Tab).to_string()
+            || text == char::from(slint::platform::Key::Backtab).to_string())
+    {
+        return None;
     }
     let chars = text.chars().collect::<Vec<_>>();
     if chars.len() != 1 {
@@ -789,7 +626,7 @@ pub(crate) fn encode_key(text: &str, modifiers: KeyModifiers, mode: TermMode) ->
         + usize::from(modifiers.shift)
         + 2 * usize::from(modifiers.alt)
         + 4 * usize::from(modifiers.control);
-    let alt_prefix = modifiers.alt || modifiers.meta;
+    let alt_prefix = modifiers.alt;
 
     if ch == char::from(slint::platform::Key::UpArrow) {
         app_cursor_sequence(&mut out, b'A', mode, csi_modifier);
@@ -1162,29 +999,113 @@ fn window_size(size: TermSize) -> WindowSize {
 }
 
 // ---------------------------------------------------------------------------
+// Selection and mouse state
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct PointerState {
+    anchor: Option<Point>,
+    drag_select: bool,
+    pressed: bool,
+    reporting: bool,
+    button: u8,
+    modifiers: KeyModifiers,
+    last_point: Option<Point>,
+    last_reported: Option<Point>,
+    click_count: u8,
+    last_click: Option<(Instant, Point)>,
+}
+
+fn next_click_count(pointer: &PointerState, point: Point, now: Instant) -> u8 {
+    if let Some((previous, previous_point)) = pointer.last_click
+        && now.duration_since(previous) <= CLICK_INTERVAL
+        && previous_point == point
+    {
+        return (pointer.click_count % 3) + 1;
+    }
+    1
+}
+
+fn cursor_row(cursor: &RenderableCursor, display_offset: usize, rows: usize) -> Option<usize> {
+    let row = cursor.point.line.0 + display_offset as i32;
+    (row >= 0 && (row as usize) < rows).then_some(row as usize)
+}
+
+fn add_selection_rows(
+    rows: &mut HashSet<usize>,
+    selection: Option<SelectionRange>,
+    display_offset: usize,
+    height: usize,
+) {
+    let Some(selection) = selection else {
+        return;
+    };
+    let top = (selection.start.line.0 + display_offset as i32).max(0) as usize;
+    let bottom = (selection.end.line.0 + display_offset as i32).max(0) as usize;
+    for row in top..=bottom.min(height.saturating_sub(1)) {
+        rows.insert(row);
+    }
+}
+
+fn sgr_mouse(
+    button: u8,
+    point: Point,
+    display_offset: usize,
+    pressed: bool,
+    modifiers: KeyModifiers,
+) -> Vec<u8> {
+    let code = button
+        + 4 * u8::from(modifiers.shift)
+        + 8 * u8::from(modifiers.alt)
+        + 16 * u8::from(modifiers.control);
+    let column = point.column.0 + 1;
+    let row = point.line.0 + display_offset as i32 + 1;
+    format!(
+        "\x1b[<{code};{column};{row}{}",
+        if pressed { 'M' } else { 'm' }
+    )
+    .into_bytes()
+}
+
+fn button_code(button: u8) -> u8 {
+    match button {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // UI state
 // ---------------------------------------------------------------------------
 
 struct TerminalView {
-    image: Image,
-    frame: Option<Frame>,
+    rows: Rc<VecModel<TerminalRow>>,
+    geometry: Option<Geometry>,
     palette: Option<Palette>,
     message: String,
-    dirty: bool,
+    needs_paint: bool,
+    rendered_selection: Option<SelectionRange>,
+    rendered_cursor_row: Option<usize>,
+    rendered_offset: usize,
     wheel_pixels: f32,
-    dragging: Option<Point>,
+    pointer: PointerState,
 }
 
 impl Default for TerminalView {
     fn default() -> Self {
         Self {
-            image: Image::default(),
-            frame: None,
+            rows: Rc::new(VecModel::default()),
+            geometry: None,
             palette: None,
             message: String::new(),
-            dirty: false,
+            needs_paint: true,
+            rendered_selection: None,
+            rendered_cursor_row: None,
+            rendered_offset: 0,
             wheel_pixels: 0.0,
-            dragging: None,
+            pointer: PointerState::default(),
         }
     }
 }
@@ -1225,7 +1146,6 @@ pub(crate) struct TerminalUi {
     last_geometry: Option<Geometry>,
     prune_countdown: u8,
     empty_message_shown: bool,
-    font: Option<TerminalFont>,
 }
 
 impl Default for TerminalUi {
@@ -1244,7 +1164,6 @@ impl TerminalUi {
             last_geometry: None,
             prune_countdown: 0,
             empty_message_shown: false,
-            font: None,
         }
     }
 
@@ -1258,7 +1177,7 @@ impl TerminalUi {
         self.pane_width = width;
         self.pane_height = height;
         for slot in self.slots.values_mut() {
-            slot.view.dirty = true;
+            slot.view.needs_paint = true;
         }
     }
 
@@ -1290,7 +1209,7 @@ impl TerminalUi {
             self.active = None;
             if !self.empty_message_shown {
                 self.empty_message_shown = true;
-                ui.set_terminal_image(Image::default());
+                ui.set_terminal_rows(ModelRc::default());
                 ui.set_terminal_message("Select a chat to open its workspace terminal.".into());
             }
             return;
@@ -1315,7 +1234,7 @@ impl TerminalUi {
         }
         let slot = self.slots.get_mut(&workspace).expect("slot");
         if changed_workspace {
-            slot.view.dirty = true;
+            slot.view.needs_paint = true;
         }
     }
 
@@ -1332,9 +1251,6 @@ impl TerminalUi {
         let geometry = self.geometry(ui);
         self.last_geometry = Some(geometry);
         let palette = Palette::from_theme(ui.global::<Theme>().get_terminal());
-        let Some(font) = self.font.as_mut() else {
-            return;
-        };
         let Some(slot) = self.slots.get_mut(&workspace) else {
             return;
         };
@@ -1350,7 +1266,7 @@ impl TerminalUi {
             }
         }
         if resized {
-            slot.view.dirty = true;
+            slot.view.needs_paint = true;
         }
         let events = slot
             .session
@@ -1367,7 +1283,7 @@ impl TerminalUi {
                     if let Some(mut session) = slot.session.take() {
                         session.shutdown();
                     }
-                    slot.view.dirty = true;
+                    slot.view.needs_paint = true;
                 }
                 TerminalEvent::Exit => {
                     slot.exited = true;
@@ -1375,12 +1291,12 @@ impl TerminalUi {
                     if let Some(mut session) = slot.session.take() {
                         session.shutdown();
                     }
-                    slot.view.dirty = true;
+                    slot.view.needs_paint = true;
                 }
                 TerminalEvent::Title(title) => drop(title),
                 TerminalEvent::ClipboardStore(text) => copy_to_clipboard(ui, &text),
                 TerminalEvent::ClipboardLoad(format) => {
-                    if let Some(text) = paste_from_clipboard(ui) {
+                    if let Some(text) = clipboard_text(ui, ClipboardKind::Default) {
                         let bytes = format(&text);
                         if let Some(session) = slot.session.as_ref() {
                             session.write(bytes.as_bytes());
@@ -1413,35 +1329,83 @@ impl TerminalUi {
             }
         }
         if wakeup {
-            slot.view.dirty = true;
+            slot.view.needs_paint = true;
         }
-        let force_full = slot.view.palette.as_ref() != Some(&palette)
-            || slot
-                .view
-                .frame
-                .as_ref()
-                .is_none_or(|frame| frame.geometry != geometry);
-        if !slot.view.dirty && !force_full {
+        let palette_changed = slot.view.palette.as_ref() != Some(&palette);
+        let geometry_changed = slot.view.geometry != Some(geometry);
+        if !slot.view.needs_paint && !palette_changed && !geometry_changed {
             return;
+        }
+        if geometry_changed {
+            let rows = (0..geometry.rows)
+                .map(|_| TerminalRow::default())
+                .collect::<Vec<_>>();
+            slot.view.rows = Rc::new(VecModel::from(rows));
+            slot.view.geometry = Some(geometry);
+            slot.view.rendered_selection = None;
+            slot.view.rendered_cursor_row = None;
+            slot.view.rendered_offset = 0;
         }
         let Some(session) = slot.session.as_ref() else {
-            ui.set_terminal_image(slot.view.image.clone());
+            ui.set_terminal_rows(ModelRc::new(slot.view.rows.clone()));
             ui.set_terminal_message(slot.message().into());
+            slot.view.palette = Some(palette);
+            slot.view.needs_paint = false;
             return;
         };
+
         let mut term = session.term().lock();
-        if slot.view.frame.is_none() || force_full {
-            slot.view.frame = Some(Frame::new(geometry));
+        let (selection, cursor, display_offset) = {
+            let content = term.renderable_content();
+            (content.selection, content.cursor, content.display_offset)
+        };
+        let damage = take_damage(&mut term);
+        let full = geometry_changed
+            || palette_changed
+            || matches!(damage, Damage::Full)
+            || slot.view.rendered_offset != display_offset;
+        let mut dirty = HashSet::new();
+        if full {
+            dirty.extend(0..geometry.rows);
+        } else if let Damage::Rows(rows) = damage {
+            dirty.extend(rows.into_iter().filter(|row| *row < geometry.rows));
         }
-        let frame = slot.view.frame.as_mut().expect("frame");
-        let rows = frame.paint(&mut term, font, &palette, force_full);
+        add_selection_rows(
+            &mut dirty,
+            slot.view.rendered_selection,
+            display_offset,
+            geometry.rows,
+        );
+        add_selection_rows(&mut dirty, selection, display_offset, geometry.rows);
+        let current_cursor_row = cursor_row(&cursor, display_offset, geometry.rows);
+        if let Some(row) = current_cursor_row {
+            dirty.insert(row);
+        }
+        if let Some(row) = slot.view.rendered_cursor_row {
+            dirty.insert(row);
+        }
+
+        for row in dirty {
+            let model = build_row_model(&term, row, display_offset, selection, &palette);
+            let cursor =
+                (current_cursor_row == Some(row)).then_some((cursor.point.column.0, cursor.shape));
+            let view = terminal_row(
+                &model,
+                &palette,
+                cursor,
+                geometry.cell_width,
+                geometry.cell_height,
+            );
+            slot.view.rows.set_row_data(row, view);
+        }
         drop(term);
-        if !rows.is_empty() || force_full {
-            slot.view.image = Image::from_rgba8(frame.buffer.clone());
-        }
+
+        slot.view.rendered_selection = selection;
+        slot.view.rendered_cursor_row = current_cursor_row;
+        slot.view.rendered_offset = display_offset;
         slot.view.palette = Some(palette);
-        slot.view.dirty = false;
-        ui.set_terminal_image(slot.view.image.clone());
+        slot.view.needs_paint = false;
+        ui.set_terminal_rows(ModelRc::new(slot.view.rows.clone()));
         ui.set_terminal_message(slot.message().into());
     }
 
@@ -1451,23 +1415,20 @@ impl TerminalUi {
         };
         let exited = self.slots.get(&workspace).is_some_and(|slot| slot.exited);
         if exited {
-            if text
-                == char::from(slint::platform::Key::Return)
-                    .to_string()
-                    .as_str()
-            {
+            if is_return(text) {
                 if let Some(slot) = self.slots.get_mut(&workspace) {
                     slot.exited = false;
                     slot.spawn_error.clear();
                     slot.view.message.clear();
                     slot.session = None;
-                    slot.view.dirty = true;
+                    slot.view.needs_paint = true;
                 }
                 let geometry = self.geometry(ui);
                 self.last_geometry = Some(geometry);
                 self.spawn(&workspace, geometry);
+                return true;
             }
-            return true;
+            return false;
         }
         if modifiers.control && modifiers.shift {
             let lower = text.to_ascii_lowercase();
@@ -1479,6 +1440,10 @@ impl TerminalUi {
                 self.paste(ui, &workspace);
                 return true;
             }
+            // Ctrl+Shift+Space is the in-window voice shortcut.
+            if lower == " " {
+                return false;
+            }
         }
         let Some(slot) = self.slots.get_mut(&workspace) else {
             return false;
@@ -1486,16 +1451,28 @@ impl TerminalUi {
         let Some(session) = slot.session.as_ref() else {
             return false;
         };
-        let mode = *session.term().lock().mode();
-        let Some(bytes) = encode_key(text, modifiers, mode) else {
-            return true;
+        let bytes = {
+            let mut term = session.term().lock();
+            let mode = *term.mode();
+            let Some(bytes) = encode_key(text, modifiers, mode) else {
+                return false;
+            };
+            term.selection = None;
+            bytes
         };
         session.write(&bytes);
-        slot.view.dirty = true;
+        slot.view.needs_paint = true;
         true
     }
 
-    pub(crate) fn mouse_pressed(&mut self, x: f32, y: f32, _modifiers: KeyModifiers) {
+    pub(crate) fn mouse_pressed(
+        &mut self,
+        ui: &AppWindow,
+        button: u8,
+        x: f32,
+        y: f32,
+        modifiers: KeyModifiers,
+    ) {
         let geometry = self
             .last_geometry
             .unwrap_or_else(|| self.fallback_geometry());
@@ -1505,59 +1482,217 @@ impl TerminalUi {
         let Some(session) = slot.session.as_ref() else {
             return;
         };
-        let mut term = session.term().lock();
-        let point = cell_point(geometry, term.grid().display_offset(), x, y);
-        // Mouse reporting is intentionally not implemented yet: dragging
-        // always selects text, which is the MVP contract.
-        term.selection = Some(Selection::new(SelectionType::Simple, point, Side::Left));
-        slot.view.dragging = Some(point);
-        slot.view.dirty = true;
+        let (point, display_offset, mode, bracketed) = {
+            let term = session.term().lock();
+            let offset = term.grid().display_offset();
+            let mode = *term.mode();
+            (
+                cell_point(geometry, offset, x, y),
+                offset,
+                mode,
+                mode.contains(TermMode::BRACKETED_PASTE),
+            )
+        };
+        let reporting = mode.contains(TermMode::SGR_MOUSE)
+            && mode.intersects(TermMode::MOUSE_MODE)
+            && !modifiers.shift;
+        let now = Instant::now();
+        let click_count = if button == 0 {
+            next_click_count(&slot.view.pointer, point, now)
+        } else {
+            1
+        };
+        {
+            let mut term = session.term().lock();
+            term.selection = None;
+        }
+        if reporting {
+            slot.view.pointer = PointerState {
+                pressed: true,
+                reporting: true,
+                button,
+                modifiers,
+                last_point: Some(point),
+                last_reported: Some(point),
+                click_count,
+                last_click: Some((now, point)),
+                ..PointerState::default()
+            };
+            session.write(&sgr_mouse(
+                button_code(button),
+                point,
+                display_offset,
+                true,
+                modifiers,
+            ));
+            slot.view.needs_paint = true;
+            return;
+        }
+        let selecting = button == 0;
+        slot.view.pointer = PointerState {
+            anchor: selecting.then_some(point),
+            drag_select: selecting && click_count == 1,
+            pressed: true,
+            reporting: false,
+            button,
+            modifiers,
+            last_point: Some(point),
+            click_count,
+            last_click: Some((now, point)),
+            ..PointerState::default()
+        };
+        if selecting && click_count >= 2 {
+            let mut term = session.term().lock();
+            let ty = if click_count == 2 {
+                SelectionType::Semantic
+            } else {
+                SelectionType::Lines
+            };
+            let mut selection = Selection::new(ty, point, Side::Left);
+            selection.update(point, Side::Right);
+            term.selection = Some(selection);
+        }
+        #[cfg(target_os = "linux")]
+        if button == 1
+            && let Some(text) = clipboard_text(ui, ClipboardKind::Selection)
+        {
+            session.write(&paste_bytes(&text, bracketed));
+        }
+        slot.view.needs_paint = true;
     }
 
-    pub(crate) fn mouse_moved(&mut self, x: f32, y: f32) {
+    pub(crate) fn mouse_moved(&mut self, x: f32, y: f32, modifiers: KeyModifiers) {
         let geometry = self
             .last_geometry
             .unwrap_or_else(|| self.fallback_geometry());
         let Some(slot) = self.active_slot_mut() else {
             return;
         };
-        let Some(start) = slot.view.dragging else {
-            return;
-        };
         let Some(session) = slot.session.as_ref() else {
             return;
         };
+        let (point, display_offset, mode) = {
+            let term = session.term().lock();
+            let offset = term.grid().display_offset();
+            (cell_point(geometry, offset, x, y), offset, *term.mode())
+        };
+        if slot.view.pointer.reporting {
+            let pressed = slot.view.pointer.pressed;
+            let button = slot.view.pointer.button;
+            let motion = mode.contains(TermMode::MOUSE_MOTION)
+                || (mode.contains(TermMode::MOUSE_DRAG) && pressed);
+            if motion && slot.view.pointer.last_reported != Some(point) {
+                let code = if pressed {
+                    button_code(button) + 32
+                } else {
+                    35
+                };
+                slot.view.pointer.last_reported = Some(point);
+                session.write(&sgr_mouse(code, point, display_offset, true, modifiers));
+            }
+            return;
+        }
+        if !slot.view.pointer.drag_select {
+            return;
+        }
+        let Some(anchor) = slot.view.pointer.anchor else {
+            return;
+        };
         let mut term = session.term().lock();
-        let point = cell_point(geometry, term.grid().display_offset(), x, y);
-        let side = if point < start {
+        if point == anchor {
+            if term.selection.take().is_some() {
+                slot.view.needs_paint = true;
+            }
+            return;
+        }
+        let side = if point < anchor {
             Side::Left
         } else {
             Side::Right
         };
+        match term.selection.as_mut() {
+            Some(selection) if selection.ty == SelectionType::Simple => {
+                selection.update(point, side);
+            }
+            _ => {
+                term.selection = Some(Selection::new(SelectionType::Simple, anchor, Side::Left));
+            }
+        }
         if let Some(selection) = term.selection.as_mut() {
             selection.update(point, side);
         }
-        slot.view.dirty = true;
+        slot.view.needs_paint = true;
     }
 
-    pub(crate) fn mouse_released(&mut self) {
-        if let Some(slot) = self.active_slot_mut() {
-            slot.view.dragging = None;
-        }
-    }
-
-    pub(crate) fn mouse_cancelled(&mut self) {
-        self.mouse_released();
-    }
-
-    pub(crate) fn wheel(&mut self, delta_y: f32) {
+    pub(crate) fn mouse_released(&mut self, ui: &AppWindow) {
         let Some(slot) = self.active_slot_mut() else {
             return;
         };
         let Some(session) = slot.session.as_ref() else {
             return;
         };
+        let pointer = std::mem::take(&mut slot.view.pointer);
+        let click_count = pointer.click_count;
+        let last_click = pointer.last_click;
+        if pointer.reporting && pointer.pressed {
+            let offset = session.term().lock().grid().display_offset();
+            if let Some(point) = pointer.last_point {
+                session.write(&sgr_mouse(
+                    button_code(pointer.button),
+                    point,
+                    offset,
+                    false,
+                    pointer.modifiers,
+                ));
+            }
+        } else if !pointer.reporting {
+            #[cfg(target_os = "linux")]
+            {
+                let text = session.term().lock().selection_to_string();
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    set_clipboard_text(ui, &text, ClipboardKind::Selection);
+                }
+            }
+        }
+        slot.view.pointer = PointerState {
+            click_count,
+            last_click,
+            ..PointerState::default()
+        };
+        slot.view.needs_paint = true;
+    }
+
+    pub(crate) fn mouse_cancelled(&mut self) {
+        if let Some(slot) = self.active_slot_mut() {
+            slot.view.pointer = PointerState::default();
+            slot.view.needs_paint = true;
+        }
+    }
+
+    pub(crate) fn wheel(&mut self, x: f32, y: f32, delta_y: f32, modifiers: KeyModifiers) {
         if !delta_y.is_finite() || delta_y == 0.0 {
+            return;
+        }
+        let geometry = self
+            .last_geometry
+            .unwrap_or_else(|| self.fallback_geometry());
+        let Some(slot) = self.active_slot_mut() else {
+            return;
+        };
+        let Some(session) = slot.session.as_ref() else {
+            return;
+        };
+        let (point, display_offset, mode) = {
+            let term = session.term().lock();
+            let offset = term.grid().display_offset();
+            (cell_point(geometry, offset, x, y), offset, *term.mode())
+        };
+        if mode.contains(TermMode::SGR_MOUSE)
+            && mode.intersects(TermMode::MOUSE_MODE)
+            && !modifiers.shift
+        {
+            let button = if delta_y < 0.0 { 64 } else { 65 };
+            session.write(&sgr_mouse(button, point, display_offset, true, modifiers));
             return;
         }
         slot.view.wheel_pixels += delta_y;
@@ -1568,7 +1703,7 @@ impl TerminalUi {
         slot.view.wheel_pixels -= lines as f32 * WHEEL_STEP_PX;
         let mut term = session.term().lock();
         term.scroll_display(Scroll::Delta(lines));
-        slot.view.dirty = true;
+        slot.view.needs_paint = true;
     }
 
     fn active_slot_mut(&mut self) -> Option<&mut WorkspaceTerminal> {
@@ -1582,44 +1717,37 @@ impl TerminalUi {
         let cols = ((self.pane_width / cell_width).floor() as usize).max(2);
         let rows = ((self.pane_height / cell_height).floor() as usize).max(1);
         Geometry {
-            width: self.pane_width.max(1.0) as u32,
-            height: self.pane_height.max(1.0) as u32,
             cols,
             rows,
             cell_width,
             cell_height,
-            ascent: FONT_SIZE,
             padding: PADDING,
         }
     }
 
-    fn geometry(&mut self, ui: &AppWindow) -> Geometry {
-        let scale = self.scale_of(ui);
-        let px = FONT_SIZE * scale;
-        let font = self.font.get_or_insert_with(|| TerminalFont::new(px));
-        font.set_px(px);
-        let metrics = font.metrics;
-        let width = (self.pane_width * scale).round().max(1.0) as u32;
-        let height = (self.pane_height * scale).round().max(1.0) as u32;
-        let padding = (PADDING * scale).max(1.0);
-        let cols = (((width as f32 - padding * 2.0) / metrics.cell_width).floor() as usize).max(2);
-        let rows =
-            (((height as f32 - padding * 2.0) / metrics.cell_height).floor() as usize).max(1);
-        Geometry {
-            width,
-            height,
-            cols,
-            rows,
-            cell_width: metrics.cell_width,
-            cell_height: metrics.cell_height,
-            ascent: metrics.ascent,
-            padding,
+    fn cell_size(&self, ui: &AppWindow) -> (f32, f32) {
+        let width = ui.get_terminal_cell_width();
+        let height = ui.get_terminal_cell_height();
+        if width.is_finite() && height.is_finite() && width >= 1.0 && height >= 1.0 {
+            (width, height)
+        } else {
+            let zoom = ui.global::<Settings>().get_content_zoom().clamp(0.5, 4.0);
+            (FONT_SIZE * zoom, (FONT_SIZE * 1.3).ceil() * zoom)
         }
     }
 
-    fn scale_of(&self, ui: &AppWindow) -> f32 {
-        let zoom = ui.global::<Settings>().get_content_zoom();
-        (ui.window().scale_factor() * zoom).clamp(0.5, 4.0)
+    fn geometry(&self, ui: &AppWindow) -> Geometry {
+        let (cell_width, cell_height) = self.cell_size(ui);
+        let padding = PADDING;
+        let cols = (((self.pane_width - padding * 2.0) / cell_width).floor() as usize).max(2);
+        let rows = (((self.pane_height - padding * 2.0) / cell_height).floor() as usize).max(1);
+        Geometry {
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            padding,
+        }
     }
 
     fn spawn(&mut self, workspace: &Path, geometry: Geometry) {
@@ -1631,7 +1759,7 @@ impl TerminalUi {
         if !workspace.is_dir() {
             slot.spawn_error = format!("Workspace not found: {}", workspace.display());
             slot.exited = true;
-            slot.view.dirty = true;
+            slot.view.needs_paint = true;
             return;
         }
         let result = TerminalSession::spawn(&shell, workspace, geometry.cols, geometry.rows);
@@ -1641,13 +1769,13 @@ impl TerminalUi {
                 slot.exited = false;
                 slot.spawn_error.clear();
                 slot.view.message.clear();
-                slot.view.frame = None;
-                slot.view.dirty = true;
+                slot.view.geometry = None;
+                slot.view.needs_paint = true;
             }
             Err(error) => {
                 slot.spawn_error = format!("Could not start {shell}: {error}");
                 slot.exited = true;
-                slot.view.dirty = true;
+                slot.view.needs_paint = true;
             }
         }
     }
@@ -1661,26 +1789,50 @@ impl TerminalUi {
         };
         let text = session.term().lock().selection_to_string();
         if let Some(text) = text.filter(|text| !text.is_empty()) {
-            copy_to_clipboard(ui, &text);
+            set_clipboard_text(ui, &text, ClipboardKind::Default);
         }
     }
 
     fn paste(&mut self, ui: &AppWindow, workspace: &Path) {
+        let Some(text) = clipboard_text(ui, ClipboardKind::Default) else {
+            return;
+        };
+        self.write_paste(workspace, &text);
+    }
+
+    fn write_paste(&mut self, workspace: &Path, text: &str) {
         let Some(slot) = self.slots.get_mut(workspace) else {
             return;
         };
         let Some(session) = slot.session.as_ref() else {
             return;
         };
-        let mode = *session.term().lock().mode();
-        if let Some(text) = paste_from_clipboard(ui) {
-            session.write(&paste_bytes(
-                &text,
-                mode.contains(TermMode::BRACKETED_PASTE),
-            ));
-            slot.view.dirty = true;
-        }
+        let mode = {
+            let mut term = session.term().lock();
+            term.selection = None;
+            *term.mode()
+        };
+        session.write(&paste_bytes(text, mode.contains(TermMode::BRACKETED_PASTE)));
+        slot.view.needs_paint = true;
     }
+}
+
+fn take_damage<T>(term: &mut Term<T>) -> Damage {
+    let damage = match term.damage() {
+        TermDamage::Full => Damage::Full,
+        TermDamage::Partial(lines) => Damage::Rows(lines.map(|line| line.line).collect()),
+    };
+    term.reset_damage();
+    damage
+}
+
+enum Damage {
+    Full,
+    Rows(Vec<usize>),
+}
+
+fn is_return(text: &str) -> bool {
+    text == char::from(slint::platform::Key::Return).to_string()
 }
 
 fn cell_point(geometry: Geometry, display_offset: usize, x: f32, y: f32) -> Point {
@@ -1722,7 +1874,26 @@ fn shell_program() -> String {
         })
 }
 
+#[derive(Clone, Copy)]
+enum ClipboardKind {
+    Default,
+    Selection,
+}
+
+impl From<ClipboardKind> for i_slint_core::platform::Clipboard {
+    fn from(kind: ClipboardKind) -> Self {
+        match kind {
+            ClipboardKind::Default => Self::DefaultClipboard,
+            ClipboardKind::Selection => Self::SelectionClipboard,
+        }
+    }
+}
+
 fn copy_to_clipboard(ui: &AppWindow, text: &str) {
+    set_clipboard_text(ui, text, ClipboardKind::Default);
+}
+
+fn set_clipboard_text(ui: &AppWindow, text: &str, kind: ClipboardKind) {
     use i_slint_core::platform::Clipboard;
     use i_slint_core::window::WindowInner;
     if text.is_empty() {
@@ -1731,16 +1902,16 @@ fn copy_to_clipboard(ui: &AppWindow, text: &str) {
     WindowInner::from_pub(ui.window())
         .context()
         .platform()
-        .set_clipboard_text(text, Clipboard::DefaultClipboard);
+        .set_clipboard_text(text, Clipboard::from(kind));
 }
 
-fn paste_from_clipboard(ui: &AppWindow) -> Option<String> {
+fn clipboard_text(ui: &AppWindow, kind: ClipboardKind) -> Option<String> {
     use i_slint_core::platform::Clipboard;
     use i_slint_core::window::WindowInner;
     WindowInner::from_pub(ui.window())
         .context()
         .platform()
-        .clipboard_text(Clipboard::DefaultClipboard)
+        .clipboard_text(Clipboard::from(kind))
 }
 
 #[cfg(test)]

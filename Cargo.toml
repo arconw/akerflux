@@ -22,7 +22,6 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 cpal = { version = "0.18", optional = true }
 flate2 = "1"
-fontdue = { version = "0.9", default-features = false, features = ["std"] }
 getrandom = "0.4"
 # Markdown selection shares Slint's glyph hit testing across blocks.
 i-slint-core = { version = "=1.19.1", default-features = false, features = ["shared-parley"] }

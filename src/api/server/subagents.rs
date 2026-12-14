@@ -84,6 +84,49 @@ pub(super) fn dispatch(
             }
             Ok(json!({"thread": thread_summary(controller, expect_thread(controller, id)?)}))
         }
+        "subagents.stop" => {
+            let all = params.optional_bool("all")?.unwrap_or(false);
+            if all {
+                if params.optional_u64("thread")?.is_some() {
+                    return Err(ApiError::invalid_params(
+                        "subagents.stop accepts either thread or all, not both",
+                    ));
+                }
+                let children = controller
+                    .threads()
+                    .iter()
+                    .filter(|thread| {
+                        thread.status == crate::domain::ThreadStatus::Running
+                            && thread
+                                .subagent
+                                .as_ref()
+                                .is_some_and(|child| child.parent == parent)
+                    })
+                    .map(|thread| (thread.id, thread.title.clone()))
+                    .collect::<Vec<_>>();
+                let mut stopped_count = 0;
+                let mut results = Vec::with_capacity(children.len());
+                for (id, title) in children {
+                    let status_before = controller.thread_state(id);
+                    if controller.stop_subagent(id, parent) {
+                        stopped_count += 1;
+                    }
+                    results.push(json!({
+                        "thread": id.get(),
+                        "title": title,
+                        "status_before": status_before,
+                        "status_after": controller.thread_state(id)
+                    }));
+                }
+                Ok(json!({"stopped": stopped_count, "results": results}))
+            } else {
+                let id = thread_id(params)?;
+                owned_child(controller, parent, id)?;
+                let before = expect_thread(controller, id)?.status;
+                let stopped = controller.stop_subagent(id, parent);
+                Ok(json!({"thread": id.get(), "status": stop_status(stopped, before)}))
+            }
+        }
         "subagents.delete" => {
             let id = thread_id(params)?;
             owned_child(controller, parent, id)?;

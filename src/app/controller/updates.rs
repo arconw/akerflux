@@ -7,6 +7,8 @@ enum SubagentOutcome {
     Completed,
     Failed,
     Cancelled,
+    StoppedByAgent,
+    StoppedByUser,
     Disconnected,
 }
 
@@ -16,6 +18,8 @@ impl SubagentOutcome {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::StoppedByAgent => "stopped by the agent",
+            Self::StoppedByUser => "stopped by the user",
             Self::Disconnected => "disconnected",
         }
     }
@@ -663,6 +667,10 @@ impl Controller {
         let cancel_requested = thread
             .active_turn()
             .is_some_and(|active| active.cancel_requested);
+        let stopped_by = thread
+            .subagent
+            .as_ref()
+            .and_then(|subagent| subagent.stopped_by);
         let send_now = thread.pending_send_now.is_some();
         let agent = thread
             .segment(segment)
@@ -672,7 +680,10 @@ impl Controller {
         let cancel_notice = if send_now {
             "Interrupted to send a queued message"
         } else if cancel_requested {
-            "Stopped by user"
+            match stopped_by {
+                Some(StoppedBy::Agent) => "Stopped by agent",
+                Some(StoppedBy::User) | None => "Stopped by user",
+            }
         } else {
             "Turn cancelled by the agent"
         };
@@ -740,6 +751,12 @@ impl Controller {
             Some(FinishOutcome::Applied(finished)) => {
                 self.agent_turns.remove(&thread_id);
                 self.record_agent_tail(thread_id, outcome);
+                let stopped_by = self
+                    .chat
+                    .thread(thread_id)
+                    .and_then(|thread| thread.subagent.as_ref())
+                    .and_then(|subagent| subagent.stopped_by);
+                let issuer = self.stop_issuers.remove(&thread_id);
                 if let Some(effect) = finished.next {
                     self.dispatch(effect);
                 }
@@ -749,10 +766,12 @@ impl Controller {
                 if self.chat.selection == Some(thread_id) {
                     self.refresh_diff(thread_id);
                 }
-                self.notify_parent(
+                self.notify_parent_for_turn(
                     thread_id,
                     SubagentOutcome::from_turn(outcome),
                     failure_reason.as_deref(),
+                    stopped_by,
+                    issuer,
                 );
                 true
             }
@@ -1001,26 +1020,44 @@ impl Controller {
         }
     }
 
-    /// Wakes the parent of a finished child turn through the parent's normal
-    /// queue. Suppressed when the child was stopped with its parent, deleted,
-    /// or has no user-created parent that can accept a prompt.
+    /// Wakes the owner of a finished child turn through the normal queue.
     fn notify_parent(&mut self, child: ThreadId, outcome: SubagentOutcome, reason: Option<&str>) {
+        let stopped_by = self
+            .chat
+            .thread(child)
+            .and_then(|thread| thread.subagent.as_ref())
+            .and_then(|subagent| subagent.stopped_by);
+        let issuer = self.stop_issuers.remove(&child);
+        self.notify_parent_for_turn(child, outcome, reason, stopped_by, issuer);
+    }
+
+    fn notify_parent_for_turn(
+        &mut self,
+        child: ThreadId,
+        outcome: SubagentOutcome,
+        reason: Option<&str>,
+        stopped_by: Option<StoppedBy>,
+        issuer: Option<ThreadId>,
+    ) {
         let Some(child_thread) = self.chat.thread(child) else {
             return;
         };
         let Some(subagent) = child_thread.subagent.as_ref() else {
             return;
         };
-        if subagent.stopped {
-            return;
-        }
         let parent_id = subagent.parent;
+        let outcome = match (stopped_by, outcome) {
+            (Some(StoppedBy::Agent), SubagentOutcome::Cancelled) if issuer == Some(parent_id) => {
+                return;
+            }
+            (Some(StoppedBy::Agent), SubagentOutcome::Cancelled) => SubagentOutcome::StoppedByAgent,
+            (Some(StoppedBy::User), SubagentOutcome::Cancelled) => SubagentOutcome::StoppedByUser,
+            _ => outcome,
+        };
         let Some(parent) = self.chat.thread(parent_id) else {
             return;
         };
-        if parent.subagent.is_some()
-            || parent.agent_created
-            || self.agents.is_missing(parent.agent)
+        if parent.subagent.is_some() || parent.agent_created || self.agents.is_missing(parent.agent)
         {
             return;
         }
@@ -1041,8 +1078,19 @@ impl Controller {
             child_thread.agent.as_str(),
             outcome.label()
         );
-        if matches!(outcome, SubagentOutcome::Failed | SubagentOutcome::Disconnected)
-            && let Some(reason) = reason.map(concise_reason).filter(|reason| !reason.is_empty())
+        if outcome == SubagentOutcome::StoppedByUser {
+            line.push_str(
+                ". Wait for the user's instructions; do not resend or recreate this subagent on your own.",
+            );
+        } else if outcome == SubagentOutcome::StoppedByAgent {
+            line.push_str(". The owner did not issue this stop; read the child before continuing.");
+        }
+        if matches!(
+            outcome,
+            SubagentOutcome::Failed | SubagentOutcome::Disconnected
+        ) && let Some(reason) = reason
+            .map(concise_reason)
+            .filter(|reason| !reason.is_empty())
         {
             line.push_str(": ");
             line.push_str(&reason);
@@ -1392,4 +1440,43 @@ fn history_entries(updates: Vec<SessionNotification>) -> Vec<HistoryEntry> {
         }
     }
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_stop_from_another_issuer_notifies_the_child_owner() {
+        let workspace = std::env::temp_dir();
+        let mut controller = Controller::load(None, Arc::new(|_| Err(LaunchError::MissingCommand)));
+        let parent = controller.create_thread(AgentId::OpenCode, workspace.clone());
+        let child = controller
+            .chat
+            .create_thread("Child", workspace.clone(), AgentId::Codex);
+        let issuer = controller
+            .chat
+            .create_thread("Other issuer", workspace, AgentId::OpenCode);
+        controller.chat.thread_mut(parent).unwrap().dispatch_paused = true;
+        controller.chat.thread_mut(child).unwrap().subagent = Some(crate::domain::Subagent {
+            parent,
+            model: None,
+            effort: None,
+            stopped_by: Some(StoppedBy::Agent),
+        });
+
+        controller.notify_parent_for_turn(
+            child,
+            SubagentOutcome::Cancelled,
+            None,
+            Some(StoppedBy::Agent),
+            Some(issuer),
+        );
+
+        let queue = &controller.thread(parent).unwrap().queue;
+        assert_eq!(queue.len(), 1);
+        assert!(queue[0].host);
+        assert!(queue[0].text.contains("turn stopped by the agent"));
+        assert!(queue[0].text.contains("The owner did not issue this stop"));
+    }
 }

@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dialogs · Akerflux design</title>
+<link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="index.html">Overview</a><a href="colors.html">Colors</a><a href="typography.html">Typography</a><a href="components.html">Components</a><a href="app.html">App</a><a href="settings.html">Settings</a><a href="dialogs.html" class="is-active" aria-current="page">Dialogs</a></div><div class="design-nav__group"><span class="design-nav__label">Issues</span><a href="issues/issue-4-child-stop.html">#4 Stop a child and notify the parent</a><a href="issues/issue-12-git-file-diff.html">#12 Git and File Diff tabs</a><a href="issues/issue-16-chat-scripts.html">#16 Chat scripts</a><a href="issues/issue-18-stop-menu.html">#18 Stop all in a parent chat</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>Dialogs</h1></header>
+    <p class="lead">Modal dialogs from <code>ui/edit.slint</code>, <code>ui/import.slint</code>, <code>ui/workspace_relocate.slint</code> and <code>ui/git.slint</code>. New chat and Edit chat come from the walkthrough video; the other dialogs are reconstructed from source strings.</p>
+
+<div class="block">
+  <h2>New chat</h2>
+  <div class="specimen"><div class="dialog" id="new-thread">
+  <div class="dialog__head">
+    <span class="badge badge--accent" style="margin-top:4px">●</span>
+    <div><h3>New chat</h3><p>Choose an enabled CLI and the workspace for this chat.</p></div>
+  </div>
+  <div class="dialog__body">
+    <span class="label">CLI</span>
+    <div class="dropdown" data-dropdown>
+      <button class="dropdown__btn" type="button" data-toggle="#dd-new-cli" aria-expanded="false"><span>Claude Code (Private)</span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+      <div class="dropdown__menu" id="dd-new-cli" data-popover hidden>
+        <button class="dropdown__item is-active" type="button" data-value="claude">Claude Code (Private)</button>
+        <button class="dropdown__item" type="button" data-value="codex">Codex</button>
+        <button class="dropdown__item" type="button" data-value="opencode">OpenCode</button>
+      </div>
+    </div>
+    <span class="hint">Set a default to preselect it next time.</span>
+    <span class="label">Workspace</span>
+    <div class="row" style="flex-wrap:nowrap">
+      <span class="input input--mono" style="display:flex;align-items:center">/home/arcon/dev/akerflux</span>
+      <button class="btn" type="button">Browse…</button>
+    </div>
+  </div>
+  <div class="dialog__foot">
+    <button class="btn" type="button">Set as default</button>
+    <span style="flex:1"></span>
+    <button class="btn" type="button" data-toggle="#new-thread">Cancel</button>
+    <button class="btn btn--primary" type="button">Create</button>
+  </div>
+</div>
+</div>
+</div>
+<div class="block">
+  <h2>Edit chat</h2>
+  <div class="specimen"><div class="dialog" id="edit-chat">
+  <div class="dialog__head">
+    <span class="badge badge--accent" style="margin-top:4px">●</span>
+    <div><h3>Edit chat</h3><p>Rename locally, or prepare another CLI before switching.</p></div>
+  </div>
+  <div class="dialog__body">
+    <span class="label">Title</span>
+    <input class="input" value="Orchestrator Cryonet" aria-label="Title">
+    <span class="label">CLI</span>
+    <div class="dropdown" data-dropdown>
+      <button class="dropdown__btn" type="button" data-toggle="#dd-edit-cli" aria-expanded="false"><span>OpenCode</span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+      <div class="dropdown__menu" id="dd-edit-cli" data-popover hidden>
+        <button class="dropdown__item is-active" type="button" data-value="opencode">OpenCode</button>
+        <button class="dropdown__item" type="button" data-value="claude">Claude Code (Private)</button>
+        <button class="dropdown__item" type="button" data-value="codex">Codex</button>
+      </div>
+    </div>
+    <div class="switch-row">
+      <div class="switch-row__text"><span class="label" style="color:var(--c-text)">Carry conversation context</span><small>Send the selected history to the new CLI before the first prompt.</small></div>
+      <button class="switch" type="button" role="switch" aria-checked="true" data-store="carry-context" aria-label="Carry conversation context"></button>
+    </div>
+    <span class="hint">The current CLI stays active until the target session is ready.</span>
+  </div>
+  <div class="dialog__foot">
+    <button class="btn" type="button" data-toggle="#edit-chat">Cancel</button>
+    <button class="btn btn--primary" type="button">Save</button>
+  </div>
+</div>
+</div>
+</div>
+<div class="block">
+  <h2>Fork</h2>
+  <div class="specimen"><div class="dialog">
+  <div class="dialog__head"><div><h3>Fork</h3></div></div>
+  <div class="dialog__body">
+    <span class="label">Title</span><input class="input" placeholder="Fork title">
+    <span class="label">Branch from</span>
+    <div class="dropdown" data-dropdown>
+      <button class="dropdown__btn" type="button" data-toggle="#dd-fork-from" aria-expanded="false"><span>Latest message</span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+      <div class="dropdown__menu" id="dd-fork-from" data-popover hidden>
+        <button class="dropdown__item is-active" type="button">Latest message</button>
+      </div>
+    </div>
+    <span class="label">CLI</span>
+    <div class="dropdown" data-dropdown>
+      <button class="dropdown__btn" type="button" data-toggle="#dd-fork-cli" aria-expanded="false"><span>Claude Code (Private)</span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+      <div class="dropdown__menu" id="dd-fork-cli" data-popover hidden>
+        <button class="dropdown__item is-active" type="button">Claude Code (Private)</button>
+      </div>
+    </div>
+    <span class="label">Workspace</span>
+    <span class="input input--mono" style="display:flex;align-items:center">/home/arcon/dev/akerflux</span>
+    <div class="row" style="align-items:flex-start;flex-wrap:nowrap">
+      <span class="check" role="checkbox" aria-checked="true" style="margin-top:2px"></span>
+      <div><div class="label" style="color:var(--c-text)">Carry conversation context</div><div class="hint">Send the selected history to the new CLI before the first prompt.</div></div>
+    </div>
+  </div>
+  <div class="dialog__foot">
+    <button class="btn" type="button">Cancel</button>
+    <button class="btn btn--primary" type="button">Fork</button>
+  </div>
+</div>
+</div>
+  <p class="hint">Labels from ui/edit.slint. Branch options are sample data.</p>
+</div>
+<div class="block">
+  <h2>Import sessions</h2>
+  <div class="specimen"><div class="dialog">
+  <div class="dialog__head"><div><h3>Import from Claude Code</h3><p>Choose an adapter session to reopen.</p></div></div>
+  <div class="dialog__body" style="gap:4px">
+    <div class="sb-row" style="height:46px;padding:0 8px"><div class="sb-row__body"><div class="sb-row__title">Refactor the relay queue</div><div class="sb-row__meta">2026-12-11 · 84 messages</div></div></div>
+    <div class="sb-row" style="height:46px;padding:0 8px"><div class="sb-row__body"><div class="sb-row__title">Review terminal policy</div><div class="sb-row__meta">2026-12-08 · 32 messages</div></div></div>
+    <div class="row" style="justify-content:center;margin-top:6px"><button class="btn" type="button">Load more</button></div>
+    <p class="hint" style="text-align:center">Session rows are sample data.</p>
+  </div>
+</div>
+</div>
+</div>
+<div class="block">
+  <h2>Workspace folder not found</h2>
+  <div class="specimen"><div class="dialog">
+  <div class="dialog__head"><div><h3>Workspace folder not found</h3><p>Choose the folder the chat now uses. Akerflux will keep the cached transcript and retry the session.</p></div></div>
+  <div class="dialog__body">
+    <span class="label">Missing folder</span>
+    <span class="input input--mono" style="display:flex;align-items:center;color:var(--c-muted)">/home/arcon/dev/old-akerflux</span>
+  </div>
+  <div class="dialog__foot">
+    <button class="btn" type="button">Cancel</button>
+    <button class="btn btn--primary" type="button">Choose folder…</button>
+  </div>
+</div>
+</div>
+</div>
+<div class="block">
+  <h2>Confirm (git action)</h2>
+  <div class="specimen"><div class="dialog">
+  <div class="dialog__head"><div><h3>Confirm</h3><p>Sample copy. Strings come from ui/git.slint; the exact wording is not captured.</p></div></div>
+  <div class="dialog__foot">
+    <button class="btn" type="button">Cancel</button>
+    <button class="btn btn--primary" type="button">Confirm</button>
+  </div>
+</div>
+</div>
+</div>
+
+  </main>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

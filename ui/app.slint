@@ -1,7 +1,7 @@
 import "fonts/AdwaitaSans-Regular.ttf";
 import "fonts/AdwaitaMono-Regular.ttf";
 import { Palette } from "std-widgets.slint";
-import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, ThreadGroup, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow, TerminalColors, VoiceProviderRow, VoiceModelRow } from "theme.slint";
+import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, ThreadGroup, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow, TerminalColors, TerminalRow, VoiceProviderRow, VoiceModelRow } from "theme.slint";
 import { DraftAttachment, DraftSelection, ThreadChildren } from "theme.slint";
 import { AgentPane } from "agent.slint";
 import { Sidebar } from "sidebar.slint";
@@ -283,17 +283,29 @@ export component AppWindow inherits Window {
     }
     changed right-width => { root.layout-changed(); }
     changed sidebar-width => { root.layout-changed(); }
-    // Bitmap and status line for the terminal tab. Rust owns the shell and
-    // only paints a new image when the grid changes.
-    in property <image> terminal-image;
+    // Styled rows and status line for the terminal tab. Rust owns the shell
+    // and replaces only rows that alacritty_terminal marks as damaged.
+    in property <[TerminalRow]> terminal-rows;
     in property <string> terminal-message;
+    // Real monospace cell measured by Slint; Rust uses it for the pty grid.
+    terminal-measure := Text {
+        x: 0;
+        y: 0;
+        opacity: 0;
+        text: "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM";
+        font-family: Theme.font-mono;
+        font-size: Theme.font-size-lg * Settings.content-zoom;
+        wrap: no-wrap;
+    }
+    out property <length> terminal-cell-width: terminal-measure.preferred-width / 100;
+    out property <length> terminal-cell-height: terminal-measure.preferred-height;
     callback terminal-resized(length, length);
     callback terminal-key(string, bool, bool, bool, bool) -> bool;
     callback terminal-mouse-pressed(int, length, length, bool, bool, bool);
-    callback terminal-mouse-moved(length, length);
-    callback terminal-mouse-released(length, length);
+    callback terminal-mouse-moved(length, length, bool, bool, bool);
+    callback terminal-mouse-released(length, length, bool, bool, bool);
     callback terminal-mouse-cancelled;
-    callback terminal-wheel(length, length, length);
+    callback terminal-wheel(length, length, length, bool, bool, bool);
     // Keep both side panes reachable at high zoom in a small window.
     property <length> compact-inset: max(0px, root.chat-min + 470px - content.width) / 2;
     property <length> right-min: max(170px, 260px - compact-inset);
@@ -333,7 +345,7 @@ export component AppWindow inherits Window {
     changed scale-percent => { root.scale-changed(root.scale-percent); }
 
     property <Thread> active-thread: root.current-thread >= 0 && root.current-thread < root.threads.length
-        ? root.threads[root.current-thread] : { id: "", title: "No thread", agent: "", time: "", running: false, state: "idle" };
+        ? root.threads[root.current-thread] : { id: "", title: "No thread", agent: "", time: "", running: false, state: "idle", stopped-by: "" };
 
     // Std widgets (scrollbars) follow the app theme.
     property <bool> dark: Theme.dark;
@@ -496,7 +508,9 @@ export component AppWindow inherits Window {
                         if root.terminal-enabled && root.right-tab == 2: TerminalPane {
                             width: parent.width;
                             height: parent.height;
-                            terminal-image: root.terminal-image;
+                            rows: root.terminal-rows;
+                            cell-width: root.terminal-cell-width;
+                            cell-height: root.terminal-cell-height;
                             message: root.terminal-message;
                             resized(w, h) => { root.terminal-resized(w, h); }
                             key-pressed(text, control, shift, alt, meta) => {
@@ -505,10 +519,16 @@ export component AppWindow inherits Window {
                             mouse-pressed(button, x, y, shift, control, alt) => {
                                 root.terminal-mouse-pressed(button, x, y, shift, control, alt);
                             }
-                            mouse-moved(x, y) => { root.terminal-mouse-moved(x, y); }
-                            mouse-released(x, y) => { root.terminal-mouse-released(x, y); }
+                            mouse-moved(x, y, shift, control, alt) => {
+                                root.terminal-mouse-moved(x, y, shift, control, alt);
+                            }
+                            mouse-released(x, y, shift, control, alt) => {
+                                root.terminal-mouse-released(x, y, shift, control, alt);
+                            }
                             mouse-cancelled => { root.terminal-mouse-cancelled(); }
-                            wheel(x, y, delta) => { root.terminal-wheel(x, y, delta); }
+                            wheel(x, y, delta, shift, control, alt) => {
+                                root.terminal-wheel(x, y, delta, shift, control, alt);
+                            }
                         }
                     }
                 }

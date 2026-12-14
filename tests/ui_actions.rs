@@ -178,6 +178,7 @@ fn slint_callbacks_cover_persistence_queue_edit_handoff_fork_and_diff() {
     working_badge_overlays_transcript();
     multiline_tool_preview_respects_settings();
     subagent_chat_is_nested_and_read_only();
+    subagent_stop_controls_follow_the_running_child();
     file_drop_uses_the_draft_insertion_point();
     new_chat_picker_filters_agents_and_remembers_default();
     named_connectors_in_the_chat_picker();
@@ -1119,7 +1120,7 @@ fn subagent_chat_is_nested_and_read_only() {
         parent,
         model: None,
         effort: None,
-        stopped: false,
+        stopped_by: None,
     });
     chat.select(parent);
     store
@@ -1156,6 +1157,78 @@ fn subagent_chat_is_nested_and_read_only() {
     ui.invoke_delete_thread(ui.get_current_thread());
     assert!(bridge.controller.borrow().thread(child).is_none());
     assert_eq!(bridge.controller.borrow().selection(), Some(parent));
+    bridge.controller.borrow_mut().shutdown();
+}
+
+fn subagent_stop_controls_follow_the_running_child() {
+    use akerflux::agents::ConnectorTemplate;
+
+    let dir = scratch();
+    let mut controller = Controller::load(None, fixture());
+    let parent = controller.create_thread(AgentId::OpenCode, dir.path());
+    let agent = controller
+        .create_connector(ConnectorTemplate::Codex, "Reviewer".into())
+        .expect("connector");
+    let first = controller
+        .create_subagent(parent, agent, "First", None, None)
+        .expect("first child");
+    assert!(
+        controller
+            .send_subagent(first, "cancel the first".into())
+            .unwrap()
+    );
+    controller.select(first);
+
+    let (ui, bridge) = window(controller);
+    ui.window().set_size(LogicalSize::new(1360.0, 900.0));
+    pump_until(&bridge, &ui, |controller| {
+        controller.thread_state(first) == "running"
+    });
+    let child_stop = || ElementHandle::find_by_element_id(&ui, "ChatPane::child-stop-action");
+    assert_eq!(
+        child_stop().count(),
+        1,
+        "a running child shows its stop action"
+    );
+    child_stop()
+        .next()
+        .unwrap()
+        .mock_single_click(PointerEventButton::Left);
+    let stopping_button = child_stop().next().unwrap();
+    assert_eq!(
+        stopping_button.accessible_label().as_deref(),
+        Some("Stopping…"),
+        "a cancelling child keeps its Stopping label"
+    );
+    assert_eq!(
+        stopping_button.accessible_enabled(),
+        Some(false),
+        "the child Stop action is disabled while cancelling"
+    );
+    pump_until(&bridge, &ui, |controller| {
+        controller.thread_state(first) == "idle"
+    });
+    assert_eq!(
+        bridge
+            .controller
+            .borrow()
+            .thread(first)
+            .and_then(|thread| thread.subagent.as_ref())
+            .and_then(|subagent| subagent.stopped_by),
+        Some(akerflux::domain::StoppedBy::User)
+    );
+    assert_eq!(
+        child_stop().count(),
+        0,
+        "an idle child hides its stop action"
+    );
+    assert!(
+        ElementHandle::find_by_element_id(&ui, "ChatPane::input")
+            .next()
+            .is_none(),
+        "the composer stays hidden for children"
+    );
+
     bridge.controller.borrow_mut().shutdown();
 }
 

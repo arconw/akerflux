@@ -30,7 +30,7 @@ flowchart LR
 | `src/git_diff.rs` | Read-only Git status and diff projection for an explicit workspace. |
 | `src/git_panel.rs`, `src/ui/git_panel.rs` | Repository status, history and explicit desktop Git actions. Workers keep Git I/O off the UI thread, and the bridge scopes results to the selected workspace. |
 | `src/ui_scale.rs` | Platform window scaling. The settings store owns the persisted scale value. |
-| `src/ui/terminal.rs`, `ui/terminal.slint` | Native terminal tab: `alacritty_terminal` grid and pty, damage-only bitmap rasterization, key and pointer translation, one shell per workspace. |
+| `src/ui/terminal.rs`, `ui/terminal.slint` | Alpha-only terminal tab: `alacritty_terminal` grid and pty, damaged rows rebuilt as Slint text runs and rectangles, key, pointer and mouse-report translation, one shell per workspace. |
 
 Module boundaries follow responsibility. Keep leaf helpers in their owning block and compose use cases in the controller.
 
@@ -51,7 +51,20 @@ stateDiagram-v2
     Idle --> Running: dispatch eligible queued entry
 ```
 
-Queue dispatch uses one prompt at a time per session. A pending approval is associated with its session, and cancellation resolves or clears it. An explicit stop pauses the queue. Send now cancels the active prompt, waits for completion and starts the chosen entry. A failed or disconnected turn leaves pending work recoverable.
+Queue dispatch uses one prompt at a time per session. A pending approval is associated with its session, and cancellation resolves or clears it. Send now cancels the active prompt, waits for completion and starts the chosen entry. A failed or disconnected turn and startup recovery pause the queue and leave pending work recoverable.
+
+Queue entries are either user messages or host notices (`host`, e.g. subagent updates). Stop (`Thread::stop`) works like interrupting a CLI agent:
+
+- On a running user thread with a queued user message, the first such message is sent once the cancel resolves (the `pending_send_now` path).
+- Otherwise dispatch pauses (`dispatch_paused`). Host notices are never delivered by a stop, because they would restart a turn the user just stopped.
+- A child thread's queue holds parent prompts, so a stop always pauses it until the parent sends again.
+- A second stop while cancelling clears the delivery intent and keeps the queue paused. It never sends a duplicate cancel.
+
+## Subagents
+
+A child thread carries `Subagent { parent, model, effort, stopped_by }`. `stopped_by: agent | user` records who cancelled its last turn, separately from lifecycle status. Legacy `parent` attribution is read as `agent`; legacy `stopped` lock values are ignored. The child keeps its session, transcript, and queue, and the attribution clears when the next turn starts. `subagents.stop` (parent grant, own children only) records `agent`; a user stop records `user` and notifies the owner to await instructions.
+
+Stopping a parent cancels only its current turn. Its children keep running, and their coalesced host notices stay in the parent's paused queue until an explicit send resumes dispatch. An agent stop does not notify the owner that issued it. `subagents wait` blocks inside the parent's turn instead and returns as soon as the child stops.
 
 ## Voice input
 
@@ -78,6 +91,12 @@ Fork opens a related modal with title, target CLI and a completed turn to branch
 ## Protocol and storage boundaries
 
 Use the adapter's advertised list, load, resume, fork, configuration, commands, and usage data. Present unavailable operations in the relevant flow. Keep a locally imported or cached transcript accessible when an adapter is disconnected. Sessions with a lost binding recover explicitly. Treat adapter subprocesses as user-selected executables. Avoid printing configured environment values or transcript content in transport diagnostics. Persist app data with user-level access and retain compatibility with the prototype's scale setting.
+
+`UiSettings::validate` checks the whole UI settings record before every state save. One invalid field rejects the entire save: threads, queues and settings stop persisting, and the only trace is `[store] ...` on stderr (`journalctl --user` for the installed app). Extend `validate` together with any new UI value range, such as a new right-pane tab index.
+
+## Build channels
+
+The `alpha` Cargo feature builds the alpha channel (`./install.sh --alpha`, desktop name "Akerflux Alpha"). It is the same binary layout and profile as stable, so the installs replace each other. `src/ui.rs` reads `cfg!(feature = "alpha")` once at startup and sets the Slint properties `channel` (window title) and `terminal-enabled`. Alpha-only UI is gated on these properties, not on separate Slint files. Stable maps a persisted alpha-only state, such as `right_tab == 2`, to a stable value at load. The Slint default of `terminal-enabled` is `true`, so tests cover the alpha UI.
 
 [ACP v1](https://agentclientprotocol.com/protocol/v1/overview) · [OpenCode ACP](https://opencode.ai/docs/cli/acp/) · [Codex adapter](https://github.com/agentclientprotocol/codex-acp) · [Claude Code adapter](https://github.com/agentclientprotocol/claude-agent-acp)
 

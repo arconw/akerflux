@@ -834,7 +834,7 @@ fn parent_adapter_can_run_a_child_on_another_connector_without_inheriting_its_gr
     );
     cli_json(&profile, None, &["threads", "stop", &parent.to_string()]);
     let read = cli_json(&profile, None, &["threads", "read", &child_id]);
-    assert_eq!(read["state"], "stopped");
+    assert_eq!(read["state"], "idle");
 }
 
 #[test]
@@ -856,7 +856,11 @@ fn finished_child_turn_wakes_an_idle_parent_with_a_host_notice() {
         &["threads", "create", "opencode", workspace.to_str().unwrap()],
     ));
     let parent_arg = parent.to_string();
-    cli_json(&profile, None, &["threads", "send", &parent_arg, "Plan work"]);
+    cli_json(
+        &profile,
+        None,
+        &["threads", "send", &parent_arg, "Plan work"],
+    );
 
     let read = wait_for(
         &profile,
@@ -915,7 +919,11 @@ fn child_notifications_coalesce_while_the_parent_is_busy() {
         &["threads", "create", "opencode", workspace.to_str().unwrap()],
     ));
     let parent_arg = parent.to_string();
-    cli_json(&profile, None, &["threads", "send", &parent_arg, "Plan two reviews"]);
+    cli_json(
+        &profile,
+        None,
+        &["threads", "send", &parent_arg, "Plan two reviews"],
+    );
     let listed = wait_for(
         &profile,
         |value| subagent_ids(value, parent).len() == 2,
@@ -954,7 +962,7 @@ fn child_notifications_coalesce_while_the_parent_is_busy() {
 }
 
 #[test]
-fn stopping_the_parent_does_not_notify_it_about_stopped_children() {
+fn stopping_the_parent_keeps_children_running_and_pauses_dispatch() {
     let scratch = scratch();
     let profile = scratch.path().join("profile");
     let workspace = workspace(scratch.path(), "workspace");
@@ -966,7 +974,11 @@ fn stopping_the_parent_does_not_notify_it_about_stopped_children() {
         &["threads", "create", "opencode", workspace.to_str().unwrap()],
     ));
     let parent_arg = parent.to_string();
-    cli_json(&profile, None, &["threads", "send", &parent_arg, "Plan two reviews"]);
+    cli_json(
+        &profile,
+        None,
+        &["threads", "send", &parent_arg, "Plan two reviews"],
+    );
     let listed = wait_for(
         &profile,
         |value| {
@@ -982,25 +994,29 @@ fn stopping_the_parent_does_not_notify_it_about_stopped_children() {
         },
         &["threads", "list"],
     );
-    let _children = subagent_ids(&listed, parent);
+    let children = subagent_ids(&listed, parent);
     cli_json(&profile, None, &["threads", "stop", &parent_arg]);
-    wait_for(
+    let read = wait_for(
         &profile,
         |value| {
-            let children = subagent_ids(value, parent);
-            children.len() == 2
-                && children.iter().all(|child| {
-                    value["threads"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|thread| thread["id"] == *child && thread["state"] == "stopped")
-                })
+            value["thread"]["status"] == "idle"
+                && value["thread"]["queue"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
         },
-        &["threads", "list"],
+        &["threads", "read", &parent_arg],
     );
-    std::thread::sleep(Duration::from_millis(100));
-    let read = cli_json(&profile, None, &["threads", "read", &parent_arg]);
+    let threads = cli_json(&profile, None, &["threads", "list"]);
+    for child in &children {
+        assert!(
+            threads["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|thread| { thread["id"] == *child && thread["state"] == "running" }),
+            "parent Stop must leave child {child} running: {threads}"
+        );
+    }
     assert!(
         !read["thread"]["messages"]
             .as_array()
@@ -1009,7 +1025,7 @@ fn stopping_the_parent_does_not_notify_it_about_stopped_children() {
             .any(|message| message["host"].as_bool() == Some(true)),
         "a parent stop must not queue child notifications"
     );
-    assert_eq!(read["thread"]["queue"].as_array().map(Vec::len), Some(0));
+    assert!(read["thread"]["queue"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -1052,9 +1068,15 @@ fn subagents_wait_blocks_until_a_child_finishes() {
     );
     let waited: Value = serde_json::from_slice(&output.stdout).expect("wait JSON");
     assert_eq!(waited["timed_out"], false);
-    assert_eq!(waited["threads"][0]["id"].as_u64().unwrap().to_string(), child);
+    assert_eq!(
+        waited["threads"][0]["id"].as_u64().unwrap().to_string(),
+        child
+    );
     assert!(
-        !matches!(waited["threads"][0]["state"].as_str(), Some("running" | "cancelling")),
+        !matches!(
+            waited["threads"][0]["state"].as_str(),
+            Some("running" | "cancelling")
+        ),
         "the child must be settled before wait returns: {waited}"
     );
 }
@@ -1095,8 +1117,225 @@ fn subagents_wait_times_out_with_current_states() {
     assert_eq!(output.status.code(), Some(124));
     let waited: Value = serde_json::from_slice(&output.stdout).expect("wait JSON");
     assert_eq!(waited["timed_out"], true);
-    assert_eq!(waited["threads"][0]["id"].as_u64().unwrap().to_string(), child);
+    assert_eq!(
+        waited["threads"][0]["id"].as_u64().unwrap().to_string(),
+        child
+    );
     assert_eq!(waited["threads"][0]["state"], "running");
+}
+
+#[test]
+fn subagent_stop_keeps_the_child_and_sends_the_parent_no_update() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let workspace = workspace(scratch.path(), "workspace");
+    save_subagent_state(
+        &profile,
+        "subagent-parent-stop-immediate",
+        "config-running",
+        "",
+    );
+    let _host = Host::start(&profile);
+    let parent = thread_id(&cli_json(
+        &profile,
+        None,
+        &["threads", "create", "opencode", workspace.to_str().unwrap()],
+    ));
+    let parent_arg = parent.to_string();
+    cli_json(
+        &profile,
+        None,
+        &["threads", "send", &parent_arg, "Plan work"],
+    );
+    let listed = wait_for(
+        &profile,
+        |value| subagent_ids(value, parent).len() == 1,
+        &["threads", "list"],
+    );
+    let child = subagent_ids(&listed, parent)[0].to_string();
+    let read = wait_for(
+        &profile,
+        |value| {
+            value["state"] == "running"
+                && value["thread"]["messages"]
+                    .as_array()
+                    .is_some_and(|messages| {
+                        messages
+                            .iter()
+                            .any(|message| message["text"] == "Stopped by agent")
+                            && messages.iter().any(|message| {
+                                message["text"] == "Continue immediately after cancellation"
+                            })
+                    })
+        },
+        &["threads", "read", &child],
+    );
+    assert!(read["thread"]["subagent"].get("stopped_by").is_none());
+    assert_eq!(read["thread"]["completed_turns"][0]["outcome"], "cancelled");
+    let waited = cli_raw(
+        &profile,
+        None,
+        &["subagents", "wait", &child, "--timeout", "1"],
+    );
+    assert_eq!(waited.status.code(), Some(124));
+    let waited: Value = serde_json::from_slice(&waited.stdout).expect("wait JSON");
+    assert_eq!(waited["threads"][0]["state"], "running");
+
+    let parent_read = wait_for(
+        &profile,
+        |value| {
+            value["thread"]["messages"]
+                .as_array()
+                .is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        message["text"]
+                            .as_str()
+                            .is_some_and(|text| text == format!("stopped:{child}:cancelling"))
+                    })
+                })
+        },
+        &["threads", "read", &parent_arg],
+    );
+    assert!(
+        parent_read["thread"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|message| message["host"].as_bool() != Some(true)),
+        "a parent stop must not notify the parent"
+    );
+
+    cli_json(
+        &profile,
+        None,
+        &["threads", "send", &parent_arg, "Continue"],
+    );
+    wait_for(
+        &profile,
+        |value| value["state"] == "running",
+        &["threads", "read", &child],
+    );
+    let resumed = wait_for(
+        &profile,
+        |value| {
+            value["thread"]["messages"]
+                .as_array()
+                .is_some_and(|messages| {
+                    messages
+                        .iter()
+                        .any(|message| message["text"].as_str() == Some("resumed:true"))
+                })
+        },
+        &["threads", "read", &parent_arg],
+    );
+    assert!(
+        resumed["thread"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|message| message["host"].as_bool() != Some(true))
+    );
+    let child_read = cli_json(&profile, None, &["threads", "read", &child]);
+    assert!(child_read["thread"]["subagent"].get("stopped_by").is_none());
+}
+
+#[test]
+fn subagents_stop_all_cli_reports_each_direct_child() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let workspace = workspace(scratch.path(), "workspace");
+    save_subagent_state(&profile, "subagent-parent-stop-all", "config-running", "");
+    let _host = Host::start(&profile);
+    let parent = thread_id(&cli_json(
+        &profile,
+        None,
+        &["threads", "create", "opencode", workspace.to_str().unwrap()],
+    ));
+    let parent_arg = parent.to_string();
+    cli_json(
+        &profile,
+        None,
+        &["threads", "send", &parent_arg, "Stop both reviews"],
+    );
+
+    let report = wait_for(
+        &profile,
+        |value| {
+            value["thread"]["messages"]
+                .as_array()
+                .is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        message["text"]
+                            .as_str()
+                            .is_some_and(|text| text.starts_with("stopped-all:"))
+                    })
+                })
+        },
+        &["threads", "read", &parent_arg],
+    );
+    let result_text = report["thread"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|message| {
+            message["text"]
+                .as_str()
+                .and_then(|text| text.strip_prefix("stopped-all:"))
+        })
+        .expect("fixture stop result");
+    let response: Value = serde_json::from_str(result_text).expect("bulk-stop JSON");
+    let results = response["first"]["results"]
+        .as_array()
+        .expect("per-child results");
+    assert_eq!(response["first"]["stopped"], 3);
+    assert_eq!(results.len(), 3, "--all reports running direct children");
+    assert_eq!(response["repeated"]["stopped"], 0);
+    assert!(
+        response["repeated"]["results"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let titles = results
+        .iter()
+        .map(|result| result["title"].as_str().unwrap())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(titles, ["Review A", "Review B", "Review C"].into());
+    assert!(results.iter().all(|result| {
+        result["thread"].as_u64().is_some()
+            && result["status_before"] == "running"
+            && result["status_after"] == "cancelling"
+    }));
+    assert!(
+        !results
+            .iter()
+            .any(|result| result["thread"] == response["idle_child"])
+    );
+    for result in results {
+        let child = result["thread"].as_u64().unwrap().to_string();
+        let stopped = wait_for(
+            &profile,
+            |value| value["state"] == "idle",
+            &["threads", "read", &child],
+        );
+        assert_eq!(stopped["thread"]["subagent"]["stopped_by"], "agent");
+        assert_eq!(
+            stopped["thread"]["queue"][0]["text"],
+            format!("queued follow-up for {}", result["title"].as_str().unwrap()),
+            "repeated bulk stops preserve each child's queued prompt"
+        );
+    }
+    let idle_id = response["idle_child"].as_u64().unwrap().to_string();
+    let idle = cli_json(&profile, None, &["threads", "read", &idle_id]);
+    assert_eq!(idle["state"], "idle");
+    assert!(idle["thread"]["subagent"].get("stopped_by").is_none());
+    assert!(
+        report["thread"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|message| message["host"].as_bool() != Some(true))
+    );
 }
 
 #[test]

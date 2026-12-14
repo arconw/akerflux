@@ -1,0 +1,12 @@
+{
+  "name": "akerflux-design",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Akerflux UI design. Sections in src/ compile to static HTML, CSS and JS in dist/.",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "sass": "^1.109.0"
+  }
+}

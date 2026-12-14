@@ -32,11 +32,9 @@ impl Controller {
         self.send_prompt(id, text, Vec::new(), attachments, false)
     }
 
-    pub(crate) fn send_subagent(
-        &mut self,
-        id: ThreadId,
-        text: String,
-    ) -> Result<bool, SendRejection> {
+    /// Sends a prompt on the parent's behalf. Automatic dispatch resumes, so a
+    /// prompt sent while the child is stopping runs once that stop resolves.
+    pub fn send_subagent(&mut self, id: ThreadId, text: String) -> Result<bool, SendRejection> {
         self.send_prompt(id, text, Vec::new(), Vec::new(), true)
     }
 
@@ -80,9 +78,7 @@ impl Controller {
         }
         let hook_input = {
             let thread = self.chat.thread(id).ok_or(SendRejection::Rejected)?;
-            if let Some(child) = &thread.subagent
-                && (!from_parent || child.stopped)
-            {
+            if thread.subagent.is_some() && !from_parent {
                 return Err(SendRejection::Rejected);
             }
             if self.agents.is_missing(thread.agent) {
@@ -122,10 +118,22 @@ impl Controller {
                 message,
             });
         }
+        let resume_paused_idle_queue = self
+            .chat
+            .thread(id)
+            .is_some_and(|thread| thread.status == ThreadStatus::Idle);
         self.finish_agent_turn(id);
-        let Some(outcome) = self.chat.send_prompt(id, text, screenshots, attachments) else {
+        let Some(outcome) =
+            self.chat
+                .send_prompt(id, text, screenshots, attachments, resume_paused_idle_queue)
+        else {
             return Err(SendRejection::Rejected);
         };
+        if let Some(thread) = self.chat.thread_mut(id)
+            && from_parent
+        {
+            thread.dispatch_paused = false;
+        }
         if let SendOutcome::Started(effect) = outcome {
             self.dispatch(effect);
         }
@@ -144,10 +152,44 @@ impl Controller {
         self.send_checked(id, text).unwrap_or(false)
     }
 
+    /// The user's stop for a chat. On a child it also notifies the parent.
     pub fn stop(&mut self, id: ThreadId) -> bool {
-        let children = self.stop_subagents(id);
+        self.stop_turn(id, StoppedBy::User, None)
+    }
+
+    /// Cancels one child's turn at the parent's request. The child stays alive
+    /// and the parent is not notified.
+    pub(crate) fn stop_subagent(&mut self, id: ThreadId, issuer: ThreadId) -> bool {
+        self.stop_turn(id, StoppedBy::Agent, Some(issuer))
+    }
+
+    fn stop_turn(&mut self, id: ThreadId, by: StoppedBy, issuer: Option<ThreadId>) -> bool {
         let agent_turn = self.agent_turn(id).is_some();
+        let parent_has_children = by == StoppedBy::User
+            && self.chat.threads.iter().any(|thread| {
+                thread
+                    .subagent
+                    .as_ref()
+                    .is_some_and(|child| child.parent == id)
+            });
         let stopped = if let Some(StopOutcome::Cancel(effect)) = self.chat.stop(id) {
+            if let Some(child) = self
+                .chat
+                .thread_mut(id)
+                .and_then(|thread| thread.subagent.as_mut())
+            {
+                child.stopped_by = Some(by);
+            }
+            if let Some(issuer) = issuer {
+                self.stop_issuers.insert(id, issuer);
+            } else {
+                self.stop_issuers.remove(&id);
+            }
+            if parent_has_children && let Some(thread) = self.chat.thread_mut(id) {
+                // A pending user message may still be steered after Stop,
+                // while child notices remain paused until a later Send.
+                thread.dispatch_paused = true;
+            }
             self.dispatch(effect);
             true
         } else {
@@ -156,10 +198,10 @@ impl Controller {
         if agent_turn {
             self.cancel_agent_turn(id);
         }
-        if stopped || children || agent_turn {
+        if stopped || agent_turn {
             self.touch();
         }
-        stopped || children || agent_turn
+        stopped || agent_turn
     }
 
     pub fn send_now(&mut self, id: ThreadId, entry: QueueEntryId) -> bool {
@@ -224,6 +266,13 @@ impl Controller {
         let Some(thread_id) = self.thread_for_segment(ticket.segment) else {
             return;
         };
+        if let Some(child) = self
+            .chat
+            .thread_mut(thread_id)
+            .and_then(|thread| thread.subagent.as_mut())
+        {
+            child.stopped_by = None;
+        }
         self.agent_turn_tails.remove(&thread_id);
         let Some((agent, workspace, session_id, transcript_known, (screenshots, attachments))) =
             self.chat.thread(thread_id).and_then(|thread| {

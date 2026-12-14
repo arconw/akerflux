@@ -752,7 +752,7 @@ impl Thread {
     /// Starts a prompt or queues it when the thread is busy. The queue accepts
     /// work while cancelling as well, so nothing is lost during send-now.
     pub fn send(&mut self, ids: &mut IdGenerator, text: impl Into<String>) -> SendOutcome {
-        self.send_prompt(ids, text.into(), Vec::new(), Vec::new())
+        self.send_prompt(ids, text.into(), Vec::new(), Vec::new(), true)
     }
 
     pub(crate) fn send_prompt(
@@ -761,24 +761,37 @@ impl Thread {
         text: String,
         screenshots: Vec<Screenshot>,
         attachments: Vec<Attachment>,
+        resume_paused_idle_queue: bool,
     ) -> SendOutcome {
         self.updated_at = Some(chrono::Utc::now());
-        if self.status == ThreadStatus::Idle {
-            if self.queue.is_empty() {
-                self.dispatch_paused = false;
-            }
-            SendOutcome::Started(self.begin_turn(ids, text, screenshots, attachments, false))
-        } else {
-            let id = ids.queue_entry();
-            self.queue.push(QueueEntry {
-                id,
+        if self.status == ThreadStatus::Idle && self.queue.is_empty() {
+            self.dispatch_paused = false;
+            return SendOutcome::Started(self.begin_turn(
+                ids,
                 text,
                 screenshots,
                 attachments,
-                host: false,
-            });
-            SendOutcome::Queued(id)
+                false,
+            ));
         }
+        let id = ids.queue_entry();
+        self.queue.push(QueueEntry {
+            id,
+            text,
+            screenshots,
+            attachments,
+            host: false,
+        });
+        // Only a send to an idle paused thread resumes dispatch. A send while
+        // running remains queued and cannot wake work that Stop paused.
+        if self.status == ThreadStatus::Idle && (!self.dispatch_paused || resume_paused_idle_queue)
+        {
+            self.dispatch_paused = false;
+            if let Some(effect) = self.take_next_entry(ids) {
+                return SendOutcome::Started(effect);
+            }
+        }
+        SendOutcome::Queued(id)
     }
 
     /// Delivers a host-originated prompt without going through user send
@@ -960,17 +973,33 @@ impl Thread {
         true
     }
 
-    /// Stops the active prompt and pauses automatic queue dispatch. A second
-    /// stop is a no-op; the controller must not send a duplicate cancel.
+    /// Stops the active prompt. With queued user messages the first one is sent as
+    /// soon as the cancel resolves, like interrupting a CLI agent to deliver
+    /// typed input; otherwise automatic dispatch pauses. A repeated stop while
+    /// cancelling preserves queue steering and never sends another cancel.
     pub fn stop(&mut self) -> StopOutcome {
-        self.dispatch_paused = true;
-        self.pending_send_now = None;
-        let Some(active) = self.active_turn.as_mut() else {
-            return StopOutcome::Idle;
-        };
+        // A repeated stop must not overwrite the first stop's queue steering.
+        // In particular, a parent can pause dispatch after selecting a queued
+        // user prompt to hand off when cancellation settles.
         if self.status == ThreadStatus::Cancelling {
             return StopOutcome::AlreadyCancelling;
         }
+        // Only the user's own typed messages are delivered. Host notifications
+        // would restart a turn the user just stopped, and a child's queue holds
+        // parent prompts that must wait for the user's decision.
+        let deliver = (self.status == ThreadStatus::Running && self.subagent.is_none())
+            .then(|| {
+                self.queue
+                    .iter()
+                    .find(|queued| !queued.host)
+                    .map(|queued| queued.id)
+            })
+            .flatten();
+        self.dispatch_paused = deliver.is_none();
+        self.pending_send_now = deliver;
+        let Some(active) = self.active_turn.as_mut() else {
+            return StopOutcome::Idle;
+        };
         self.status = ThreadStatus::Cancelling;
         active.cancel_requested = true;
         StopOutcome::Cancel(TurnEffect::Cancel {
@@ -1571,8 +1600,17 @@ pub struct Subagent {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    #[serde(default)]
-    pub stopped: bool,
+    /// Who cancelled the last turn. Cleared when the next turn starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<StoppedBy>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoppedBy {
+    #[serde(alias = "parent")]
+    Agent,
+    User,
 }
 
 fn merge_history(entries: Vec<HistoryEntry>) -> Vec<HistoryEntry> {

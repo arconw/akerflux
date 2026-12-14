@@ -543,7 +543,8 @@ fn command_workspace(globals: &Globals, args: &[String]) -> Result<i32, CliError
 fn command_subagents(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     let Some(action) = args.first().map(String::as_str) else {
         return Err(CliError::Usage(
-            "subagents requires connectors, list, create, read, send, watch, wait or delete".into(),
+            "subagents requires connectors, list, create, read, send, stop, watch, wait or delete"
+                .into(),
         ));
     };
     let mut rest = args[1..].to_vec();
@@ -574,6 +575,17 @@ fn command_subagents(globals: &Globals, args: &[String]) -> Result<i32, CliError
             let thread = parse_u64(&take_positional(&mut rest, "thread")?, "thread")?;
             ensure_positional(&rest, 0, "unexpected subagent arguments")?;
             json!({"thread": thread})
+        }
+        "stop" => {
+            let all = take_switch(&mut rest, "--all");
+            if all {
+                ensure_positional(&rest, 0, "subagents stop --all takes no thread ID")?;
+                json!({"all": true})
+            } else {
+                let thread = parse_u64(&take_positional(&mut rest, "thread")?, "thread")?;
+                ensure_positional(&rest, 0, "unexpected subagent arguments")?;
+                json!({"thread": thread})
+            }
         }
         "send" => {
             let thread = parse_u64(&take_positional(&mut rest, "thread")?, "thread")?;
@@ -1905,8 +1917,9 @@ Commands:
   workspace set|diff                Workspace and diff operations
   sessions list|state|import|reconnect
                                     Adapter session import and reconnect
-  subagents connectors|list|create|read|send|watch|wait|delete
+  subagents connectors|list|create|read|send|stop|watch|wait|delete
                                     Manage this chat's Akerflux subagents
+  subagents stop THREAD_ID|--all  Stop one or all direct child turns
   subagents wait THREAD_ID... [--timeout SECONDS]
                                     Block until listed subagents stop running
   agents list|config|check          Adapter discovery, launch config and checks

@@ -49,6 +49,23 @@ fn key(key: slint::platform::Key) -> String {
     char::from(key).to_string()
 }
 
+fn models<T: Clone>(model: &slint::ModelRc<T>) -> Vec<T> {
+    model.iter().collect()
+}
+
+#[cfg(unix)]
+fn ui_rows_text(ui: &AppWindow) -> String {
+    let mut text = String::new();
+    for row in ui.get_terminal_rows().iter() {
+        for run in row.runs.iter() {
+            text.push_str(&run.text);
+            text.push(' ');
+        }
+        text.push('\n');
+    }
+    text
+}
+
 #[test]
 fn key_table_covers_control_alt_arrows_function_keys_and_paste() {
     let plain = KeyModifiers::default();
@@ -128,6 +145,39 @@ fn key_table_covers_control_alt_arrows_function_keys_and_paste() {
 }
 
 #[test]
+fn app_shortcuts_and_meta_chords_are_not_encoded() {
+    let ctrl_shift = KeyModifiers {
+        control: true,
+        shift: true,
+        ..KeyModifiers::default()
+    };
+    let meta = KeyModifiers {
+        meta: true,
+        ..KeyModifiers::default()
+    };
+    let mode = TermMode::default();
+    assert_eq!(encode_key(" ", ctrl_shift, mode), None);
+    assert_eq!(encode_key("a", meta, mode), None);
+    assert_eq!(encode_key(&key(slint::platform::Key::F4), meta, mode), None);
+    assert_eq!(
+        encode_key(
+            &key(slint::platform::Key::Tab),
+            KeyModifiers {
+                control: true,
+                ..KeyModifiers::default()
+            },
+            mode
+        ),
+        None
+    );
+    // Control letters that do produce terminal input stay encoded.
+    assert_eq!(
+        encode_key("a", ctrl_shift, mode).as_deref(),
+        Some(&[0x01][..])
+    );
+}
+
+#[test]
 fn grid_cells_convert_to_colors_wide_cells_and_selection() {
     let mut term = term(20, 4);
     feed(
@@ -158,6 +208,89 @@ fn grid_cells_convert_to_colors_wide_cells_and_selection() {
     assert_eq!(inverse.background, palette.foreground);
     assert_eq!(inverse.foreground, palette.background);
     assert!(row.text().contains("ABC D 界 X"));
+}
+
+#[test]
+fn rows_become_text_runs_fills_and_rules() {
+    let mut term = term(20, 2);
+    feed(
+        &mut term,
+        b"A\x1b[1;32mB\x1b[0m C\x1b[4mD\x1b[0m \x1b[9mE\x1b[0m",
+    );
+    let palette = palette();
+    let selection = SelectionRange::new(
+        Point::new(Line(0), Column(0)),
+        Point::new(Line(0), Column(0)),
+        false,
+    );
+    let model = build_row_model(&term, 0, 0, Some(selection), &palette);
+    let row = terminal_row(&model, &palette, None, 10.0, 20.0);
+
+    let runs = models(&row.runs);
+    assert_eq!(
+        runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(),
+        ["A", "B", "CD", "E"]
+    );
+    assert_eq!(
+        runs.iter().map(|run| run.x).collect::<Vec<_>>(),
+        [0.0, 10.0, 30.0, 60.0]
+    );
+    assert_eq!(runs[0].foreground, palette.selection_foreground.color());
+    assert!(runs[1].bold);
+    assert_eq!(runs[1].foreground, palette.ansi[10].color());
+
+    let fills = models(&row.fills);
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].x, 0.0);
+    assert_eq!(fills[0].width, 10.0);
+    assert_eq!(fills[0].color, palette.selection_background.color());
+
+    let rules = models(&row.rules);
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0].color, palette.foreground.color());
+    assert_eq!(rules[1].color, palette.foreground.color());
+}
+
+#[test]
+fn block_cursor_is_a_fill_with_inverted_text() {
+    let mut term = term(10, 2);
+    feed(&mut term, b"\x1b[34mABC");
+    let palette = palette();
+    let model = build_row_model(&term, 0, 0, None, &palette);
+    let row = terminal_row(&model, &palette, Some((2, CursorShape::Block)), 10.0, 20.0);
+
+    let fills = models(&row.fills);
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].x, 20.0);
+    assert_eq!(fills[0].width, 10.0);
+    assert_eq!(fills[0].color, palette.cursor.color());
+
+    let runs = models(&row.runs);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].text.as_str(), "AB");
+    assert_eq!(runs[1].text.as_str(), "C");
+    assert_eq!(runs[1].foreground, palette.background.color());
+
+    let cursor_run = terminal_row(&model, &palette, Some((1, CursorShape::Block)), 10.0, 20.0);
+    let runs = models(&cursor_run.runs);
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[1].text.as_str(), "B");
+    assert_eq!(runs[1].foreground, palette.background.color());
+}
+
+#[test]
+fn wide_glyphs_get_their_own_run_and_keep_the_grid() {
+    let mut term = term(10, 1);
+    feed(&mut term, "界A".as_bytes());
+    let palette = palette();
+    let model = build_row_model(&term, 0, 0, None, &palette);
+    let row = terminal_row(&model, &palette, None, 10.0, 20.0);
+    let runs = models(&row.runs);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].text.as_str(), "界");
+    assert_eq!(runs[0].x, 0.0);
+    assert_eq!(runs[1].text.as_str(), "A");
+    assert_eq!(runs[1].x, 20.0);
 }
 
 #[test]
@@ -227,8 +360,7 @@ fn pty_spawn_echo_and_resize_round_trip() {
 }
 
 #[cfg(unix)]
-#[test]
-fn terminal_ui_pumps_pty_output_into_the_window_image() {
+fn testing_ui() -> AppWindow {
     let _ = i_slint_core::platform::set_platform(Box::new(
         i_slint_backend_testing::TestingBackend::new(
             i_slint_backend_testing::TestingBackendOptions {
@@ -243,6 +375,13 @@ fn terminal_ui_pumps_pty_output_into_the_window_image() {
     ui.set_right_tab(2);
     ui.window().set_size(slint::LogicalSize::new(1280.0, 800.0));
     ui.show().unwrap();
+    ui
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_ui_pumps_pty_output_into_the_window_rows() {
+    let ui = testing_ui();
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp/terminal-tests");
     std::fs::create_dir_all(&root).unwrap();
@@ -280,14 +419,42 @@ fn terminal_ui_pumps_pty_output_into_the_window_image() {
             break;
         }
         if std::time::Instant::now() >= deadline {
-            panic!("timed out waiting for the terminal image:\n{text}");
+            panic!("timed out waiting for the terminal rows:\n{text}");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     terminal.pump_active(&ui);
-    let image = ui.get_terminal_image();
-    assert!(image.size().width > 0 && image.size().height > 0);
+    let rows = ui.get_terminal_rows();
+    assert!(rows.row_count() > 0);
+    assert!(ui.get_terminal_cell_width() > 1.0);
+    assert!(ui.get_terminal_cell_height() > 1.0);
+    let snapshot = ui.window().take_snapshot().unwrap();
+    assert!(snapshot.width() > 0 && snapshot.height() > 0);
     assert_eq!(ui.get_terminal_message().as_str(), "");
+
+    // Output that arrives without a key event must still drain its wakeup and
+    // replace the visible rows.
+    terminal.pump_active(&ui);
+    terminal
+        .slots
+        .get(&workspace)
+        .and_then(|slot| slot.session.as_ref())
+        .expect("session")
+        .write(b"printf 'second-wakeup\\n'\n");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        terminal.pump_active(&ui);
+        if ui_rows_text(&ui).contains("second-wakeup") {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for the second wakeup in:\n{}",
+                ui_rows_text(&ui)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     {
         let slot = terminal.slots.get_mut(&workspace).expect("slot");
@@ -302,6 +469,121 @@ fn terminal_ui_pumps_pty_output_into_the_window_image() {
     let slot = terminal.slots.get(&workspace).expect("slot");
     assert!(!slot.exited);
     assert!(slot.session.is_some());
+    drop(terminal);
+}
+
+#[cfg(unix)]
+#[test]
+fn selection_starts_after_drag_and_clears_on_input() {
+    let ui = testing_ui();
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp/terminal-tests");
+    std::fs::create_dir_all(&root).unwrap();
+    let directory = tempfile::Builder::new()
+        .prefix("ui-selection-")
+        .tempdir_in(&root)
+        .unwrap();
+    let session = TerminalSession::spawn("/bin/sh", directory.path(), 40, 12).unwrap();
+    let workspace = directory.path().to_path_buf();
+    let mut terminal = TerminalUi::new();
+    terminal.resized(400.0, 320.0);
+    terminal.slots.insert(
+        workspace.clone(),
+        WorkspaceTerminal {
+            session: Some(session),
+            view: TerminalView::default(),
+            exited: false,
+            spawn_error: String::new(),
+        },
+    );
+    terminal.active = Some(workspace.clone());
+    terminal.pump_active(&ui);
+
+    let geometry = terminal.last_geometry.expect("geometry");
+    let x = geometry.padding + geometry.cell_width * 2.0;
+    let y = geometry.padding + geometry.cell_height;
+    let has_selection = |terminal: &TerminalUi| {
+        let slot = terminal.slots.get(&workspace).expect("slot");
+        let session = slot.session.as_ref().expect("session");
+        let term = session.term().lock();
+        term.selection
+            .as_ref()
+            .and_then(|selection| selection.to_range(&term))
+            .is_some()
+    };
+
+    // A click with no movement must not leave a one-cell selection behind.
+    terminal.mouse_pressed(&ui, 0, x, y, KeyModifiers::default());
+    terminal.mouse_moved(x, y, KeyModifiers::default());
+    terminal.mouse_released(&ui);
+    assert!(!has_selection(&terminal));
+
+    // Click history survives release, so repeated clicks select a word and line.
+    terminal.slots.get_mut(&workspace).unwrap().view.pointer = PointerState::default();
+    for (expected, selection_type) in [
+        (1, None),
+        (2, Some(SelectionType::Semantic)),
+        (3, Some(SelectionType::Lines)),
+    ] {
+        terminal.mouse_pressed(&ui, 0, x, y, KeyModifiers::default());
+        let pointer = &terminal.slots.get(&workspace).unwrap().view.pointer;
+        assert_eq!(pointer.click_count, expected);
+        if let Some(selection_type) = selection_type {
+            let session = terminal
+                .slots
+                .get(&workspace)
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                session.term().lock().selection.as_ref().unwrap().ty,
+                selection_type
+            );
+        }
+        terminal.mouse_released(&ui);
+        assert_eq!(
+            terminal
+                .slots
+                .get(&workspace)
+                .unwrap()
+                .view
+                .pointer
+                .click_count,
+            expected,
+            "release preserves the click count"
+        );
+    }
+
+    // Dragging to another cell selects text.
+    let drag_x = x + geometry.cell_width * 6.0;
+    terminal.mouse_pressed(&ui, 0, drag_x, y, KeyModifiers::default());
+    terminal.mouse_moved(
+        drag_x + geometry.cell_width * 4.0,
+        y,
+        KeyModifiers::default(),
+    );
+    terminal.mouse_released(&ui);
+    assert!(has_selection(&terminal));
+
+    // Typing clears the selection.
+    terminal.key(&ui, "x", KeyModifiers::default());
+    assert!(!has_selection(&terminal));
+
+    // App shortcuts are not consumed by the terminal.
+    let ctrl_shift = KeyModifiers {
+        control: true,
+        shift: true,
+        ..KeyModifiers::default()
+    };
+    assert!(!terminal.key(&ui, " ", ctrl_shift));
+
+    {
+        let slot = terminal.slots.get_mut(&workspace).expect("slot");
+        if let Some(mut session) = slot.session.take() {
+            session.shutdown();
+        }
+    }
     drop(terminal);
 }
 
@@ -330,52 +612,50 @@ fn terminal_render_benchmark() {
     }
     feed(&mut main_term, payload.as_bytes());
 
-    let mut font = TerminalFont::new(FONT_SIZE);
     let palette = palette();
-    let geometry = Geometry {
-        width: (cols as f32 * font.metrics.cell_width + PADDING * 2.0) as u32,
-        height: (rows as f32 * font.metrics.cell_height + PADDING * 2.0) as u32,
-        cols,
-        rows,
-        cell_width: font.metrics.cell_width,
-        cell_height: font.metrics.cell_height,
-        ascent: font.metrics.ascent,
-        padding: PADDING,
-    };
-    let mut frame = Frame::new(geometry);
     let ui = AppWindow::new().unwrap();
     ui.set_right_visible(true);
     ui.set_right_tab(2);
-    ui.set_right_width(geometry.width as f32);
-    ui.window().set_size(slint::LogicalSize::new(
-        geometry.width as f32 + 820.0,
-        560.0,
-    ));
+    ui.set_right_width(420.0);
+    ui.window().set_size(slint::LogicalSize::new(1280.0, 800.0));
     ui.show().unwrap();
+    let cell_width = ui.get_terminal_cell_width().max(8.0);
+    let cell_height = ui.get_terminal_cell_height().max(16.0);
 
-    let mut warmup = |frame: &mut Frame, term: &mut Term<VoidListener>| {
-        frame.paint(term, &mut font, &palette, true);
-        ui.set_terminal_image(Image::from_rgba8(frame.buffer.clone()));
+    let rows_model = Rc::new(VecModel::from(vec![TerminalRow::default(); rows]));
+    let repaint = |term: &Term<VoidListener>, rows_model: &Rc<VecModel<TerminalRow>>| {
+        let (selection, cursor, display_offset) = {
+            let content = term.renderable_content();
+            (content.selection, content.cursor, content.display_offset)
+        };
+        for row in 0..rows {
+            let model = build_row_model(term, row, display_offset, selection, &palette);
+            let cursor = (cursor_row(&cursor, display_offset, rows) == Some(row))
+                .then_some((cursor.point.column.0, cursor.shape));
+            rows_model.set_row_data(
+                row,
+                terminal_row(&model, &palette, cursor, cell_width, cell_height),
+            );
+        }
+        ui.set_terminal_rows(ModelRc::new(rows_model.clone()));
         let _ = ui.window().take_snapshot().unwrap();
     };
+
     for _ in 0..5 {
-        warmup(&mut frame, &mut main_term);
+        repaint(&main_term, &rows_model);
     }
-    drop(warmup);
     let mut timings = Vec::new();
     for _ in 0..60 {
         let started = std::time::Instant::now();
-        frame.paint(&mut main_term, &mut font, &palette, true);
-        ui.set_terminal_image(Image::from_rgba8(frame.buffer.clone()));
-        let _ = ui.window().take_snapshot().unwrap();
+        repaint(&main_term, &rows_model);
         timings.push(started.elapsed().as_secs_f64() * 1000.0);
     }
     timings.sort_by(f64::total_cmp);
     let median = timings[timings.len() / 2];
     let p95 = timings[timings.len() * 95 / 100];
     println!(
-        "full grid repaint {:}x{:} cells, {}x{} px: median {median:.2} ms, p95 {p95:.2} ms",
-        cols, rows, geometry.width, geometry.height
+        "full grid rows {:}x{:} cells, {}x{} px cells: median {median:.2} ms, p95 {p95:.2} ms",
+        cols, rows, cell_width, cell_height
     );
 
     for (label, bytes) in [
@@ -386,7 +666,7 @@ fn terminal_render_benchmark() {
         ("yes | head -c 5M", "y\n".repeat(2_500_000)),
     ] {
         let mut scroll_term = term(cols, rows);
-        let mut scroll_frame = Frame::new(geometry);
+        let scroll_rows = Rc::new(VecModel::from(vec![TerminalRow::default(); rows]));
         let mut parse = std::time::Duration::ZERO;
         let mut paint = std::time::Duration::ZERO;
         let mut frames = 0;
@@ -395,8 +675,25 @@ fn terminal_render_benchmark() {
             feed(&mut scroll_term, chunk);
             parse += started.elapsed();
             let started = std::time::Instant::now();
-            scroll_frame.paint(&mut scroll_term, &mut font, &palette, false);
-            ui.set_terminal_image(Image::from_rgba8(scroll_frame.buffer.clone()));
+            let damage = take_damage(&mut scroll_term);
+            let (selection, cursor, display_offset) = {
+                let content = scroll_term.renderable_content();
+                (content.selection, content.cursor, content.display_offset)
+            };
+            let dirty = match damage {
+                Damage::Full => (0..rows).collect::<Vec<_>>(),
+                Damage::Rows(rows) => rows,
+            };
+            for row in dirty {
+                let model = build_row_model(&scroll_term, row, display_offset, selection, &palette);
+                let cursor = (cursor_row(&cursor, display_offset, rows) == Some(row))
+                    .then_some((cursor.point.column.0, cursor.shape));
+                scroll_rows.set_row_data(
+                    row,
+                    terminal_row(&model, &palette, cursor, cell_width, cell_height),
+                );
+            }
+            ui.set_terminal_rows(ModelRc::new(scroll_rows.clone()));
             let _ = ui.window().take_snapshot().unwrap();
             paint += started.elapsed();
             frames += 1;

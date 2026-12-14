@@ -1,0 +1,147 @@
+<!-- @title: #12 Git and File Diff tabs -->
+<p class="lead">The right pane gets separate Git and File Diff tabs. Git is always on, so the Git Manager switch goes. Per-file diff text leaves the Git tab and opens in File Diff. The Git tab keeps its file lists and gets one action bar. Only the affected parts are shown.</p>
+
+<div class="block">
+  <h2>What changes</h2>
+  <table class="table">
+    <tr><th>Element</th><th>Now</th><th>Proposed</th><th>Source</th></tr>
+    <tr><td>Right pane tabs</td><td>Agent, then Git or File Diff depending on the setting, then Terminal</td><td>Agent, Git, File Diff, Terminal (alpha)</td><td class="source">ui/app.slint:467–471</td></tr>
+    <tr><td>Git Manager switch</td><td>Settings → General → Git</td><td>Removed. Old stored value is loaded and ignored.</td><td class="source">ui/settings.slint:227</td></tr>
+    <tr><td>File row checkbox</td><td>—</td><td>Left edge. Only toggles selection.</td><td class="source">ui/git.slint:104</td></tr>
+    <tr><td>File row click</td><td>Inline diff preview in the Git tab</td><td>Opens File Diff at the working-tree diff, scrolled to the file. Header clicks do nothing.</td><td class="source">ui/git.slint:104, 326</td></tr>
+    <tr><td>Selected row</td><td>—</td><td>Light tint, distinct from hover. Open row keeps the accent bar.</td><td class="source">new</td></tr>
+    <tr><td>Stage All</td><td>Button in the CHANGES group header</td><td>Moves to the action bar, shown when unstaged changes exist</td><td class="source">ui/git.slint:189</td></tr>
+    <tr><td>Action bar</td><td>—</td><td>Between the Changes | History tabs and STAGED CHANGES, right-aligned. Discard Selected, Discard All, Stage All or Unstage All, Stash changes. Overflow menu on narrow panes.</td><td class="source">new</td></tr>
+    <tr><td>Commit file click</td><td>—</td><td>Opens File Diff in history mode for that commit, scrolled to the file</td><td class="source">ui/git.slint:326</td></tr>
+    <tr><td>Inline diff viewer</td><td>GitPreview, GitDiffCard</td><td>Deleted. Git tab shows file lists only.</td><td class="source">ui/git.slint:326, ui/diff.slint:119</td></tr>
+    <tr><td>Not a Git repository</td><td>—</td><td>Shown in the Git tab instead of the lists</td><td class="source">new</td></tr>
+  </table>
+</div>
+
+<div class="block">
+  <h2>Right pane tabs</h2>
+  <div class="specimen specimen--col">
+    <div class="specimen-title">Tabs as proposed, Terminal shown for the alpha build</div>
+    <div class="segmented" style="display:inline-flex">
+      <button type="button" class="is-active">Agent</button><button type="button">Git 110</button><button type="button">File Diff</button><button type="button">Terminal</button>
+    </div>
+    <p class="hint">Git Manager no longer changes the tab labels.</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Git tab · Changes view · live mock</h2>
+  <div class="specimen" style="display:block">
+    <div class="frame frame--open" data-git-mock style="max-width:440px">
+      <div class="git-tab-bar">
+        <span class="segmented"><button type="button" class="is-active">Changes 110</button><button type="button">History</button></span>
+      </div>
+      <div class="action-bar">
+        <button class="btn btn--subtle" type="button" data-discard-selected disabled>Discard Selected</button>
+        <button class="btn btn--subtle" type="button">Discard All</button>
+        <button class="btn" type="button">Stage All</button>
+        <button class="btn btn--subtle" type="button">Stash changes</button>
+      </div>
+      <div class="group-head"><span>STAGED CHANGES</span><span class="badge">0</span></div>
+      <div class="group-head"><span>CHANGES</span><span class="badge">5</span></div>
+      <div class="git-file" data-file="subagents.md"><span class="check" role="checkbox" aria-checked="false" aria-label="Select subagents.md"></span>{{icon:file}}<span class="git-file__name" data-open>subagents.md <span class="git-file__dir">.agents/skills/akerflux</span></span><span class="git-file__stat" style="color:var(--c-add-fg)">+2</span><span class="git-file__stat" style="color:var(--c-del-fg)">−1</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+      <div class="git-file" data-file="AGENTS.md"><span class="check" role="checkbox" aria-checked="false" aria-label="Select AGENTS.md"></span>{{icon:file}}<span class="git-file__name" data-open>AGENTS.md</span><span class="git-file__stat" style="color:var(--c-add-fg)">+7</span><span class="git-file__stat" style="color:var(--c-del-fg)">−0</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+      <div class="git-file is-open" data-file="Cargo.lock"><span class="check" role="checkbox" aria-checked="false" aria-label="Select Cargo.lock"></span>{{icon:file}}<span class="git-file__name" data-open>Cargo.lock</span><span class="git-file__stat" style="color:var(--c-del-fg)">−22</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+      <div class="git-file" data-file="Cargo.toml"><span class="check" role="checkbox" aria-checked="false" aria-label="Select Cargo.toml"></span>{{icon:file}}<span class="git-file__name" data-open>Cargo.toml</span><span class="git-file__stat" style="color:var(--c-del-fg)">−1</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+      <div class="git-file" data-file="architecture.md"><span class="check" role="checkbox" aria-checked="false" aria-label="Select architecture.md"></span>{{icon:file}}<span class="git-file__name" data-open>architecture.md <span class="git-file__dir">docs</span></span><span class="git-file__stat" style="color:var(--c-add-fg)">+24</span><span class="git-file__stat" style="color:var(--c-del-fg)">−2</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+      <div class="frame__foot" data-git-status>No files selected</div>
+    </div>
+    <p class="hint" style="margin-top:8px">Checkbox: selection only. Name click: opens File Diff (the accent bar marks the open file). Discard Selected is enabled by the selection. Hovering a row only highlights it: there is no Ask in the Git tab.</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Action bar · narrow pane</h2>
+  <div class="specimen">
+    <div class="frame" style="max-width:300px">
+      <div class="action-bar" style="justify-content:flex-start">
+        <button class="btn" type="button">Stage All</button>
+        <span class="overflow-menu"><button class="icon-btn" type="button" aria-label="More actions">{{icon:more}}</button></span>
+      </div>
+      <div class="menu menu--static" style="min-width:200px">
+        <button class="menu-item" type="button"><span><strong>Discard Selected</strong><small>Disabled while no file is checked</small></span></button>
+        <button class="menu-item" type="button"><span><strong>Discard All</strong></span></button>
+        <button class="menu-item" type="button"><span><strong>Stash changes</strong></span></button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Commit files · History view</h2>
+  <div class="specimen" style="display:block">
+    <div class="frame" style="max-width:440px">
+      <div class="git-tab-bar"><span class="segmented"><button type="button">Changes 110</button><button type="button" class="is-active">History</button></span></div>
+      <div class="commit-row is-selected" style="margin:4px 8px"><div style="flex:1;min-width:0"><div class="commit-row__title">Fix queue delivery</div><div class="commit-row__meta">Arcon Engineer · 2026-12-11</div></div><span class="commit-row__hash">a1b2c3d</span></div>
+      <div class="git-file" data-file="src/ui.rs"><span class="git-file__name">src/ui.rs</span><span class="git-file__stat" style="color:var(--c-add-fg)">+14</span><span class="git-file__stat" style="color:var(--c-del-fg)">−3</span><span class="badge badge--warn">M</span></div>
+      <div class="git-file" data-file="src/app/queue.rs"><span class="git-file__name">src/app/queue.rs</span><span class="git-file__stat" style="color:var(--c-add-fg)">+31</span><span class="git-file__stat" style="color:var(--c-del-fg)">−0</span><span class="badge badge--ok">A</span></div>
+      <p class="hint" style="padding:8px 12px 12px">Clicking a file opens File Diff in history mode for this commit.</p>
+    </div>
+  </div>
+</div>
+
+<div class="block" id="file-diff">
+  <h2>File Diff · Ask on hover</h2>
+  <div class="specimen" style="display:block">
+    <p class="hint" style="margin:0 0 10px">Same pane as the current File Diff tab. Ask shows only on hover: over a file header and over a diff line. Hovering rows in the Git tab shows no Ask.</p>
+    <div class="frame" style="max-width:460px;overflow:hidden">
+      <!-- @include partials/app/diff-pane.html -->
+    </div>
+    <p class="hint" style="margin-top:8px">Live: hover a file header or a diff line, click a file name to collapse it.</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>File Diff · Ask states</h2>
+  <div class="specimen specimen--col">
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>File header hover</b> · Ask asks about the whole file</div>
+      <div class="frame" style="max-width:560px"><div class="diff-file"><div class="diff-file__head is-hover"><span class="diff-file__name">src/ui.rs</span><span class="git-file__stat" style="color:var(--c-add-fg)">+14</span><span class="git-file__stat" style="color:var(--c-del-fg)">−3</span><button class="ask-btn is-shown" type="button">{{icon:chat}}Ask</button></div></div></div>
+    </div>
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Line hover</b> · a chat icon in the gutter asks about that line</div>
+      <div class="frame" style="max-width:560px"><div class="diff-file"><div class="dl dl--add is-hover"><span class="dl__gutter"></span><span class="dl__gutter">121</span><span class="dl__code">+ let line = reference(path, range);</span><button class="dl__ask" type="button" aria-label="Ask about line 121">{{icon:chat}}</button></div></div></div>
+    </div>
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Text selected</b> · the header button reads “Ask selection” and asks about the selected lines</div>
+      <div class="frame" style="max-width:560px"><div class="diff-file"><div class="diff-file__head"><span class="diff-file__name">src/ui.rs</span><button class="ask-btn is-shown" type="button">{{icon:chat}}Ask selection</button></div><div class="dl is-selected"><span class="dl__gutter">120</span><span class="dl__gutter">120</span><span class="dl__code">  let file = path_of(entry);</span></div><div class="dl is-selected"><span class="dl__gutter">121</span><span class="dl__gutter"></span><span class="dl__code">- let line = old_reference(path);</span></div></div></div>
+    </div>
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>History mode</b> · the bar names the commit; the header shows the history branch; Ask names the commit</div>
+      <div class="frame" style="max-width:560px">
+        <div class="history-bar"><span>Diff from history: <span class="hash">a1b2c3d</span> <b>Fix queue delivery</b> (Dec 11)</span><span style="flex:1"></span><button class="icon-btn icon-btn--sm" type="button" aria-label="Close history">{{icon:close}}</button></div>
+        <div class="diff-pane-head"><span class="diff-pane-head__title">Changes</span><span class="diff-pane-head__meta">1 file</span><span class="diff-pane-head__branch">main</span></div>
+        <div class="diff-file"><div class="diff-file__head is-hover"><span class="diff-file__name">src/ui.rs</span><button class="ask-btn is-shown" type="button">{{icon:chat}}Ask</button></div></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Ask Agent reference</h2>
+  <div class="specimen specimen--col">
+    <div class="label">Working tree</div>
+    <div class="ref-box">src/ui.rs:120-134 (uncommitted changes)</div>
+    <div class="label">History mode</div>
+    <div class="ref-box">src/ui.rs:120-134 (commit a1b2c3d4e5f6…, branch main, "Fix queue delivery")</div>
+    <p class="hint">The history reference names the commit and branch, so the agent reads that commit, not the working tree.</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Not a Git repository</h2>
+  <div class="specimen">
+    <div class="frame" style="max-width:440px">
+      <div class="git-tab-bar"><span class="segmented"><button type="button">Changes</button><button type="button">History</button></span></div>
+      <div style="padding:22px 16px;display:flex;flex-direction:column;gap:6px">
+        <span class="label" style="color:var(--c-text)">Not a Git repository</span>
+        <span class="hint">This workspace has no Git repository. Files and history appear once it does.</span>
+      </div>
+    </div>
+  </div>
+</div>

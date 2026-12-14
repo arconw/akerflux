@@ -1499,12 +1499,7 @@ impl ApiServer {
                 let id = thread_id(&params)?;
                 let before = expect_thread(controller, id)?.status;
                 let stopped = controller.stop(id);
-                let status = match (stopped, before) {
-                    (_, crate::domain::ThreadStatus::Cancelling) => "already_cancelling",
-                    (true, _) => "cancelling",
-                    (false, _) => "idle",
-                };
-                Ok(json!({ "status": status }))
+                Ok(json!({ "status": stop_status(stopped, before) }))
             }
             "threads.compact" => {
                 let id = thread_id(&params)?;
@@ -2444,6 +2439,14 @@ fn queue_json(queue: &[crate::domain::QueueEntry]) -> Vec<Value> {
         .collect()
 }
 
+fn stop_status(stopped: bool, before: crate::domain::ThreadStatus) -> &'static str {
+    match (stopped, before) {
+        (_, crate::domain::ThreadStatus::Cancelling) => "cancelling",
+        (true, _) => "cancelling",
+        (false, _) => "idle",
+    }
+}
+
 fn thread_summary(controller: &Controller, thread: &Thread) -> Value {
     json!({
         "id": thread.id.get(),
@@ -2730,6 +2733,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeated_stop_reports_the_cancelling_lifecycle_status() {
+        assert_eq!(
+            stop_status(false, crate::domain::ThreadStatus::Cancelling),
+            "cancelling"
+        );
+    }
+
+    #[test]
     fn fingerprints_track_transcript_changes_without_serializing_bodies() {
         use crate::domain::{Message, MessageId, MessageKind};
 
@@ -2840,8 +2851,33 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(controller.stop(parent));
-        assert_eq!(controller.thread_state(child), "stopped");
+        assert!(
+            server
+                .dispatch(&outsider, "subagents.stop", id.clone(), &mut controller)
+                .is_err()
+        );
+        assert!(
+            server
+                .dispatch(&owner, "subagents.stop", id.clone(), &mut controller)
+                .is_err()
+        );
+        assert_eq!(
+            server
+                .dispatch(&caller, "subagents.stop", id.clone(), &mut controller)
+                .unwrap()["status"],
+            "idle"
+        );
+        let all = server
+            .dispatch(
+                &caller,
+                "subagents.stop",
+                json!({"all":true}),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(all["stopped"], 0);
+        assert!(all["results"].as_array().unwrap().is_empty());
+        assert_eq!(controller.thread_state(child), "idle");
         assert!(
             server
                 .dispatch(
@@ -2850,7 +2886,7 @@ mod tests {
                     json!({"thread":child.get(), "text":"blocked"}),
                     &mut controller
                 )
-                .is_err()
+                .is_ok()
         );
         assert!(
             server

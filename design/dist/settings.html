@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Settings · Akerflux design</title>
+<link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="index.html">Overview</a><a href="colors.html">Colors</a><a href="typography.html">Typography</a><a href="components.html">Components</a><a href="app.html">App</a><a href="settings.html" class="is-active" aria-current="page">Settings</a><a href="dialogs.html">Dialogs</a></div><div class="design-nav__group"><span class="design-nav__label">Issues</span><a href="issues/issue-4-child-stop.html">#4 Stop a child and notify the parent</a><a href="issues/issue-12-git-file-diff.html">#12 Git and File Diff tabs</a><a href="issues/issue-16-chat-scripts.html">#16 Chat scripts</a><a href="issues/issue-18-stop-menu.html">#18 Stop all in a parent chat</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>Settings</h1></header>
+    <p class="lead">The settings dialog as it is now. Pages switch from the left nav. Font, scale and spacing controls change this page and every other design page at once.</p>
+<div class="block">
+  <div class="settings" data-tabs>
+    <nav class="settings__nav" aria-label="Settings pages">
+      <h2>Settings</h2>
+      <button type="button" data-tab="general" class="is-active"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg>General</button>
+      <button type="button" data-tab="appearance"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2z"/></svg>Appearance</button>
+      <button type="button" data-tab="agents"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l4 4-4 4M12 17h7"/></svg>Agents</button>
+      <button type="button" data-tab="plugins"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>Plugins</button>
+      <button type="button" data-tab="voice"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="9" y="2" width="6" height="12" rx="3"/>
+  <path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4M8 22h8"/>
+</svg>Voice input</button>
+    </nav>
+    <section class="settings__body">
+      <header class="settings__head"><span data-title>General</span><button class="icon-btn" type="button" aria-label="Close"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+      <div class="settings__scroll">
+        <div class="settings__page" data-pane="general">
+          <div class="section-label">Git</div>
+<div class="s-row">
+  <div><div class="s-row__label">Git Manager</div><div class="s-row__hint">Switch the right panel between Git and File Diff</div></div>
+  <div class="s-row__control"><button class="switch" type="button" role="switch" aria-checked="true" data-store="git-manager" aria-label="Git Manager"></button></div>
+</div>
+<div class="section-label">Subagents</div>
+<div class="s-row">
+  <div><div class="s-row__label">Maximum per chat</div><div class="s-row__hint">Refuse new child chats beyond this limit</div></div>
+  <div class="s-row__control">
+    <div class="stepper" data-setting="max-subagents">
+      <button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button>
+    </div>
+  </div>
+</div>
+<div class="section-label">Agent terminal</div>
+<div class="perm-panel expandable is-open">
+  <button class="perm-row" type="button" data-expand aria-expanded="true">Akerflux Terminal Command Permissions<svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button>
+  <p class="note perm-note">Controls Akerflux CLI actions available to agent callers. Each caller’s grant still scopes it; owner-only grants, approvals and plugin lifecycle stay with the owner.</p>
+  <div class="perm-list">
+<div class="perm-group expandable"><div class="perm-group__head"><span class="check" role="checkbox" aria-checked="true" aria-label="System"></span><span class="perm-group__name">System</span><span class="perm-group__count">2/2</span><button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand System"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="perm-group__actions"><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="system.version"></span><span class="perm-action__text"><code>system.version</code><small>Report the application, API and event versions plus supported capabilities.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="catalog.list"></span><span class="perm-action__text"><code>catalog.list</code><small>List stable command IDs, groups, schemas and capability flags.</small></span></div></div></div>
+<div class="perm-group expandable is-open"><div class="perm-group__head"><span class="check" role="checkbox" aria-checked="true" aria-label="Chats and sessions"></span><span class="perm-group__name">Chats and sessions</span><span class="perm-group__count">12/12</span><button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="true" aria-label="Expand Chats and sessions"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="perm-group__actions"><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="threads.list"></span><span class="perm-action__text"><code>threads.list</code><small>List locally known threads and the current selection.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="threads.create"></span><span class="perm-action__text"><code>threads.create</code><small>Create and select a thread with an explicit agent and workspace.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="threads.select"></span><span class="perm-action__text"><code>threads.select</code><small>Select an existing thread.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="threads.read"></span><span class="perm-action__text"><code>threads.read</code><small>Read one thread, its transcript, queue, session options, diff and pending approval.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="threads.rename"></span><span class="perm-action__text"><code>threads.rename</code><small>Rename a thread locally.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="threads.edit"></span><span class="perm-action__text"><code>threads.edit</code><small>Apply a title and optionally prepare a different agent binding.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="threads.switch"></span><span class="perm-action__text"><code>threads.switch</code><small>Prepare a new agent binding for an idle thread.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="threads.fork"></span><span class="perm-action__text"><code>threads.fork</code><small>Create an independent thread anchored at a completed turn.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="threads.delete"></span><span class="perm-action__text"><code>threads.delete</code><small>Delete a thread and stop its adapters.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="threads.send"></span><span class="perm-action__text"><code>threads.send</code><small>Start a prompt or append it to the thread queue.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="threads.stop"></span><span class="perm-action__text"><code>threads.stop</code><small>Stop the active turn and pause automatic queue dispatch.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="threads.compact"></span><span class="perm-action__text"><code>threads.compact</code><small>Run the adapter-advertised compact command when available.</small></span></div></div></div>
+<div class="perm-group expandable"><div class="perm-group__head"><span class="check" role="checkbox" aria-checked="true" aria-label="Queue and turns"></span><span class="perm-group__name">Queue and turns</span><span class="perm-group__count">4/4</span><button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Queue and turns"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="perm-group__actions"><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="queue.list"></span><span class="perm-action__text"><code>queue.list</code><small>List queued prompts for a thread.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="queue.edit"></span><span class="perm-action__text"><code>queue.edit</code><small>Replace the text of one queued prompt.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="queue.remove"></span><span class="perm-action__text"><code>queue.remove</code><small>Remove one queued prompt.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="queue.send_now"></span><span class="perm-action__text"><code>queue.send_now</code><small>Promote a queued prompt and start it after the active turn.</small></span></div></div></div>
+<div class="perm-group expandable"><div class="perm-group__head"><span class="check" role="checkbox" aria-checked="true" aria-label="Workspace and diff"></span><span class="perm-group__name">Workspace and diff</span><span class="perm-group__count">3/3</span><button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Workspace and diff"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="perm-group__actions"><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="workspace.set"></span><span class="perm-action__text"><code>workspace.set</code><small>Set an absolute workspace before the first prompt.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="diff.get"></span><span class="perm-action__text"><code>diff.get</code><small>Return the latest workspace diff snapshot.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="diff.refresh"></span><span class="perm-action__text"><code>diff.refresh</code><small>Start a read-only workspace diff refresh.</small></span></div></div></div>
+<div class="perm-group expandable"><div class="perm-group__head"><span class="check" role="checkbox" aria-checked="true" aria-label="Other"></span><span class="perm-group__name">Other</span><span class="perm-group__count">6/6</span><button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Other"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="perm-group__actions"><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="subagents.connectors"></span><span class="perm-action__text"><code>subagents.connectors</code><small>List enabled connectors that can start a subagent chat.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="subagents.list"></span><span class="perm-action__text"><code>subagents.list</code><small>List the caller&#x27;s subagent chats.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="subagents.create"></span><span class="perm-action__text"><code>subagents.create</code><small>Start a child chat with an enabled connector and optional model and reasoning effort IDs.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="subagents.read"></span><span class="perm-action__text"><code>subagents.read</code><small>Read a child chat&#x27;s transcript and advertised session options.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="subagents.send"></span><span class="perm-action__text"><code>subagents.send</code><small>Send a prompt to a child chat or add it to the queue.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="subagents.delete"></span><span class="perm-action__text"><code>subagents.delete</code><small>Stop and delete one of the caller&#x27;s child chats.</small></span></div></div></div>
+<div class="perm-group expandable"><div class="perm-group__head"><span class="check" role="checkbox" aria-checked="true" aria-label="Session import"></span><span class="perm-group__name">Session import</span><span class="perm-group__count">4/4</span><button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Session import"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="perm-group__actions"><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="sessions.list"></span><span class="perm-action__text"><code>sessions.list</code><small>List adapter sessions for import, or request the next page.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="sessions.state"></span><span class="perm-action__text"><code>sessions.state</code><small>Read the latest import listing state without starting another listing.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="sessions.import"></span><span class="perm-action__text"><code>sessions.import</code><small>Materialize or select one listed adapter session.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="sessions.reconnect"></span><span class="perm-action__text"><code>sessions.reconnect</code><small>Reopen a bound ACP session for an idle thread.</small></span></div></div></div>
+<div class="perm-group expandable"><div class="perm-group__head"><span class="check" role="checkbox" aria-checked="true" aria-label="Agents"></span><span class="perm-group__name">Agents</span><span class="perm-group__count">6/6</span><button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Agents"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="perm-group__actions"><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="agents.list"></span><span class="perm-action__text"><code>agents.list</code><small>List configured adapters, availability and launch fields.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="agents.check"></span><span class="perm-action__text"><code>agents.check</code><small>Run a bounded ACP initialize handshake for an adapter on a worker.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="agents.catalog"></span><span class="perm-action__text"><code>agents.catalog</code><small>Report the pinned managed packages supported by this OS and architecture.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="agents.install"></span><span class="perm-action__text"><code>agents.install</code><small>Start a verified managed installation and ACP check on a worker.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="agents.install.status"></span><span class="perm-action__text"><code>agents.install.status</code><small>Report managed installation progress, selection and the last check.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="agents.install.cancel"></span><span class="perm-action__text"><code>agents.install.cancel</code><small>Cancel a running managed installation without changing the selected launch.</small></span></div></div></div>
+<div class="perm-group expandable"><div class="perm-group__head"><span class="check" role="checkbox" aria-checked="true" aria-label="Live session options"></span><span class="perm-group__name">Live session options</span><span class="perm-group__count">2/2</span><button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Live session options"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="perm-group__actions"><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="session.options"></span><span class="perm-action__text"><code>session.options</code><small>Report live adapter options, usage and compact availability.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="session.configure"></span><span class="perm-action__text"><code>session.configure</code><small>Submit a live adapter option change by stable option ID.</small></span></div></div></div>
+<div class="perm-group expandable"><div class="perm-group__head"><span class="check" role="checkbox" aria-checked="true" aria-label="App preferences"></span><span class="perm-group__name">App preferences</span><span class="perm-group__count">2/2</span><button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand App preferences"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="perm-group__actions"><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="preferences.get"></span><span class="perm-action__text"><code>preferences.get</code><small>Read persisted application preferences.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="preferences.set"></span><span class="perm-action__text"><code>preferences.set</code><small>Replace one or more validated application preferences.</small></span></div></div></div>
+<div class="perm-group expandable"><div class="perm-group__head"><span class="check" role="checkbox" aria-checked="true" aria-label="Events"></span><span class="perm-group__name">Events</span><span class="perm-group__count">2/2</span><button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Events"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="perm-group__actions"><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="events.subscribe"></span><span class="perm-action__text"><code>events.subscribe</code><small>Subscribe to ordered scoped change events, with replay or resync.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="events.unsubscribe"></span><span class="perm-action__text"><code>events.unsubscribe</code><small>Stop event delivery for this connection.</small></span></div></div></div>
+<div class="perm-group expandable"><div class="perm-group__head"><span class="check" role="checkbox" aria-checked="true" aria-label="Approvals"></span><span class="perm-group__name">Approvals</span><span class="perm-group__count">1/1</span><button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Approvals"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="perm-group__actions"><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="permissions.list"></span><span class="perm-action__text"><code>permissions.list</code><small>List pending adapter approvals without deciding them.</small></span></div></div></div>
+<div class="perm-group expandable"><div class="perm-group__head"><span class="check" role="checkbox" aria-checked="true" aria-label="Plugins"></span><span class="perm-group__name">Plugins</span><span class="perm-group__count">3/3</span><button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Plugins"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div><div class="perm-group__actions"><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="plugins.list"></span><span class="perm-action__text"><code>plugins.list</code><small>List installed plugins, versions, runtime state, capabilities and contributions.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="plugins.inspect"></span><span class="perm-action__text"><code>plugins.inspect</code><small>Inspect an installed plugin or validate a local package without installing it.</small></span></div><div class="perm-action"><span class="check" role="checkbox" aria-checked="true" aria-label="plugins.views"></span><span class="perm-action__text"><code>plugins.views</code><small>List live contributed views with their stable registration IDs.</small></span></div></div></div>
+  </div>
+</div>
+
+        </div>
+        <div class="settings__page" data-pane="appearance" hidden>
+          <div class="section-label">Interface</div>
+<div class="s-row">
+  <div class="s-row__label">Theme</div>
+  <div class="s-row__control"><div class="segmented" data-segmented data-store="theme">
+    <button type="button" data-value="midnight">Midnight</button><button type="button" data-value="daylight">Daylight</button><button type="button" data-value="ember">Ember</button>
+  </div></div>
+</div>
+<div class="s-row">
+  <div class="s-row__label">Interface scale</div>
+  <div class="s-row__control"><div class="stepper" data-setting="scale"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div>
+</div>
+<div class="section-label">Font size</div>
+<div class="s-row">
+  <div><div class="s-row__label">Chat</div><div class="s-row__hint">Thinking, tool calls, labels</div></div>
+  <div class="s-row__control"><div class="stepper" data-setting="chat-font"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div>
+</div>
+<div class="s-row">
+  <div class="s-row__label">Input</div>
+  <div class="s-row__control"><div class="stepper" data-setting="input-font"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div>
+</div>
+<div class="s-row">
+  <div class="s-row__label">Agent messages</div>
+  <div class="s-row__control"><div class="stepper" data-setting="agent-font"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div>
+</div>
+<div class="s-row">
+  <div class="s-row__label">User messages</div>
+  <div class="s-row__control"><div class="stepper" data-setting="user-font"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div>
+</div>
+<div class="section-label">Transcript</div>
+<div class="s-row">
+  <div><div class="s-row__label">Text spacing</div><div class="s-row__hint">Plain-text line height and spacing between messages and blocks</div></div>
+  <div class="s-row__control"><div class="stepper" data-setting="text-spacing"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div>
+</div>
+<div class="section-label">Thinking</div>
+<div class="s-row">
+  <div class="s-row__label">By default</div>
+  <div class="s-row__control"><div class="segmented" data-segmented data-store="thinking-default"><button type="button" data-value="collapsed" class="is-active">Collapsed</button><button type="button" data-value="expanded">Expanded</button></div></div>
+</div>
+<div class="s-row">
+  <div class="s-row__label">Visible lines when collapsed</div>
+  <div class="s-row__control"><div class="stepper" data-setting="thinking-lines"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div>
+</div>
+<div class="section-label">Tool calls</div>
+<div class="s-row">
+  <div class="s-row__label">By default</div>
+  <div class="s-row__control"><div class="segmented" data-segmented data-store="tool-default"><button type="button" data-value="collapsed" class="is-active">Collapsed</button><button type="button" data-value="expanded">Expanded</button></div></div>
+</div>
+<div class="s-row">
+  <div class="s-row__label">Visible lines when collapsed</div>
+  <div class="s-row__control"><div class="stepper" data-setting="tool-lines"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div>
+</div>
+<div class="s-row" style="margin-top:12px">
+  <div class="hint">Values are saved in this browser and applied to every design page.</div>
+  <div class="s-row__control"><button class="btn" type="button" data-reset-settings>Reset to defaults</button></div>
+</div>
+
+        </div>
+        <div class="settings__page" data-pane="agents" hidden>
+          <div class="toolbar">
+  <button class="btn" type="button" data-toggle="#add-connector" aria-expanded="false"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>Add connector</button>
+  <button class="btn" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8M4 4v4h4M4 13a8 8 0 0 0 14.5 4.5L20 16M20 20v-4h-4"/></svg>Rescan</button>
+</div>
+<div class="card" id="add-connector" hidden>
+  <div class="card__head">
+    <div class="dropdown" data-dropdown>
+      <button class="dropdown__btn" type="button" data-toggle="#dd-cli" aria-expanded="false"><span>Claude Code</span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+      <div class="dropdown__menu" id="dd-cli" data-popover hidden>
+        <button class="dropdown__item is-active" type="button" data-value="claude">Claude Code</button>
+        <button class="dropdown__item" type="button" data-value="codex">Codex</button>
+        <button class="dropdown__item" type="button" data-value="opencode">OpenCode</button>
+      </div>
+    </div>
+    <input class="input" placeholder="Connector name" aria-label="Connector name">
+    <button class="btn btn--primary" type="button">Add</button>
+    <button class="btn" type="button" data-toggle="#add-connector">Cancel</button>
+  </div>
+</div>
+
+<div class="card expandable">
+  <div class="card__head">
+    <span class="avatar" style="--c:var(--agent-codex)">C</span>
+    <span class="card__title">Codex</span>
+    <span class="badge badge--ok">Detected</span>
+    <div class="card__actions">
+      <button class="btn btn--subtle" type="button">Test</button>
+      <button class="btn btn--subtle" type="button">Reinstall</button>
+      <button class="btn btn--subtle" type="button">Delete connector</button>
+      <button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Codex"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button>
+      <span class="switch" role="switch" aria-checked="true" data-store="connector-codex" aria-label="Enabled"></span>
+    </div>
+  </div>
+  <div class="card__status is-ok">Adapter detected. Test runs an ACP initialize handshake.<br>Codex 2.12.1 is installed by Akerflux. Use Test to check the connection.</div>
+  <div class="card__lines">
+    <div class="card__line"><span class="card__label">CLI</span><i class="dot-ok"></i><span class="card__mono">/home/arcon/.local/bin/codex</span></div>
+    <div class="card__line"><span class="card__label">ACP</span><i class="dot-ok"></i><span class="card__mono">/home/arcon/.config/akerflux/managed/agents/codex/2.12.1/runtime/bin/codex-acp</span></div>
+  </div>
+  <div class="card__edit card__fields">
+    <span>Name</span><input class="input" value="Codex" aria-label="Name">
+    <span>Command</span><input class="input input--mono" value="/home/arcon/.config/akerflux/managed/agents/codex/2.12.1/runtime/bin/codex-acp" aria-label="Command">
+    <span>Arguments</span><input class="input input--mono" placeholder="Arguments" aria-label="Arguments">
+    <span>Env</span><input class="input input--mono" placeholder="KEY=value KEY2=value" aria-label="Env">
+  </div>
+</div>
+
+<div class="card expandable">
+  <div class="card__head">
+    <span class="avatar" style="--c:var(--agent-opencode)">O</span>
+    <span class="card__title">OpenCode</span>
+    <span class="badge badge--ok">Detected</span>
+    <div class="card__actions">
+      <button class="btn btn--subtle" type="button">Test</button>
+      <button class="btn btn--subtle" type="button">Reinstall</button>
+      <button class="btn btn--subtle" type="button">Delete connector</button>
+      <button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand OpenCode"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button>
+      <span class="switch" role="switch" aria-checked="true" data-store="connector-opencode" aria-label="Enabled"></span>
+    </div>
+  </div>
+  <div class="card__status is-ok">Adapter detected. Test runs an ACP initialize handshake.<br>OpenCode 1.19.6 is installed by Akerflux. The previous launch configuration is still selected.</div>
+  <div class="card__lines">
+    <div class="card__line"><span class="card__label">CLI</span><i class="dot-ok"></i><span class="card__mono">/usr/bin/opencode</span></div>
+    <div class="card__line"><span class="card__label">ACP</span><i class="dot-ok"></i><span class="card__mono">/usr/bin/opencode</span></div>
+  </div>
+  <div class="card__edit card__fields">
+    <span>Name</span><input class="input" value="OpenCode" aria-label="Name">
+    <span>Command</span><input class="input input--mono" value="/usr/bin/opencode" aria-label="Command">
+    <span>Arguments</span><input class="input input--mono" placeholder="Arguments" aria-label="Arguments">
+    <span>Env</span><input class="input input--mono" placeholder="KEY=value KEY2=value" aria-label="Env">
+  </div>
+</div>
+
+<div class="card expandable">
+  <div class="card__head">
+    <span class="avatar" style="--c:var(--agent-claude)">C</span>
+    <span class="card__title">Claude Code (Private)</span>
+    <span class="badge badge--ok">Detected</span>
+    <div class="card__actions">
+      <button class="btn btn--subtle" type="button">Test</button>
+      <button class="btn btn--subtle" type="button">Reinstall</button>
+      <button class="btn btn--subtle" type="button">Delete connector</button>
+      <button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Claude Code (Private)"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button>
+      <span class="switch" role="switch" aria-checked="true" data-store="connector-claude-code-(private)" aria-label="Enabled"></span>
+    </div>
+  </div>
+  <div class="card__status is-ok">Adapter detected. Test runs an ACP initialize handshake.<br>Claude Code 0.113.0 is installed by Akerflux. Use Test to check the connection.</div>
+  <div class="card__lines">
+    <div class="card__line"><span class="card__label">CLI</span><i class="dot-ok"></i><span class="card__mono">/home/arcon/.local/bin/claude</span></div>
+    <div class="card__line"><span class="card__label">ACP</span><i class="dot-ok"></i><span class="card__mono">/home/arcon/.config/akerflux/managed/agents/claude-code/0.113.0/claude-agent-acp</span></div>
+  </div>
+  <div class="card__edit card__fields">
+    <span>Name</span><input class="input" value="Claude Code (Private)" aria-label="Name">
+    <span>Command</span><input class="input input--mono" value="/home/arcon/.config/akerflux/managed/agents/claude-code/0.113.0/claude-agent-acp" aria-label="Command">
+    <span>Arguments</span><input class="input input--mono" placeholder="Arguments" aria-label="Arguments">
+    <span>Env</span><input class="input input--mono" placeholder="KEY=value KEY2=value" aria-label="Env">
+  </div>
+</div>
+
+<div class="card expandable">
+  <div class="card__head">
+    <span class="avatar" style="--c:var(--agent-claude)">C</span>
+    <span class="card__title">Claude Code 2</span>
+    <span class="badge badge--ok">Detected</span>
+    <div class="card__actions">
+      <button class="btn btn--subtle" type="button">Test</button>
+      <button class="btn btn--subtle" type="button">Reinstall</button>
+      <button class="btn btn--subtle" type="button">Delete connector</button>
+      <button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Claude Code 2"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button>
+      <span class="switch" role="switch" aria-checked="true" data-store="connector-claude-code-2" aria-label="Enabled"></span>
+    </div>
+  </div>
+  <div class="card__status is-ok">Adapter detected. Test runs an ACP initialize handshake.<br>Claude Code 0.113.0 is installed by Akerflux. The previous launch configuration is still selected.</div>
+  <div class="card__lines">
+    <div class="card__line"><span class="card__label">CLI</span><i class="dot-ok"></i><span class="card__mono">/home/arcon/.local/bin/claude</span></div>
+    <div class="card__line"><span class="card__label">ACP</span><i class="dot-ok"></i><span class="card__mono">/bin/bash</span></div>
+  </div>
+  <div class="card__edit card__fields">
+    <span>Name</span><input class="input" value="Claude Code 2" aria-label="Name">
+    <span>Command</span><input class="input input--mono" value="/bin/bash" aria-label="Command">
+    <span>Arguments</span><input class="input input--mono" placeholder="Arguments" aria-label="Arguments">
+    <span>Env</span><input class="input input--mono" placeholder="KEY=value KEY2=value" aria-label="Env">
+  </div>
+</div>
+
+        </div>
+        <div class="settings__page" data-pane="plugins" hidden>
+          <div class="row" style="justify-content:space-between;align-items:flex-start;margin-bottom:12px">
+  <p class="note" style="max-width:560px">Plugins are native packages installed by the operator. Lifecycle changes update this list without restarting Akerflux.</p>
+  <button class="btn" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8M4 4v4h4M4 13a8 8 0 0 0 14.5 4.5L20 16M20 20v-4h-4"/></svg>Refresh</button>
+</div>
+<div class="row" style="justify-content:space-between">
+  <span class="hint" style="font-family:var(--font-mono)">No package selected</span>
+  <div class="row">
+    <button class="btn" type="button">Folder…</button>
+    <button class="btn" type="button">Archive…</button>
+    <button class="btn" type="button">Inspect</button>
+    <button class="btn btn--primary" type="button" data-plugin-install>Install</button>
+  </div>
+</div>
+<p class="error-text" data-plugin-error hidden style="margin-top:10px">Choose a package folder or archive file.</p>
+<p class="note" style="margin:14px 0">No plugins installed.</p>
+<div class="section-label">Contributed views</div>
+<p class="note">No live views. Enable a plugin that declares a UI surface.</p>
+<div class="section-label">Contributed commands</div>
+<p class="note">No live commands.</p>
+
+        </div>
+        <div class="settings__page" data-pane="voice" hidden>
+          <div class="row" style="justify-content:space-between;align-items:flex-start;margin-bottom:10px">
+  <p class="note" style="max-width:600px">Dictate into the composer with a local whisper.cpp model or an OpenAI-compatible transcription API. The microphone is inserted at the caret and never sends the prompt.</p>
+  <button class="btn" type="button" data-add-provider data-label-open="Add provider" data-label-close="Cancel"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>Add provider</button>
+</div>
+<div class="add-provider" id="add-provider-row" hidden>
+  <div class="dropdown" data-dropdown>
+    <button class="dropdown__btn" type="button" data-toggle="#dd-kind" aria-expanded="false"><span>Download a model</span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+    <div class="dropdown__menu" id="dd-kind" data-popover hidden>
+      <button class="dropdown__item is-active" type="button" data-value="local">Download a model</button>
+      <button class="dropdown__item" type="button" data-value="api">OpenAI-compatible API</button>
+    </div>
+  </div>
+  <input class="input" placeholder="Provider name (optional)" aria-label="Provider name">
+  <button class="btn btn--primary" type="button">Add</button>
+</div>
+<div class="s-row">
+  <div class="s-row__label">Language</div>
+  <div class="s-row__control">
+    <div class="dropdown" data-dropdown data-store="voice-language">
+      <button class="dropdown__btn" type="button" data-toggle="#dd-lang" aria-expanded="false"><span>Auto-detect</span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+      <div class="dropdown__menu" id="dd-lang" data-popover hidden>
+        <button class="dropdown__item is-active" type="button" data-value="auto">Auto-detect</button>
+        <button class="dropdown__item" type="button" data-value="en">English</button>
+        <button class="dropdown__item" type="button" data-value="ru">Russian</button>
+      </div>
+    </div>
+  </div>
+</div>
+<p class="hint" style="margin:0 0 12px">Auto-detect works for every provider. A fixed language improves short prompts. Russian and English are both supported by the multilingual models.</p>
+
+<div class="card">
+  <div class="card__head">
+    <input class="input" value="Local Small" aria-label="Provider name" style="max-width:340px">
+    <div class="card__actions"><button class="btn" type="button">Make default</button><button class="btn btn--subtle" type="button">Remove</button></div>
+  </div>
+  <div class="row" style="justify-content:space-between"><span class="label">Download a model</span><span class="badge badge--warn" data-status>Needs setup</span></div>
+  <p class="hint" style="margin:0">Small is not downloaded (181 MB). Download it to use local transcription.</p>
+  <div class="dropdown" data-dropdown style="display:flex"><button class="dropdown__btn" type="button" data-toggle="#dd-model-small" aria-expanded="false" style="width:100%;justify-content:space-between"><span>Small · 181 MB · Multilingual, 99 languages</span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+    <div class="dropdown__menu" id="dd-model-small" data-popover hidden style="min-width:100%">
+      <button class="dropdown__item" type="button" data-value="tiny">Tiny · 31 MB · Multilingual, 99 languages</button>
+      <button class="dropdown__item" type="button" data-value="base">Base · 57 MB · Multilingual, 99 languages</button>
+      <button class="dropdown__item is-active" type="button" data-value="small">Small · 181 MB · Multilingual, 99 languages</button>
+      <button class="dropdown__item" type="button" data-value="large">Large v3 Turbo · 547 MB · Multilingual, 99 languages</button>
+    </div>
+  </div>
+  <button class="btn btn--primary" type="button" data-download style="justify-content:center">Download</button>
+</div>
+
+<div class="card">
+  <div class="card__head">
+    <input class="input" value="OpenAI-compatible" aria-label="Provider name" style="max-width:340px">
+    <div class="card__actions"><span class="badge badge--accent">Default</span><button class="btn btn--subtle" type="button">Remove</button></div>
+  </div>
+  <div class="row" style="justify-content:space-between"><span class="label">OpenAI-compatible API</span><span class="badge badge--ok">Ready</span></div>
+  <p class="hint" style="margin:0">API transcription is ready. The key is optional for local servers.</p>
+  <div class="row" style="flex-wrap:nowrap">
+    <input class="input" value="https://api.openai.com/v1" aria-label="Endpoint">
+    <input class="input" value="gpt-4o-mini-transcribe" aria-label="Model">
+  </div>
+  <div class="row" style="flex-wrap:nowrap">
+    <input class="input" placeholder="Paste an API key (optional for local servers)" aria-label="API key">
+    <button class="btn" type="button" data-save-key>Save key</button>
+  </div>
+  <span class="hint" data-key-note>Key: stored in the Secret Service.</span>
+</div>
+
+<div class="section-label">Local models</div>
+<p class="note">Models are pinned from the official ggerganov/whisper.cpp repository, verified with SHA-256, and installed under the Akerflux profile. Quantized multilingual models keep Russian and English working.</p>
+<div class="s-row"><span>Tiny · 31 MB · Multilingual, 99 languages</span><span class="badge badge--muted">Not downloaded</span></div>
+<div class="s-row"><span>Base · 57 MB · Multilingual, 99 languages</span><span class="badge badge--muted">Not downloaded</span></div>
+<div class="s-row"><span>Small · 181 MB · Multilingual, 99 languages</span><span class="badge badge--muted">Not downloaded</span></div>
+<div class="s-row"><span>Large v3 Turbo · 547 MB · Multilingual, 99 languages</span><span class="badge badge--muted">Not downloaded</span></div>
+
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+  </main>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

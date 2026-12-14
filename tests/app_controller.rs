@@ -1,7 +1,7 @@
 //! Headless controller checks against the deterministic ACP fixture.
 
 use akerflux::acp::Launch;
-use akerflux::agents::AgentId;
+use akerflux::agents::{AgentId, ConnectorTemplate};
 use akerflux::app::{ConfigControl, ConfigSelection, Controller, LaunchProvider, WorkspaceTarget};
 use akerflux::domain::{MessageKind, Screenshot, TurnOutcome};
 use akerflux::store::{AgentSetting, AgentSettings, PersistedState, Store, UiSettings};
@@ -33,6 +33,289 @@ fn controller(dir: &tempfile::TempDir, mode: &'static str) -> Controller {
         Some(Store::new(dir.path().join("state.json"))),
         fixture(mode),
     )
+}
+
+#[test]
+fn parent_stop_pauses_coalesced_child_updates_until_an_explicit_send() {
+    let dir = temp_dir();
+    let launch: LaunchProvider = Arc::new(|agent| {
+        let mode = if agent == AgentId::OpenCode {
+            "cancel"
+        } else {
+            "hang"
+        };
+        Ok(Launch::new(FIXTURE).args(["--mode", mode]))
+    });
+    let mut controller = Controller::load(None, launch);
+    let parent = controller.create_thread(AgentId::OpenCode, workspace(&dir, "parent"));
+    let agent = controller
+        .create_connector(ConnectorTemplate::Codex, "Reviewer".into())
+        .expect("connector");
+    let children = ["Review A", "Review B"]
+        .into_iter()
+        .map(|title| {
+            controller
+                .create_subagent(parent, agent, title, None, None)
+                .expect("child")
+        })
+        .collect::<Vec<_>>();
+    for child in &children {
+        assert!(
+            controller
+                .send_subagent(*child, "Review this change".into())
+                .unwrap()
+        );
+    }
+    assert!(controller.send(parent, "cancel parent"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller
+            .thread(parent)
+            .is_some_and(|thread| thread.status == akerflux::domain::ThreadStatus::Running)
+            && children.iter().all(|child| {
+                controller
+                    .thread(*child)
+                    .is_some_and(|thread| thread.status == akerflux::domain::ThreadStatus::Running)
+            })
+    });
+
+    assert!(controller.send(parent, "first queued"));
+    assert!(controller.send(parent, "second queued"));
+
+    assert!(controller.stop(parent));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(parent).is_some_and(|thread| {
+            thread.status == akerflux::domain::ThreadStatus::Idle
+                && thread.dispatch_paused
+                && thread.queue.len() == 1
+                && thread.queue[0].text == "second queued"
+        })
+    });
+    assert!(
+        children
+            .iter()
+            .all(|child| controller.thread_state(*child) == "running")
+    );
+
+    for child in &children {
+        assert!(controller.stop(*child));
+    }
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        children.iter().all(|child| {
+            controller.thread_state(*child) == "idle"
+                && controller
+                    .thread(*child)
+                    .and_then(|thread| thread.subagent.as_ref())
+                    .and_then(|subagent| subagent.stopped_by)
+                    == Some(akerflux::domain::StoppedBy::User)
+        }) && controller.thread(parent).is_some_and(|thread| {
+            thread.queue.len() == 2
+                && thread.queue[0].text == "second queued"
+                && thread.queue.iter().filter(|entry| entry.host).count() == 1
+                && thread.queue.iter().any(|entry| {
+                    entry.host
+                        && children
+                            .iter()
+                            .all(|child| entry.text.contains(&format!("#{}", child.get())))
+                })
+        })
+    });
+    let parent_state = controller.thread(parent).expect("parent");
+    assert!(parent_state.dispatch_paused);
+    assert_eq!(
+        parent_state.queue.iter().filter(|entry| entry.host).count(),
+        1,
+        "child notices coalesce"
+    );
+    assert!(
+        parent_state
+            .queue
+            .iter()
+            .find(|entry| entry.host)
+            .unwrap()
+            .text
+            .contains("stopped by the user")
+    );
+
+    assert!(controller.send(parent, "third explicit"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(parent).is_some_and(|thread| {
+            thread.status == akerflux::domain::ThreadStatus::Idle
+                && thread.queue.is_empty()
+                && !thread.dispatch_paused
+                && thread.messages.iter().any(|message| {
+                    message.host
+                        && children
+                            .iter()
+                            .all(|child| message.text.contains(&format!("#{}", child.get())))
+                })
+        })
+    });
+    let parent_state = controller.thread(parent).expect("parent");
+    for prompt in [
+        "cancel parent",
+        "first queued",
+        "second queued",
+        "third explicit",
+    ] {
+        assert_eq!(
+            parent_state
+                .messages
+                .iter()
+                .filter(|message| message.kind == MessageKind::User && !message.host)
+                .filter(|message| message.text == prompt)
+                .count(),
+            1,
+            "user prompt {prompt:?} must be delivered exactly once"
+        );
+    }
+    assert_eq!(
+        parent_state
+            .messages
+            .iter()
+            .filter(|message| message.kind == MessageKind::User && message.host)
+            .count(),
+        1,
+        "the coalesced child notice must be delivered once"
+    );
+    for child in &children {
+        assert!(joined(&controller, *child, MessageKind::Notice).contains("Stopped by user"));
+    }
+    controller.shutdown();
+}
+
+#[test]
+fn child_notices_arriving_after_send_survive_a_second_parent_stop() {
+    let dir = temp_dir();
+    let launch: LaunchProvider = Arc::new(|agent| {
+        let mode = if agent == AgentId::OpenCode {
+            "cancel"
+        } else {
+            "hang"
+        };
+        Ok(Launch::new(FIXTURE).args(["--mode", mode]))
+    });
+    let mut controller = Controller::load(None, launch);
+    let parent = controller.create_thread(AgentId::OpenCode, workspace(&dir, "parent-after-send"));
+    let agent = controller
+        .create_connector(ConnectorTemplate::Codex, "Reviewer".into())
+        .expect("connector");
+    let children = ["Review A", "Review B"]
+        .into_iter()
+        .map(|title| {
+            controller
+                .create_subagent(parent, agent, title, None, None)
+                .expect("child")
+        })
+        .collect::<Vec<_>>();
+    for child in &children {
+        assert!(
+            controller
+                .send_subagent(*child, "Review this change".into())
+                .unwrap()
+        );
+    }
+    assert!(controller.send(parent, "cancel parent"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(parent) == "running"
+            && children
+                .iter()
+                .all(|child| controller.thread_state(*child) == "running")
+    });
+    assert!(controller.send(parent, "first queued"));
+    assert!(controller.send(parent, "second queued"));
+    assert!(controller.stop(parent));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(parent).is_some_and(|thread| {
+            thread.status == akerflux::domain::ThreadStatus::Idle
+                && thread.dispatch_paused
+                && thread.queue.len() == 1
+                && thread.queue[0].text == "second queued"
+        })
+    });
+
+    // This send lifts the pause while no child notice exists. The older queued
+    // user message starts first, followed by this held turn.
+    assert!(controller.send(parent, "cancel explicit"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(parent).is_some_and(|thread| {
+            thread.status == akerflux::domain::ThreadStatus::Running
+                && thread.messages.iter().any(|message| {
+                    message.kind == MessageKind::User && message.text == "cancel explicit"
+                })
+        })
+    });
+    assert!(controller.thread(parent).unwrap().queue.is_empty());
+    for child in &children {
+        assert!(controller.stop(*child));
+    }
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        children
+            .iter()
+            .all(|child| controller.thread_state(*child) == "idle")
+            && controller.thread(parent).is_some_and(|thread| {
+                thread.queue.len() == 1
+                    && thread.queue[0].host
+                    && children
+                        .iter()
+                        .all(|child| thread.queue[0].text.contains(&format!("#{}", child.get())))
+            })
+    });
+
+    assert!(controller.stop(parent));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(parent).is_some_and(|thread| {
+            thread.status == akerflux::domain::ThreadStatus::Idle
+                && thread.dispatch_paused
+                && thread.queue.len() == 1
+                && thread.queue[0].host
+        })
+    });
+    assert!(controller.send(parent, "resume after second stop"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(parent).is_some_and(|thread| {
+            thread.status == akerflux::domain::ThreadStatus::Idle
+                && thread.queue.is_empty()
+                && !thread.dispatch_paused
+                && thread.messages.iter().any(|message| {
+                    message.host
+                        && children
+                            .iter()
+                            .all(|child| message.text.contains(&format!("#{}", child.get())))
+                })
+        })
+    });
+    let parent_state = controller.thread(parent).expect("parent");
+    for prompt in [
+        "cancel parent",
+        "first queued",
+        "second queued",
+        "cancel explicit",
+        "resume after second stop",
+    ] {
+        assert_eq!(
+            parent_state
+                .messages
+                .iter()
+                .filter(|message| message.kind == MessageKind::User && !message.host)
+                .filter(|message| message.text == prompt)
+                .count(),
+            1,
+            "user prompt {prompt:?} must be delivered exactly once"
+        );
+    }
+    assert_eq!(
+        parent_state
+            .messages
+            .iter()
+            .filter(|message| message.kind == MessageKind::User && message.host)
+            .count(),
+        1,
+        "the child notice must be delivered once after the later Send"
+    );
+    for child in &children {
+        assert!(joined(&controller, *child, MessageKind::Notice).contains("Stopped by user"));
+    }
+    controller.shutdown();
 }
 
 fn temp_dir() -> tempfile::TempDir {
@@ -956,7 +1239,9 @@ fn named_connectors_keep_separate_launch_settings_and_thread_bindings() {
     });
     assert_eq!(
         outcomes(&controller, fork).last(),
-        Some(&TurnOutcome::Completed)
+        Some(&TurnOutcome::Completed),
+        "{}",
+        joined(&controller, fork, MessageKind::Error)
     );
     assert_eq!(
         joined(&controller, fork, MessageKind::Agent)
@@ -2490,20 +2775,30 @@ fn load_reconciliation_preserves_anchors_and_queued_work() {
     let dir = temp_dir();
     let marker = dir.path().join("load-preserve-marker");
     let store = Store::new(dir.path().join("state.json"));
-    let launch = || {
+    let launch = |mode| {
         Controller::load(
             Some(store.clone()),
-            fixture_with_marker("load", marker.clone()),
+            fixture_with_marker(mode, marker.clone()),
         )
     };
-    let mut controller = launch();
+    let mut controller = launch("cancel");
     let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "load-preserve"));
-    assert!(controller.send(thread, "first"));
+    let child_agent = controller
+        .create_connector(ConnectorTemplate::Codex, "Child".into())
+        .expect("child connector");
+    controller
+        .create_subagent(thread, child_agent, "Child", None, None)
+        .expect("child keeps the parent backlog paused");
+    assert!(controller.send(thread, "cancel first"));
     pump_until(&mut controller, TIMEOUT, |controller| {
         controller.thread_state(thread) == "running"
     });
     assert!(controller.send(thread, "queued while running"));
+    assert!(controller.send(thread, "queued behind it"));
     assert!(controller.stop(thread));
+    // The first user message is handed off when cancellation settles; repeat
+    // Stop preserves that handoff and leaves the rest paused.
+    controller.stop(thread);
     pump_until(&mut controller, TIMEOUT, |controller| {
         controller.thread_state(thread) == "idle"
     });
@@ -2515,7 +2810,7 @@ fn load_reconciliation_preserves_anchors_and_queued_work() {
             .iter()
             .map(|entry| entry.text.as_str())
             .collect::<Vec<_>>(),
-        ["queued while running"]
+        ["queued behind it"]
     );
     let anchors = controller
         .thread(thread)
@@ -2527,7 +2822,7 @@ fn load_reconciliation_preserves_anchors_and_queued_work() {
     drop(controller);
     std::fs::remove_file(&marker).expect("clear first-run marker");
 
-    let mut controller = launch();
+    let mut controller = launch("load");
     assert!(controller.send(thread, "second"));
     pump_until(&mut controller, TIMEOUT, |controller| {
         controller.thread_state(thread) == "idle"
@@ -2555,15 +2850,22 @@ fn load_reconciliation_preserves_anchors_and_queued_work() {
             .iter()
             .map(|entry| entry.text.as_str())
             .collect::<Vec<_>>(),
-        ["queued while running"],
-        "queued work must stay pending"
+        Vec::<&str>::new(),
+        "an explicit Send to the idle paused thread drains older queued work"
     );
     assert!(
         thread_state
             .messages
             .iter()
-            .any(|message| message.kind == MessageKind::User && message.text == "first"),
+            .any(|message| message.kind == MessageKind::User && message.text == "cancel first"),
         "the cached local prompt must survive reconciliation"
+    );
+    assert!(
+        thread_state
+            .messages
+            .iter()
+            .any(|message| message.kind == MessageKind::User
+                && message.text == "queued while running")
     );
     let agent = joined(&controller, thread, MessageKind::Agent);
     assert!(agent.contains("history answer"), "{agent}");
@@ -3022,6 +3324,12 @@ fn cli_change_rejects_active_and_queued_work() {
     let dir = temp_dir();
     let mut controller = controller(&dir, "cancel");
     let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "switch-busy"));
+    let child_agent = controller
+        .create_connector(ConnectorTemplate::Codex, "Child".into())
+        .expect("child connector");
+    controller
+        .create_subagent(thread, child_agent, "Child", None, None)
+        .expect("child keeps the parent backlog paused");
     assert!(controller.send(thread, "cancel me"));
     pump_until(&mut controller, TIMEOUT, |controller| {
         controller.thread_state(thread) == "running"
@@ -3031,7 +3339,11 @@ fn cli_change_rejects_active_and_queued_work() {
         .expect_err("active turns block a CLI change");
     assert!(error.contains("active turn"), "{error}");
     assert!(controller.send(thread, "queued"));
+    assert!(controller.send(thread, "queued behind it"));
     assert!(controller.stop(thread));
+    // The first queued user prompt is handed off after cancellation; the
+    // second stays paused because this parent owns a child.
+    controller.stop(thread);
     pump_until(&mut controller, TIMEOUT, |controller| {
         controller.thread_state(thread) == "idle"
     });
@@ -4556,6 +4868,31 @@ fn relocated_reopen_failure_explains_the_new_folder_limit() {
     assert!(
         joined(&controller, thread, MessageKind::Agent).contains("no-reconnect-reply:first"),
         "the cached transcript must stay available"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn stop_with_queued_message_delivers_it_after_cancel() {
+    let dir = temp_dir();
+    let mut controller = controller(&dir, "cancel");
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "stop-delivers"));
+    assert!(controller.send(thread, "long task"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "running"
+    });
+    assert!(controller.send(thread, "steer here"));
+    assert!(controller.stop(thread));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller
+            .thread(thread)
+            .is_some_and(|thread| thread.queue.is_empty())
+            && controller.thread_state(thread) == "running"
+    });
+    let state = controller.thread(thread).expect("thread");
+    assert!(
+        !state.dispatch_paused,
+        "delivering the queue keeps dispatch on"
     );
     controller.shutdown();
 }

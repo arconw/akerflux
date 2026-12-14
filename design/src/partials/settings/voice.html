@@ -1,0 +1,72 @@
+<div class="row" style="justify-content:space-between;align-items:flex-start;margin-bottom:10px">
+  <p class="note" style="max-width:600px">Dictate into the composer with a local whisper.cpp model or an OpenAI-compatible transcription API. The microphone is inserted at the caret and never sends the prompt.</p>
+  <button class="btn" type="button" data-add-provider data-label-open="Add provider" data-label-close="Cancel">{{icon:plus}}Add provider</button>
+</div>
+<div class="add-provider" id="add-provider-row" hidden>
+  <div class="dropdown" data-dropdown>
+    <button class="dropdown__btn" type="button" data-toggle="#dd-kind" aria-expanded="false"><span>Download a model</span>{{icon:chevron-down}}</button>
+    <div class="dropdown__menu" id="dd-kind" data-popover hidden>
+      <button class="dropdown__item is-active" type="button" data-value="local">Download a model</button>
+      <button class="dropdown__item" type="button" data-value="api">OpenAI-compatible API</button>
+    </div>
+  </div>
+  <input class="input" placeholder="Provider name (optional)" aria-label="Provider name">
+  <button class="btn btn--primary" type="button">Add</button>
+</div>
+<div class="s-row">
+  <div class="s-row__label">Language</div>
+  <div class="s-row__control">
+    <div class="dropdown" data-dropdown data-store="voice-language">
+      <button class="dropdown__btn" type="button" data-toggle="#dd-lang" aria-expanded="false"><span>Auto-detect</span>{{icon:chevron-down}}</button>
+      <div class="dropdown__menu" id="dd-lang" data-popover hidden>
+        <button class="dropdown__item is-active" type="button" data-value="auto">Auto-detect</button>
+        <button class="dropdown__item" type="button" data-value="en">English</button>
+        <button class="dropdown__item" type="button" data-value="ru">Russian</button>
+      </div>
+    </div>
+  </div>
+</div>
+<p class="hint" style="margin:0 0 12px">Auto-detect works for every provider. A fixed language improves short prompts. Russian and English are both supported by the multilingual models.</p>
+
+<div class="card">
+  <div class="card__head">
+    <input class="input" value="Local Small" aria-label="Provider name" style="max-width:340px">
+    <div class="card__actions"><button class="btn" type="button">Make default</button><button class="btn btn--subtle" type="button">Remove</button></div>
+  </div>
+  <div class="row" style="justify-content:space-between"><span class="label">Download a model</span><span class="badge badge--warn" data-status>Needs setup</span></div>
+  <p class="hint" style="margin:0">Small is not downloaded (181 MB). Download it to use local transcription.</p>
+  <div class="dropdown" data-dropdown style="display:flex"><button class="dropdown__btn" type="button" data-toggle="#dd-model-small" aria-expanded="false" style="width:100%;justify-content:space-between"><span>Small · 181 MB · Multilingual, 99 languages</span>{{icon:chevron-down}}</button>
+    <div class="dropdown__menu" id="dd-model-small" data-popover hidden style="min-width:100%">
+      <button class="dropdown__item" type="button" data-value="tiny">Tiny · 31 MB · Multilingual, 99 languages</button>
+      <button class="dropdown__item" type="button" data-value="base">Base · 57 MB · Multilingual, 99 languages</button>
+      <button class="dropdown__item is-active" type="button" data-value="small">Small · 181 MB · Multilingual, 99 languages</button>
+      <button class="dropdown__item" type="button" data-value="large">Large v3 Turbo · 547 MB · Multilingual, 99 languages</button>
+    </div>
+  </div>
+  <button class="btn btn--primary" type="button" data-download style="justify-content:center">Download</button>
+</div>
+
+<div class="card">
+  <div class="card__head">
+    <input class="input" value="OpenAI-compatible" aria-label="Provider name" style="max-width:340px">
+    <div class="card__actions"><span class="badge badge--accent">Default</span><button class="btn btn--subtle" type="button">Remove</button></div>
+  </div>
+  <div class="row" style="justify-content:space-between"><span class="label">OpenAI-compatible API</span><span class="badge badge--ok">Ready</span></div>
+  <p class="hint" style="margin:0">API transcription is ready. The key is optional for local servers.</p>
+  <div class="row" style="flex-wrap:nowrap">
+    <input class="input" value="https://api.openai.com/v1" aria-label="Endpoint">
+    <input class="input" value="gpt-4o-mini-transcribe" aria-label="Model">
+  </div>
+  <div class="row" style="flex-wrap:nowrap">
+    <input class="input" placeholder="Paste an API key (optional for local servers)" aria-label="API key">
+    <button class="btn" type="button" data-save-key>Save key</button>
+  </div>
+  <span class="hint" data-key-note>Key: stored in the Secret Service.</span>
+</div>
+
+<div class="section-label">Local models</div>
+<p class="note">Models are pinned from the official ggerganov/whisper.cpp repository, verified with SHA-256, and installed under the Akerflux profile. Quantized multilingual models keep Russian and English working.</p>
+<div class="s-row"><span>Tiny · 31 MB · Multilingual, 99 languages</span><span class="badge badge--muted">Not downloaded</span></div>
+<div class="s-row"><span>Base · 57 MB · Multilingual, 99 languages</span><span class="badge badge--muted">Not downloaded</span></div>
+<div class="s-row"><span>Small · 181 MB · Multilingual, 99 languages</span><span class="badge badge--muted">Not downloaded</span></div>
+<div class="s-row"><span>Large v3 Turbo · 547 MB · Multilingual, 99 languages</span><span class="badge badge--muted">Not downloaded</span></div>

@@ -3,8 +3,8 @@
 use akerflux::agents::AgentId;
 use akerflux::domain::{
     Branch, ChatState, ContextHandoff, FinishOutcome, FinishedTurn, HistoryEntry, MessageKind,
-    SendNowOutcome, SendOutcome, StopOutcome, ThreadStatus, ToolStatus, ToolUpdate, TurnEffect,
-    TurnOutcome, TurnTicket,
+    SendNowOutcome, SendOutcome, StopOutcome, StoppedBy, Subagent, ThreadStatus, ToolStatus,
+    ToolUpdate, TurnEffect, TurnOutcome, TurnTicket,
 };
 use akerflux::store::{
     AgentSetting, AgentSettings, CURRENT_VERSION, DEFAULT_MAX_SUBAGENTS, PersistedState, Store,
@@ -121,7 +121,14 @@ fn queue_edits_preserve_position_and_send_now_starts_after_resolution() {
 fn stop_pauses_automatic_dispatch_until_send_now() {
     let directory = temp_dir();
     let mut chat = ChatState::new();
+    let parent = chat.create_thread("Parent", directory.path(), AgentId::OpenCode);
     let thread = chat.create_thread("Stop", directory.path(), AgentId::Codex);
+    chat.thread_mut(thread).expect("thread").subagent = Some(Subagent {
+        parent,
+        model: None,
+        effort: None,
+        stopped_by: None,
+    });
 
     let first = started(chat.send(thread, "start").expect("thread"));
     let queued_entry = queued(chat.send(thread, "later").expect("thread"));
@@ -155,6 +162,57 @@ fn stop_pauses_automatic_dispatch_until_send_now() {
 }
 
 #[test]
+fn repeated_stop_preserves_pending_user_handoff_and_paused_backlog() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let thread = chat.create_thread("Parent", directory.path(), AgentId::OpenCode);
+
+    let active = started(chat.send(thread, "active").expect("thread"));
+    let first = queued(chat.send(thread, "first queued").expect("thread"));
+    queued(chat.send(thread, "second queued").expect("thread"));
+    let StopOutcome::Cancel(_) = chat.stop(thread).expect("thread") else {
+        panic!("stop should cancel the active turn");
+    };
+
+    // The controller pauses a parent with children after Stop, while retaining
+    // the first queued user prompt as the one-shot handoff on cancellation.
+    chat.thread_mut(thread).expect("thread").dispatch_paused = true;
+    assert_eq!(
+        chat.stop(thread).expect("thread"),
+        StopOutcome::AlreadyCancelling
+    );
+    let cancelling = chat.thread(thread).expect("thread");
+    assert!(cancelling.dispatch_paused);
+    assert_eq!(cancelling.pending_send_now, Some(first));
+    assert_eq!(
+        queue_texts(&chat, thread),
+        ["first queued", "second queued"]
+    );
+
+    let settled = applied(chat.finish_turn(thread, active, TurnOutcome::Cancelled));
+    let (first_ticket, first_text) = start_effect(settled.next);
+    assert_eq!(first_text, "first queued");
+    assert_eq!(queue_texts(&chat, thread), ["second queued"]);
+    assert!(chat.thread(thread).expect("thread").dispatch_paused);
+
+    let first_finished = applied(chat.finish_turn(thread, first_ticket, TurnOutcome::Completed));
+    assert!(first_finished.next.is_none());
+    assert_eq!(queue_texts(&chat, thread), ["second queued"]);
+
+    let _resumed = started(chat.send(thread, "explicit send").expect("thread"));
+    assert_eq!(
+        chat.thread(thread)
+            .expect("thread")
+            .messages
+            .last()
+            .expect("resumed prompt")
+            .text,
+        "second queued"
+    );
+    assert_eq!(queue_texts(&chat, thread), ["explicit send"]);
+}
+
+#[test]
 fn sending_after_a_stop_with_no_pending_work_restarts_queue_dispatch() {
     let directory = temp_dir();
     let mut chat = ChatState::new();
@@ -168,6 +226,110 @@ fn sending_after_a_stop_with_no_pending_work_restarts_queue_dispatch() {
     queued(chat.send(thread, "queued after restart").expect("thread"));
     let finished = applied(chat.finish_turn(thread, next, TurnOutcome::Completed));
     assert_eq!(start_effect(finished.next).1, "queued after restart");
+}
+
+#[test]
+fn explicit_send_drains_older_queue_after_a_paused_turn() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let thread = chat.create_thread("Stop", directory.path(), AgentId::Codex);
+
+    let active = started(chat.send(thread, "active").expect("thread"));
+    queued(chat.send(thread, "first queued").expect("thread"));
+    queued(chat.send(thread, "second queued").expect("thread"));
+    let StopOutcome::Cancel(_) = chat.stop(thread).expect("thread") else {
+        panic!("stop should cancel the active turn");
+    };
+    // The controller pauses parents that own children, while preserving the
+    // standalone queued-message steering selected by Stop.
+    chat.thread_mut(thread).expect("thread").dispatch_paused = true;
+
+    let first = applied(chat.finish_turn(thread, active, TurnOutcome::Cancelled));
+    let (first_ticket, first_text) = start_effect(first.next);
+    assert_eq!(first_text, "first queued");
+    let second = applied(chat.finish_turn(thread, first_ticket, TurnOutcome::Completed));
+    assert!(second.next.is_none());
+    assert_eq!(queue_texts(&chat, thread), ["second queued"]);
+    assert!(chat.thread(thread).expect("thread").dispatch_paused);
+
+    let resumed = started(chat.send(thread, "explicit send").expect("thread"));
+    assert_eq!(
+        chat.thread(thread)
+            .expect("thread")
+            .messages
+            .last()
+            .expect("active prompt")
+            .text,
+        "second queued"
+    );
+    assert_eq!(queue_texts(&chat, thread), ["explicit send"]);
+    assert!(!chat.thread(thread).expect("thread").dispatch_paused);
+
+    let third = applied(chat.finish_turn(thread, resumed, TurnOutcome::Completed));
+    let (third_ticket, third_text) = start_effect(third.next);
+    assert_eq!(third_text, "explicit send");
+    let final_turn = applied(chat.finish_turn(thread, third_ticket, TurnOutcome::Completed));
+    assert!(final_turn.next.is_none());
+    assert!(queue_texts(&chat, thread).is_empty());
+    assert_eq!(
+        chat.thread(thread).expect("thread").status,
+        ThreadStatus::Idle
+    );
+}
+
+#[test]
+fn send_while_active_does_not_resume_a_paused_queue() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let thread = chat.create_thread("Stop", directory.path(), AgentId::Codex);
+
+    let active = started(chat.send(thread, "active").expect("thread"));
+    queued(chat.send(thread, "older queued").expect("thread"));
+    chat.thread_mut(thread).expect("thread").dispatch_paused = true;
+
+    queued(chat.send(thread, "send while active").expect("thread"));
+    let paused = chat.thread(thread).expect("thread");
+    assert!(paused.dispatch_paused);
+    assert_eq!(
+        queue_texts(&chat, thread),
+        ["older queued", "send while active"]
+    );
+
+    let finished = applied(chat.finish_turn(thread, active, TurnOutcome::Completed));
+    assert!(finished.next.is_none());
+    assert!(chat.thread(thread).expect("thread").dispatch_paused);
+    assert_eq!(
+        queue_texts(&chat, thread),
+        ["older queued", "send while active"]
+    );
+
+    let resumed = started(chat.send(thread, "resume while idle").expect("thread"));
+    assert_eq!(
+        chat.thread(thread)
+            .expect("thread")
+            .messages
+            .last()
+            .expect("resumed prompt")
+            .text,
+        "older queued"
+    );
+    assert!(!chat.thread(thread).expect("thread").dispatch_paused);
+    assert_eq!(
+        queue_texts(&chat, thread),
+        ["send while active", "resume while idle"]
+    );
+
+    let next = applied(chat.finish_turn(thread, resumed, TurnOutcome::Completed));
+    let (next_ticket, next_text) = start_effect(next.next);
+    assert_eq!(next_text, "send while active");
+    let final_queued = applied(chat.finish_turn(thread, next_ticket, TurnOutcome::Completed));
+    let (last_ticket, last_text) = start_effect(final_queued.next);
+    assert_eq!(last_text, "resume while idle");
+    assert!(
+        applied(chat.finish_turn(thread, last_ticket, TurnOutcome::Completed))
+            .next
+            .is_none()
+    );
 }
 
 #[test]
@@ -361,6 +523,12 @@ fn store_round_trips_threads_selection_settings_and_queue() {
     let workspace = directory.path().join("workspace");
     let first = chat.create_thread("First", &workspace, AgentId::OpenCode);
     let second = chat.create_thread("Second", &workspace, AgentId::Codex);
+    chat.thread_mut(first).expect("first thread").subagent = Some(Subagent {
+        parent: second,
+        model: None,
+        effort: None,
+        stopped_by: None,
+    });
     assert!(chat.select(second));
 
     let active = started(chat.send(first, "hello").expect("thread"));
@@ -368,6 +536,8 @@ fn store_round_trips_threads_selection_settings_and_queue() {
     assert!(chat.edit_queue(first, waiting, "later, edited"));
     let stop = chat.stop(first).expect("thread");
     assert!(matches!(stop, StopOutcome::Cancel(_)));
+    // A second stop while cancelling keeps the queued message.
+    chat.stop(first);
     let finished = applied(chat.finish_turn(first, active, TurnOutcome::Cancelled));
     assert!(finished.next.is_none());
 
@@ -463,6 +633,46 @@ fn interrupted_restore_keeps_pending_work_without_dispatching() {
     let recovered = restored.thread(thread).expect("thread");
     assert_eq!(recovered.queue.len(), 2);
     assert_eq!(recovered.completed_turns.len(), 1);
+}
+
+#[test]
+fn legacy_subagent_lock_is_ignored_and_parent_attribution_loads_as_agent() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let parent = chat.create_thread("Parent", directory.path(), AgentId::OpenCode);
+    let child = chat.create_thread("Child", directory.path(), AgentId::Codex);
+    chat.thread_mut(child).expect("child").subagent = Some(Subagent {
+        parent,
+        model: None,
+        effort: None,
+        stopped_by: None,
+    });
+    let mut legacy = serde_json::to_value(PersistedState::from_chat(
+        &chat,
+        AgentSettings::default(),
+        UiSettings::default(),
+    ))
+    .expect("serialize state");
+    let saved_child = legacy["threads"]
+        .as_array_mut()
+        .expect("threads")
+        .iter_mut()
+        .find(|thread| thread["id"] == child.get())
+        .expect("child row");
+    saved_child["subagent"]["stopped"] = serde_json::json!(true);
+    saved_child["subagent"]["stopped_by"] = serde_json::json!("parent");
+
+    let restored = serde_json::from_value::<PersistedState>(legacy)
+        .expect("restore state with legacy lock")
+        .into_chat();
+    let subagent = restored
+        .thread(child)
+        .and_then(|thread| thread.subagent.as_ref())
+        .expect("restored child");
+    assert_eq!(subagent.stopped_by, Some(StoppedBy::Agent));
+    let saved = serde_json::to_value(subagent).expect("serialize subagent");
+    assert_eq!(saved["stopped_by"], "agent");
+    assert!(saved.get("stopped").is_none());
 }
 
 #[test]
@@ -757,7 +967,11 @@ fn subagent_limit_persists_and_defaults_to_ten() {
     state.policy.max_subagents = 3;
     store.save(&state).expect("save subagent limit");
     assert_eq!(
-        store.load().expect("load subagent limit").policy.max_subagents,
+        store
+            .load()
+            .expect("load subagent limit")
+            .policy
+            .max_subagents,
         3
     );
 
@@ -765,13 +979,19 @@ fn subagent_limit_persists_and_defaults_to_ten() {
         serde_json::from_slice(&fs::read(store.path()).expect("read saved state"))
             .expect("parse saved state");
     older.as_object_mut().unwrap().remove("policy");
-    fs::write(store.path(), serde_json::to_vec(&older).expect("encode older state"))
-        .expect("write older state");
+    fs::write(
+        store.path(),
+        serde_json::to_vec(&older).expect("encode older state"),
+    )
+    .expect("write older state");
     assert_eq!(
         store.load().expect("load older state").policy.max_subagents,
         DEFAULT_MAX_SUBAGENTS
     );
 
     state.policy.max_subagents = 0;
-    assert!(matches!(store.save(&state), Err(StoreError::Invalid { .. })));
+    assert!(matches!(
+        store.save(&state),
+        Err(StoreError::Invalid { .. })
+    ));
 }

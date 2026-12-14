@@ -1,0 +1,23 @@
+<!-- @title: App -->
+<p class="lead">The main window as it is now. Click a thread to switch the header, toggle the right panel, and open the expandable thinking and tool blocks. The Git tab label follows the Git Manager switch in Settings → General.</p>
+
+<div class="block">
+  <div class="app-scroll">
+  <div class="app">
+    <!-- @include partials/app/sidebar.html -->
+    <section class="app__main" aria-label="Chat">
+      <!-- @include partials/app/chat-head.html -->
+      <!-- @include partials/app/transcript.html -->
+      <!-- @include partials/app/composer.html -->
+    </section>
+    <!-- @include partials/app/right-panel.html -->
+  </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>New thread dialog</h2>
+  <div class="specimen">
+    <!-- @include partials/dialogs/new-thread.html -->
+  </div>
+</div>

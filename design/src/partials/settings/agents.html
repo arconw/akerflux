@@ -1,0 +1,123 @@
+<div class="toolbar">
+  <button class="btn" type="button" data-toggle="#add-connector" aria-expanded="false">{{icon:plus}}Add connector</button>
+  <button class="btn" type="button">{{icon:refresh}}Rescan</button>
+</div>
+<div class="card" id="add-connector" hidden>
+  <div class="card__head">
+    <div class="dropdown" data-dropdown>
+      <button class="dropdown__btn" type="button" data-toggle="#dd-cli" aria-expanded="false"><span>Claude Code</span>{{icon:chevron-down}}</button>
+      <div class="dropdown__menu" id="dd-cli" data-popover hidden>
+        <button class="dropdown__item is-active" type="button" data-value="claude">Claude Code</button>
+        <button class="dropdown__item" type="button" data-value="codex">Codex</button>
+        <button class="dropdown__item" type="button" data-value="opencode">OpenCode</button>
+      </div>
+    </div>
+    <input class="input" placeholder="Connector name" aria-label="Connector name">
+    <button class="btn btn--primary" type="button">Add</button>
+    <button class="btn" type="button" data-toggle="#add-connector">Cancel</button>
+  </div>
+</div>
+
+<div class="card expandable">
+  <div class="card__head">
+    <span class="avatar" style="--c:var(--agent-codex)">C</span>
+    <span class="card__title">Codex</span>
+    <span class="badge badge--ok">Detected</span>
+    <div class="card__actions">
+      <button class="btn btn--subtle" type="button">Test</button>
+      <button class="btn btn--subtle" type="button">Reinstall</button>
+      <button class="btn btn--subtle" type="button">Delete connector</button>
+      <button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Codex">{{icon:chevron-right}}</button>
+      <span class="switch" role="switch" aria-checked="true" data-store="connector-codex" aria-label="Enabled"></span>
+    </div>
+  </div>
+  <div class="card__status is-ok">Adapter detected. Test runs an ACP initialize handshake.<br>Codex 2.12.1 is installed by Akerflux. Use Test to check the connection.</div>
+  <div class="card__lines">
+    <div class="card__line"><span class="card__label">CLI</span><i class="dot-ok"></i><span class="card__mono">/home/arcon/.local/bin/codex</span></div>
+    <div class="card__line"><span class="card__label">ACP</span><i class="dot-ok"></i><span class="card__mono">/home/arcon/.config/akerflux/managed/agents/codex/2.12.1/runtime/bin/codex-acp</span></div>
+  </div>
+  <div class="card__edit card__fields">
+    <span>Name</span><input class="input" value="Codex" aria-label="Name">
+    <span>Command</span><input class="input input--mono" value="/home/arcon/.config/akerflux/managed/agents/codex/2.12.1/runtime/bin/codex-acp" aria-label="Command">
+    <span>Arguments</span><input class="input input--mono" placeholder="Arguments" aria-label="Arguments">
+    <span>Env</span><input class="input input--mono" placeholder="KEY=value KEY2=value" aria-label="Env">
+  </div>
+</div>
+
+<div class="card expandable">
+  <div class="card__head">
+    <span class="avatar" style="--c:var(--agent-opencode)">O</span>
+    <span class="card__title">OpenCode</span>
+    <span class="badge badge--ok">Detected</span>
+    <div class="card__actions">
+      <button class="btn btn--subtle" type="button">Test</button>
+      <button class="btn btn--subtle" type="button">Reinstall</button>
+      <button class="btn btn--subtle" type="button">Delete connector</button>
+      <button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand OpenCode">{{icon:chevron-right}}</button>
+      <span class="switch" role="switch" aria-checked="true" data-store="connector-opencode" aria-label="Enabled"></span>
+    </div>
+  </div>
+  <div class="card__status is-ok">Adapter detected. Test runs an ACP initialize handshake.<br>OpenCode 1.19.6 is installed by Akerflux. The previous launch configuration is still selected.</div>
+  <div class="card__lines">
+    <div class="card__line"><span class="card__label">CLI</span><i class="dot-ok"></i><span class="card__mono">/usr/bin/opencode</span></div>
+    <div class="card__line"><span class="card__label">ACP</span><i class="dot-ok"></i><span class="card__mono">/usr/bin/opencode</span></div>
+  </div>
+  <div class="card__edit card__fields">
+    <span>Name</span><input class="input" value="OpenCode" aria-label="Name">
+    <span>Command</span><input class="input input--mono" value="/usr/bin/opencode" aria-label="Command">
+    <span>Arguments</span><input class="input input--mono" placeholder="Arguments" aria-label="Arguments">
+    <span>Env</span><input class="input input--mono" placeholder="KEY=value KEY2=value" aria-label="Env">
+  </div>
+</div>
+
+<div class="card expandable">
+  <div class="card__head">
+    <span class="avatar" style="--c:var(--agent-claude)">C</span>
+    <span class="card__title">Claude Code (Private)</span>
+    <span class="badge badge--ok">Detected</span>
+    <div class="card__actions">
+      <button class="btn btn--subtle" type="button">Test</button>
+      <button class="btn btn--subtle" type="button">Reinstall</button>
+      <button class="btn btn--subtle" type="button">Delete connector</button>
+      <button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Claude Code (Private)">{{icon:chevron-right}}</button>
+      <span class="switch" role="switch" aria-checked="true" data-store="connector-claude-code-(private)" aria-label="Enabled"></span>
+    </div>
+  </div>
+  <div class="card__status is-ok">Adapter detected. Test runs an ACP initialize handshake.<br>Claude Code 0.113.0 is installed by Akerflux. Use Test to check the connection.</div>
+  <div class="card__lines">
+    <div class="card__line"><span class="card__label">CLI</span><i class="dot-ok"></i><span class="card__mono">/home/arcon/.local/bin/claude</span></div>
+    <div class="card__line"><span class="card__label">ACP</span><i class="dot-ok"></i><span class="card__mono">/home/arcon/.config/akerflux/managed/agents/claude-code/0.113.0/claude-agent-acp</span></div>
+  </div>
+  <div class="card__edit card__fields">
+    <span>Name</span><input class="input" value="Claude Code (Private)" aria-label="Name">
+    <span>Command</span><input class="input input--mono" value="/home/arcon/.config/akerflux/managed/agents/claude-code/0.113.0/claude-agent-acp" aria-label="Command">
+    <span>Arguments</span><input class="input input--mono" placeholder="Arguments" aria-label="Arguments">
+    <span>Env</span><input class="input input--mono" placeholder="KEY=value KEY2=value" aria-label="Env">
+  </div>
+</div>
+
+<div class="card expandable">
+  <div class="card__head">
+    <span class="avatar" style="--c:var(--agent-claude)">C</span>
+    <span class="card__title">Claude Code 2</span>
+    <span class="badge badge--ok">Detected</span>
+    <div class="card__actions">
+      <button class="btn btn--subtle" type="button">Test</button>
+      <button class="btn btn--subtle" type="button">Reinstall</button>
+      <button class="btn btn--subtle" type="button">Delete connector</button>
+      <button class="icon-btn icon-btn--sm" type="button" data-expand aria-expanded="false" aria-label="Expand Claude Code 2">{{icon:chevron-right}}</button>
+      <span class="switch" role="switch" aria-checked="true" data-store="connector-claude-code-2" aria-label="Enabled"></span>
+    </div>
+  </div>
+  <div class="card__status is-ok">Adapter detected. Test runs an ACP initialize handshake.<br>Claude Code 0.113.0 is installed by Akerflux. The previous launch configuration is still selected.</div>
+  <div class="card__lines">
+    <div class="card__line"><span class="card__label">CLI</span><i class="dot-ok"></i><span class="card__mono">/home/arcon/.local/bin/claude</span></div>
+    <div class="card__line"><span class="card__label">ACP</span><i class="dot-ok"></i><span class="card__mono">/bin/bash</span></div>
+  </div>
+  <div class="card__edit card__fields">
+    <span>Name</span><input class="input" value="Claude Code 2" aria-label="Name">
+    <span>Command</span><input class="input input--mono" value="/bin/bash" aria-label="Command">
+    <span>Arguments</span><input class="input input--mono" placeholder="Arguments" aria-label="Arguments">
+    <span>Env</span><input class="input input--mono" placeholder="KEY=value KEY2=value" aria-label="Env">
+  </div>
+</div>

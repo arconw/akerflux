@@ -1,0 +1,29 @@
+<div class="dialog" id="new-thread">
+  <div class="dialog__head">
+    <span class="badge badge--accent" style="margin-top:4px">●</span>
+    <div><h3>New chat</h3><p>Choose an enabled CLI and the workspace for this chat.</p></div>
+  </div>
+  <div class="dialog__body">
+    <span class="label">CLI</span>
+    <div class="dropdown" data-dropdown>
+      <button class="dropdown__btn" type="button" data-toggle="#dd-new-cli" aria-expanded="false"><span>Claude Code (Private)</span>{{icon:chevron-down}}</button>
+      <div class="dropdown__menu" id="dd-new-cli" data-popover hidden>
+        <button class="dropdown__item is-active" type="button" data-value="claude">Claude Code (Private)</button>
+        <button class="dropdown__item" type="button" data-value="codex">Codex</button>
+        <button class="dropdown__item" type="button" data-value="opencode">OpenCode</button>
+      </div>
+    </div>
+    <span class="hint">Set a default to preselect it next time.</span>
+    <span class="label">Workspace</span>
+    <div class="row" style="flex-wrap:nowrap">
+      <span class="input input--mono" style="display:flex;align-items:center">/home/arcon/dev/akerflux</span>
+      <button class="btn" type="button">Browse…</button>
+    </div>
+  </div>
+  <div class="dialog__foot">
+    <button class="btn" type="button">Set as default</button>
+    <span style="flex:1"></span>
+    <button class="btn" type="button" data-toggle="#new-thread">Cancel</button>
+    <button class="btn btn--primary" type="button">Create</button>
+  </div>
+</div>

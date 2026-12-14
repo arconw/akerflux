@@ -1,0 +1,111 @@
+<aside class="app__right" aria-label="Right panel">
+  <div class="right-tabs" data-tabs>
+    <div class="segmented segmented--block">
+      <button type="button" data-tab="agent">Agent</button>
+      <button type="button" data-tab="git" class="is-active" data-git-tab>Git 110</button>
+      <button type="button" data-tab="terminal">Terminal</button>
+    </div>
+
+    <div class="right-pane" data-pane="agent">
+      <div class="rp-title">Claude Code (Private)</div>
+      <div class="section-label">Session configuration</div>
+      <div class="cfg">
+        <div class="cfg__row">
+          <div class="cfg__head"><span class="cfg__name">Model</span><code class="cfg__key">model</code></div>
+          <dl class="cfg__kv"><dt>ID</dt><dd><code>model</code></dd><dt>Selected</dt><dd>Haiku 5.5</dd></dl>
+          <p class="hint">AI model to use</p>
+        </div>
+        <div class="cfg__row">
+          <div class="cfg__head"><span class="cfg__name">Effort</span><code class="cfg__key">thought_level</code></div>
+          <dl class="cfg__kv"><dt>ID</dt><dd><code>effort</code></dd><dt>Selected</dt><dd>Xhigh</dd></dl>
+          <p class="hint">Available effort levels for this model</p>
+        </div>
+        <div class="cfg__row">
+          <div class="cfg__head"><span class="cfg__name">Mode</span><code class="cfg__key">mode</code></div>
+          <dl class="cfg__kv"><dt>ID</dt><dd><code>mode</code></dd><dt>Selected</dt><dd>Bypass permissions</dd></dl>
+          <p class="hint">Session permission mode</p>
+        </div>
+      </div>
+      <div class="section-label">ACP</div>
+      <dl class="kv">
+        <dt>Adapter</dt><dd>/home/arcon/.config/akerflux/managed/agents/claude-code/0.113.0/claude-agent-acp</dd>
+        <dt>Transport</dt><dd>stdio</dd>
+        <dt>Status</dt><dd><i class="dot-ok"></i>Adapter detected</dd>
+      </dl>
+      <p class="hint" style="margin-top:10px">ACP version and capabilities are unavailable in preview sessions.</p>
+      <div class="section-label">MCP</div>
+      <p class="hint">Server information requires an ACP session.</p>
+    </div>
+
+    <div class="right-pane" data-pane="git">
+      <div class="js-git">
+      <div class="git-branch">
+        <div class="dropdown" data-dropdown>
+          <button class="dropdown__btn" type="button" data-toggle="#dd-branch" aria-expanded="false">{{icon:branch}}<span>main</span>{{icon:chevron-down}}</button>
+          <div class="dropdown__menu" id="dd-branch" data-popover hidden>
+            <button class="dropdown__item is-active" type="button" data-value="main">main</button>
+          </div>
+        </div>
+        <button class="btn btn--subtle" type="button">{{icon:plus}}New branch</button>
+        <span class="hint">↓0 ↑0</span>
+        <button class="btn" type="button">{{icon:refresh}}Sync</button>
+        <button class="icon-btn icon-btn--sm" type="button" aria-label="Branch actions" data-tip="Branch actions">{{icon:more}}</button>
+      </div>
+      <div class="git-commit-head"><span class="label" style="color:var(--c-text)">Commit message</span><span class="hint">0 staged / 110 changed</span></div>
+      <div class="git-commit">
+        <div class="textarea git-commit__box">Describe your changes…</div>
+        <button class="btn" type="button">{{icon:sparkle}}Ask Agent</button>
+      </div>
+      <div class="git-commit-actions">
+        <button class="btn btn--primary" type="button">{{icon:check}}Commit (110)</button>
+        <button class="icon-btn icon-btn--sm" type="button" aria-label="Commit options">{{icon:chevron-down}}</button>
+        <span class="check" role="checkbox" aria-checked="false" aria-label="Amend"></span><span class="hint">Amend</span>
+        <span class="hint" style="margin-left:auto">Ctrl / ⌘ + Enter</span>
+      </div>
+
+      <div class="git-views" data-view-tabs>
+        <div class="segmented">
+          <button type="button" data-view="changes" class="is-active">Changes <span class="badge">110</span></button>
+          <button type="button" data-view="history">{{icon:history}}History</button>
+        </div>
+        <span class="hint" data-view-label>Working tree</span>
+      </div>
+
+      <div data-view-pane="changes">
+        <div class="group-head"><span>STAGED CHANGES</span><span class="badge">0</span></div>
+        <div class="group-head"><span>CHANGES</span><span class="badge">110</span><span class="spacer"></span><button class="btn btn--subtle" type="button" style="height:23px;font-size:11px">Stage all</button></div>
+        <div class="git-row" style="padding:0 6px 0 8px"><span class="git-row__name">subagents.md <span class="hint">.agents/skills/akerflux</span></span><span class="git-row__stat" style="color:var(--c-add-fg)">+2</span><span class="git-row__stat" style="color:var(--c-del-fg)">−1</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage file">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+        <div class="git-row" style="padding:0 6px 0 8px"><span class="git-row__name">AGENTS.md</span><span class="git-row__stat" style="color:var(--c-add-fg)">+7</span><span class="git-row__stat" style="color:var(--c-del-fg)">−0</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage file">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+        <div class="git-row" style="padding:0 6px 0 8px"><span class="git-row__name">Cargo.lock</span><span class="git-row__stat" style="color:var(--c-del-fg)">−22</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage file">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+        <div class="git-row" style="padding:0 6px 0 8px"><span class="git-row__name">Cargo.toml</span><span class="git-row__stat" style="color:var(--c-del-fg)">−1</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage file">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+        <div class="git-row" style="padding:0 6px 0 8px"><span class="git-row__name">architecture.md <span class="hint">docs</span></span><span class="git-row__stat" style="color:var(--c-add-fg)">+24</span><span class="git-row__stat" style="color:var(--c-del-fg)">−2</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage file">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+      </div>
+
+      <div data-view-pane="history" hidden>
+        <div class="history-head"><span>main · 28 commits</span><span style="flex:1"></span><button class="btn btn--subtle" type="button" style="height:25px">Select commits</button><button class="icon-btn icon-btn--sm" type="button" aria-label="History actions">{{icon:more}}</button></div>
+        <div class="commit-row is-selected"><span class="graph-dot"></span><div class="commit-row__body"><div class="commit-row__title">Voice Persistence &amp; Recording Indicator &amp; Alpha Channel - Improvements</div><div class="commit-row__meta">Arcon Engineer · HEAD → main, origin/main</div></div><span class="commit-row__date">2026-12-10</span><span class="commit-row__hash">5b65a50</span></div>
+        <div class="commit-row"><span class="graph-dot"></span><div class="commit-row__body"><div class="commit-row__title">Terminal &amp; Voice Input &amp; Pixel Indicators &amp; Fedora Connector Fix - Improvements</div><div class="commit-row__meta">Arcon Engineer</div></div><span class="commit-row__date">2026-12-08</span><span class="commit-row__hash">99441db</span></div>
+        <div class="commit-row"><span class="graph-dot"></span><div class="commit-row__body"><div class="commit-row__title">Subagent Sidebar &amp; Workspace Relocation &amp; Emoji &amp; Compact - Improvements</div><div class="commit-row__meta">Arcon Engineer</div></div><span class="commit-row__date">2026-12-07</span><span class="commit-row__hash">e853f71</span></div>
+        <div class="commit-row"><span class="graph-dot"></span><div class="commit-row__body"><div class="commit-row__title">Improve ACP connection</div><div class="commit-row__meta">Arcon Engineer</div></div><span class="commit-row__date">2026-12-05</span><span class="commit-row__hash">2a5a2dc</span></div>
+        <div class="commit-detail">
+          <div class="commit-detail__title">Voice Persistence &amp; Recording Indicator &amp; Alpha Channel - Improvements</div>
+          <div class="commit-detail__meta">5b65a50 · Arcon Engineer · 2026-12-10</div>
+          <div class="row"><button class="btn btn--primary" type="button" style="height:25px;font-size:11px">View changes</button><button class="btn btn--subtle" type="button" style="height:25px;font-size:11px">Revert</button><button class="btn btn--subtle" type="button" style="height:25px;font-size:11px">Cherry-pick</button><span style="flex:1"></span><button class="icon-btn icon-btn--sm" type="button" aria-label="Copy hash">{{icon:copy}}</button></div>
+        </div>
+      </div>
+
+      </div>
+      <!-- Git Manager off: the second tab shows File Diff instead of Git (ui/app.slint diff-tab-label). -->
+      <div class="js-diff" hidden>
+        <!-- @include partials/app/diff-pane.html -->
+      </div>
+    </div>
+
+    <div class="right-pane" data-pane="terminal">
+      <div class="term term--prompt">
+        <div><span class="blue">~/dev/akerflux (main)</span></div>
+        <div>$ <span class="term__cursor"></span></div>
+      </div>
+    </div>
+  </div>
+</aside>

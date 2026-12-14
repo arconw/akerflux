@@ -176,6 +176,16 @@ fn thread_row(thread: &crate::domain::Thread, state: &str, agent_name: &str) -> 
         subagent: thread.subagent.is_some(),
         has_active_subagents: false,
         subagents_running: false,
+        stopped_by: thread
+            .subagent
+            .as_ref()
+            .and_then(|subagent| subagent.stopped_by)
+            .map(|by| match by {
+                crate::domain::StoppedBy::User => "user",
+                crate::domain::StoppedBy::Agent => "agent",
+            })
+            .unwrap_or_default()
+            .into(),
         workspace_editable: thread.subagent.is_none() && thread.active_segment.is_none(),
         state: state.into(),
     }
@@ -460,17 +470,6 @@ fn save_if_dirty(controller: &Shared<Controller>) -> Result<bool, crate::store::
 
 fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     view.git.sync(ui, controller);
-    let active_parents = controller
-        .threads()
-        .iter()
-        .filter_map(|thread| {
-            thread
-                .subagent
-                .as_ref()
-                .filter(|child| !child.stopped)
-                .map(|child| child.parent)
-        })
-        .collect::<HashSet<_>>();
     let running_parents = controller
         .threads()
         .iter()
@@ -491,7 +490,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
                 controller.thread_state(thread.id),
                 controller.agent_settings().name(thread.agent),
             );
-            row.has_active_subagents = active_parents.contains(&thread.id);
+            row.has_active_subagents = running_parents.contains(&thread.id);
             row.subagents_running = running_parents.contains(&thread.id);
             row
         })
@@ -2152,33 +2151,43 @@ impl AppBridge {
         }
         {
             let (weak, view) = (ui.as_weak(), view.clone());
-            ui.on_terminal_mouse_pressed(move |_button, x, y, shift, control, alt| {
-                if weak.upgrade().is_none() {
+            ui.on_terminal_mouse_pressed(move |button, x, y, shift, control, alt| {
+                let Some(ui) = weak.upgrade() else {
                     return;
-                }
+                };
                 let modifiers = terminal::KeyModifiers {
                     control,
                     shift,
                     alt,
                     meta: false,
                 };
-                view.borrow_mut().terminal.mouse_pressed(x, y, modifiers);
+                let button = u8::try_from(button).unwrap_or(0);
+                view.borrow_mut()
+                    .terminal
+                    .mouse_pressed(&ui, button, x, y, modifiers);
             });
         }
         {
             let (weak, view) = (ui.as_weak(), view.clone());
-            ui.on_terminal_mouse_moved(move |x, y| {
+            ui.on_terminal_mouse_moved(move |x, y, shift, control, alt| {
                 if weak.upgrade().is_some() {
-                    view.borrow_mut().terminal.mouse_moved(x, y);
+                    let modifiers = terminal::KeyModifiers {
+                        control,
+                        shift,
+                        alt,
+                        meta: false,
+                    };
+                    view.borrow_mut().terminal.mouse_moved(x, y, modifiers);
                 }
             });
         }
         {
             let (weak, view) = (ui.as_weak(), view.clone());
-            ui.on_terminal_mouse_released(move |_x, _y| {
-                if weak.upgrade().is_some() {
-                    view.borrow_mut().terminal.mouse_released();
-                }
+            ui.on_terminal_mouse_released(move |_x, _y, _shift, _control, _alt| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                view.borrow_mut().terminal.mouse_released(&ui);
             });
         }
         {
@@ -2191,9 +2200,15 @@ impl AppBridge {
         }
         {
             let (weak, view) = (ui.as_weak(), view.clone());
-            ui.on_terminal_wheel(move |_x, _y, delta| {
+            ui.on_terminal_wheel(move |x, y, delta, shift, control, alt| {
                 if weak.upgrade().is_some() {
-                    view.borrow_mut().terminal.wheel(delta);
+                    let modifiers = terminal::KeyModifiers {
+                        control,
+                        shift,
+                        alt,
+                        meta: false,
+                    };
+                    view.borrow_mut().terminal.wheel(x, y, delta, modifiers);
                 }
             });
         }

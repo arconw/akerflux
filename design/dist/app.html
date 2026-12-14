@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>App · Akerflux design</title>
+<link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="index.html">Overview</a><a href="colors.html">Colors</a><a href="typography.html">Typography</a><a href="components.html">Components</a><a href="app.html" class="is-active" aria-current="page">App</a><a href="settings.html">Settings</a><a href="dialogs.html">Dialogs</a></div><div class="design-nav__group"><span class="design-nav__label">Issues</span><a href="issues/issue-4-child-stop.html">#4 Stop a child and notify the parent</a><a href="issues/issue-12-git-file-diff.html">#12 Git and File Diff tabs</a><a href="issues/issue-16-chat-scripts.html">#16 Chat scripts</a><a href="issues/issue-18-stop-menu.html">#18 Stop all in a parent chat</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>App</h1></header>
+    <p class="lead">The main window as it is now. Click a thread to switch the header, toggle the right panel, and open the expandable thinking and tool blocks. The Git tab label follows the Git Manager switch in Settings → General.</p>
+
+<div class="block">
+  <div class="app-scroll">
+  <div class="app">
+    <aside class="app__sidebar" aria-label="Threads">
+  <div class="sb-head">
+    <span>Threads</span>
+    <span class="row">
+      <button class="icon-btn icon-btn--sm" type="button" aria-label="Import sessions"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg></button>
+      <button class="icon-btn icon-btn--sm" type="button" aria-label="New thread" data-toggle="#new-thread"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>
+    </span>
+  </div>
+  <div class="sb-search">
+    <div class="input" style="display:flex;align-items:center;gap:6px;color:var(--c-faint)"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><span>Search threads</span></div>
+    <button class="icon-btn" type="button" aria-label="Group and sort"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button>
+  </div>
+  <div class="sb-scroll">
+    <div class="sb-group" data-collapse-target="#grp-arcon" aria-expanded="true">
+      <span class="sb-group__name">arcon</span><span class="sb-group__path">/home/arcon</span>
+    </div>
+    <div class="sb-children" id="grp-arcon">
+      <div class="sb-row" data-thread data-title="Luna (Chat/Data)" data-path="/home/arcon" data-agent="Codex" data-color="var(--agent-codex)">
+        <span class="avatar" style="--c:var(--agent-codex)">C</span>
+        <div class="sb-row__body"><div class="sb-row__title">Luna (Chat/Data)</div><div class="sb-row__meta">Codex</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></span>
+      </div>
+      <div class="sb-row" data-thread data-title="Sol (Chat/Data/System)" data-path="/home/arcon" data-agent="Codex" data-color="var(--agent-codex)">
+        <span class="avatar" style="--c:var(--agent-codex)">C</span>
+        <div class="sb-row__body"><div class="sb-row__title">Sol (Chat/Data/System)</div><div class="sb-row__meta">Codex</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></span>
+      </div>
+    </div>
+
+    <div class="sb-group" data-collapse-target="#grp-ak" aria-expanded="true">
+      <span class="sb-group__name">akerflux</span><span class="sb-group__path">/home/arcon/dev/akerflux</span>
+    </div>
+    <div class="sb-children" id="grp-ak">
+      <div class="sb-row is-selected" data-thread data-title="Design" data-path="/home/arcon/dev/akerflux" data-agent="Claude Code (Private)" data-color="var(--agent-claude)">
+        <span class="avatar" style="--c:var(--agent-claude)">C</span>
+        <div class="sb-row__body"><div class="sb-row__title">Design</div><div class="sb-row__meta">Claude Code (Private)</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></span>
+      </div>
+      <div class="sb-row" data-thread data-title="Orchestrator Akerflux" data-path="/home/arcon/dev/akerflux" data-agent="OpenCode" data-color="var(--agent-opencode)">
+        <span class="avatar" style="--c:var(--agent-opencode)">O</span>
+        <div class="sb-row__body"><div class="sb-row__title">Orchestrator Akerflux</div><div class="sb-row__meta">OpenCode</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></span>
+      </div>
+      <div class="sb-family">
+        <button class="pill" type="button" data-collapse-target="#fam-ak" aria-expanded="true">2 subagents <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+      </div>
+      <div class="sb-children" id="fam-ak">
+        <div class="sb-row sb-row--sub" data-thread data-title="Git Manager (DeepSeek 1…)" data-path="/home/arcon/dev/akerflux" data-agent="OpenCode" data-color="var(--agent-opencode)">
+          <span class="avatar" style="--c:var(--agent-opencode)">O</span>
+          <div class="sb-row__body"><div class="sb-row__title">Git Manager (DeepSeek 1…)</div><div class="sb-row__meta">Idle</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></span>
+        </div>
+        <div class="sb-row sb-row--sub" data-thread data-title="Architect (Codex 6.2 Sol)" data-path="/home/arcon/dev/akerflux" data-agent="Codex" data-color="var(--agent-codex)">
+          <span class="avatar" style="--c:var(--agent-codex)">C</span>
+          <div class="sb-row__body"><div class="sb-row__title">Architect (Codex 6.2 Sol)</div><div class="sb-row__meta">Idle</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="sb-group" data-collapse-target="#grp-cry" aria-expanded="true">
+      <span class="sb-group__name">cryoping</span><span class="sb-group__path">/home/arcon/dev/cryoping</span>
+    </div>
+    <div class="sb-children" id="grp-cry">
+      <div class="sb-row" data-thread data-title="Orchestrator Cryonet" data-path="/home/arcon/dev/cryoping" data-agent="OpenCode" data-color="var(--agent-opencode)">
+        <span class="avatar" style="--c:var(--agent-opencode)">O</span>
+        <div class="sb-row__body"><div class="sb-row__title">Orchestrator Cryonet</div><div class="sb-row__meta">OpenCode</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></span>
+      </div>
+      <div class="sb-family">
+        <button class="pill" type="button" data-collapse-target="#fam-cry" aria-expanded="true">3 subagents <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+      </div>
+      <div class="sb-children" id="fam-cry">
+        <div class="sb-row sb-row--sub" data-thread data-title="Architect Claude 2" data-path="/home/arcon/dev/cryoping" data-agent="Claude Code" data-color="var(--agent-claude)">
+          <span class="avatar" style="--c:var(--agent-claude)">C</span>
+          <div class="sb-row__body"><div class="sb-row__title">Architect Claude 2</div><div class="sb-row__meta is-run">Running…</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></span>
+          <span class="orbit-loader" style="--tint:var(--agent-claude)"><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i></span>
+        </div>
+        <div class="sb-row sb-row--sub" data-thread data-title="Dev B1 (Luna)" data-path="/home/arcon/dev/cryoping" data-agent="Codex" data-color="var(--agent-codex)">
+          <span class="avatar" style="--c:var(--agent-codex)">C</span>
+          <div class="sb-row__body"><div class="sb-row__title">Dev B1 (Luna)</div><div class="sb-row__meta">Idle</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></span>
+        </div>
+        <div class="sb-row sb-row--sub" data-thread data-title="Dev R4a (Haiku)" data-path="/home/arcon/dev/cryoping" data-agent="Claude Code" data-color="var(--agent-claude)">
+          <span class="avatar" style="--c:var(--agent-claude)">C</span>
+          <div class="sb-row__body"><div class="sb-row__title">Dev R4a (Haiku)</div><div class="sb-row__meta">Idle</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="sb-foot">
+    <a class="btn btn--subtle" href="settings.html"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg>Settings</a>
+  </div>
+</aside>
+
+    <section class="app__main" aria-label="Chat">
+      <header class="chat-head">
+  <span class="chat-head__title">Design</span>
+  <span class="chat-head__path"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span>/home/arcon/dev/akerflux</span></span>
+  <span class="badge badge--agent" data-agent-badge style="--c:var(--agent-claude)">Claude Code (Private)</span>
+  <span class="chat-head__spacer"></span>
+  <button class="btn btn--subtle" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-12 3-12 8"/></svg>Fork</button>
+  <button class="btn btn--subtle" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>Compact</button>
+  <button class="icon-btn is-active" type="button" data-panel-toggle aria-label="Toggle right panel" data-tip-below="Toggle right panel"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
+</header>
+
+      <div class="transcript-wrap" data-transcript>
+  <div class="transcript" data-scroll>
+    <div class="transcript__inner">
+      <div class="msg-row">
+        <span class="msg-check check" role="checkbox" aria-checked="false" aria-label="Select message"></span>
+        <div class="msg-row__body"><div class="msg-user">Make the stop control a small button with a popup.</div></div>
+      </div>
+      <div class="msg-row">
+        <span class="msg-check check" role="checkbox" aria-checked="false" aria-label="Select message"></span>
+        <div class="msg-row__body msg-agent"><p>One small button left of the right panel toggle. It opens a popup with <code>Stop</code> and <code>Stop all</code>.</p></div>
+      </div>
+      <div class="msg-row">
+        <span class="msg-check check" role="checkbox" aria-checked="false" aria-label="Select message"></span>
+        <div class="msg-row__body expandable msg-thinking">
+          <button class="thinking__head" type="button" data-expand aria-expanded="false"><span class="chev-closed"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span><span class="chev-open"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2z"/></svg><span>Thinking</span></button>
+          <div class="msg-thinking__text">Compare the stop states of the parent and its children. Stop cancels only the parent turn. Stop all stops running direct children and leaves their sessions resumable. Both need the same visual language as the header buttons, so the popup should reuse the menu styles from the components page.</div>
+          <button class="show-more" type="button" data-expand aria-expanded="false">Show 11 more lines<svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button>
+        </div>
+      </div>
+      <div class="msg-row">
+        <span class="msg-check check" role="checkbox" aria-checked="false" aria-label="Select message"></span>
+        <div class="msg-row__body expandable tool">
+          <button class="tool__head" type="button" data-expand aria-expanded="false"><span class="chev-closed"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span><span class="chev-open"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l4 4-4 4M12 17h7"/></svg><span class="tool__cmd">mv .ctx/subagent-stop.html .ctx/akerflux-ui.html</span><span class="badge badge--ok">done</span></button>
+          <div class="tool__body"><div class="tool__code">mv .ctx/subagent-stop.html .ctx/akerflux-ui.html</div><div class="tool__out">Renamed. No other references.
+Checked with grep across docs and .agents.</div><button class="show-more" type="button" data-expand aria-expanded="false">Show 2 more lines<svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div>
+        </div>
+      </div>
+      <div class="msg-row">
+        <span class="msg-check check" role="checkbox" aria-checked="false" aria-label="Select message"></span>
+        <div class="msg-row__body expandable tool">
+          <div class="tool__head"><span class="chev-closed"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l4 4-4 4M12 17h7"/></svg><span class="tool__cmd">cargo test --lib</span><span class="badge badge--warn">running</span><span class="dot-loader" style="--tint:var(--c-accent)"><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i></span></div>
+        </div>
+      </div>
+      <div class="msg-row">
+        <span class="msg-check check" role="checkbox" aria-checked="false" aria-label="Select message"></span>
+        <div class="msg-row__body msg-agent"><p>Done. The stop menu is ready for review in the Issues section.</p></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="sel-controls" aria-label="Message selection">
+    <button class="sel-btn" type="button" data-sel-start data-tip-left="Select" aria-label="Select"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg></button>
+    <button class="sel-btn sel-only" type="button" data-sel-cancel data-tip-left="Cancel" aria-label="Cancel"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <button class="sel-btn sel-only" type="button" data-sel-copy-chat data-tip-left="Copy chat" aria-label="Copy chat"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></svg></button>
+    <button class="sel-btn sel-only sel-need" type="button" data-sel-copy data-tip-left="Copy selected" aria-label="Copy selected"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></svg></button>
+    <button class="sel-btn sel-only sel-need" type="button" data-sel-quote data-tip-left="Quote" aria-label="Quote"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4z"/></svg></button>
+  </div>
+
+  <button class="scroll-bottom" type="button" data-tip-left="Scroll to bottom" aria-label="Scroll to bottom" data-scroll-bottom><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12l7 7 7-7"/></svg></button>
+</div>
+
+      <div class="composer-area">
+  <div class="usage-row"><span class="usage">583930 / 1000000 tokens</span></div>
+  <div class="voice-error" data-voice-error hidden title="Click to dismiss">No speech was recognized.</div>
+  <div class="composer">
+    <div class="composer__input">Ask Claude Code (Private) anything… (Enter to send, Shift+Enter for newline)</div>
+    <div class="composer__bar">
+      <button class="icon-btn" type="button" aria-label="Attach file" data-tip="Attach file"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="m21 11.5-8.8 8.8a5.5 5.5 0 0 1-7.8-7.8L14 3a3.5 3.5 0 0 1 4.9 5l-9.6 9.5a1.5 1.5 0 0 1-2.1-2.1l8.8-8.8"/>
+</svg></button>
+      <span class="hint">Model</span>
+      <div class="dropdown" data-dropdown>
+        <button class="dropdown__btn" type="button" data-toggle="#dd-model" aria-expanded="false"><span>Haiku 5.5</span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+        <div class="dropdown__menu" id="dd-model" data-popover hidden>
+          <button class="dropdown__item" type="button" data-value="default">Default (recommended)</button>
+          <button class="dropdown__item" type="button" data-value="opus-5-5">Opus 5.5</button>
+          <button class="dropdown__item" type="button" data-value="sonnet-5-5">Sonnet 5.5</button>
+          <button class="dropdown__item" type="button" data-value="fable-5-2">Fable 5.2</button>
+          <button class="dropdown__item is-active" type="button" data-value="haiku-5-5">Haiku 5.5</button>
+          <button class="dropdown__item" type="button" data-value="haiku-4-5">Haiku 4.5</button>
+        </div>
+      </div>
+      <span class="hint">Effort</span>
+      <div class="dropdown" data-dropdown>
+        <button class="dropdown__btn" type="button" data-toggle="#dd-effort" aria-expanded="false"><span>Xhigh</span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+        <div class="dropdown__menu" id="dd-effort" data-popover hidden>
+          <button class="dropdown__item is-active" type="button" data-value="xhigh">Xhigh</button>
+        </div>
+      </div>
+      <span class="hint"><span class="mode-dot"></span>Mode</span>
+      <div class="dropdown" data-dropdown>
+        <button class="dropdown__btn" type="button" data-toggle="#dd-mode" aria-expanded="false"><span>Bypass permissions</span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+        <div class="dropdown__menu" id="dd-mode" data-popover hidden>
+          <button class="dropdown__item is-active" type="button" data-value="bypass">Bypass permissions</button>
+        </div>
+      </div>
+      <span class="composer__spacer"></span>
+      <span class="rec" data-rec hidden data-tip="Stop dictation (Esc cancels)"><span class="rec__dot"></span><span data-rec-time>0:00</span></span>
+      <button class="icon-btn" type="button" data-mic aria-label="Dictate a message" data-tip="Dictate a message"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="9" y="2" width="6" height="12" rx="3"/>
+  <path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4M8 22h8"/>
+</svg></button>
+      <button class="composer__send" type="button" aria-label="Send" data-tip="Send"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+    </div>
+  </div>
+</div>
+
+    </section>
+    <aside class="app__right" aria-label="Right panel">
+  <div class="right-tabs" data-tabs>
+    <div class="segmented segmented--block">
+      <button type="button" data-tab="agent">Agent</button>
+      <button type="button" data-tab="git" class="is-active" data-git-tab>Git 110</button>
+      <button type="button" data-tab="terminal">Terminal</button>
+    </div>
+
+    <div class="right-pane" data-pane="agent">
+      <div class="rp-title">Claude Code (Private)</div>
+      <div class="section-label">Session configuration</div>
+      <div class="cfg">
+        <div class="cfg__row">
+          <div class="cfg__head"><span class="cfg__name">Model</span><code class="cfg__key">model</code></div>
+          <dl class="cfg__kv"><dt>ID</dt><dd><code>model</code></dd><dt>Selected</dt><dd>Haiku 5.5</dd></dl>
+          <p class="hint">AI model to use</p>
+        </div>
+        <div class="cfg__row">
+          <div class="cfg__head"><span class="cfg__name">Effort</span><code class="cfg__key">thought_level</code></div>
+          <dl class="cfg__kv"><dt>ID</dt><dd><code>effort</code></dd><dt>Selected</dt><dd>Xhigh</dd></dl>
+          <p class="hint">Available effort levels for this model</p>
+        </div>
+        <div class="cfg__row">
+          <div class="cfg__head"><span class="cfg__name">Mode</span><code class="cfg__key">mode</code></div>
+          <dl class="cfg__kv"><dt>ID</dt><dd><code>mode</code></dd><dt>Selected</dt><dd>Bypass permissions</dd></dl>
+          <p class="hint">Session permission mode</p>
+        </div>
+      </div>
+      <div class="section-label">ACP</div>
+      <dl class="kv">
+        <dt>Adapter</dt><dd>/home/arcon/.config/akerflux/managed/agents/claude-code/0.113.0/claude-agent-acp</dd>
+        <dt>Transport</dt><dd>stdio</dd>
+        <dt>Status</dt><dd><i class="dot-ok"></i>Adapter detected</dd>
+      </dl>
+      <p class="hint" style="margin-top:10px">ACP version and capabilities are unavailable in preview sessions.</p>
+      <div class="section-label">MCP</div>
+      <p class="hint">Server information requires an ACP session.</p>
+    </div>
+
+    <div class="right-pane" data-pane="git">
+      <div class="js-git">
+      <div class="git-branch">
+        <div class="dropdown" data-dropdown>
+          <button class="dropdown__btn" type="button" data-toggle="#dd-branch" aria-expanded="false"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3v12a3 3 0 0 0 3 3h6M6 9h6a3 3 0 0 0 3-3V4"/><circle cx="6" cy="3" r="2"/><circle cx="15" cy="3" r="2"/><circle cx="17" cy="18" r="2"/></svg><span>main</span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+          <div class="dropdown__menu" id="dd-branch" data-popover hidden>
+            <button class="dropdown__item is-active" type="button" data-value="main">main</button>
+          </div>
+        </div>
+        <button class="btn btn--subtle" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>New branch</button>
+        <span class="hint">↓0 ↑0</span>
+        <button class="btn" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8M4 4v4h4M4 13a8 8 0 0 0 14.5 4.5L20 16M20 20v-4h-4"/></svg>Sync</button>
+        <button class="icon-btn icon-btn--sm" type="button" aria-label="Branch actions" data-tip="Branch actions"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button>
+      </div>
+      <div class="git-commit-head"><span class="label" style="color:var(--c-text)">Commit message</span><span class="hint">0 staged / 110 changed</span></div>
+      <div class="git-commit">
+        <div class="textarea git-commit__box">Describe your changes…</div>
+        <button class="btn" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2z"/></svg>Ask Agent</button>
+      </div>
+      <div class="git-commit-actions">
+        <button class="btn btn--primary" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg>Commit (110)</button>
+        <button class="icon-btn icon-btn--sm" type="button" aria-label="Commit options"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+        <span class="check" role="checkbox" aria-checked="false" aria-label="Amend"></span><span class="hint">Amend</span>
+        <span class="hint" style="margin-left:auto">Ctrl / ⌘ + Enter</span>
+      </div>
+
+      <div class="git-views" data-view-tabs>
+        <div class="segmented">
+          <button type="button" data-view="changes" class="is-active">Changes <span class="badge">110</span></button>
+          <button type="button" data-view="history"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 1 3 6.7M3 5v7h7M12 7v5l3 2"/></svg>History</button>
+        </div>
+        <span class="hint" data-view-label>Working tree</span>
+      </div>
+
+      <div data-view-pane="changes">
+        <div class="group-head"><span>STAGED CHANGES</span><span class="badge">0</span></div>
+        <div class="group-head"><span>CHANGES</span><span class="badge">110</span><span class="spacer"></span><button class="btn btn--subtle" type="button" style="height:23px;font-size:11px">Stage all</button></div>
+        <div class="git-row" style="padding:0 6px 0 8px"><span class="git-row__name">subagents.md <span class="hint">.agents/skills/akerflux</span></span><span class="git-row__stat" style="color:var(--c-add-fg)">+2</span><span class="git-row__stat" style="color:var(--c-del-fg)">−1</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage file"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button></div>
+        <div class="git-row" style="padding:0 6px 0 8px"><span class="git-row__name">AGENTS.md</span><span class="git-row__stat" style="color:var(--c-add-fg)">+7</span><span class="git-row__stat" style="color:var(--c-del-fg)">−0</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage file"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button></div>
+        <div class="git-row" style="padding:0 6px 0 8px"><span class="git-row__name">Cargo.lock</span><span class="git-row__stat" style="color:var(--c-del-fg)">−22</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage file"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button></div>
+        <div class="git-row" style="padding:0 6px 0 8px"><span class="git-row__name">Cargo.toml</span><span class="git-row__stat" style="color:var(--c-del-fg)">−1</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage file"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button></div>
+        <div class="git-row" style="padding:0 6px 0 8px"><span class="git-row__name">architecture.md <span class="hint">docs</span></span><span class="git-row__stat" style="color:var(--c-add-fg)">+24</span><span class="git-row__stat" style="color:var(--c-del-fg)">−2</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage file"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button></div>
+      </div>
+
+      <div data-view-pane="history" hidden>
+        <div class="history-head"><span>main · 28 commits</span><span style="flex:1"></span><button class="btn btn--subtle" type="button" style="height:25px">Select commits</button><button class="icon-btn icon-btn--sm" type="button" aria-label="History actions"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button></div>
+        <div class="commit-row is-selected"><span class="graph-dot"></span><div class="commit-row__body"><div class="commit-row__title">Voice Persistence &amp; Recording Indicator &amp; Alpha Channel - Improvements</div><div class="commit-row__meta">Arcon Engineer · HEAD → main, origin/main</div></div><span class="commit-row__date">2026-12-10</span><span class="commit-row__hash">5b65a50</span></div>
+        <div class="commit-row"><span class="graph-dot"></span><div class="commit-row__body"><div class="commit-row__title">Terminal &amp; Voice Input &amp; Pixel Indicators &amp; Fedora Connector Fix - Improvements</div><div class="commit-row__meta">Arcon Engineer</div></div><span class="commit-row__date">2026-12-08</span><span class="commit-row__hash">99441db</span></div>
+        <div class="commit-row"><span class="graph-dot"></span><div class="commit-row__body"><div class="commit-row__title">Subagent Sidebar &amp; Workspace Relocation &amp; Emoji &amp; Compact - Improvements</div><div class="commit-row__meta">Arcon Engineer</div></div><span class="commit-row__date">2026-12-07</span><span class="commit-row__hash">e853f71</span></div>
+        <div class="commit-row"><span class="graph-dot"></span><div class="commit-row__body"><div class="commit-row__title">Improve ACP connection</div><div class="commit-row__meta">Arcon Engineer</div></div><span class="commit-row__date">2026-12-05</span><span class="commit-row__hash">2a5a2dc</span></div>
+        <div class="commit-detail">
+          <div class="commit-detail__title">Voice Persistence &amp; Recording Indicator &amp; Alpha Channel - Improvements</div>
+          <div class="commit-detail__meta">5b65a50 · Arcon Engineer · 2026-12-10</div>
+          <div class="row"><button class="btn btn--primary" type="button" style="height:25px;font-size:11px">View changes</button><button class="btn btn--subtle" type="button" style="height:25px;font-size:11px">Revert</button><button class="btn btn--subtle" type="button" style="height:25px;font-size:11px">Cherry-pick</button><span style="flex:1"></span><button class="icon-btn icon-btn--sm" type="button" aria-label="Copy hash"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></svg></button></div>
+        </div>
+      </div>
+
+      </div>
+      <!-- Git Manager off: the second tab shows File Diff instead of Git (ui/app.slint diff-tab-label). -->
+      <div class="js-diff" hidden>
+        <div class="diff-pane">
+  <div class="diff-pane-head"><span class="diff-pane-head__title">Changes</span><span class="diff-pane-head__meta">110 files</span><span class="diff-pane-head__branch">main</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Refresh"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8M4 4v4h4M4 13a8 8 0 0 0 14.5 4.5L20 16M20 20v-4h-4"/></svg></button></div>
+  <div class="diff-file expandable is-open">
+    <div class="diff-file__head">
+      <button class="diff-file__toggle" type="button" data-expand aria-expanded="true" aria-label="Collapse subagents.md"><span class="chev-open"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></span><span class="chev-closed"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name">.agents/skills/akerflux/subagents.md</span></button>
+      <button class="ask-btn" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4z"/></svg>Ask</button>
+      <span class="git-file__stat" style="color:var(--c-add-fg)">+2</span><span class="git-file__stat" style="color:var(--c-del-fg)">−1</span>
+    </div>
+    <div class="dl dl--hunk"><span class="dl__gutter"></span><span class="dl__gutter"></span><span class="dl__marker"></span><span class="dl__code">@@ -6,6 +6,7 @@ Use this workflow only when the user asks for subagents</span></div>
+    <div class="dl"><span class="dl__gutter">6</span><span class="dl__gutter">6</span><span class="dl__marker"></span><span class="dl__code"></span></div>
+    <div class="dl"><span class="dl__gutter">7</span><span class="dl__gutter">7</span><span class="dl__marker"></span><span class="dl__code">- Spawn: `akerflux --json subagents create`.</span></div>
+    <div class="dl"><span class="dl__gutter">8</span><span class="dl__gutter">8</span><span class="dl__marker"></span><span class="dl__code">- Delegate: `akerflux --json subagents send`.</span></div>
+    <div class="dl dl--add"><span class="dl__gutter"></span><span class="dl__gutter">9</span><span class="dl__marker">+</span><span class="dl__code">- Stop: `akerflux --json subagents stop THREAD_ID` cancels one child’s turn.</span><button class="dl__ask" type="button" aria-label="Ask about line 9"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4z"/></svg></button></div>
+    <div class="dl"><span class="dl__gutter">9</span><span class="dl__gutter">10</span><span class="dl__marker"></span><span class="dl__code">- Wait/subscribe: each finished child turn wakes you with a host update.</span></div>
+  </div>
+  <div class="diff-file expandable">
+    <div class="diff-file__head">
+      <button class="diff-file__toggle" type="button" data-expand aria-expanded="false" aria-label="Expand AGENTS.md"><span class="chev-open"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></span><span class="chev-closed"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name">AGENTS.md</span></button>
+      <button class="ask-btn" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4z"/></svg>Ask</button>
+      <span class="git-file__stat" style="color:var(--c-add-fg)">+7</span><span class="git-file__stat" style="color:var(--c-del-fg)">−0</span>
+    </div>
+    <div class="dl"><span class="dl__gutter">1</span><span class="dl__gutter">1</span><span class="dl__marker"></span><span class="dl__code"># Agent Rules</span></div>
+  </div>
+</div>
+
+      </div>
+    </div>
+
+    <div class="right-pane" data-pane="terminal">
+      <div class="term term--prompt">
+        <div><span class="blue">~/dev/akerflux (main)</span></div>
+        <div>$ <span class="term__cursor"></span></div>
+      </div>
+    </div>
+  </div>
+</aside>
+
+  </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>New thread dialog</h2>
+  <div class="specimen">
+    <div class="dialog" id="new-thread">
+  <div class="dialog__head">
+    <span class="badge badge--accent" style="margin-top:4px">●</span>
+    <div><h3>New chat</h3><p>Choose an enabled CLI and the workspace for this chat.</p></div>
+  </div>
+  <div class="dialog__body">
+    <span class="label">CLI</span>
+    <div class="dropdown" data-dropdown>
+      <button class="dropdown__btn" type="button" data-toggle="#dd-new-cli" aria-expanded="false"><span>Claude Code (Private)</span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+      <div class="dropdown__menu" id="dd-new-cli" data-popover hidden>
+        <button class="dropdown__item is-active" type="button" data-value="claude">Claude Code (Private)</button>
+        <button class="dropdown__item" type="button" data-value="codex">Codex</button>
+        <button class="dropdown__item" type="button" data-value="opencode">OpenCode</button>
+      </div>
+    </div>
+    <span class="hint">Set a default to preselect it next time.</span>
+    <span class="label">Workspace</span>
+    <div class="row" style="flex-wrap:nowrap">
+      <span class="input input--mono" style="display:flex;align-items:center">/home/arcon/dev/akerflux</span>
+      <button class="btn" type="button">Browse…</button>
+    </div>
+  </div>
+  <div class="dialog__foot">
+    <button class="btn" type="button">Set as default</button>
+    <span style="flex:1"></span>
+    <button class="btn" type="button" data-toggle="#new-thread">Cancel</button>
+    <button class="btn btn--primary" type="button">Create</button>
+  </div>
+</div>
+
+  </div>
+</div>
+
+  </main>
+</div>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

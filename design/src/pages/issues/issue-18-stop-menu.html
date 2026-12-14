@@ -1,0 +1,99 @@
+<!-- @title: #18 Stop all in a parent chat -->
+<p class="lead">The header keeps one control: an action button left of the right-panel toggle. The stop button becomes this action button. Its menu holds Fork, Compact, Stop and Stop all. <b>Stop</b> ends this chat’s turn. <b>Stop all</b> ends running direct subagents. The live mock below follows the rules from the issue.</p>
+
+<div class="block">
+  <h2>What changes</h2>
+  <table class="table">
+    <tr><th>Element</th><th>Now</th><th>Proposed</th><th>Source</th></tr>
+    <tr><td>Fork and Compact</td><td>Text buttons in the header</td><td>Menu items. Compact keeps its disabled reason.</td><td class="source">ui/chat.slint:429, 438</td></tr>
+    <tr><td>Stop subagents</td><td>Icon-only, only while the parent is idle</td><td>Replaced by the action button. Stop all is a menu item.</td><td class="source">ui/chat.slint:444</td></tr>
+    <tr><td>Stop (this chat’s turn)</td><td>Composer square only</td><td>Menu item, shown while the parent runs. Cancels only the parent turn. Children keep running.</td><td class="source">ui/chat.slint:1164</td></tr>
+    <tr><td>Stop all</td><td>—</td><td>Menu item. Enabled with at least one running direct child. Stops those children only. Idle, cancelling and deeper descendants stay as they are.</td><td class="source">issue #18</td></tr>
+    <tr><td>Compact disabled reason</td><td>Tooltip on the Compact button</td><td>Shown under the Compact item while it is disabled. Example: “Wait for the active turn to finish or stop it before compacting.”</td><td class="source">ui/chat.slint:440, src/app/controller.rs</td></tr>
+  </table>
+  <p class="hint" style="margin-top:8px">Child chats do not get this menu: Fork and Compact are hidden for subagents today, and their Stop stays a labeled button (issue #4).</p>
+</div>
+
+<div class="block">
+  <h2>Actions menu · live mock</h2>
+  <div class="frame frame--open" data-stop-menu>
+    <div class="frame__head">
+      <span class="chat-head__title" style="font-size:13px">Orchestrator Akerflux</span>
+      <span class="badge badge--agent" style="--c:var(--agent-opencode)">OpenCode</span>
+      <span class="badge badge--ok" data-running-badge>● running</span>
+      <span class="hint" data-parent-status>Running…</span>
+      <span style="flex:1"></span>
+      <span style="position:relative;display:inline-flex">
+        <button class="icon-btn" type="button" data-actions-btn data-toggle="#actions-menu" aria-expanded="false" aria-label="Actions">{{icon:more}}</button>
+        <div class="menu" id="actions-menu" data-popover hidden style="top:34px;right:0">
+          <button class="menu-item" type="button" data-action="fork" data-close>{{icon:fork}}<span><strong>Fork</strong><small>Start a new chat from this point.</small></span></button>
+          <button class="menu-item" type="button" data-item="compact" data-action="compact" data-close>{{icon:compact}}<span><strong>Compact</strong><small data-item-hint="compact">Compact the conversation context.</small></span></button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" menu-item--danger type="button" data-item="stop" data-action="stop" data-close>{{icon:stop}}<span><strong>Stop</strong><small>Ends this chat’s turn. Children keep running.</small></span></button>
+          <div class="menu-sep" data-sep></div>
+          <button class="menu-item" menu-item--danger type="button" data-item="stop-all" data-action="stop-all" data-close>{{icon:stop}}<span><strong>Stop all</strong><small data-item-hint="stop-all">Ends 2 running direct subagents.</small></span></button>
+        </div>
+      </span>
+      <button class="icon-btn is-active" type="button" aria-label="Panel">{{icon:panel}}</button>
+    </div>
+    <div style="padding:12px 18px;display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
+      <div class="sb-children" data-children style="width:272px;background:var(--c-panel);border:1px solid var(--c-border);border-radius:10px;padding:8px"></div>
+      <ul class="note" data-log style="margin:0;padding-left:18px;flex:1;min-width:240px"></ul>
+    </div>
+    <div class="frame__foot" style="gap:8px">
+      <button class="btn" type="button" data-action="start-parent">Start parent turn</button>
+      <button class="btn" type="button" data-action="start-child">Start an idle child</button>
+      <button class="btn" type="button" data-action="reset">Reset</button>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Actions menu states (static)</h2>
+  <div class="state state--open">
+    <div class="state__label"><span class="tag tag--new">New</span> <b>Parent and children running</b> · Compact disabled while the turn runs, Stop and Stop all enabled</div>
+    <div class="frame frame--open">
+      <div class="frame__head"><span class="chat-head__title" style="font-size:13px">Orchestrator Akerflux</span><span class="badge badge--ok">● running</span><span style="flex:1"></span><span class="icon-btn">{{icon:more}}</span></div>
+      <div class="menu menu--static">
+        <button class="menu-item" type="button">{{icon:fork}}<span><strong>Fork</strong><small>Start a new chat from this point.</small></span></button>
+        <button class="menu-item" type="button" disabled>{{icon:compact}}<span><strong>Compact</strong><small>Wait for the active turn to finish or stop it before compacting.</small></span></button>
+        <div class="menu-sep"></div>
+        <button class="menu-item" menu-item--danger type="button">{{icon:stop}}<span><strong>Stop</strong><small>Ends this chat’s turn. Children keep running.</small></span></button>
+        <div class="menu-sep"></div>
+        <button class="menu-item" menu-item--danger type="button">{{icon:stop}}<span><strong>Stop all</strong><small>Ends 2 running direct subagents.</small></span></button>
+      </div>
+    </div>
+  </div>
+  <div class="state state--open">
+    <div class="state__label"><span class="tag tag--new">New</span> <b>Parent idle, child running</b> · Stop hidden, Compact enabled, Stop all enabled</div>
+    <div class="frame frame--open">
+      <div class="frame__head"><span class="chat-head__title" style="font-size:13px">Orchestrator Akerflux</span><span style="flex:1"></span><span class="icon-btn">{{icon:more}}</span></div>
+      <div class="menu menu--static">
+        <button class="menu-item" type="button">{{icon:fork}}<span><strong>Fork</strong><small>Start a new chat from this point.</small></span></button>
+        <button class="menu-item" type="button">{{icon:compact}}<span><strong>Compact</strong><small>Compact the conversation context.</small></span></button>
+        <div class="menu-sep"></div>
+        <button class="menu-item" menu-item--danger type="button">{{icon:stop}}<span><strong>Stop all</strong><small>Ends 1 running direct subagent.</small></span></button>
+      </div>
+    </div>
+  </div>
+  <div class="state state--open">
+    <div class="state__label"><span class="tag tag--new">New</span> <b>Parent running, no running child</b> · Stop all disabled, Stop enabled</div>
+    <div class="frame frame--open">
+      <div class="frame__head"><span class="chat-head__title" style="font-size:13px">Orchestrator Akerflux</span><span class="badge badge--ok">● running</span><span style="flex:1"></span><span class="icon-btn">{{icon:more}}</span></div>
+      <div class="menu menu--static">
+        <button class="menu-item" type="button">{{icon:fork}}<span><strong>Fork</strong><small>Start a new chat from this point.</small></span></button>
+        <button class="menu-item" type="button" disabled>{{icon:compact}}<span><strong>Compact</strong><small>Wait for the active turn to finish or stop it before compacting.</small></span></button>
+        <div class="menu-sep"></div>
+        <button class="menu-item" menu-item--danger type="button">{{icon:stop}}<span><strong>Stop</strong><small>Ends this chat’s turn. Children keep running.</small></span></button>
+        <div class="menu-sep"></div>
+        <button class="menu-item" menu-item--danger type="button" disabled>{{icon:stop}}<span><strong>Stop all</strong><small>No running direct subagents.</small></span></button>
+      </div>
+    </div>
+  </div>
+  <div class="state">
+    <div class="state__label"><span class="tag tag--now">Now</span> <b>Parent idle, child running</b> · Fork and Compact as text buttons, icon-only “Stop subagents”</div>
+    <div class="frame">
+      <div class="frame__head"><span class="chat-head__title" style="font-size:13px">Orchestrator Akerflux</span><span style="flex:1"></span><button class="btn btn--subtle" type="button">{{icon:fork}}Fork</button><button class="btn btn--subtle" type="button">{{icon:compact}}Compact</button><span class="icon-btn">{{icon:stop}}</span></div>
+    </div>
+  </div>
+</div>

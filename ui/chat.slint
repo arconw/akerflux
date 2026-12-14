@@ -412,9 +412,9 @@ export component ChatPane inherits Rectangle {
                     fg: Theme.danger;
                     bg: Theme.danger.with-alpha(12%);
                 }
-                if root.thread.state == "stopped": Badge {
+                if root.thread.subagent && root.thread.state == "idle" && root.thread.stopped-by != "": Badge {
                     y: (parent.height - self.height) / 2;
-                    text: "Stopped";
+                    text: root.thread.stopped-by == "user" ? "Stopped by user" : "Stopped by agent";
                     fg: Theme.muted;
                     bg: Theme.border;
                 }
@@ -439,11 +439,16 @@ export component ChatPane inherits Rectangle {
                     }
                     clicked => { root.compact(); }
                 }
-                if root.thread.has-active-subagents && !root.thread.running: IconButton {
+                if root.thread.subagent && (root.thread.state == "running" || root.thread.state == "cancelling"): child-stop-action := Button {
                     y: (parent.height - self.height) / 2;
+                    subtle: true;
+                    has-icon: true;
                     icon: @image-url("icons/stop.svg");
+                    text: root.thread.state == "cancelling" ? "Stopping…" : "Stop";
+                    enabled: root.thread.state == "running";
                     accessible-role: button;
-                    accessible-label: "Stop subagents";
+                    accessible-enabled: root.thread.state == "running";
+                    accessible-label: root.thread.state == "cancelling" ? "Stopping…" : "Stop";
                     clicked => { root.stop(); }
                 }
                 IconButton {

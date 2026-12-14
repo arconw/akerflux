@@ -18,3 +18,12 @@ Regular text prefers the platform color emoji family at startup so emoji do not
 fall through to the monochrome emoji glyphs in Adwaita Mono. Explicit monospace
 runs keep Adwaita Mono. The Skia renderer draws CBDT color glyphs (verified with
 Noto Color Emoji); the software testing backend is not a color-font check.
+
+## Slint pitfalls (1.19)
+
+- `int / int` yields a float. Use `floor()` for integer results such as minutes
+  in a timer.
+- A `HorizontalLayout` overrides its children's `y`. To center a small element
+  vertically, wrap it in `VerticalLayout { alignment: center; }`.
+- Blinking and pixel animations use the shared `Motion.phase` global from
+  `ui/theme.slint` instead of per-element timers.

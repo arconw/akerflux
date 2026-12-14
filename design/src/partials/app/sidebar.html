@@ -1,0 +1,86 @@
+<aside class="app__sidebar" aria-label="Threads">
+  <div class="sb-head">
+    <span>Threads</span>
+    <span class="row">
+      <button class="icon-btn icon-btn--sm" type="button" aria-label="Import sessions">{{icon:import}}</button>
+      <button class="icon-btn icon-btn--sm" type="button" aria-label="New thread" data-toggle="#new-thread">{{icon:plus}}</button>
+    </span>
+  </div>
+  <div class="sb-search">
+    <div class="input" style="display:flex;align-items:center;gap:6px;color:var(--c-faint)">{{icon:search}}<span>Search threads</span></div>
+    <button class="icon-btn" type="button" aria-label="Group and sort">{{icon:more}}</button>
+  </div>
+  <div class="sb-scroll">
+    <div class="sb-group" data-collapse-target="#grp-arcon" aria-expanded="true">
+      <span class="sb-group__name">arcon</span><span class="sb-group__path">/home/arcon</span>
+    </div>
+    <div class="sb-children" id="grp-arcon">
+      <div class="sb-row" data-thread data-title="Luna (Chat/Data)" data-path="/home/arcon" data-agent="Codex" data-color="var(--agent-codex)">
+        <span class="avatar" style="--c:var(--agent-codex)">C</span>
+        <div class="sb-row__body"><div class="sb-row__title">Luna (Chat/Data)</div><div class="sb-row__meta">Codex</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename">{{icon:pencil}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete">{{icon:trash}}</button></span>
+      </div>
+      <div class="sb-row" data-thread data-title="Sol (Chat/Data/System)" data-path="/home/arcon" data-agent="Codex" data-color="var(--agent-codex)">
+        <span class="avatar" style="--c:var(--agent-codex)">C</span>
+        <div class="sb-row__body"><div class="sb-row__title">Sol (Chat/Data/System)</div><div class="sb-row__meta">Codex</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename">{{icon:pencil}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete">{{icon:trash}}</button></span>
+      </div>
+    </div>
+
+    <div class="sb-group" data-collapse-target="#grp-ak" aria-expanded="true">
+      <span class="sb-group__name">akerflux</span><span class="sb-group__path">/home/arcon/dev/akerflux</span>
+    </div>
+    <div class="sb-children" id="grp-ak">
+      <div class="sb-row is-selected" data-thread data-title="Design" data-path="/home/arcon/dev/akerflux" data-agent="Claude Code (Private)" data-color="var(--agent-claude)">
+        <span class="avatar" style="--c:var(--agent-claude)">C</span>
+        <div class="sb-row__body"><div class="sb-row__title">Design</div><div class="sb-row__meta">Claude Code (Private)</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename">{{icon:pencil}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete">{{icon:trash}}</button></span>
+      </div>
+      <div class="sb-row" data-thread data-title="Orchestrator Akerflux" data-path="/home/arcon/dev/akerflux" data-agent="OpenCode" data-color="var(--agent-opencode)">
+        <span class="avatar" style="--c:var(--agent-opencode)">O</span>
+        <div class="sb-row__body"><div class="sb-row__title">Orchestrator Akerflux</div><div class="sb-row__meta">OpenCode</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename">{{icon:pencil}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete">{{icon:trash}}</button></span>
+      </div>
+      <div class="sb-family">
+        <button class="pill" type="button" data-collapse-target="#fam-ak" aria-expanded="true">2 subagents {{icon:chevron-down}}</button>
+      </div>
+      <div class="sb-children" id="fam-ak">
+        <div class="sb-row sb-row--sub" data-thread data-title="Git Manager (DeepSeek 1…)" data-path="/home/arcon/dev/akerflux" data-agent="OpenCode" data-color="var(--agent-opencode)">
+          <span class="avatar" style="--c:var(--agent-opencode)">O</span>
+          <div class="sb-row__body"><div class="sb-row__title">Git Manager (DeepSeek 1…)</div><div class="sb-row__meta">Idle</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename">{{icon:pencil}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete">{{icon:trash}}</button></span>
+        </div>
+        <div class="sb-row sb-row--sub" data-thread data-title="Architect (Codex 6.2 Sol)" data-path="/home/arcon/dev/akerflux" data-agent="Codex" data-color="var(--agent-codex)">
+          <span class="avatar" style="--c:var(--agent-codex)">C</span>
+          <div class="sb-row__body"><div class="sb-row__title">Architect (Codex 6.2 Sol)</div><div class="sb-row__meta">Idle</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename">{{icon:pencil}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete">{{icon:trash}}</button></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="sb-group" data-collapse-target="#grp-cry" aria-expanded="true">
+      <span class="sb-group__name">cryoping</span><span class="sb-group__path">/home/arcon/dev/cryoping</span>
+    </div>
+    <div class="sb-children" id="grp-cry">
+      <div class="sb-row" data-thread data-title="Orchestrator Cryonet" data-path="/home/arcon/dev/cryoping" data-agent="OpenCode" data-color="var(--agent-opencode)">
+        <span class="avatar" style="--c:var(--agent-opencode)">O</span>
+        <div class="sb-row__body"><div class="sb-row__title">Orchestrator Cryonet</div><div class="sb-row__meta">OpenCode</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename">{{icon:pencil}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete">{{icon:trash}}</button></span>
+      </div>
+      <div class="sb-family">
+        <button class="pill" type="button" data-collapse-target="#fam-cry" aria-expanded="true">3 subagents {{icon:chevron-down}}</button>
+      </div>
+      <div class="sb-children" id="fam-cry">
+        <div class="sb-row sb-row--sub" data-thread data-title="Architect Claude 2" data-path="/home/arcon/dev/cryoping" data-agent="Claude Code" data-color="var(--agent-claude)">
+          <span class="avatar" style="--c:var(--agent-claude)">C</span>
+          <div class="sb-row__body"><div class="sb-row__title">Architect Claude 2</div><div class="sb-row__meta is-run">Running…</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename">{{icon:pencil}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete">{{icon:trash}}</button></span>
+          <span class="orbit-loader" style="--tint:var(--agent-claude)">{{cells:22}}</span>
+        </div>
+        <div class="sb-row sb-row--sub" data-thread data-title="Dev B1 (Luna)" data-path="/home/arcon/dev/cryoping" data-agent="Codex" data-color="var(--agent-codex)">
+          <span class="avatar" style="--c:var(--agent-codex)">C</span>
+          <div class="sb-row__body"><div class="sb-row__title">Dev B1 (Luna)</div><div class="sb-row__meta">Idle</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename">{{icon:pencil}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete">{{icon:trash}}</button></span>
+        </div>
+        <div class="sb-row sb-row--sub" data-thread data-title="Dev R4a (Haiku)" data-path="/home/arcon/dev/cryoping" data-agent="Claude Code" data-color="var(--agent-claude)">
+          <span class="avatar" style="--c:var(--agent-claude)">C</span>
+          <div class="sb-row__body"><div class="sb-row__title">Dev R4a (Haiku)</div><div class="sb-row__meta">Idle</div></div><span class="sb-actions"><button class="icon-btn icon-btn--sm" type="button" aria-label="Rename" data-tip="Rename">{{icon:pencil}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="Delete" data-tip="Delete">{{icon:trash}}</button></span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="sb-foot">
+    <a class="btn btn--subtle" href="{{base}}settings.html">{{icon:settings}}Settings</a>
+  </div>
+</aside>

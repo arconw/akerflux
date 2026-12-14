@@ -1,0 +1,177 @@
+<!-- @title: Components -->
+<p class="lead">Every shared control, with its states. Controls are live: segmented, dropdown, stepper, switch and check respond to clicks. Sizes follow <code>ui/widgets.slint</code>.</p>
+
+<div class="block">
+  <h2>Button</h2>
+  <div class="specimen specimen--col">
+    <div class="specimen-title">Variants</div>
+    <div class="row">
+      <button class="btn" type="button">Default</button>
+      <button class="btn btn--primary" type="button">Primary</button>
+      <button class="btn btn--subtle" type="button">Subtle</button>
+      <button class="btn" type="button" disabled>Disabled</button>
+    </div>
+    <div class="specimen-title">With icon</div>
+    <div class="row">
+      <button class="btn btn--subtle" type="button">{{icon:fork}}Fork</button>
+      <button class="btn btn--subtle" type="button">{{icon:compact}}Compact</button>
+      <button class="btn" type="button">{{icon:refresh}}Sync</button>
+      <button class="btn btn--primary" type="button">{{icon:check}}Commit (43)</button>
+      <button class="btn btn--subtle btn--danger" type="button">{{icon:stop}}Stop</button>
+      <button class="btn btn--subtle btn--danger" type="button">{{icon:stop}}Stop all</button>
+      <button class="btn" type="button" disabled>{{icon:stop}}Stop all</button>
+    </div>
+    <p class="hint">Disabled buttons use 45 % opacity and ignore clicks.</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Icon button</h2>
+  <div class="specimen">
+    <button class="icon-btn" type="button" aria-label="Panel">{{icon:panel}}</button>
+    <button class="icon-btn is-active" type="button" aria-label="Panel active">{{icon:panel}}</button>
+    <button class="icon-btn icon-btn--danger" type="button" aria-label="Stop">{{icon:stop}}</button>
+    <button class="icon-btn" type="button" disabled aria-label="Disabled">{{icon:panel}}</button>
+    <button class="icon-btn icon-btn--sm" type="button" aria-label="Small">{{icon:plus}}</button>
+    <button class="icon-btn icon-btn--sm" type="button" aria-label="Small chevron">{{icon:chevron-down}}</button>
+    <span class="hint">28 px default, 24 px small. Active uses the selected tint.</span>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Badge</h2>
+  <div class="specimen">
+    <span class="badge badge--ok">● running</span>
+    <span class="badge badge--warn">● stopping</span>
+    <span class="badge badge--danger">failed</span>
+    <span class="badge badge--muted">Stopped by user</span>
+    <span class="badge badge--accent">Default</span>
+    <span class="badge badge--agent" style="--c:var(--agent-claude)">Claude Code (Private)</span>
+    <span class="badge badge--agent" style="--c:var(--agent-codex)">Codex</span>
+    <span class="badge badge--agent" style="--c:var(--agent-opencode)">OpenCode</span>
+    <span class="badge badge--ok">Detected</span>
+    <span class="badge badge--warn">Needs setup</span>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Segmented</h2>
+  <div class="specimen specimen--col">
+    <div class="segmented" data-segmented data-store="demo-segment">
+      <button type="button" data-value="a" class="is-active">Collapsed</button><button type="button" data-value="b">Expanded</button>
+    </div>
+    <div class="segmented segmented--block" data-segmented style="width:420px">
+      <button type="button" data-value="agent" class="is-active">Agent</button><button type="button" data-value="git">Git 43</button><button type="button" data-value="terminal">Terminal</button>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Dropdown</h2>
+  <div class="specimen">
+    <div class="dropdown" data-dropdown data-store="demo-dropdown">
+      <button class="dropdown__btn" type="button" data-toggle="#demo-dd" aria-expanded="false"><span>Haiku 5.5</span>{{icon:chevron-down}}</button>
+      <div class="dropdown__menu" id="demo-dd" data-popover hidden>
+        <button class="dropdown__item" type="button" data-value="opus">Opus 5.5</button>
+        <button class="dropdown__item" type="button" data-value="sonnet">Sonnet 5.5</button>
+        <button class="dropdown__item is-active" type="button" data-value="haiku">Haiku 5.5</button>
+      </div>
+    </div>
+    <span class="hint">Click to open. Choosing an item closes the menu and sets the label.</span>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Stepper</h2>
+  <div class="specimen">
+    <div class="stepper" data-min="1" data-max="20" data-step="1" data-value="3" data-suffix="">
+      <button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button>
+    </div>
+    <div class="stepper" data-min="100" data-max="160" data-step="5" data-value="120" data-suffix="%">
+      <button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button>
+    </div>
+    <span class="hint">Min and max stop the buttons. Ranges match Settings.</span>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Switch and check</h2>
+  <div class="specimen">
+    <span class="switch" role="switch" aria-checked="true" aria-label="On"></span><span class="hint">On</span>
+    <span class="switch" role="switch" aria-checked="false" aria-label="Off"></span><span class="hint">Off</span>
+    <span class="check" role="checkbox" aria-checked="true" aria-label="Checked"></span><span class="hint">Checked</span>
+    <span class="check" role="checkbox" aria-checked="false" aria-label="Unchecked"></span><span class="hint">Unchecked</span>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Input and field</h2>
+  <div class="specimen specimen--col">
+    <input class="input" placeholder="Search threads">
+    <input class="input input--mono" value="/home/arcon/dev/akerflux">
+    <div class="field" style="height:64px;align-items:flex-start;padding:8px 9px;color:var(--c-faint)">Describe your changes…</div>
+    <p class="hint">Focus shows the accent border.</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Pill, avatar, divider, labels</h2>
+  <div class="specimen specimen--col">
+    <div class="row">
+      <button class="pill" type="button">2 subagents {{icon:chevron-down}}</button>
+      <button class="pill" type="button"><span class="dot-loader" style="--tint:var(--c-success)">{{cells:4}}</span>3 subagents {{icon:chevron-down}}</button>
+    </div>
+    <div class="row">
+      <span class="avatar" style="--c:var(--agent-claude)">C</span>
+      <span class="avatar" style="--c:var(--agent-codex)">C</span>
+      <span class="avatar" style="--c:var(--agent-opencode)">O</span>
+    </div>
+    <hr class="divider">
+    <div class="section-label">Section label</div>
+    <p class="note">Note text, 12 px, muted.</p>
+    <p class="hint">Hint text, 11 px, faint.</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Loaders (PixelActivity)</h2>
+  <div class="specimen specimen--col">
+    <div class="specimen-title">Dot · 2×2, used for Working…, Stopping… and the pill</div>
+    <div class="row">
+      <span class="dot-loader" style="--tint:var(--c-accent)">{{cells:4}}</span><span class="hint">accent · Working…</span>
+      <span class="dot-loader" style="--tint:var(--c-success)">{{cells:4}}</span><span class="hint">success · pill</span>
+      <span class="dot-loader" style="--tint:var(--c-warning)">{{cells:4}}</span><span class="hint">warning · Stopping…</span>
+    </div>
+    <div class="specimen-title">Orbit column · in running sidebar rows, agent color</div>
+    <div class="row" style="position:relative;width:272px;height:52px;background:var(--c-panel);border-radius:7px;padding:0 14px 0 10px">
+      <span class="avatar" style="--c:var(--agent-claude)">C</span><span class="sb-row__title">Architect Claude 2</span>
+      <span class="orbit-loader" style="--tint:var(--agent-claude)">{{cells:28}}</span>
+    </div>
+    <p class="hint">Rows are 52 px (parent) or 42 px (child). The column is 80 % of the row height, 2 px cells, 1 px gap.</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Menu</h2>
+  <div class="specimen">
+    <div class="menu menu--static">
+      <button class="menu-item" menu-item--danger type="button">{{icon:stop}}<span><strong>Stop</strong><small>Ends this chat’s turn. Children keep running.</small></span></button>
+      <div class="menu-sep"></div>
+      <button class="menu-item" menu-item--danger type="button">{{icon:stop}}<span><strong>Stop all</strong><small>Ends 2 running direct subagents.</small></span></button>
+      <button class="menu-item" menu-item--danger type="button" disabled>{{icon:stop}}<span><strong>Stop all</strong><small>No running direct subagents.</small></span></button>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Expandable</h2>
+  <div class="specimen specimen--col">
+    <div class="expandable tool">
+      <button class="expandable__head tool__head" type="button" data-expand aria-expanded="false">{{icon:terminal}}<span class="tool__cmd">cargo test --lib</span><span class="badge badge--ok">done</span>{{icon:chevron-down}}</button>
+      <div class="tool__out">running 118 tests
+test result: ok. 118 passed; 0 failed
+finished in 4.21s</div>
+    </div>
+    <p class="hint">Collapsed output shows the number of lines set in Settings → Appearance → Tool calls.</p>
+  </div>
+</div>

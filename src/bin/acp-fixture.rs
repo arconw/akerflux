@@ -5,8 +5,12 @@
 
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const PROMPT_MARKER_TIMEOUT: Duration = Duration::from_secs(30);
+const PROMPT_MARKER_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const PROMPT_MARKER_MODE: &str = "prompt-marker";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -16,7 +20,13 @@ fn main() {
     let marker_env = std::env::var("AKERFLUX_FIXTURE_MARKER").ok();
     let marker_file = flag(&args, "--marker-file");
     let marker = marker_file.as_deref();
+    let prompt_release_file = flag(&args, "--prompt-release-file").map(PathBuf::from);
     let list_cwd = flag(&args, "--list-cwd").map(PathBuf::from);
+
+    if mode == PROMPT_MARKER_MODE && prompt_release_file.is_none() {
+        eprintln!("mode {PROMPT_MARKER_MODE} requires --prompt-release-file PATH");
+        return;
+    }
 
     if mode == "helper" {
         let executable = std::env::current_exe().expect("fixture executable path");
@@ -138,6 +148,7 @@ fn main() {
                         | "config-notify-fail"
                         | "subagent-child"
                         | "slow-turn"
+                        | "prompt-marker"
                 ) {
                     result["configOptions"] = config_options(
                         &config_model,
@@ -572,6 +583,167 @@ fn main() {
                     respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
                     continue;
                 }
+                if matches!(
+                    mode.as_str(),
+                    "subagent-parent-stop" | "subagent-parent-stop-immediate"
+                ) && prompt_count == 1
+                {
+                    let child =
+                        fixture_subagent_command(&["subagents", "create", "codex", "Review"])
+                            .and_then(|value| value["thread"]["id"].as_u64());
+                    let Some(child) = child else {
+                        respond_error(
+                            &mut writer,
+                            id,
+                            -32000,
+                            "fixture could not create the subagent",
+                        );
+                        continue;
+                    };
+                    let sent = fixture_subagent_command(&[
+                        "subagents",
+                        "send",
+                        &child.to_string(),
+                        "Review this change",
+                    ]);
+                    if sent.is_none() {
+                        respond_error(
+                            &mut writer,
+                            id,
+                            -32000,
+                            "fixture could not send to the subagent",
+                        );
+                        continue;
+                    }
+                    let status =
+                        fixture_subagent_command(&["subagents", "stop", &child.to_string()])
+                            .and_then(|value| value["status"].as_str().map(str::to_owned))
+                            .unwrap_or_default();
+                    if mode == "subagent-parent-stop-immediate"
+                        && fixture_subagent_command(&[
+                            "subagents",
+                            "send",
+                            &child.to_string(),
+                            "Continue immediately after cancellation",
+                        ])
+                        .is_none()
+                    {
+                        respond_error(
+                            &mut writer,
+                            id,
+                            -32000,
+                            "fixture could not queue the immediate child resume",
+                        );
+                        continue;
+                    }
+                    send_update(&mut writer, &format!("stopped:{child}:{status}"));
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
+                if matches!(
+                    mode.as_str(),
+                    "subagent-parent-stop" | "subagent-parent-stop-immediate"
+                ) && prompt_count == 2
+                {
+                    let child = fixture_subagent_command(&["subagents", "list"])
+                        .and_then(|value| value["threads"][0]["id"].as_u64());
+                    let sent = child.is_some_and(|child| {
+                        fixture_subagent_command(&[
+                            "subagents",
+                            "send",
+                            &child.to_string(),
+                            "Continue",
+                        ])
+                        .is_some()
+                    });
+                    send_update(&mut writer, &format!("resumed:{sent}"));
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
+                if mode == "subagent-parent-stop-all" && prompt_count == 1 {
+                    let mut children = Vec::new();
+                    for title in ["Review A", "Review B", "Review C"] {
+                        let child =
+                            fixture_subagent_command(&["subagents", "create", "codex", title])
+                                .and_then(|value| value["thread"]["id"].as_u64());
+                        let Some(child) = child else {
+                            break;
+                        };
+                        if fixture_subagent_command(&[
+                            "subagents",
+                            "send",
+                            &child.to_string(),
+                            "Review this change",
+                        ])
+                        .is_none()
+                            || fixture_subagent_command(&[
+                                "subagents",
+                                "send",
+                                &child.to_string(),
+                                &format!("queued follow-up for {title}"),
+                            ])
+                            .is_none()
+                        {
+                            break;
+                        }
+                        children.push(child);
+                    }
+                    let Some(idle_child) =
+                        fixture_subagent_command(&["subagents", "create", "codex", "Idle child"])
+                            .and_then(|value| value["thread"]["id"].as_u64())
+                    else {
+                        respond_error(
+                            &mut writer,
+                            id,
+                            -32000,
+                            "fixture could not create an idle subagent",
+                        );
+                        continue;
+                    };
+                    let Some(first) = fixture_subagent_command(&["subagents", "stop", "--all"])
+                    else {
+                        respond_error(
+                            &mut writer,
+                            id,
+                            -32000,
+                            "fixture could not stop all subagents",
+                        );
+                        continue;
+                    };
+                    let Some(repeated) = fixture_subagent_command(&["subagents", "stop", "--all"])
+                    else {
+                        respond_error(
+                            &mut writer,
+                            id,
+                            -32000,
+                            "fixture could not repeat the all-child stop",
+                        );
+                        continue;
+                    };
+                    if first["results"].as_array().map(Vec::len) != Some(children.len()) {
+                        respond_error(
+                            &mut writer,
+                            id,
+                            -32000,
+                            "bulk stop omitted a running subagent",
+                        );
+                        continue;
+                    }
+                    send_update(
+                        &mut writer,
+                        &format!(
+                            "stopped-all:{}",
+                            serde_json::to_string(&json!({
+                                "idle_child": idle_child,
+                                "first": first,
+                                "repeated": repeated
+                            }))
+                            .unwrap_or_default()
+                        ),
+                    );
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
                 if mode == "subagent-parent-pair" && prompt_count == 1 {
                     let mut children = Vec::new();
                     for title in ["Review A", "Review B"] {
@@ -641,6 +813,24 @@ fn main() {
                     std::thread::sleep(Duration::from_millis(600));
                     send_update(&mut writer, &format!("slow-reply:{prompt}"));
                     respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
+                if mode == PROMPT_MARKER_MODE {
+                    let release_file = prompt_release_file
+                        .as_deref()
+                        .expect("the prompt-marker mode requires a release file");
+                    if wait_for_file(release_file, PROMPT_MARKER_TIMEOUT) {
+                        send_update(&mut writer, &format!("slow-reply:{prompt}"));
+                        respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    } else {
+                        mark(marker, "prompt marker timed out");
+                        respond_error(
+                            &mut writer,
+                            id,
+                            -32000,
+                            "fixture prompt release marker timed out",
+                        );
+                    }
                     continue;
                 }
                 if mode == "fail" {
@@ -1054,6 +1244,20 @@ fn mark(path: Option<&str>, line: &str) {
     {
         let _ = writeln!(file, "{line}");
         let _ = file.flush();
+    }
+}
+
+fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if path.is_file() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(PROMPT_MARKER_POLL_INTERVAL));
     }
 }
 
@@ -2078,4 +2282,24 @@ fn send_framed_updates(writer: &mut impl Write) {
     let _ = writer.write_all(second.as_bytes());
     let _ = writer.write_all(b"\n\n");
     let _ = writer.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wait_for_file;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    #[test]
+    fn prompt_marker_wait_times_out_when_the_file_never_appears() {
+        let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&scratch).expect("create fixture scratch root");
+        let directory = tempfile::Builder::new()
+            .prefix("acp-fixture-prompt-marker-timeout-")
+            .tempdir_in(scratch)
+            .expect("create fixture scratch directory");
+        let release_file = directory.path().join("release");
+
+        assert!(!wait_for_file(&release_file, Duration::from_millis(20)));
+    }
 }
