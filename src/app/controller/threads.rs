@@ -54,6 +54,7 @@ impl Controller {
 
     pub(crate) fn set_approval_store(&mut self, approvals: crate::api::approvals::ApprovalStore) {
         self.approval_store = Some(approvals);
+        self.refresh_approval_pins();
     }
 
     pub(crate) fn mark_agent_created(&mut self, id: ThreadId) {

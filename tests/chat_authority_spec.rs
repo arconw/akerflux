@@ -275,17 +275,101 @@ struct Agent {
     seq: AtomicU64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct FixtureListOptions<'a> {
+    cwd: Option<&'a Path>,
+    session_id: Option<&'a str>,
+    marker_file: Option<&'a Path>,
+    release_file: Option<&'a Path>,
+}
+
 impl Agent {
     fn install(host: &Host, agent_id: &str, name: &str, mode: &str) -> Self {
+        Self::install_with_list_options(host, agent_id, name, mode, None, None)
+    }
+
+    fn install_with_list_options(
+        host: &Host,
+        agent_id: &str,
+        name: &str,
+        mode: &str,
+        list_cwd: Option<&Path>,
+        list_session_id: Option<&str>,
+    ) -> Self {
+        Self::install_with_fixture_options(
+            host,
+            agent_id,
+            name,
+            mode,
+            FixtureListOptions {
+                cwd: list_cwd,
+                session_id: list_session_id,
+                ..FixtureListOptions::default()
+            },
+        )
+    }
+
+    fn install_with_marker_list(
+        host: &Host,
+        agent_id: &str,
+        name: &str,
+        workspace: &Path,
+        marker_file: &Path,
+        release_file: &Path,
+    ) -> Self {
+        Self::install_with_fixture_options(
+            host,
+            agent_id,
+            name,
+            "list-marker-pages",
+            FixtureListOptions {
+                cwd: Some(workspace),
+                marker_file: Some(marker_file),
+                release_file: Some(release_file),
+                ..FixtureListOptions::default()
+            },
+        )
+    }
+
+    fn install_with_fixture_options(
+        host: &Host,
+        agent_id: &str,
+        name: &str,
+        mode: &str,
+        options: FixtureListOptions<'_>,
+    ) -> Self {
         let dir = host.profile.join(format!("agent-{name}"));
         std::fs::create_dir_all(&dir).expect("agent dir");
         let script = dir.join("agent.sh");
+        let mut fixture_args = String::new();
+        if let Some(workspace) = options.cwd {
+            fixture_args.push_str(&format!(
+                "--list-cwd {} ",
+                shell_quote(&workspace.display().to_string())
+            ));
+        }
+        if let Some(session_id) = options.session_id {
+            fixture_args.push_str(&format!("--list-session-id {} ", shell_quote(session_id)));
+        }
+        if let Some(marker_file) = options.marker_file {
+            fixture_args.push_str(&format!(
+                "--marker-file {} ",
+                shell_quote(&marker_file.display().to_string())
+            ));
+        }
+        if let Some(release_file) = options.release_file {
+            fixture_args.push_str(&format!(
+                "--list-release-file {} ",
+                shell_quote(&release_file.display().to_string())
+            ));
+        }
         let body = format!(
-            "#!/bin/sh\nDIR='{dir}'\nBIN='{bin}'\nmkdir -p \"$DIR/q\" \"$DIR/r\"\n(\n  while :; do\n    for f in \"$DIR\"/q/*; do\n      [ -f \"$f\" ] || continue\n      n=$(basename \"$f\")\n      mv \"$f\" \"$DIR/r/$n.cmd\" 2>/dev/null || continue\n      ( sh -c \"$BIN --json $(cat \"$DIR/r/$n.cmd\")\" > \"$DIR/r/$n.out\" 2> \"$DIR/r/$n.err\"; echo $? > \"$DIR/r/$n.code\" ) &\n    done\n    sleep 0.02\n  done\n) &\nexec '{fixture}' --mode {mode} \"$@\"\n",
+            "#!/bin/sh\nDIR='{dir}'\nBIN='{bin}'\nmkdir -p \"$DIR/q\" \"$DIR/r\"\n(\n  while :; do\n    for f in \"$DIR\"/q/*; do\n      [ -f \"$f\" ] || continue\n      n=$(basename \"$f\")\n      mv \"$f\" \"$DIR/r/$n.cmd\" 2>/dev/null || continue\n      ( sh -c \"$BIN --json $(cat \"$DIR/r/$n.cmd\")\" > \"$DIR/r/$n.out\" 2> \"$DIR/r/$n.err\"; echo $? > \"$DIR/r/$n.code\" ) &\n    done\n    sleep 0.02\n  done\n) &\nLOOP=$!\n'{fixture}' --mode {mode} {fixture_args}\"$@\"\ncode=$?\nkill \"$LOOP\" 2>/dev/null\nwait \"$LOOP\" 2>/dev/null\nexit \"$code\"\n",
             dir = dir.display(),
             bin = BIN,
             fixture = FIXTURE,
             mode = mode,
+            fixture_args = fixture_args,
         );
         std::fs::write(&script, body).expect("write launcher");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
@@ -340,6 +424,22 @@ impl Agent {
         }
     }
 
+    fn finish_call_before(&self, id: &str, timeout: Duration) -> AgentCall {
+        let result = self.dir.join("r");
+        let code = wait_until("agent call response", timeout, || {
+            std::fs::read_to_string(result.join(format!("{id}.code")))
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+        });
+        let out = std::fs::read_to_string(result.join(format!("{id}.out"))).unwrap_or_default();
+        let stderr = std::fs::read_to_string(result.join(format!("{id}.err"))).unwrap_or_default();
+        AgentCall {
+            code: Some(code),
+            json: parse_json(out.as_bytes()),
+            stderr,
+        }
+    }
+
     fn call(&self, args: &str) -> AgentCall {
         let id = self.start_call(args);
         self.finish_call(&id)
@@ -348,6 +448,10 @@ impl Agent {
     fn read(&self, thread: u64) -> AgentCall {
         self.call(&format!("threads read {thread}"))
     }
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 fn error_code(call: &AgentCall) -> &str {
@@ -1257,6 +1361,1311 @@ fn destination_binding_move_is_per_target() {
         move_to(&dest_d).code,
         Some(0),
         "the approved move to D works"
+    );
+}
+
+#[test]
+fn metadata_lookup_is_separate_from_transcript_read_and_hides_target_existence() {
+    let dir = scratch();
+    let layout = tree(dir.path());
+    let host = Host::start(dir);
+    allow_capabilities(
+        &host,
+        &[
+            "threads.list",
+            "threads.resolve",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ],
+    );
+    let (agent, _chat) = Agent::start(&host, "opencode", "reader", &layout.repo);
+    let visible = host.create_thread("opencode", &layout.child);
+    let foreign = host.create_thread("opencode", &layout.other);
+    owner_json(
+        &host.profile,
+        &[
+            "threads",
+            "rename",
+            &visible.to_string(),
+            "VISIBLE_METADATA_TITLE",
+        ],
+    );
+    owner_json(
+        &host.profile,
+        &[
+            "threads",
+            "rename",
+            &foreign.to_string(),
+            "FOREIGN_METADATA_TITLE",
+        ],
+    );
+
+    let listing = agent.call("call threads.list '{}'");
+    assert_eq!(listing.code, Some(0), "listing works: {}", listing.json);
+    let has_thread = |id| {
+        listing.json["threads"]
+            .as_array()
+            .is_some_and(|threads| threads.iter().any(|thread| thread["id"] == id))
+    };
+    assert!(has_thread(visible));
+    assert!(!has_thread(foreign));
+    assert!(!listing.json.to_string().contains("FOREIGN_METADATA_TITLE"));
+
+    let resolved = agent.call(&format!("threads resolve {visible}"));
+    assert_eq!(
+        resolved.code,
+        Some(0),
+        "metadata resolution: {}",
+        resolved.json
+    );
+    assert_eq!(resolved.json["thread"]["id"], visible);
+    assert_eq!(resolved.json["thread"]["title"], "VISIBLE_METADATA_TITLE");
+    for content_field in ["messages", "queue", "diff", "anchors"] {
+        assert!(
+            resolved.json["thread"].get(content_field).is_none(),
+            "metadata lookup must omit {content_field}: {}",
+            resolved.json
+        );
+    }
+
+    assert_pending(
+        &agent.read(visible),
+        "metadata resolution does not authorize transcript reads",
+    );
+
+    let foreign_lookup = agent.call(&format!("call threads.resolve '{{\"thread\":{foreign}}}'"));
+    let missing_lookup = agent.call("call threads.resolve '{\"thread\":9999999}'");
+    let foreign_request = assert_pending(&foreign_lookup, "foreign metadata target");
+    assert_pending(&missing_lookup, "missing metadata target");
+    let error_keys = |call: &AgentCall| {
+        let mut keys = call.json["error"]
+            .as_object()
+            .expect("error object")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
+    };
+    assert_eq!(error_keys(&foreign_lookup), error_keys(&missing_lookup));
+    assert!(
+        !foreign_lookup
+            .json
+            .to_string()
+            .contains("FOREIGN_METADATA_TITLE")
+    );
+
+    host.approve(&foreign_request, "thread");
+    let approved = agent.call(&format!("threads resolve {foreign}"));
+    assert_eq!(
+        approved.code,
+        Some(0),
+        "approved metadata: {}",
+        approved.json
+    );
+    assert_eq!(approved.json["thread"]["title"], "FOREIGN_METADATA_TITLE");
+    assert!(approved.json["thread"].get("messages").is_none());
+}
+
+#[test]
+fn session_metadata_is_filtered_and_resolution_never_selects_a_chat() {
+    let dir = scratch();
+    let layout = tree(dir.path());
+    let host = Host::start(dir);
+    allow_capabilities(
+        &host,
+        &[
+            "sessions.list",
+            "sessions.state",
+            "sessions.resolve",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ],
+    );
+    let _listing_agent = Agent::install(&host, "codex", "listing", "list-pages");
+    let (agent, chat) = Agent::start(&host, "opencode", "reader", &layout.repo);
+
+    let started = agent.call("sessions list codex");
+    assert_eq!(
+        started.code,
+        Some(0),
+        "start session listing: {}",
+        started.json
+    );
+    let caller_listing = wait_until("caller-filtered session list", TIMEOUT, || {
+        let state = agent.call("sessions state");
+        (state.code == Some(0) && state.json["loading"] == false).then_some(state.json)
+    });
+    assert!(caller_listing["sessions"].as_array().unwrap().is_empty());
+
+    let owner_started = owner_json(&host.profile, &["sessions", "list", "codex"]);
+    assert_eq!(owner_started["started"], true);
+    let owner_page_one = wait_until("owner session page one", TIMEOUT, || {
+        let state = owner_json(&host.profile, &["sessions", "state"]);
+        (state["loading"] == false
+            && state["next_cursor"] == "page-2"
+            && state["sessions"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 2))
+        .then_some(state)
+    });
+    assert!(owner_page_one["listing_id"].as_str().is_some());
+    let owner_more = owner_json(&host.profile, &["sessions", "list", "codex", "--more"]);
+    assert_eq!(owner_more["started"], true);
+    let deadline = Instant::now() + TIMEOUT;
+    let complete = loop {
+        let state = owner_json(&host.profile, &["sessions", "state"]);
+        if state["loading"] == false
+            && state["sessions"]
+                .as_array()
+                .is_some_and(|sessions| sessions.len() == 3)
+        {
+            break state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for session metadata list; last state: {state}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let workspace = complete["sessions"][0]["workspace"]
+        .as_str()
+        .expect("listed workspace")
+        .to_owned();
+    let canonical_workspace = std::fs::canonicalize(&workspace).unwrap();
+
+    let state = agent.call("call sessions.state '{}'");
+    assert_eq!(
+        state.code,
+        Some(0),
+        "filtered session state: {}",
+        state.json
+    );
+    assert!(state.json["sessions"].as_array().unwrap().is_empty());
+    assert!(!state.json.to_string().contains("First imported"));
+    assert!(!state.json.to_string().contains("Second imported"));
+
+    let args = |session_id: &str| {
+        format!(
+            "call sessions.resolve '{{\"agent\":\"codex\",\"session_id\":\"{session_id}\",\"workspace\":\"{}\"}}'",
+            canonical_workspace.display()
+        )
+    };
+    let missing_in_scope_workspace = layout.repo.join("not-created-session-workspace");
+    let invalid_in_scope_workspace = agent.call(&format!(
+        "call sessions.resolve '{{\"agent\":\"codex\",\"session_id\":\"irrelevant\",\"workspace\":\"{}\"}}'",
+        missing_in_scope_workspace.display()
+    ));
+    assert_eq!(invalid_in_scope_workspace.code, Some(2));
+    assert_eq!(error_code(&invalid_in_scope_workspace), "invalid_argument");
+
+    let existing = agent.call(&args("list-a"));
+    let missing = agent.call(&args("missing-id"));
+    let request_id = assert_pending(&existing, "out-of-scope ACP session");
+    assert_pending(&missing, "missing ACP session");
+    let error_keys = |call: &AgentCall| {
+        let mut keys = call.json["error"]
+            .as_object()
+            .expect("error object")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
+    };
+    assert_eq!(error_keys(&existing), error_keys(&missing));
+    let missing_workspace = layout.root.join("not-created-workspace");
+    let missing_workspace_lookup = agent.call(&format!(
+        "call sessions.resolve '{{\"agent\":\"codex\",\"session_id\":\"list-a\",\"workspace\":\"{}\"}}'",
+        missing_workspace.display()
+    ));
+    assert_pending(&missing_workspace_lookup, "missing out-of-scope workspace");
+    assert_eq!(missing_workspace_lookup.code, existing.code);
+    assert_eq!(error_code(&missing_workspace_lookup), error_code(&existing));
+    let pending = host
+        .pending()
+        .into_iter()
+        .find(|request| request["id"] == request_id)
+        .expect("session resolution request");
+    let scope = pending["scope"].as_str().expect("workspace scope");
+    assert!(scope.starts_with("workspace:"));
+
+    let selection_before = owner_json(&host.profile, &["threads", "list"]);
+    host.approve(&request_id, scope);
+    let resolved = agent.call(&args("list-a"));
+    assert_eq!(
+        resolved.code,
+        Some(0),
+        "approved session metadata: {}",
+        resolved.json
+    );
+    assert_eq!(resolved.json["session"]["session_id"], "list-a");
+    assert_eq!(resolved.json["session"]["title"], "First imported");
+    assert!(resolved.json["session"].get("messages").is_none());
+    let selection_after = owner_json(&host.profile, &["threads", "list"]);
+    assert_eq!(selection_after["selection"], selection_before["selection"]);
+    assert!(selection_after["threads"].as_array().unwrap().len() == 1);
+    assert_eq!(selection_after["selection"], chat);
+}
+
+#[test]
+fn parent_session_paging_is_bounded_and_does_not_block_host_calls() {
+    let dir = scratch();
+    let layout = tree(dir.path());
+    let host = Host::start(dir);
+    allow_capabilities(
+        &host,
+        &[
+            "sessions.list",
+            "sessions.state",
+            "threads.list",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ],
+    );
+    let _listing_agent = Agent::install_with_list_options(
+        &host,
+        "codex",
+        "slow-listing",
+        "list-delay-pages",
+        Some(&layout.repo),
+        None,
+    );
+    let (agent, _chat) = Agent::start(&host, "opencode", "reader", &layout.repo);
+
+    let started_at = Instant::now();
+    let started = agent.call("sessions list codex");
+    assert_eq!(started.code, Some(0), "start listing: {}", started.json);
+    assert!(
+        started_at.elapsed() < Duration::from_millis(250),
+        "session list dispatch must not wait for delayed adapter pages: {:?}",
+        started_at.elapsed()
+    );
+
+    let call_started = Instant::now();
+    let threads = agent.call("threads list");
+    assert_eq!(
+        threads.code,
+        Some(0),
+        "host remains responsive: {}",
+        threads.json
+    );
+    assert!(
+        call_started.elapsed() < Duration::from_millis(250),
+        "an unrelated request must not wait for adapter paging: {:?}",
+        call_started.elapsed()
+    );
+
+    let deadline = Instant::now() + TIMEOUT;
+    let complete = loop {
+        let state = agent.call("sessions state");
+        assert_eq!(state.code, Some(0), "read listing state: {}", state.json);
+        assert!(
+            state.json["error"].is_null(),
+            "bounded listing failed: {}",
+            state.json
+        );
+        if state.json["loading"] == false {
+            break state.json;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for bounded session listing; last state: {}",
+            state.json
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let rows = complete["sessions"].as_array().expect("filtered rows");
+    assert_eq!(
+        rows.len(),
+        2,
+        "both adapter pages are collected: {complete}"
+    );
+    assert!(rows.iter().any(|row| row["session_id"] == "slow-page-a"));
+    assert!(rows.iter().any(|row| row["session_id"] == "slow-page-b"));
+    assert!(complete["next_cursor"].is_null());
+}
+
+#[test]
+fn repeated_sessions_list_joins_active_bounded_scan() {
+    let dir = scratch();
+    let layout = tree(dir.path());
+    let host = Host::start(dir);
+    allow_capabilities(&host, &["sessions.list", "sessions.state", "threads.list"]);
+    let marker_file = host.profile.join("held-list.markers");
+    let release_file = host.profile.join("release-list");
+    let _listing_agent = Agent::install_with_marker_list(
+        &host,
+        "codex",
+        "held-listing",
+        &layout.repo,
+        &marker_file,
+        &release_file,
+    );
+    let (agent, _chat) = Agent::start(&host, "opencode", "reader", &layout.repo);
+
+    let start = Instant::now();
+    let started_id = agent.start_call("sessions list codex");
+    let started = agent.finish_call_before(&started_id, Duration::from_secs(2));
+    assert_eq!(started.code, Some(0), "start list: {}", started.json);
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "chat-bound list starts without waiting for adapter pages: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(started.json["started"], true);
+    assert_eq!(started.json["loading"], true);
+    let listing_id = started.json["listing_id"].clone();
+    assert!(listing_id.as_str().is_some());
+
+    let first_page_seen = wait_until("held first adapter page", TIMEOUT, || {
+        let contents = std::fs::read_to_string(&marker_file).unwrap_or_default();
+        let calls = contents
+            .lines()
+            .filter(|line| *line == "session/list")
+            .count();
+        (calls > 0).then_some(calls)
+    });
+    assert_eq!(first_page_seen, 1, "one bounded scan reaches its held page");
+
+    let join_started = Instant::now();
+    let joined_id = agent.start_call("sessions list codex");
+    let joined = agent.finish_call_before(&joined_id, Duration::from_secs(2));
+    assert_eq!(joined.code, Some(0), "join list: {}", joined.json);
+    assert!(
+        join_started.elapsed() < Duration::from_millis(250),
+        "joining a chat-bound list must not wait for adapter pages: {:?}",
+        join_started.elapsed()
+    );
+    assert_eq!(joined.json["started"], false);
+    assert_eq!(joined.json["loading"], true);
+    assert_eq!(joined.json["listing_id"], listing_id);
+    assert_eq!(
+        std::fs::read_to_string(&marker_file)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == "session/list")
+            .count(),
+        1,
+        "joining a held scan must not start another adapter request"
+    );
+
+    std::fs::write(&release_file, "release").expect("release held listing");
+    let complete = wait_until("original bounded scan to settle", TIMEOUT, || {
+        let state = agent.call("sessions state");
+        (state.code == Some(0) && state.json["loading"] == false).then_some(state.json)
+    });
+    let rows = complete["sessions"].as_array().expect("filtered rows");
+    assert_eq!(
+        rows.len(),
+        2,
+        "original two-page scan completes: {complete}"
+    );
+    assert!(rows.iter().any(|row| row["session_id"] == "marker-page-a"));
+    assert!(rows.iter().any(|row| row["session_id"] == "marker-page-b"));
+
+    wait_until("listing adapter to close", TIMEOUT, || {
+        let contents = std::fs::read_to_string(&marker_file).unwrap_or_default();
+        let closed = contents.lines().filter(|line| *line == "closed").count();
+        (closed > 0).then_some(closed)
+    });
+    let contents = std::fs::read_to_string(&marker_file).unwrap_or_default();
+    assert_eq!(
+        contents
+            .lines()
+            .filter(|line| *line == "session/list")
+            .count(),
+        2,
+        "one scan requests exactly its two pages"
+    );
+    assert_eq!(
+        contents.lines().filter(|line| *line == "closed").count(),
+        1,
+        "exactly one adapter process settles the bounded scan"
+    );
+}
+
+#[test]
+fn chat_bound_sessions_list_returns_own_listing_after_owner_list() {
+    let dir = scratch();
+    let layout = tree(dir.path());
+    let alias = layout.root.join("list-alias");
+    std::os::unix::fs::symlink(&layout.repo, &alias).expect("session workspace alias");
+    let host = Host::start(dir);
+    allow_capabilities(&host, &["sessions.list", "sessions.state", "threads.list"]);
+    let agent = Agent::install_with_list_options(
+        &host,
+        "opencode",
+        "chat-listing",
+        "list-alias",
+        Some(&alias),
+        Some("fence-session"),
+    );
+    let chat = host.create_thread("opencode", &layout.repo);
+    host.send(chat, "list the sessions");
+    agent.wait_ready();
+    wait_until("chat setup turn to complete", TIMEOUT, || {
+        host.thread(chat)["completed_turns"]
+            .as_array()
+            .is_some_and(|turns| !turns.is_empty())
+            .then_some(())
+    });
+
+    let owner_started = owner_json(&host.profile, &["sessions", "list", "opencode"]);
+    assert_eq!(owner_started["started"], true);
+    let owner_complete = wait_until("owner listing row", TIMEOUT, || {
+        let state = owner_json(&host.profile, &["sessions", "state"]);
+        (state["loading"] == false
+            && state["sessions"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["session_id"] == "fence-session")))
+        .then_some(state)
+    });
+    assert!(owner_complete["listing_id"].as_str().is_some());
+
+    let start = Instant::now();
+    let call_id = agent.start_call("call sessions.list '{\"agent\":\"opencode\",\"more\":false}'");
+    let started = agent.finish_call_before(&call_id, Duration::from_secs(2));
+    assert_eq!(started.code, Some(0), "chat list: {}", started.json);
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "chat-bound sessions.list must return without waiting for pages: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(started.json["started"], true);
+    assert!(started.json["listing_id"].as_str().is_some());
+    assert_ne!(started.json["listing_id"], owner_complete["listing_id"]);
+
+    let caller_listing_id = started.json["listing_id"].clone();
+    let caller_complete = wait_until("chat listing row", TIMEOUT, || {
+        let state = agent.call("call sessions.state '{}'");
+        (state.code == Some(0)
+            && state.json["loading"] == false
+            && state.json["listing_id"] == caller_listing_id
+            && state.json["sessions"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["session_id"] == "fence-session")))
+        .then_some(state.json)
+    });
+    assert_eq!(caller_complete["sessions"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn session_approval_survives_other_chat_listing_and_import() {
+    let dir = scratch();
+    let layout = tree(dir.path());
+    let target_workspace = layout.root.join("approved-session-workspace");
+    std::fs::create_dir_all(&target_workspace).unwrap();
+    let host = Host::start(dir);
+    allow_capabilities(
+        &host,
+        &[
+            "sessions.list",
+            "sessions.state",
+            "sessions.resolve",
+            "sessions.import",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ],
+    );
+
+    let marker_file = host.profile.join("approval-list.markers");
+    let release_file = host.profile.join("release-approval-list");
+    std::fs::write(&release_file, "release").unwrap();
+    let _listing_agent = Agent::install_with_marker_list(
+        &host,
+        "codex",
+        "approval-listing",
+        &target_workspace,
+        &marker_file,
+        &release_file,
+    );
+    owner_json(&host.profile, &["sessions", "list", "codex"]);
+    let owner_state = wait_until("owner session row for decision binding", TIMEOUT, || {
+        let state = owner_json(&host.profile, &["sessions", "state"]);
+        (state["loading"] == false
+            && state["sessions"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["session_id"] == "marker-page-a")))
+        .then_some(state)
+    });
+    assert!(owner_state["listing_id"].as_str().is_some());
+
+    let (chat_a, _thread_a) = Agent::start(&host, "opencode", "approval-owner-a", &layout.repo);
+    let (chat_b, _thread_b) =
+        Agent::start(&host, "opencode", "approval-owner-b", &target_workspace);
+    let resolve = || {
+        chat_a.call(&format!(
+            "call sessions.resolve '{{\"agent\":\"codex\",\"session_id\":\"marker-page-a\",\"workspace\":\"{}\"}}'",
+            target_workspace.display()
+        ))
+    };
+    let pending = resolve();
+    let request_id = assert_pending(&pending, "chat A requests the foreign session");
+    let scope = pending_scope(&host, &request_id);
+    host.approve(&request_id, &scope);
+    let first = resolve();
+    assert_eq!(first.code, Some(0), "first approved retry: {}", first.json);
+    assert_eq!(first.json["session"]["session_id"], "marker-page-a");
+    assert_eq!(first.json["session"]["title"], "Marker page A");
+    let first_status = owner_json(&host.profile, &["permissions", "status", &request_id]);
+    let grant_id = first_status["request"]["grant_id"]
+        .as_str()
+        .expect("approved request has a grant ID")
+        .to_owned();
+    assert_eq!(first_status["request"]["grant_status"], "active");
+
+    let b_initial_start = chat_b.call("sessions list codex");
+    assert_eq!(b_initial_start.code, Some(0));
+    let b_initial = wait_until("chat B's initial listing", TIMEOUT, || {
+        let state = chat_b.call("sessions state");
+        (state.code == Some(0)
+            && state.json["loading"] == false
+            && state.json["sessions"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["session_id"] == "marker-page-a")))
+        .then_some(state.json)
+    });
+    let initial_listing_id = b_initial["listing_id"].as_str().unwrap().to_owned();
+
+    std::fs::remove_file(&release_file).unwrap();
+    let started = chat_b.call("sessions list codex");
+    assert_eq!(
+        started.code,
+        Some(0),
+        "chat B replaces its own listing with a new scan: {}",
+        started.json
+    );
+    assert_eq!(started.json["started"], true);
+    let held_count = wait_until("chat B held adapter page", TIMEOUT, || {
+        let marker_text = std::fs::read_to_string(&marker_file).unwrap_or_default();
+        let calls = marker_text
+            .lines()
+            .filter(|line| *line == "session/list")
+            .count();
+        (calls >= 4).then_some(calls)
+    });
+    assert_eq!(
+        held_count, 4,
+        "chat B's replacement scan owns its held page"
+    );
+    assert_ne!(started.json["listing_id"], initial_listing_id);
+
+    let while_held = resolve();
+    assert_eq!(
+        while_held.code,
+        Some(0),
+        "chat A retry during B scan: {}",
+        while_held.json
+    );
+    assert_eq!(while_held.json["session"]["title"], "Marker page A");
+    let active_while_held = owner_json(&host.profile, &["permissions", "status", &request_id]);
+    assert_eq!(active_while_held["request"]["grant_id"], grant_id);
+    assert_eq!(active_while_held["request"]["grant_status"], "active");
+    assert!(
+        !host
+            .audit()
+            .iter()
+            .any(|event| { event["event"] == "invalidated" && event["request_id"] == request_id })
+    );
+
+    std::fs::write(&release_file, "release").unwrap();
+    let b_state = wait_until("chat B listing completes", TIMEOUT, || {
+        let state = chat_b.call("sessions state");
+        (state.code == Some(0)
+            && state.json["loading"] == false
+            && state.json["sessions"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["session_id"] == "marker-page-a")))
+        .then_some(state.json)
+    });
+    let listing_id = b_state["listing_id"]
+        .as_str()
+        .expect("chat B listing has an opaque ID");
+    assert_ne!(listing_id, initial_listing_id);
+    let index = b_state["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|row| row["session_id"] == "marker-page-a")
+        .unwrap();
+    let imported = chat_b.call(&format!(
+        "call sessions.import '{{\"index\":{index},\"listing_id\":\"{listing_id}\"}}'"
+    ));
+    assert_eq!(
+        imported.code,
+        Some(0),
+        "chat B imports its row: {}",
+        imported.json
+    );
+    assert_eq!(
+        imported.json["thread"]["workspace"],
+        target_workspace.display().to_string()
+    );
+
+    let after_import = resolve();
+    assert_eq!(
+        after_import.code,
+        Some(0),
+        "chat A retry after B import: {}",
+        after_import.json
+    );
+    assert_eq!(after_import.json["session"]["title"], "Marker page A");
+    let final_status = owner_json(&host.profile, &["permissions", "status", &request_id]);
+    assert_eq!(final_status["request"]["grant_id"], grant_id);
+    assert_eq!(final_status["request"]["grant_status"], "active");
+    assert_eq!(
+        host.audit()
+            .iter()
+            .filter(|event| event["event"] == "invalidated" && event["request_id"] == request_id)
+            .count(),
+        0
+    );
+    assert!(host.pending().is_empty());
+}
+
+#[test]
+fn caller_session_listings_are_isolated_and_import_ids_expire() {
+    let dir = scratch();
+    let layout = tree(dir.path());
+    let host = Host::start(dir);
+    allow_capabilities(
+        &host,
+        &[
+            "sessions.list",
+            "sessions.state",
+            "sessions.import",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ],
+    );
+
+    let _codex_listing = Agent::install_with_list_options(
+        &host,
+        "codex",
+        "isolated-codex-list",
+        "list-pages",
+        Some(&layout.repo2),
+        None,
+    );
+    let _claude_listing = Agent::install_with_list_options(
+        &host,
+        "claude-code",
+        "isolated-claude-list",
+        "list-alias",
+        Some(&layout.repo),
+        Some("chat-a-session"),
+    );
+    let (agent_a, _chat_a_thread) =
+        Agent::start(&host, "opencode", "isolated-chat-a", &layout.repo);
+    let (agent_b, _chat_b_thread) =
+        Agent::start(&host, "opencode", "isolated-chat-b", &layout.repo2);
+
+    let owner_first = owner_json(&host.profile, &["sessions", "list", "codex"]);
+    assert_eq!(owner_first["started"], true);
+    let owner_page_one = wait_until("owner manual first page", TIMEOUT, || {
+        let state = owner_json(&host.profile, &["sessions", "state"]);
+        (state["loading"] == false
+            && state["next_cursor"] == "page-2"
+            && state["sessions"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 2))
+        .then_some(state)
+    });
+    let owner_listing_id = owner_page_one["listing_id"].as_str().unwrap().to_owned();
+
+    let a_started = agent_a.call("sessions list claude-code");
+    assert_eq!(a_started.code, Some(0), "chat A starts: {}", a_started.json);
+    let a_first = wait_until("chat A filtered row", TIMEOUT, || {
+        let state = agent_a.call("sessions state");
+        (state.code == Some(0)
+            && state.json["loading"] == false
+            && state.json["sessions"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["session_id"] == "chat-a-session")))
+        .then_some(state.json)
+    });
+    assert_eq!(a_first["sessions"].as_array().unwrap().len(), 1);
+    let a_listing_id = a_first["listing_id"].as_str().unwrap().to_owned();
+    let a_index = a_first["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|row| row["session_id"] == "chat-a-session")
+        .unwrap();
+
+    let b_started = agent_b.call("sessions list codex");
+    assert_eq!(b_started.code, Some(0), "chat B starts: {}", b_started.json);
+    let b_first = wait_until("chat B filtered rows", TIMEOUT, || {
+        let state = agent_b.call("sessions state");
+        (state.code == Some(0)
+            && state.json["loading"] == false
+            && state.json["sessions"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 3))
+        .then_some(state.json)
+    });
+    assert!(b_first["sessions"].as_array().unwrap().iter().all(|row| {
+        row["workspace"]
+            == std::fs::canonicalize(&layout.repo2)
+                .unwrap()
+                .display()
+                .to_string()
+    }));
+
+    let owner_more = owner_json(&host.profile, &["sessions", "list", "codex", "--more"]);
+    assert_eq!(owner_more["started"], true);
+    let owner_complete = wait_until("owner manual continuation completes", TIMEOUT, || {
+        let state = owner_json(&host.profile, &["sessions", "state"]);
+        (state["loading"] == false
+            && state["listing_id"] == owner_listing_id
+            && state["next_cursor"].is_null()
+            && state["sessions"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 3))
+        .then_some(state)
+    });
+    assert_eq!(owner_complete["sessions"][2]["session_id"], "list-c");
+
+    let b_refresh = agent_b.call("sessions list codex");
+    assert_eq!(
+        b_refresh.code,
+        Some(0),
+        "chat B refreshes: {}",
+        b_refresh.json
+    );
+    assert_eq!(b_refresh.json["started"], true);
+    let b_refreshed = wait_until("chat B replacement listing", TIMEOUT, || {
+        let state = agent_b.call("sessions state");
+        (state.code == Some(0)
+            && state.json["loading"] == false
+            && state.json["sessions"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 3)
+            && state.json["listing_id"] != b_first["listing_id"])
+            .then_some(state.json)
+    });
+    assert_ne!(b_refreshed["listing_id"], b_first["listing_id"]);
+
+    let imported = agent_a.call(&format!(
+        "call sessions.import '{{\"index\":{a_index},\"listing_id\":\"{a_listing_id}\"}}'"
+    ));
+    assert_eq!(
+        imported.code,
+        Some(0),
+        "chat A imports saved view: {}",
+        imported.json
+    );
+    assert_eq!(
+        imported.json["thread"]["workspace"],
+        std::fs::canonicalize(&layout.repo)
+            .unwrap()
+            .display()
+            .to_string()
+    );
+
+    let a_replacement = agent_a.call("sessions list claude-code");
+    assert_eq!(
+        a_replacement.code,
+        Some(0),
+        "chat A replaces its own listing: {}",
+        a_replacement.json
+    );
+    let a_replaced = wait_until("chat A replacement listing", TIMEOUT, || {
+        let state = agent_a.call("sessions state");
+        (state.code == Some(0)
+            && state.json["loading"] == false
+            && state.json["listing_id"] != a_listing_id)
+            .then_some(state.json)
+    });
+    assert_ne!(a_replaced["listing_id"], a_listing_id);
+
+    let before_stale_import = owner_json(&host.profile, &["threads", "list"]);
+    let selection_before = before_stale_import["selection"].clone();
+    let count_before = before_stale_import["threads"].as_array().unwrap().len();
+    let stale = agent_a.call(&format!(
+        "call sessions.import '{{\"index\":{a_index},\"listing_id\":\"{a_listing_id}\"}}'"
+    ));
+    assert_eq!(
+        stale.code,
+        Some(5),
+        "stale listing ID conflicts: {}",
+        stale.json
+    );
+    assert_eq!(error_code(&stale), "conflict");
+    assert_eq!(
+        stale.json["error"]["message"],
+        "Session listing changed or expired. List sessions again."
+    );
+    let after_stale_import = owner_json(&host.profile, &["threads", "list"]);
+    assert_eq!(after_stale_import["selection"], selection_before);
+    assert_eq!(
+        after_stale_import["threads"].as_array().unwrap().len(),
+        count_before
+    );
+    let owner_still_complete = owner_json(&host.profile, &["sessions", "state"]);
+    assert_eq!(owner_still_complete["listing_id"], owner_listing_id);
+    assert_eq!(
+        owner_still_complete["sessions"].as_array().unwrap().len(),
+        3
+    );
+}
+
+#[test]
+fn approved_session_alias_cannot_be_retargeted() {
+    let dir = scratch();
+    let layout = tree(dir.path());
+    let target_a = layout.root.join("target-a");
+    let target_b = layout.root.join("target-b");
+    std::fs::create_dir_all(&target_a).unwrap();
+    std::fs::create_dir_all(&target_b).unwrap();
+    let alias = layout.root.join("session-alias");
+    std::os::unix::fs::symlink(&target_a, &alias).expect("session alias");
+    let host = Host::start(dir);
+    allow_capabilities(
+        &host,
+        &[
+            "sessions.list",
+            "sessions.state",
+            "sessions.resolve",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ],
+    );
+    let _listing_agent = Agent::install_with_list_options(
+        &host,
+        "codex",
+        "alias-listing",
+        "list-alias",
+        Some(&alias),
+        Some("alias-session"),
+    );
+    let (agent, _chat) = Agent::start(&host, "opencode", "reader", &layout.repo);
+
+    let load_alias = || {
+        owner_json(&host.profile, &["sessions", "list", "codex"]);
+        wait_until("alias import row", TIMEOUT, || {
+            let state = owner_json(&host.profile, &["sessions", "state"]);
+            let found = state["sessions"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["session_id"] == "alias-session"));
+            (state["loading"] == false && found).then_some(state)
+        })
+    };
+    let first_state = load_alias();
+    let first_canonical = std::fs::canonicalize(&target_a).unwrap();
+    assert_eq!(
+        first_state["sessions"][0]["workspace"],
+        first_canonical.display().to_string()
+    );
+
+    let resolve = || {
+        agent.call(&format!(
+            "call sessions.resolve '{{\"agent\":\"codex\",\"session_id\":\"alias-session\",\"workspace\":\"{}\"}}'",
+            alias.display()
+        ))
+    };
+    let pending = resolve();
+    let first_request = assert_pending(&pending, "out-of-scope alias needs exact approval");
+    let first_scope = pending_scope(&host, &first_request);
+    host.approve(&first_request, &first_scope);
+    let resolved = resolve();
+    assert_eq!(
+        resolved.code,
+        Some(0),
+        "approved alias resolves: {}",
+        resolved.json
+    );
+    assert_eq!(
+        resolved.json["session"]["workspace"],
+        first_canonical.display().to_string()
+    );
+
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&target_b, &alias).expect("retarget alias");
+    let second_state = load_alias();
+    let second_canonical = std::fs::canonicalize(&target_b).unwrap();
+    assert_eq!(
+        second_state["sessions"][0]["workspace"],
+        second_canonical.display().to_string()
+    );
+
+    let retargeted = resolve();
+    let second_request = assert_pending(
+        &retargeted,
+        "retargeting an approved alias requires a new decision",
+    );
+    assert_ne!(second_request, first_request);
+    let old_status = owner_json(&host.profile, &["permissions", "status", &first_request]);
+    assert_eq!(old_status["request"]["grant_status"], "invalidated");
+    let old_grant_id = old_status["request"]["grant_id"]
+        .as_str()
+        .expect("invalidated grant ID");
+    let old_grant = host
+        .grants()
+        .into_iter()
+        .find(|grant| grant["id"] == old_grant_id)
+        .expect("the old grant remains auditable");
+    assert_eq!(old_grant["status"], "invalidated");
+    assert!(old_grant["ended_at"].as_u64().is_some());
+    assert!(
+        host.audit().iter().any(|event| {
+            event["event"] == "invalidated" && event["request_id"] == first_request
+        })
+    );
+    assert!(retargeted.json.get("session").is_none());
+
+    let second_scope = pending_scope(&host, &second_request);
+    host.approve(&second_request, &second_scope);
+    let resolved_second = resolve();
+    assert_eq!(
+        resolved_second.code,
+        Some(0),
+        "the replacement decision resolves the new target: {}",
+        resolved_second.json
+    );
+    assert_eq!(
+        resolved_second.json["session"]["workspace"],
+        second_canonical.display().to_string()
+    );
+
+    let target_c = layout.root.join("target-c");
+    let missing_alias = layout.root.join("missing-alias");
+    std::os::unix::fs::symlink(&target_c, &missing_alias).expect("dangling session alias");
+    let _missing_listing_agent = Agent::install_with_list_options(
+        &host,
+        "codex",
+        "missing-alias-listing",
+        "list-alias",
+        Some(&missing_alias),
+        Some("future-session"),
+    );
+    let load_future = || {
+        owner_json(&host.profile, &["sessions", "list", "codex"]);
+        wait_until("future session import row", TIMEOUT, || {
+            let state = owner_json(&host.profile, &["sessions", "state"]);
+            let found = state["sessions"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["session_id"] == "future-session"));
+            (state["loading"] == false && found).then_some(state)
+        })
+    };
+    load_future();
+    let resolve_future = || {
+        agent.call(&format!(
+            "call sessions.resolve '{{\"agent\":\"codex\",\"session_id\":\"future-session\",\"workspace\":\"{}\"}}'",
+            missing_alias.display()
+        ))
+    };
+    let unavailable = resolve_future();
+    let unavailable_request = assert_pending(
+        &unavailable,
+        "unavailable target has the same pending result",
+    );
+    let unavailable_scope = pending_scope(&host, &unavailable_request);
+    host.approve(&unavailable_request, &unavailable_scope);
+    let missing_after_approval = resolve_future();
+    assert_eq!(
+        missing_after_approval.code,
+        Some(5),
+        "approved unavailable target resolves to not_found: {}",
+        missing_after_approval.json
+    );
+    assert_eq!(error_code(&missing_after_approval), "not_found");
+    let still_unavailable = owner_json(
+        &host.profile,
+        &["permissions", "status", &unavailable_request],
+    );
+    assert_eq!(still_unavailable["request"]["grant_status"], "active");
+    assert_eq!(
+        host.audit()
+            .iter()
+            .filter(|event| {
+                event["event"] == "invalidated" && event["request_id"] == unavailable_request
+            })
+            .count(),
+        0,
+        "unavailability alone must not invalidate the approved grant"
+    );
+
+    std::fs::create_dir_all(&target_c).unwrap();
+    load_future();
+    let replacement = resolve_future();
+    assert_eq!(
+        replacement.code,
+        Some(4),
+        "a newly observed target requires fresh approval: {}",
+        replacement.json
+    );
+    assert_eq!(error_code(&replacement), "permission_request_pending");
+    assert!(replacement.json.get("session").is_none());
+    let replacement_request = replacement.json["error"]["request_id"]
+        .as_str()
+        .expect("fresh request ID");
+    assert_ne!(replacement_request, unavailable_request);
+    let unavailable_status = owner_json(
+        &host.profile,
+        &["permissions", "status", &unavailable_request],
+    );
+    assert_eq!(unavailable_status["request"]["grant_status"], "invalidated");
+    let old_grant_id = unavailable_status["request"]["grant_id"]
+        .as_str()
+        .expect("invalidated grant ID");
+    let old_grant = host
+        .grants()
+        .into_iter()
+        .find(|grant| grant["id"] == old_grant_id)
+        .expect("unavailable grant remains auditable");
+    assert_eq!(old_grant["status"], "invalidated");
+    assert!(old_grant["ended_at"].as_u64().is_some());
+    assert_eq!(
+        host.audit()
+            .iter()
+            .filter(|event| {
+                event["event"] == "invalidated" && event["request_id"] == unavailable_request
+            })
+            .count(),
+        1,
+        "a newly observed target invalidates its unavailable grant exactly once"
+    );
+    let replacement_scope = pending_scope(&host, replacement_request);
+    host.approve(replacement_request, &replacement_scope);
+    let resolved_future = resolve_future();
+    assert_eq!(
+        resolved_future.code,
+        Some(0),
+        "freshly approved target resolves: {}",
+        resolved_future.json
+    );
+    assert_eq!(
+        resolved_future.json["session"]["session_id"],
+        "future-session"
+    );
+}
+
+#[test]
+fn known_same_directory_subchat_session_resolves_in_scope() {
+    let dir = scratch();
+    let layout = tree(dir.path());
+    let host = Host::start(dir);
+    allow_capabilities(
+        &host,
+        &[
+            "subagents.create",
+            "sessions.list",
+            "sessions.state",
+            "sessions.resolve",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ],
+    );
+    let _listing_agent = Agent::install_with_list_options(
+        &host,
+        "codex",
+        "subchat-listing",
+        "list-alias",
+        Some(&layout.repo),
+        Some("fixture-session"),
+    );
+    let (agent, _chat) = Agent::start(&host, "opencode", "reader", &layout.repo);
+    let created = agent.call("subagents create codex 'Child'");
+    assert_eq!(
+        created.code,
+        Some(0),
+        "create same-directory subchat: {}",
+        created.json
+    );
+    let child = created.json["thread"]["id"].as_u64().expect("child ID");
+    wait_until("subchat session binding", TIMEOUT, || {
+        host.thread(child)["segments"]
+            .as_array()
+            .and_then(|segments| segments.first())
+            .and_then(|segment| segment["session_id"].as_str())
+            .is_some_and(|session| session == "fixture-session")
+            .then_some(())
+    });
+
+    let started = agent.call("sessions list codex");
+    assert_eq!(
+        started.code,
+        Some(0),
+        "load child metadata: {}",
+        started.json
+    );
+    let complete = wait_until("same-directory subchat metadata", TIMEOUT, || {
+        let state = agent.call("sessions state");
+        (state.code == Some(0)
+            && state.json["loading"] == false
+            && state.json["sessions"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["session_id"] == "fixture-session")
+            }))
+        .then_some(state.json)
+    });
+    let workspace = std::fs::canonicalize(&layout.repo).unwrap();
+    assert!(complete["sessions"].as_array().unwrap().iter().any(|row| {
+        row["session_id"] == "fixture-session"
+            && row["workspace"] == workspace.display().to_string()
+    }));
+
+    let resolved = agent.call(&format!(
+        "call sessions.resolve '{{\"agent\":\"codex\",\"session_id\":\"fixture-session\",\"workspace\":\"{}\"}}'",
+        workspace.display()
+    ));
+    assert_eq!(
+        resolved.code,
+        Some(0),
+        "known child session resolves: {}",
+        resolved.json
+    );
+    assert_eq!(resolved.json["session"]["session_id"], "fixture-session");
+    assert!(host.pending().is_empty(), "known child lookup is in scope");
+}
+
+#[test]
+fn canonical_alias_import_reuses_chat_and_stores_new_import_canonically() {
+    let dir = scratch();
+    let layout = tree(dir.path());
+    let existing_alias = layout.root.join("repo-alias");
+    std::os::unix::fs::symlink(&layout.repo, &existing_alias).expect("existing alias");
+    let host = Host::start(dir);
+    allow_capabilities(
+        &host,
+        &[
+            "sessions.list",
+            "sessions.state",
+            "sessions.import",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ],
+    );
+    let agent = Agent::install_with_list_options(
+        &host,
+        "codex",
+        "canonical-import",
+        "list-alias",
+        Some(&existing_alias),
+        Some("fixture-session"),
+    );
+    let chat = host.create_thread("codex", &layout.repo);
+    host.send(chat, "establish the existing session");
+    agent.wait_ready();
+    wait_until("existing imported session binding", TIMEOUT, || {
+        host.thread(chat)["segments"]
+            .as_array()
+            .and_then(|segments| segments.first())
+            .and_then(|segment| segment["session_id"].as_str())
+            .is_some_and(|session| session == "fixture-session")
+            .then_some(())
+    });
+
+    let listed = agent.call("sessions list codex");
+    assert_eq!(
+        listed.code,
+        Some(0),
+        "start canonical alias listing: {}",
+        listed.json
+    );
+    let state = wait_until("canonical alias row", TIMEOUT, || {
+        let state = agent.call("sessions state");
+        (state.code == Some(0)
+            && state.json["loading"] == false
+            && state.json["sessions"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["session_id"] == "fixture-session")
+            }))
+        .then_some(state.json)
+    });
+    let canonical_repo = std::fs::canonicalize(&layout.repo).unwrap();
+    let index = state["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|row| {
+            row["session_id"] == "fixture-session"
+                && row["workspace"] == canonical_repo.display().to_string()
+        })
+        .expect("canonical alias of the existing chat is visible");
+    let before_count = owner_json(&host.profile, &["threads", "list"])["threads"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap();
+    let listing_id = state["listing_id"]
+        .as_str()
+        .expect("visible import view has an opaque ID");
+    let imported = agent.call(&format!(
+        "call sessions.import '{{\"index\":{index},\"listing_id\":\"{listing_id}\"}}'"
+    ));
+    assert_eq!(
+        imported.code,
+        Some(0),
+        "canonical alias import: {}",
+        imported.json
+    );
+    assert_eq!(imported.json["thread"]["id"], chat);
+    let after_reuse = owner_json(&host.profile, &["threads", "list"])["threads"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap();
+    assert_eq!(after_reuse, before_count, "reuse creates no duplicate chat");
+
+    let new_alias = layout.root.join("new-workspace-alias");
+    std::os::unix::fs::symlink(&layout.child, &new_alias).expect("new workspace alias");
+    let _new_listing_agent = Agent::install_with_list_options(
+        &host,
+        "codex",
+        "canonical-new-import",
+        "list-alias",
+        Some(&new_alias),
+        Some("new-import-session"),
+    );
+    let listed_new = agent.call("sessions list codex");
+    assert_eq!(
+        listed_new.code,
+        Some(0),
+        "start new alias listing: {}",
+        listed_new.json
+    );
+    let new_state = wait_until("new canonical import row", TIMEOUT, || {
+        let state = agent.call("sessions state");
+        (state.code == Some(0)
+            && state.json["loading"] == false
+            && state.json["sessions"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["session_id"] == "new-import-session")
+            }))
+        .then_some(state.json)
+    });
+    let new_index = new_state["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|row| row["session_id"] == "new-import-session")
+        .expect("new authorized row");
+    let new_listing_id = new_state["listing_id"]
+        .as_str()
+        .expect("replacement import view has an opaque ID");
+    let imported_new = agent.call(&format!(
+        "call sessions.import '{{\"index\":{new_index},\"listing_id\":\"{new_listing_id}\"}}'"
+    ));
+    assert_eq!(
+        imported_new.code,
+        Some(0),
+        "new canonical import: {}",
+        imported_new.json
+    );
+    let canonical_child = std::fs::canonicalize(&layout.child).unwrap();
+    assert_eq!(
+        imported_new.json["thread"]["workspace"],
+        canonical_child.display().to_string()
     );
 }
 

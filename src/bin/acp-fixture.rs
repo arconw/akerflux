@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 const PROMPT_MARKER_TIMEOUT: Duration = Duration::from_secs(30);
 const PROMPT_MARKER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const PROMPT_MARKER_MODE: &str = "prompt-marker";
+const LIST_MARKER_MODE: &str = "list-marker-pages";
+const LIST_MARKER_TIMEOUT: Duration = Duration::from_secs(5);
+const LIST_ENDLESS_MODE: &str = "list-endless";
+const LIST_REPEAT_MODE: &str = "list-repeat";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,10 +25,17 @@ fn main() {
     let marker_file = flag(&args, "--marker-file");
     let marker = marker_file.as_deref();
     let prompt_release_file = flag(&args, "--prompt-release-file").map(PathBuf::from);
+    let list_release_file = flag(&args, "--list-release-file").map(PathBuf::from);
     let list_cwd = flag(&args, "--list-cwd").map(PathBuf::from);
+    let list_session_id =
+        flag(&args, "--list-session-id").unwrap_or_else(|| "alias-session".to_owned());
 
     if mode == PROMPT_MARKER_MODE && prompt_release_file.is_none() {
         eprintln!("mode {PROMPT_MARKER_MODE} requires --prompt-release-file PATH");
+        return;
+    }
+    if mode == LIST_MARKER_MODE && list_release_file.is_none() {
+        eprintln!("mode {LIST_MARKER_MODE} requires --list-release-file PATH");
         return;
     }
 
@@ -213,6 +224,9 @@ fn main() {
             }
             "session/list" => {
                 mark(marker, "session/list");
+                if mode == "list-delay-pages" {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
                 if let Some(cwd) = message.pointer("/params/cwd").and_then(Value::as_str) {
                     mark(marker, &format!("session/list cwd:{cwd}"));
                 }
@@ -220,6 +234,21 @@ fn main() {
                     .pointer("/params/cursor")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if mode == LIST_MARKER_MODE && cursor.is_empty() {
+                    let release_file = list_release_file
+                        .as_deref()
+                        .expect("the list-marker mode requires a release file");
+                    if !wait_for_file(release_file, LIST_MARKER_TIMEOUT) {
+                        mark(marker, "session/list marker timed out");
+                        respond_error(
+                            &mut writer,
+                            id,
+                            -32000,
+                            "fixture session list release marker timed out",
+                        );
+                        continue;
+                    }
+                }
                 let cwd = list_cwd
                     .clone()
                     .or_else(|| std::env::current_dir().ok())
@@ -236,6 +265,45 @@ fn main() {
                             { "sessionId": active_session, "cwd": cwd, "title": "Listed title" }
                         ]
                     }),
+                    "list-alias" => json!({
+                        "sessions": [{
+                            "sessionId": list_session_id,
+                            "cwd": cwd,
+                            "title": "Authorized alias session"
+                        }]
+                    }),
+                    "list-delay-pages" if cursor.is_empty() => json!({
+                        "sessions": [{
+                            "sessionId": "slow-page-a",
+                            "cwd": cwd,
+                            "title": "Slow page A"
+                        }],
+                        "nextCursor": "slow-page-2"
+                    }),
+                    "list-delay-pages" if cursor == "slow-page-2" => json!({
+                        "sessions": [{
+                            "sessionId": "slow-page-b",
+                            "cwd": cwd,
+                            "title": "Slow page B"
+                        }]
+                    }),
+                    LIST_MARKER_MODE if cursor.is_empty() => json!({
+                        "sessions": [{
+                            "sessionId": "marker-page-a",
+                            "cwd": cwd,
+                            "title": "Marker page A"
+                        }],
+                        "nextCursor": "marker-page-2"
+                    }),
+                    LIST_MARKER_MODE if cursor == "marker-page-2" => json!({
+                        "sessions": [{
+                            "sessionId": "marker-page-b",
+                            "cwd": cwd,
+                            "title": "Marker page B"
+                        }]
+                    }),
+                    LIST_ENDLESS_MODE => endless_session_page(cursor, &cwd),
+                    LIST_REPEAT_MODE => repeated_session_page(&cwd),
                     "list-pages"
                     | "list-load"
                     | "list-load-resume"
@@ -2276,7 +2344,10 @@ fn initialize(
                 "no-reconnect" => (false, false, false),
                 "list-load" | "list-load-tools" | "list-load-compact" => (true, true, false),
                 "list-load-resume" | "list-load-resume-exit-after-turn" => (true, true, true),
-                "list-pages" | "list-empty" | "list-error" | "list-title" => (false, true, false),
+                "list-pages" | "list-empty" | "list-error" | "list-title" | "list-alias"
+                | "list-delay-pages" | LIST_MARKER_MODE | LIST_ENDLESS_MODE | LIST_REPEAT_MODE => {
+                    (false, true, false)
+                }
                 "list-unsupported" => (false, false, false),
                 _ => (false, false, true),
             };
@@ -2304,6 +2375,33 @@ fn initialize(
             })
         }
     }
+}
+
+fn endless_session_page(cursor: &str, cwd: &str) -> Value {
+    let previous = cursor
+        .strip_prefix("endless-cursor-")
+        .and_then(|page| page.parse::<u64>().ok())
+        .unwrap_or(0);
+    let page = previous.saturating_add(1);
+    json!({
+        "sessions": [{
+            "sessionId": format!("endless-session-{page}"),
+            "cwd": cwd,
+            "title": format!("Endless page {page}")
+        }],
+        "nextCursor": format!("endless-cursor-{page}")
+    })
+}
+
+fn repeated_session_page(cwd: &str) -> Value {
+    json!({
+        "sessions": [{
+            "sessionId": "repeat-session",
+            "cwd": cwd,
+            "title": "Repeated session"
+        }],
+        "nextCursor": "repeat-cursor"
+    })
 }
 
 fn update(text: &str) -> Value {
@@ -2344,9 +2442,32 @@ fn send_framed_updates(writer: &mut impl Write) {
 
 #[cfg(test)]
 mod tests {
-    use super::wait_for_file;
+    use super::{endless_session_page, repeated_session_page, wait_for_file};
     use std::path::PathBuf;
     use std::time::Duration;
+
+    #[test]
+    fn list_endless_advances_rows_and_cursors() {
+        let first = endless_session_page("", "/workspace");
+        let second = endless_session_page(
+            first["nextCursor"].as_str().expect("first cursor"),
+            "/workspace",
+        );
+
+        assert_eq!(first["sessions"][0]["sessionId"], "endless-session-1");
+        assert_eq!(second["sessions"][0]["sessionId"], "endless-session-2");
+        assert_ne!(first["nextCursor"], second["nextCursor"]);
+    }
+
+    #[test]
+    fn list_repeat_keeps_the_same_row_and_cursor() {
+        let first = repeated_session_page("/workspace");
+        let second = repeated_session_page("/workspace");
+
+        assert_eq!(first["sessions"][0], second["sessions"][0]);
+        assert_eq!(first["nextCursor"], "repeat-cursor");
+        assert_eq!(second["nextCursor"], first["nextCursor"]);
+    }
 
     #[test]
     fn prompt_marker_wait_times_out_when_the_file_never_appears() {

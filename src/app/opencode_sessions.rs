@@ -14,7 +14,6 @@ pub(super) struct SessionServer {
     child: Child,
     address: SocketAddrV4,
     authorization: String,
-    http: ureq::Agent,
 }
 
 impl SessionServer {
@@ -39,11 +38,6 @@ impl SessionServer {
             child: command.spawn().map_err(|error| error.to_string())?,
             address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
             authorization,
-            http: ureq::AgentBuilder::new()
-                .try_proxy_from_env(false)
-                .redirects(0)
-                .timeout(timeout)
-                .build(),
         };
         let stdout = server
             .child
@@ -80,9 +74,14 @@ impl SessionServer {
     pub(super) fn page(
         &self,
         cursor: Option<&str>,
+        timeout: Duration,
     ) -> Result<(Vec<ImportSession>, Option<String>), String> {
-        let mut request = self
-            .http
+        let http = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .redirects(0)
+            .timeout(timeout)
+            .build();
+        let mut request = http
             .get(&format!("http://{}/experimental/session", self.address))
             .set("Authorization", &self.authorization)
             .query("roots", "true")

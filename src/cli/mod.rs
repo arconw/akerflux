@@ -297,7 +297,7 @@ fn run_host(globals: &Globals) -> Result<i32, CliError> {
         let worker_changed = controller.poll();
         let api_changed = server.poll(&mut controller);
         if worker_changed || api_changed {
-            server.publish(&controller);
+            server.publish(&mut controller);
         }
         if api_changed || last_save.elapsed() >= Duration::from_millis(500) {
             if let Err(error) = controller.autosave() {
@@ -321,7 +321,7 @@ fn run_host(globals: &Globals) -> Result<i32, CliError> {
 fn command_threads(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     let Some(action) = args.first().map(String::as_str) else {
         return Err(CliError::Usage(
-            "threads requires list, create, select, read, edit, rename, switch, fork, delete, send, stop or compact".into(),
+            "threads requires list, resolve, create, select, read, edit, rename, switch, fork, delete, send, stop or compact".into(),
         ));
     };
     let mut rest = args[1..].to_vec();
@@ -329,6 +329,16 @@ fn command_threads(globals: &Globals, args: &[String]) -> Result<i32, CliError> 
         "list" => {
             let value = call(globals, "threads.list", json!({}))?;
             print_value(globals, "threads.list", &value);
+        }
+        "resolve" => {
+            let thread = take_positional(&mut rest, "thread")?;
+            ensure_positional(&rest, 0, "threads resolve takes one thread ID")?;
+            let value = call(
+                globals,
+                "threads.resolve",
+                json!({ "thread": parse_u64(&thread, "thread")? }),
+            )?;
+            print_value(globals, "threads.resolve", &value);
         }
         "create" => {
             let agent = take_positional(&mut rest, "agent")?;
@@ -764,7 +774,7 @@ fn print_subagent_wait(globals: &Globals, states: &[Value], timed_out: bool) {
 fn command_sessions(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     let Some(action) = args.first().map(String::as_str) else {
         return Err(CliError::Usage(
-            "sessions requires list, import or reconnect".into(),
+            "sessions requires list, state, resolve, import or reconnect".into(),
         ));
     };
     let mut rest = args[1..].to_vec();
@@ -784,12 +794,35 @@ fn command_sessions(globals: &Globals, args: &[String]) -> Result<i32, CliError>
             let value = call(globals, "sessions.state", json!({}))?;
             print_value(globals, "sessions.state", &value);
         }
+        "resolve" => {
+            let agent = take_positional(&mut rest, "agent")?;
+            let session_id = take_positional(&mut rest, "session ID")?;
+            let workspace = take_positional(&mut rest, "workspace")?;
+            ensure_positional(
+                &rest,
+                0,
+                "sessions resolve takes agent, session ID and workspace",
+            )?;
+            let value = call(
+                globals,
+                "sessions.resolve",
+                json!({ "agent": agent, "session_id": session_id, "workspace": workspace }),
+            )?;
+            print_value(globals, "sessions.resolve", &value);
+        }
         "import" => {
+            let listing_id = take_value(&mut rest, "--listing-id")?.ok_or_else(|| {
+                CliError::Usage("sessions import requires --listing-id ID".into())
+            })?;
             let index = take_positional(&mut rest, "index")?;
+            ensure_positional(&rest, 0, "sessions import takes INDEX --listing-id ID")?;
             let value = call(
                 globals,
                 "sessions.import",
-                json!({ "index": parse_u64(&index, "index")? }),
+                json!({
+                    "index": parse_u64(&index, "index")?,
+                    "listing_id": listing_id
+                }),
             )?;
             print_value(globals, "sessions.import", &value);
         }
@@ -2018,12 +2051,15 @@ Commands:
   host start                        Run the headless state-owning host
   host stop                         Ask the host to save and exit
   host status                       Report the running host
-  threads list|create|select|read   Thread and transcript operations
+  threads list|resolve|create|select|read
+                                    Thread metadata, transcript and control operations
   threads edit|rename|switch|fork|delete|send|stop|compact
   queue list|edit|remove|send-now   Queue operations
   workspace set|diff                Workspace and diff operations
-  sessions list|state|import|reconnect
+  sessions list|state|resolve|import|reconnect
                                     Adapter session import and reconnect
+  sessions import INDEX --listing-id ID
+                                    Import a row from the listing that issued its index
   subagents connectors|list|create|read|send|stop|watch|wait|delete
                                     Manage this chat's Akerflux subagents
   subagents stop THREAD_ID|--all  Stop one or all direct child turns

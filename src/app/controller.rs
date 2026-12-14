@@ -59,7 +59,7 @@ use crate::store::{
 };
 use crate::voice::{VoiceRoots, VoiceSettings};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -229,6 +229,7 @@ impl ImportSession {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImportState {
     pub agent: Option<AgentId>,
+    pub listing_id: Option<String>,
     pub sessions: Vec<ImportSession>,
     pub next_cursor: Option<String>,
     pub error: Option<String>,
@@ -350,10 +351,65 @@ enum ImportCommand {
     Shutdown,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ImportCallerKey {
+    pub thread: ThreadId,
+    pub credential: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ImportOwner {
+    Owner,
+    Chat(ImportCallerKey),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ImportSessionKey {
+    pub agent: AgentId,
+    pub session_id: String,
+    pub workspace: PathBuf,
+}
+
+impl From<&ImportSession> for ImportSessionKey {
+    fn from(session: &ImportSession) -> Self {
+        Self {
+            agent: session.agent,
+            session_id: session.session_id.clone(),
+            workspace: session.workspace.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ImportIndexView {
+    issued: Vec<ImportSessionKey>,
+    retired: bool,
+}
+
+struct ChatImportListing {
+    state: ImportState,
+    worker: Option<ImportHandle>,
+    view: ImportIndexView,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImportListingError {
+    Changed,
+    NotFound,
+    Failed(String),
+}
+
+#[derive(Clone, Copy)]
+enum ImportPaging {
+    Manual,
+    Bounded { max_pages: usize, timeout: Duration },
+}
+
 enum ImportEventKind {
     Page {
         sessions: Vec<ImportSession>,
         next_cursor: Option<String>,
+        loading: bool,
     },
     Problem {
         message: String,
@@ -362,12 +418,15 @@ enum ImportEventKind {
 }
 
 struct ImportEvent {
+    owner: ImportOwner,
     generation: u64,
     kind: ImportEventKind,
 }
 
 struct ImportHandle {
     generation: u64,
+    agent: AgentId,
+    paging: ImportPaging,
     tx: Sender<ImportCommand>,
 }
 
@@ -615,6 +674,11 @@ pub struct Controller {
     imports_rx: Receiver<ImportEvent>,
     import: ImportState,
     import_worker: Option<ImportHandle>,
+    import_view: ImportIndexView,
+    chat_imports: HashMap<ImportCallerKey, ChatImportListing>,
+    observed_imports: HashMap<ImportSessionKey, ImportSession>,
+    observed_import_order: VecDeque<ImportSessionKey>,
+    approval_pinned_imports: HashSet<ImportSessionKey>,
     next_import: u64,
     managed: ManagedSettings,
     managed_root: Option<PathBuf>,
@@ -742,6 +806,11 @@ impl Controller {
             imports_rx,
             import: ImportState::default(),
             import_worker: None,
+            import_view: ImportIndexView::default(),
+            chat_imports: HashMap::new(),
+            observed_imports: HashMap::new(),
+            observed_import_order: VecDeque::new(),
+            approval_pinned_imports: HashSet::new(),
             next_import: 1,
             managed,
             managed_root,
@@ -1301,6 +1370,7 @@ impl Controller {
             host.shutdown();
         }
         self.close_import();
+        self.close_all_chat_imports();
         for (_, job) in self.managed_jobs.drain() {
             job.cancel.store(true, Ordering::SeqCst);
             if let Some(join) = job.join {

@@ -334,6 +334,23 @@ fn host_cli_catalog_preferences_grants_events_and_profile_ownership() {
             .iter()
             .any(|operation| { operation["id"] == "agents.check" && operation["async"] == true })
     );
+    for (id, phrase) in [
+        ("threads.resolve", "approval before existence is checked"),
+        ("threads.read", "approval before existence is checked"),
+        ("sessions.resolve", "approval before existence is checked"),
+        ("permissions.pending", "credentials not bound to a chat"),
+    ] {
+        let operation = operations
+            .iter()
+            .find(|operation| operation["id"] == id)
+            .unwrap_or_else(|| panic!("catalog includes {id}"));
+        assert!(
+            operation["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.contains(phrase)),
+            "catalog summary for {id} should describe the unbound approval path: {operation}"
+        );
+    }
     for decision in [
         "permissions.approve",
         "permissions.deny",
@@ -470,10 +487,10 @@ fn host_cli_catalog_preferences_grants_events_and_profile_ownership() {
 
     let (token_a, grant_a) = issue_token(&profile, "agent-a", &["threads.list", "threads.read"]);
     let listed = cli_json(&profile, Some(&token_a), &["threads", "list"]);
-    assert!(
-        listed["threads"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
+    assert_eq!(
+        listed["threads"],
+        serde_json::json!([]),
+        "a terminal grant without a chat binding has no workspace authority"
     );
 
     let denied = cli_failure(&profile, Some(&token_a), &["agents", "list"]);
@@ -640,6 +657,210 @@ fn host_cli_catalog_preferences_grants_events_and_profile_ownership() {
     std::fs::write(profile.join("host.sock"), b"stale").expect("stale socket");
     let restarted = Host::start(&profile);
     assert!(restarted.profile.join("host.sock").exists());
+}
+
+#[test]
+fn unbound_sessions_list_returns_empty_without_starting_listing() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let _host = Host::start(&profile);
+    cli_json(
+        &profile,
+        None,
+        &["terminal", "set", "sessions.list", "sessions.state"],
+    );
+    let (token, _grant_id) = issue_token(
+        &profile,
+        "unbound-session-reader",
+        &["sessions.list", "sessions.state"],
+    );
+
+    let listed = cli_json(&profile, Some(&token), &["sessions", "list", "opencode"]);
+    assert_eq!(listed["started"], false);
+    assert!(listed["listing_id"].is_null());
+    assert_eq!(listed["sessions"].as_array().map(Vec::len), Some(0));
+    assert_eq!(listed["loading"], false);
+
+    let state = cli_json(&profile, Some(&token), &["sessions", "state"]);
+    assert!(state["listing_id"].is_null());
+    assert_eq!(state["sessions"].as_array().map(Vec::len), Some(0));
+    assert_eq!(state["loading"], false);
+}
+
+#[test]
+fn unbound_terminal_targeted_requests_wait_for_owner_without_revealing_existence() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let target_workspace = workspace(scratch.path(), "target-workspace");
+    let _host = Host::start(&profile);
+    let target = thread_id(&cli_json(
+        &profile,
+        None,
+        &[
+            "threads",
+            "create",
+            "opencode",
+            target_workspace.to_str().expect("workspace"),
+        ],
+    ));
+    cli_json(
+        &profile,
+        None,
+        &[
+            "threads",
+            "rename",
+            &target.to_string(),
+            "VISIBLE_AFTER_APPROVAL",
+        ],
+    );
+    cli_json(
+        &profile,
+        None,
+        &["terminal", "set", "threads.resolve", "threads.read"],
+    );
+    let (token, grant_id) = issue_token(
+        &profile,
+        "unbound-reader",
+        &["threads.resolve", "threads.read"],
+    );
+
+    let existing = cli_failure(
+        &profile,
+        Some(&token),
+        &["threads", "resolve", &target.to_string()],
+    );
+    let missing = cli_failure(&profile, Some(&token), &["threads", "resolve", "9999999"]);
+    let existing_read = cli_failure(
+        &profile,
+        Some(&token),
+        &["threads", "read", &target.to_string()],
+    );
+    let missing_read = cli_failure(&profile, Some(&token), &["threads", "read", "9999999"]);
+    for (status, error, _) in [&existing, &missing, &existing_read, &missing_read] {
+        assert_eq!(*status, 4);
+        assert_eq!(error["error"]["code"], "permission_request_pending");
+    }
+    assert_eq!(
+        existing.1["error"]["message"],
+        missing.1["error"]["message"]
+    );
+    assert_eq!(
+        existing_read.1["error"]["message"],
+        missing_read.1["error"]["message"]
+    );
+    assert!(!existing.1.to_string().contains("VISIBLE_AFTER_APPROVAL"));
+    assert!(!missing.1.to_string().contains("VISIBLE_AFTER_APPROVAL"));
+    assert!(
+        !existing_read
+            .1
+            .to_string()
+            .contains("VISIBLE_AFTER_APPROVAL")
+    );
+    assert!(
+        !missing_read
+            .1
+            .to_string()
+            .contains("VISIBLE_AFTER_APPROVAL")
+    );
+    let existing_request = existing.1["error"]["request_id"]
+        .as_str()
+        .expect("existing request ID");
+    let missing_request = missing.1["error"]["request_id"]
+        .as_str()
+        .expect("missing request ID");
+    assert_ne!(existing_request, missing_request);
+    let existing_read_request = existing_read.1["error"]["request_id"]
+        .as_str()
+        .expect("existing read request ID");
+    let missing_read_request = missing_read.1["error"]["request_id"]
+        .as_str()
+        .expect("missing read request ID");
+    assert_ne!(existing_read_request, missing_read_request);
+
+    let pending = cli_json(&profile, None, &["permissions", "pending"]);
+    let requests = pending["requests"].as_array().expect("pending requests");
+    let request_for = |id: &str| {
+        requests
+            .iter()
+            .find(|request| request["id"] == id)
+            .unwrap_or_else(|| panic!("owner pending list omitted request {id}: {pending}"))
+    };
+    for (id, capability, target_id) in [
+        (existing_request, "threads.resolve", target.to_string()),
+        (missing_request, "threads.resolve", "9999999".into()),
+        (existing_read_request, "threads.read", target.to_string()),
+        (missing_read_request, "threads.read", "9999999".into()),
+    ] {
+        let request = request_for(id);
+        assert!(request["owning_thread"].is_null(), "{request}");
+        assert_eq!(request["requester"], format!("terminal:{grant_id}"));
+        assert_eq!(request["capability"], capability);
+        assert_eq!(request["target"], target_id);
+        assert_eq!(request["scope"], "thread");
+    }
+
+    cli_json(
+        &profile,
+        None,
+        &[
+            "permissions",
+            "approve",
+            existing_request,
+            "--scope",
+            "thread",
+        ],
+    );
+    let resolved = cli_json(
+        &profile,
+        Some(&token),
+        &["threads", "resolve", &target.to_string()],
+    );
+    assert_eq!(resolved["thread"]["title"], "VISIBLE_AFTER_APPROVAL");
+    assert!(resolved["thread"].get("messages").is_none());
+
+    cli_json(
+        &profile,
+        None,
+        &[
+            "permissions",
+            "approve",
+            existing_read_request,
+            "--scope",
+            "thread",
+        ],
+    );
+    let read = cli_json(
+        &profile,
+        Some(&token),
+        &["threads", "read", &target.to_string()],
+    );
+    assert_eq!(read["thread"]["title"], "VISIBLE_AFTER_APPROVAL");
+    assert!(read["thread"]["messages"].is_array());
+
+    cli_json(
+        &profile,
+        None,
+        &["permissions", "deny", missing_request, "--scope", "thread"],
+    );
+    let denied_retry = cli_failure(&profile, Some(&token), &["threads", "resolve", "9999999"]);
+    assert_eq!(denied_retry.1["error"]["code"], "permission_request_denied");
+
+    cli_json(
+        &profile,
+        None,
+        &[
+            "permissions",
+            "deny",
+            missing_read_request,
+            "--scope",
+            "thread",
+        ],
+    );
+    let denied_read_retry = cli_failure(&profile, Some(&token), &["threads", "read", "9999999"]);
+    assert_eq!(
+        denied_read_retry.1["error"]["code"],
+        "permission_request_denied"
+    );
 }
 
 #[test]
@@ -1600,7 +1821,14 @@ fn host_cli_lists_imports_and_reconnects_adapter_sessions() {
     assert_eq!(listed["next_cursor"], "page-2");
     assert_eq!(listed["sessions"][0]["session_id"], "list-a");
 
-    let imported = cli_json(&profile, None, &["sessions", "import", "1"]);
+    let listing_id = listed["listing_id"]
+        .as_str()
+        .expect("the listing state exposes its import ID");
+    let imported = cli_json(
+        &profile,
+        None,
+        &["sessions", "import", "1", "--listing-id", listing_id],
+    );
     let imported_thread = thread_id(&imported);
     assert_ne!(imported_thread, thread);
     let imported_read = cli_json(

@@ -2,13 +2,17 @@
 
 use super::approvals::{
     ApprovalAttempt, ApprovalError, ApprovalGrantStatus, ApprovalStatus, ApprovalStore,
+    SessionApprovalBinding, SessionApprovalMetadata,
 };
 use super::catalog::{self, OperationSpec};
 use super::error::ApiError;
 use super::grants::{GrantStore, ParentGrants, random_token, set_owner_token, unix_now};
 use super::profile::Profile;
 use crate::agents::{self, AgentId};
-use crate::app::{ConfigControl, ConfigSelection, Controller, PermissionView, SendRejection};
+use crate::app::{
+    ConfigControl, ConfigSelection, Controller, ImportCallerKey, ImportListingError, ImportOwner,
+    ImportSession, PermissionView, SendRejection,
+};
 use crate::domain::{QueueEntryId, Thread, ThreadId, TurnId};
 use crate::extensions::ContributionKind;
 use serde::{Deserialize, Serialize};
@@ -223,6 +227,7 @@ struct Fingerprints {
     agents: String,
     preferences: String,
     import: String,
+    chat_imports: BTreeMap<String, String>,
     permissions: BTreeMap<u64, String>,
     configs: BTreeMap<u64, String>,
     diffs: BTreeMap<u64, Option<DiffFingerprint>>,
@@ -328,6 +333,10 @@ impl Fingerprints {
             ),
             preferences: serde_json::to_string(&preferences_json(controller)).unwrap_or_default(),
             import: import_json(controller.import_state()).to_string(),
+            chat_imports: controller
+                .chat_import_states()
+                .map(|(key, state)| (chat_import_scope(key), import_json(state).to_string()))
+                .collect(),
             permissions,
             configs,
             diffs,
@@ -366,6 +375,11 @@ impl Fingerprints {
         }
         if self.import != next.import {
             scopes.push("import".to_owned());
+        }
+        for scope in self.chat_imports.keys().chain(next.chat_imports.keys()) {
+            if self.chat_imports.get(scope) != next.chat_imports.get(scope) {
+                scopes.push(scope.clone());
+            }
         }
         if self.plugins != next.plugins {
             scopes.push("plugins".to_owned());
@@ -528,6 +542,7 @@ impl ApiServer {
                 agents: String::new(),
                 preferences: String::new(),
                 import: String::new(),
+                chat_imports: BTreeMap::new(),
                 permissions: BTreeMap::new(),
                 configs: BTreeMap::new(),
                 diffs: BTreeMap::new(),
@@ -658,7 +673,18 @@ impl ApiServer {
             .approval_identity(caller)
             .and_then(|(thread, _)| thread);
 
-        let (target, scope) = if matches!(capability, "threads.create" | "workspace.set") {
+        let (target, scope) = if capability == "sessions.resolve" {
+            let agent = parse_agent(params.required_str("agent")?)?;
+            let session_id = params.required_str("session_id")?;
+            if session_id.is_empty() {
+                return Err(ApiError::invalid_params("session_id must not be empty"));
+            }
+            let workspace = lexical_absolute_workspace(params.required_str("workspace")?)?;
+            (
+                format!("{}:{session_id}", agent.as_str()),
+                lexical_workspace_scope(&workspace)?,
+            )
+        } else if matches!(capability, "threads.create" | "workspace.set") {
             let workspace = canonical_workspace_param(params.required_str("workspace")?)?;
             if !workspace.is_dir() {
                 return Err(ApiError::invalid_params(
@@ -707,6 +733,7 @@ impl ApiServer {
         caller: &Caller,
         spec: &OperationSpec,
         params: &Params,
+        controller: &mut Controller,
     ) -> Result<(), ApiError> {
         if caller.is_owner() {
             return Ok(());
@@ -734,7 +761,7 @@ impl ApiServer {
         let individually_allowed = match caller {
             Caller::Parent { thread, grant } => {
                 self.parent_manual_allows(*thread, grant, spec)
-                    || spec.id == "threads.list"
+                    || matches!(spec.id, "threads.list" | "sessions.list" | "sessions.state")
                     || subagents::parent_operation(spec)
             }
             Caller::Agent { grant, .. } => self.grants.get(grant).is_some_and(|grant| {
@@ -750,6 +777,9 @@ impl ApiServer {
         if let Some(request) = self.approvals.request_for_binding(&attempt) {
             match (request.status, request.grant_status) {
                 (ApprovalStatus::Pending, _) => {
+                    if spec.id == "sessions.resolve" {
+                        controller.refresh_approval_pins();
+                    }
                     return Err(ApiError::permission_request_pending(&request.id));
                 }
                 (ApprovalStatus::Denied, _) => {
@@ -777,6 +807,9 @@ impl ApiServer {
             .approvals
             .request(attempt)
             .map_err(approval_api_error)?;
+        if spec.id == "sessions.resolve" {
+            controller.refresh_approval_pins();
+        }
         match (request.status, request.grant_status) {
             (ApprovalStatus::Pending, _) => Err(ApiError::permission_request_pending(&request.id)),
             (ApprovalStatus::Denied, _) => Err(ApiError::permission_request_denied(&request.id)),
@@ -824,6 +857,192 @@ impl ApiServer {
                 && target_workspace == caller_workspace)
     }
 
+    fn workspace_in_chat_scope(
+        &self,
+        controller: &Controller,
+        caller_thread: ThreadId,
+        workspace: &Path,
+    ) -> bool {
+        let Some(caller) = controller.thread(caller_thread) else {
+            return false;
+        };
+        let Some(caller_workspace) = canonical_workspace(&caller.workspace) else {
+            return false;
+        };
+        let Some(workspace) = canonical_workspace_for_authority(workspace) else {
+            return false;
+        };
+        workspace == caller_workspace || workspace.starts_with(caller_workspace)
+    }
+
+    fn session_visible_to_parent(
+        &self,
+        controller: &Controller,
+        caller_thread: ThreadId,
+        session: &crate::app::ImportSession,
+    ) -> bool {
+        let Some(workspace) = canonical_workspace(&session.workspace) else {
+            return false;
+        };
+        let matching_threads = controller
+            .threads()
+            .iter()
+            .filter(|thread| {
+                canonical_workspace(&thread.workspace).as_ref() == Some(&workspace)
+                    && thread.segments.iter().any(|segment| {
+                        segment.agent == session.agent
+                            && segment.session_id.as_deref() == Some(&session.session_id)
+                    })
+            })
+            .collect::<Vec<_>>();
+        if matching_threads.is_empty() {
+            self.workspace_in_chat_scope(controller, caller_thread, &workspace)
+        } else {
+            matching_threads
+                .iter()
+                .all(|thread| self.chat_target_in_scope(controller, caller_thread, thread.id))
+        }
+    }
+
+    fn session_target_in_scope(
+        &self,
+        controller: &Controller,
+        caller_thread: ThreadId,
+        agent: AgentId,
+        session_id: &str,
+        workspace: &Path,
+    ) -> bool {
+        let Some(caller) = controller.thread(caller_thread) else {
+            return false;
+        };
+        let Some(caller_workspace) = canonical_workspace(&caller.workspace) else {
+            return false;
+        };
+        let Some(workspace) = canonical_workspace_for_authority(workspace) else {
+            return false;
+        };
+        if workspace != caller_workspace {
+            return workspace.starts_with(caller_workspace);
+        }
+        if caller.segments.iter().any(|segment| {
+            segment.agent == agent && segment.session_id.as_deref() == Some(session_id)
+        }) {
+            return true;
+        }
+        let matches = controller
+            .threads()
+            .iter()
+            .filter(|thread| {
+                canonical_workspace(&thread.workspace).as_ref() == Some(&workspace)
+                    && thread.segments.iter().any(|segment| {
+                        segment.agent == agent && segment.session_id.as_deref() == Some(session_id)
+                    })
+            })
+            .collect::<Vec<_>>();
+        !matches.is_empty()
+            && matches
+                .iter()
+                .all(|thread| self.chat_target_in_scope(controller, caller_thread, thread.id))
+    }
+
+    fn caller_can_see_thread(
+        &self,
+        caller: &Caller,
+        controller: &Controller,
+        target: ThreadId,
+    ) -> bool {
+        match caller {
+            Caller::Owner { .. } => true,
+            Caller::Parent { thread, .. } => self.chat_target_in_scope(controller, *thread, target),
+            // Terminal grants have no chat binding and therefore carry no
+            // workspace authority for discovery.
+            Caller::Agent { .. } => false,
+        }
+    }
+
+    fn event_scopes_for_caller(
+        &self,
+        caller: &Caller,
+        controller: &Controller,
+        scopes: &[String],
+    ) -> Vec<String> {
+        if caller.is_owner() {
+            return scopes
+                .iter()
+                .filter(|scope| !scope.starts_with("import:chat:"))
+                .cloned()
+                .collect();
+        }
+        let caller_import_scope = match caller {
+            Caller::Parent { thread, grant } => Some(chat_import_scope(&ImportCallerKey {
+                thread: *thread,
+                credential: grant.clone(),
+            })),
+            Caller::Agent { .. } => None,
+            Caller::Owner { .. } => unreachable!(),
+        };
+        let visible_thread_scope = scopes.iter().any(|scope| {
+            scope
+                .strip_prefix("thread:")
+                .and_then(|id| id.parse::<u64>().ok())
+                .map(ThreadId::new)
+                .is_some_and(|id| self.caller_can_see_thread(caller, controller, id))
+        });
+        scopes
+            .iter()
+            .filter_map(|scope| {
+                if scope.starts_with("import:chat:") {
+                    return (caller_import_scope.as_deref() == Some(scope.as_str()))
+                        .then(|| "import".to_owned());
+                }
+                if scope == "import" {
+                    return caller.is_owner().then(|| scope.clone());
+                }
+                if scope == "threads" {
+                    return visible_thread_scope.then(|| scope.clone());
+                }
+                if let Some(id) = scope
+                    .strip_prefix("thread:")
+                    .and_then(|id| id.parse::<u64>().ok())
+                    .map(ThreadId::new)
+                {
+                    return self
+                        .caller_can_see_thread(caller, controller, id)
+                        .then(|| scope.clone());
+                }
+                (!scope.starts_with("thread:")).then(|| scope.clone())
+            })
+            .collect()
+    }
+
+    fn session_visible_to_caller(
+        &self,
+        caller: &Caller,
+        controller: &Controller,
+        session: &crate::app::ImportSession,
+    ) -> bool {
+        match caller {
+            Caller::Owner { .. } => true,
+            Caller::Parent { thread, .. } => {
+                self.session_visible_to_parent(controller, *thread, session)
+            }
+            Caller::Agent { .. } => false,
+        }
+    }
+
+    fn visible_import_sessions(
+        &self,
+        caller: &Caller,
+        controller: &Controller,
+        sessions: &[ImportSession],
+    ) -> Vec<ImportSession> {
+        sessions
+            .iter()
+            .filter(|session| self.session_visible_to_caller(caller, controller, session))
+            .cloned()
+            .collect()
+    }
+
     fn workspace_path_in_scope(
         &self,
         controller: &Controller,
@@ -854,13 +1073,12 @@ impl ApiServer {
         caller: &Caller,
         target: ThreadId,
         operation: &str,
-        controller: &Controller,
+        controller: &mut Controller,
     ) -> Result<(), ApiError> {
-        let in_scope = match caller {
-            Caller::Parent { thread, .. } => self.chat_target_in_scope(controller, *thread, target),
-            _ => true,
-        };
-        self.require_chat_target_authority_scoped(caller, target, operation, "thread", in_scope)
+        let in_scope = self.caller_can_see_thread(caller, controller, target);
+        self.require_chat_target_authority_scoped(
+            caller, target, operation, "thread", in_scope, controller,
+        )
     }
 
     fn require_chat_target_authority_scoped(
@@ -870,24 +1088,212 @@ impl ApiServer {
         operation: &str,
         scope: &str,
         in_scope: bool,
+        controller: &mut Controller,
     ) -> Result<(), ApiError> {
-        let Caller::Parent { .. } = caller else {
+        if caller.is_owner() {
             return Ok(());
-        };
+        }
         let capability = catalog::chat_authority_capability(operation)
             .ok_or_else(ApiError::permission_denied)?;
         let reason = format!(
             "Access {operation} on thread {} with scope {scope}.",
             target.get()
         );
+        self.require_scoped_chat_authority(
+            caller,
+            operation,
+            capability,
+            target.get().to_string(),
+            scope,
+            reason,
+            in_scope,
+            controller,
+        )
+    }
+
+    fn require_session_resolve_authority(
+        &self,
+        caller: &Caller,
+        agent: AgentId,
+        session_id: &str,
+        workspace: &str,
+        controller: &mut Controller,
+    ) -> Result<Option<ImportSession>, ApiError> {
+        if caller.is_owner() {
+            return Ok(None);
+        }
+        let workspace = lexical_absolute_workspace(workspace)?;
+        let target = format!("{}:{session_id}", agent.as_str());
+        let scope = lexical_workspace_scope(&workspace)?;
+        let reason = format!(
+            "Resolve ACP session metadata for {} in workspace {}.",
+            agent.as_str(),
+            workspace.display()
+        );
+        let attempt =
+            self.approval_attempt(caller, "sessions.resolve".to_owned(), target, scope, reason)?;
+        if let Some(request) = self.approvals.request_for_binding(&attempt)
+            && request.status == ApprovalStatus::Approved
+            && request.grant_status == Some(ApprovalGrantStatus::Active)
+        {
+            match self.approvals.session_binding(&request.id) {
+                Some(SessionApprovalBinding::Unavailable) => {
+                    // A decision made before the adapter exposed a row stays
+                    // closed until the exact approved selector is positively
+                    // observed. Once it appears, end that grant and require a
+                    // fresh owner decision for the now-resolvable target.
+                    let Some(current_workspace) =
+                        canonical_workspace(&workspace).filter(|path| path.is_dir())
+                    else {
+                        return Err(ApiError::not_found("ACP session does not exist"));
+                    };
+                    if controller
+                        .observed_import_session(agent, session_id, &current_workspace)
+                        .is_none()
+                    {
+                        return Err(ApiError::not_found("ACP session does not exist"));
+                    }
+                    if let Some(grant_id) = request.grant_id.as_deref() {
+                        self.approvals
+                            .invalidate_grant(grant_id, "system:session_binding_changed")
+                            .map_err(approval_api_error)?;
+                    }
+                    self.require_scoped_chat_authority(
+                        caller,
+                        "sessions.resolve",
+                        "sessions.resolve",
+                        attempt.target.clone(),
+                        &attempt.scope,
+                        attempt.reason.clone(),
+                        false,
+                        controller,
+                    )?;
+                    return Ok(None);
+                }
+                None => {
+                    return Err(ApiError::not_found("ACP session does not exist"));
+                }
+                Some(SessionApprovalBinding::Resolved {
+                    connector,
+                    session_id: pinned_id,
+                    canonical_workspace: pinned_workspace,
+                    metadata,
+                }) => {
+                    // A temporarily missing or unresolvable selector is not
+                    // evidence that the approved object changed.
+                    let Some(current_workspace) =
+                        canonical_workspace(&workspace).filter(|path| path.is_dir())
+                    else {
+                        return Err(ApiError::not_found("ACP session does not exist"));
+                    };
+                    if connector == agent.as_str()
+                        && pinned_id == session_id
+                        && pinned_workspace == current_workspace
+                    {
+                        let session = metadata
+                            .map(|metadata| ImportSession {
+                                agent,
+                                session_id: pinned_id,
+                                workspace: pinned_workspace,
+                                title: metadata.title,
+                                updated_at: metadata.updated_at,
+                            })
+                            .or_else(|| {
+                                controller.observed_import_session(
+                                    agent,
+                                    session_id,
+                                    &current_workspace,
+                                )
+                            });
+                        return session
+                            .map(Some)
+                            .ok_or_else(|| ApiError::not_found("ACP session does not exist"));
+                    }
+
+                    // Only a positively observed replacement tuple proves a
+                    // retarget. A scan reset or missing row leaves the grant
+                    // untouched and the selector unavailable.
+                    if controller
+                        .observed_import_session(agent, session_id, &current_workspace)
+                        .is_none()
+                    {
+                        return Err(ApiError::not_found("ACP session does not exist"));
+                    }
+                    if let Some(grant_id) = request.grant_id.as_deref() {
+                        self.approvals
+                            .invalidate_grant(grant_id, "system:session_binding_changed")
+                            .map_err(approval_api_error)?;
+                    }
+                    self.require_scoped_chat_authority(
+                        caller,
+                        "sessions.resolve",
+                        "sessions.resolve",
+                        attempt.target.clone(),
+                        &attempt.scope,
+                        attempt.reason.clone(),
+                        false,
+                        controller,
+                    )?;
+                    return Ok(None);
+                }
+            }
+        }
+        let target = attempt.target.clone();
+        let scope = attempt.scope.clone();
+        let reason = attempt.reason.clone();
+        let in_scope = match caller {
+            Caller::Parent { thread, .. } => {
+                // Resolve only a lexically local candidate so symlinked
+                // ancestors cannot widen scope. The final path is validated
+                // after this authority check; outside values pend directly.
+                let caller_workspace = controller
+                    .thread(*thread)
+                    .and_then(|thread| canonical_workspace(&thread.workspace));
+                let candidate_is_local = caller_workspace
+                    .as_ref()
+                    .is_some_and(|root| workspace == *root || workspace.starts_with(root));
+                candidate_is_local
+                    && canonical_workspace_for_authority(&workspace).is_some_and(|canonical| {
+                        self.session_target_in_scope(
+                            controller, *thread, agent, session_id, &canonical,
+                        )
+                    })
+            }
+            Caller::Agent { .. } => false,
+            Caller::Owner { .. } => true,
+        };
+        self.require_scoped_chat_authority(
+            caller,
+            "sessions.resolve",
+            "sessions.resolve",
+            target,
+            &scope,
+            reason,
+            in_scope,
+            controller,
+        )?;
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn require_scoped_chat_authority(
+        &self,
+        caller: &Caller,
+        operation: &str,
+        capability: &str,
+        target: String,
+        scope: &str,
+        reason: String,
+        in_scope: bool,
+        controller: &mut Controller,
+    ) -> Result<(), ApiError> {
         let attempt = self.approval_attempt(
             caller,
             capability.to_owned(),
-            target.get().to_string(),
+            target,
             scope.to_owned(),
             reason.clone(),
         )?;
-
         if self.approvals.allows(&attempt) {
             return Ok(());
         }
@@ -915,6 +1321,9 @@ impl ApiServer {
         if let Some(request) = request {
             match (request.status, request.grant_status) {
                 (ApprovalStatus::Pending, _) => {
+                    if capability == "sessions.resolve" {
+                        controller.refresh_approval_pins();
+                    }
                     return Err(ApiError::permission_request_pending(&request.id));
                 }
                 (ApprovalStatus::Denied, _) => {
@@ -931,7 +1340,25 @@ impl ApiServer {
                 (ApprovalStatus::Approved, None) => return Err(ApiError::permission_denied()),
             }
         }
-        self.require_approval_scoped(caller, capability, target, scope, reason)
+        let (request, _) = self
+            .approvals
+            .request(attempt)
+            .map_err(approval_api_error)?;
+        if capability == "sessions.resolve" {
+            controller.refresh_approval_pins();
+        }
+        match (request.status, request.grant_status) {
+            (ApprovalStatus::Pending, _) => Err(ApiError::permission_request_pending(&request.id)),
+            (ApprovalStatus::Denied, _) => Err(ApiError::permission_request_denied(&request.id)),
+            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Revoked)) => Err(
+                ApiError::grant_revoked(&request.id, request.grant_id.as_deref().unwrap_or("")),
+            ),
+            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Invalidated)) => {
+                Err(ApiError::permission_request_pending(&request.id))
+            }
+            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active)) => Ok(()),
+            (ApprovalStatus::Approved, None) => Err(ApiError::permission_denied()),
+        }
     }
 
     fn chat_target_authorized(
@@ -941,9 +1368,12 @@ impl ApiServer {
         capability: &str,
         controller: &Controller,
     ) -> bool {
-        let Caller::Parent { thread, .. } = caller else {
+        if !self.caller_can_see_thread(caller, controller, target) {
+            return false;
+        }
+        if caller.is_owner() {
             return true;
-        };
+        }
         let attempt = self.approval_attempt(
             caller,
             capability.to_owned(),
@@ -958,9 +1388,7 @@ impl ApiServer {
             return true;
         }
         let policy_allows = self.grants.policy_allows("events.subscribe");
-        self.chat_target_in_scope(controller, *thread, target)
-            && policy_allows
-            && in_scope_auto_allowed("events.subscribe")
+        policy_allows && in_scope_auto_allowed("events.subscribe")
     }
 
     fn global_event_authorized(&self, caller: &Caller, manual: bool) -> bool {
@@ -1090,7 +1518,7 @@ impl ApiServer {
 
     pub fn set_terminal_policy(
         &mut self,
-        controller: &Controller,
+        controller: &mut Controller,
         allow: Vec<String>,
     ) -> Result<(), String> {
         self.grants.set_policy(allow)?;
@@ -1101,7 +1529,7 @@ impl ApiServer {
 
     pub fn set_terminal_group(
         &mut self,
-        controller: &Controller,
+        controller: &mut Controller,
         group: &str,
         enabled: bool,
     ) -> Result<(), String> {
@@ -1113,7 +1541,7 @@ impl ApiServer {
 
     pub fn set_terminal_action(
         &mut self,
-        controller: &Controller,
+        controller: &mut Controller,
         action: &str,
         enabled: bool,
     ) -> Result<(), String> {
@@ -1123,7 +1551,7 @@ impl ApiServer {
         Ok(())
     }
 
-    fn publish_terminal_change(&mut self, controller: &Controller) {
+    fn publish_terminal_change(&mut self, controller: &mut Controller) {
         self.emit(
             controller,
             vec!["terminal".to_owned()],
@@ -1163,7 +1591,7 @@ impl ApiServer {
     /// and the observable state differs from the last published snapshot. The
     /// revision check keeps polling cheap; the fingerprint check suppresses
     /// events for revisions without observable changes.
-    pub fn publish(&mut self, controller: &Controller) {
+    pub fn publish(&mut self, controller: &mut Controller) {
         let revision = controller.revision();
         if revision == self.published_revision {
             return;
@@ -1179,7 +1607,7 @@ impl ApiServer {
         self.emit(controller, scopes, "changed", extra);
     }
 
-    fn emit(&mut self, controller: &Controller, scopes: Vec<String>, kind: &str, extra: Value) {
+    fn emit(&mut self, controller: &mut Controller, scopes: Vec<String>, kind: &str, extra: Value) {
         self.next_seq = self.next_seq.saturating_add(1);
         let seq = self.next_seq;
         let mut params = json!({
@@ -1206,7 +1634,11 @@ impl ApiServer {
                 self.peers[index].subscriptions.clear();
                 continue;
             }
-            if !matches_scopes(&self.peers[index].subscriptions, &scopes) {
+            let Some(caller) = self.peers[index].caller.clone() else {
+                continue;
+            };
+            let visible_scopes = self.event_scopes_for_caller(&caller, controller, &scopes);
+            if !matches_scopes(&self.peers[index].subscriptions, &visible_scopes) {
                 continue;
             }
             if self.peers[index].overflow_event_queue() {
@@ -1216,7 +1648,7 @@ impl ApiServer {
                 let mut event = params.clone();
                 if self.peers[index].parent_scoped_events {
                     event["scopes"] = json!(
-                        scopes
+                        visible_scopes
                             .iter()
                             .filter(|scope| self.peers[index].subscriptions.contains(*scope))
                             .collect::<Vec<_>>()
@@ -1231,7 +1663,10 @@ impl ApiServer {
             .collect::<Vec<_>>();
         for index in resync {
             let subscriptions = self.peers[index].subscriptions.clone();
-            let state = self.snapshot(controller, &subscriptions);
+            let Some(caller) = self.peers[index].caller.clone() else {
+                continue;
+            };
+            let state = self.snapshot(&caller, controller, &subscriptions);
             self.peers[index].resync_pending = false;
             self.peers[index].last_seq = seq;
             self.peers[index].queue_notification(
@@ -1510,7 +1945,7 @@ impl ApiServer {
         &mut self,
         index: usize,
         params: Value,
-        controller: &Controller,
+        controller: &mut Controller,
         spec: &OperationSpec,
     ) -> Result<Value, ApiError> {
         let params = Params::new(params)?;
@@ -1529,7 +1964,7 @@ impl ApiServer {
             .get(index)
             .and_then(|peer| peer.caller.clone())
             .ok_or_else(ApiError::permission_denied)?;
-        let parent_scope = matches!(&caller, Caller::Parent { .. });
+        let parent_scope = !caller.is_owner();
         let manual_events = if let Caller::Parent { thread, grant } = &caller {
             let manual = self.parent_manual_allows(*thread, grant, spec);
             let mut authorized = BTreeSet::new();
@@ -1556,6 +1991,7 @@ impl ApiServer {
                         &caller,
                         spec,
                         &Params { value: json!({}) },
+                        controller,
                     ) {
                         Ok(()) => {
                             authorized.insert(scope.clone());
@@ -1575,6 +2011,7 @@ impl ApiServer {
             return self.subscribe_authorized(
                 index,
                 params,
+                &caller,
                 controller,
                 &allowed,
                 parent_scope,
@@ -1590,7 +2027,12 @@ impl ApiServer {
                 let params = parse_event_thread_scope(scope)?
                     .map(|thread| json!({"thread": thread.get()}))
                     .unwrap_or_else(|| json!({}));
-                match self.require_operation_authority(&caller, spec, &Params { value: params }) {
+                match self.require_operation_authority(
+                    &caller,
+                    spec,
+                    &Params { value: params },
+                    controller,
+                ) {
                     Ok(()) => {
                         authorized.insert(scope.clone());
                     }
@@ -1608,6 +2050,7 @@ impl ApiServer {
             return self.subscribe_authorized(
                 index,
                 params,
+                &caller,
                 controller,
                 &allowed,
                 parent_scope,
@@ -1617,6 +2060,7 @@ impl ApiServer {
         self.subscribe_authorized(
             index,
             params,
+            &caller,
             controller,
             &scopes,
             parent_scope,
@@ -1628,7 +2072,8 @@ impl ApiServer {
         &mut self,
         index: usize,
         params: Params,
-        controller: &Controller,
+        caller: &Caller,
+        controller: &mut Controller,
         scopes: &[String],
         parent_scope: bool,
         manual_events: bool,
@@ -1651,21 +2096,25 @@ impl ApiServer {
             replay = self
                 .event_log
                 .iter()
-                .filter(|event| {
-                    event.seq > last_seq && matches_scopes(&subscription, &event.scopes)
-                })
-                .map(|event| {
+                .filter_map(|event| {
+                    if event.seq <= last_seq {
+                        return None;
+                    }
+                    let visible_scopes =
+                        self.event_scopes_for_caller(caller, controller, &event.scopes);
+                    if !matches_scopes(&subscription, &visible_scopes) {
+                        return None;
+                    }
                     let mut params = event.params.clone();
                     if parent_scope {
                         params["scopes"] = json!(
-                            event
-                                .scopes
+                            visible_scopes
                                 .iter()
                                 .filter(|scope| subscription.contains(*scope))
                                 .collect::<Vec<_>>()
                         );
                     }
-                    params
+                    Some(params)
                 })
                 .collect();
         }
@@ -1682,36 +2131,40 @@ impl ApiServer {
             "instance": self.instance,
             "resync": resync,
             "replay": replay,
-            "state": resync.then(|| self.snapshot(controller, &subscription))
+            "state": resync.then(|| self.snapshot(caller, controller, &subscription))
         }))
     }
 
-    fn snapshot(&self, controller: &Controller, scopes: &BTreeSet<String>) -> Value {
+    fn snapshot(
+        &mut self,
+        caller: &Caller,
+        controller: &mut Controller,
+        scopes: &BTreeSet<String>,
+    ) -> Value {
         let everything = scopes.contains("all") || scopes.contains("app");
+        let import_state = (everything || scopes.contains("import"))
+            .then(|| import_json_for(self, caller, controller));
         let wants_thread = |id: u64| {
             everything || scopes.contains("threads") || scopes.contains(&format!("thread:{id}"))
         };
-        let threads = if everything || scopes.contains("threads") {
-            controller
-                .threads()
-                .iter()
-                .map(|thread| thread_summary(controller, thread))
-                .collect::<Vec<_>>()
-        } else {
-            controller
-                .threads()
-                .iter()
-                .filter(|thread| wants_thread(thread.id.get()))
-                .map(|thread| thread_summary(controller, thread))
-                .collect()
-        };
+        let visible_thread =
+            |thread: &Thread| self.caller_can_see_thread(caller, controller, thread.id);
+        let threads = controller
+            .threads()
+            .iter()
+            .filter(|thread| visible_thread(thread) && wants_thread(thread.id.get()))
+            .map(|thread| thread_summary(controller, thread))
+            .collect::<Vec<_>>();
+        let selection = controller
+            .selection()
+            .filter(|selected| controller.thread(*selected).is_some_and(visible_thread));
         let mut state = json!({
             "instance": self.instance,
             "seq": self.next_seq,
             "revision": controller.revision()
         });
         if everything || scopes.contains("threads") || scopes.contains("selection") {
-            state["selection"] = json!(controller.selection().map(ThreadId::get));
+            state["selection"] = json!(selection.map(ThreadId::get));
         }
         if everything
             || scopes.contains("threads")
@@ -1725,14 +2178,15 @@ impl ApiServer {
         if everything || scopes.contains("preferences") {
             state["preferences"] = preferences_json(controller);
         }
-        if everything || scopes.contains("import") {
-            state["import"] = import_json(controller.import_state());
+        if let Some(import_state) = import_state {
+            state["import"] = import_state;
         }
         if everything || scopes.contains("permissions") {
             state["permissions"] = json!(
                 controller
                     .threads()
                     .iter()
+                    .filter(|thread| visible_thread(thread))
                     .filter_map(|thread| controller.permission_for(thread.id))
                     .map(permission_json)
                     .collect::<Vec<_>>()
@@ -1749,7 +2203,7 @@ impl ApiServer {
             let configs = controller
                 .threads()
                 .iter()
-                .filter(|thread| wants_thread(thread.id.get()))
+                .filter(|thread| visible_thread(thread) && wants_thread(thread.id.get()))
                 .map(|thread| {
                     (
                         thread.id.get().to_string(),
@@ -1762,14 +2216,15 @@ impl ApiServer {
                 .collect::<BTreeMap<_, _>>();
             state["configs"] = json!(configs);
         }
-        if everything
-            || scopes.contains("diff")
-            || scopes.iter().any(|scope| scope.starts_with("thread:"))
+        if !matches!(caller, Caller::Parent { .. })
+            && (everything
+                || scopes.contains("diff")
+                || scopes.iter().any(|scope| scope.starts_with("thread:")))
         {
             let diffs = controller
                 .threads()
                 .iter()
-                .filter(|thread| wants_thread(thread.id.get()))
+                .filter(|thread| visible_thread(thread) && wants_thread(thread.id.get()))
                 .filter_map(|thread| {
                     controller.diff_snapshot(thread.id).and_then(|snapshot| {
                         serde_json::to_value(snapshot)
@@ -1902,14 +2357,43 @@ impl ApiServer {
         let spec = self.authorize(caller, method)?;
         let params = Params::new(params)?;
         params.validate(&spec)?;
+        let mut resolved_session = None;
         let parent_chat_operation = matches!(caller, Caller::Parent { .. })
             && catalog::chat_authority_capability(spec.id).is_some();
         let approval_lifecycle_read = matches!(
             spec.id,
             "permissions.request" | "permissions.requests" | "permissions.status"
         );
-        if !parent_chat_operation && !approval_lifecycle_read {
-            self.require_operation_authority(caller, &spec, &params)?;
+        let parent_session_resolve =
+            matches!(caller, Caller::Parent { .. }) && spec.id == "sessions.resolve";
+        if !parent_chat_operation && !approval_lifecycle_read && !parent_session_resolve {
+            self.require_operation_authority(caller, &spec, &params, controller)?;
+        }
+        if spec.id == "sessions.resolve" && !caller.is_owner() {
+            let agent = parse_agent(params.required_str("agent")?)?;
+            let session_id = params.required_str("session_id")?;
+            if session_id.is_empty() {
+                return Err(ApiError::invalid_params("session_id must not be empty"));
+            }
+            let workspace = params.required_str("workspace")?;
+            resolved_session = self.require_session_resolve_authority(
+                caller, agent, session_id, workspace, controller,
+            )?;
+            let workspace = canonical_workspace_param(workspace)?;
+            if !workspace.is_dir() {
+                return Err(ApiError::invalid_params(
+                    "workspace must be an existing directory",
+                ));
+            }
+        }
+        if matches!(caller, Caller::Agent { .. })
+            && matches!(spec.id, "threads.read" | "threads.resolve")
+        {
+            let target = thread_id(&params)?;
+            let in_scope = self.caller_can_see_thread(caller, controller, target);
+            self.require_chat_target_authority_scoped(
+                caller, target, spec.id, "thread", in_scope, controller,
+            )?;
         }
         if let Caller::Parent {
             thread: caller_thread,
@@ -1919,7 +2403,13 @@ impl ApiServer {
             let Some(_capability) = catalog::chat_authority_capability(spec.id) else {
                 // Non-targeted routes still pass through the shared operation
                 // authority and approval evaluator above.
-                return self.dispatch_authorized(caller, spec, params, controller);
+                return self.dispatch_authorized(
+                    caller,
+                    spec,
+                    params,
+                    controller,
+                    resolved_session,
+                );
             };
             if spec.id == "threads.create" {
                 let workspace = canonical_workspace_param(params.required_str("workspace")?)?;
@@ -1942,6 +2432,7 @@ impl ApiServer {
                     spec.id,
                     &scope,
                     in_scope,
+                    controller,
                 )?;
             } else if spec.id == "subagents.create" {
                 if controller
@@ -1960,6 +2451,7 @@ impl ApiServer {
                     spec.id,
                     "thread",
                     true,
+                    controller,
                 )?;
             } else if spec.id == "subagents.stop" && params.optional_bool("all")?.unwrap_or(false) {
                 let targets = controller
@@ -2001,7 +2493,7 @@ impl ApiServer {
                     );
                     let scope = workspace_scope(&workspace)?;
                     self.require_chat_target_authority_scoped(
-                        caller, target, spec.id, &scope, in_scope,
+                        caller, target, spec.id, &scope, in_scope, controller,
                     )?;
                 } else {
                     self.require_chat_target_authority(caller, target, spec.id, controller)?;
@@ -2011,7 +2503,7 @@ impl ApiServer {
                 }
             }
         }
-        self.dispatch_authorized(caller, spec, params, controller)
+        self.dispatch_authorized(caller, spec, params, controller, resolved_session)
     }
 
     fn dispatch_authorized(
@@ -2020,6 +2512,7 @@ impl ApiServer {
         spec: OperationSpec,
         params: Params,
         controller: &mut Controller,
+        resolved_session: Option<ImportSession>,
     ) -> Result<Value, ApiError> {
         if spec.group == "subagents" {
             let Caller::Parent { thread, .. } = caller else {
@@ -2053,6 +2546,7 @@ impl ApiServer {
             && !matches!(
                 spec.id,
                 "threads.read"
+                    | "threads.resolve"
                     | "threads.select"
                     | "queue.list"
                     | "workspace.diff"
@@ -2099,21 +2593,26 @@ impl ApiServer {
                 Ok(json!({ "stopping": true }))
             }
             "threads.list" => {
-                let threads = controller
+                let visible = controller
                     .threads()
                     .iter()
-                    .filter(|target| match caller {
-                        Caller::Parent { thread, .. } => {
-                            self.chat_target_in_scope(controller, *thread, target.id)
-                        }
-                        _ => true,
-                    })
+                    .filter(|target| self.caller_can_see_thread(caller, controller, target.id))
+                    .collect::<Vec<_>>();
+                let threads = visible
+                    .iter()
                     .map(|thread| thread_summary(controller, thread))
                     .collect::<Vec<_>>();
+                let selection = controller
+                    .selection()
+                    .filter(|selected| visible.iter().any(|thread| thread.id == *selected));
                 Ok(json!({
                     "threads": threads,
-                    "selection": controller.selection().map(ThreadId::get)
+                    "selection": selection.map(ThreadId::get)
                 }))
+            }
+            "threads.resolve" => {
+                let id = thread_id(&params)?;
+                Ok(json!({ "thread": thread_metadata(controller, expect_thread(controller, id)?) }))
             }
             "threads.create" => {
                 let agent = parse_agent(params.required_str("agent")?)?;
@@ -2357,23 +2856,61 @@ impl ApiServer {
             "sessions.list" => {
                 let agent = parse_agent(params.required_str("agent")?)?;
                 let more = params.optional_bool("more")?.unwrap_or(false);
-                let started = if more {
-                    controller.import_more()
-                } else {
-                    controller.start_import(agent)
+                let started = match caller {
+                    Caller::Agent { .. } => false,
+                    Caller::Parent { thread, grant } if !more => controller
+                        .start_chat_import_bounded(
+                            ImportCallerKey {
+                                thread: *thread,
+                                credential: grant.clone(),
+                            },
+                            agent,
+                        ),
+                    Caller::Parent { .. } => false,
+                    Caller::Owner { .. } if more => controller.import_more(),
+                    Caller::Owner { .. } => controller.start_import(agent),
                 };
-                Ok(sessions_json(controller, started))
+                Ok(sessions_json_for(self, caller, controller, started))
             }
-            "sessions.state" => Ok(import_json(controller.import_state())),
+            "sessions.state" => Ok(import_json_for(self, caller, controller)),
+            "sessions.resolve" => {
+                let agent = parse_agent(params.required_str("agent")?)?;
+                let session_id = params.required_str("session_id")?;
+                let workspace = canonical_workspace_param(params.required_str("workspace")?)?;
+                let session = resolved_session
+                    .or_else(|| controller.observed_import_session(agent, session_id, &workspace))
+                    .or_else(|| controller.live_import_session(agent, session_id, &workspace));
+                let Some(session) = session.filter(|session| {
+                    session.agent == agent
+                        && session.session_id == session_id
+                        && canonical_workspace(&session.workspace).as_ref() == Some(&workspace)
+                }) else {
+                    return Err(ApiError::not_found("ACP session does not exist"));
+                };
+                Ok(json!({ "session": import_session_json(&session) }))
+            }
             "sessions.import" => {
+                let listing_id = params.required_str("listing_id")?;
+                if listing_id.is_empty() {
+                    return Err(ApiError::invalid_params("listing_id must not be empty"));
+                }
                 let index = usize::try_from(params.required_u64("index")?)
                     .map_err(|_| ApiError::invalid_params("index is too large"))?;
+                let owner = import_owner(caller).ok_or_else(|| {
+                    ApiError::conflict("Session listing changed or expired. List sessions again.")
+                })?;
+                let state = import_state_for(caller, controller);
+                let visible = if caller.is_owner() {
+                    state.sessions.clone()
+                } else {
+                    self.visible_import_sessions(caller, controller, &state.sessions)
+                };
                 let id = controller
-                    .select_import_with_origin(index, !caller.is_owner())
-                    .map_err(ApiError::from_controller)?;
+                    .select_listing_import(&owner, listing_id, index, &visible, !caller.is_owner())
+                    .map_err(import_listing_error)?;
                 Ok(json!({
                     "thread": thread_summary(controller, expect_thread(controller, id)?),
-                    "import": import_json(controller.import_state())
+                    "import": import_json_for(self, caller, controller)
                 }))
             }
             "sessions.reconnect" => {
@@ -2545,12 +3082,7 @@ impl ApiServer {
                     .threads()
                     .iter()
                     .filter(|thread| requested.is_none_or(|id| thread.id.get() == id))
-                    .filter(|target| match caller {
-                        Caller::Parent { thread, .. } => {
-                            self.chat_target_in_scope(controller, *thread, target.id)
-                        }
-                        _ => true,
-                    })
+                    .filter(|target| self.caller_can_see_thread(caller, controller, target.id))
                     .filter_map(|thread| controller.permission_for(thread.id))
                     .map(permission_json)
                     .collect::<Vec<_>>();
@@ -2566,6 +3098,7 @@ impl ApiServer {
                         ))
                     })?
                     .to_owned();
+                let pin_sessions = capability == "sessions.resolve";
                 let attempt = self.approval_attempt(
                     caller,
                     capability,
@@ -2577,6 +3110,9 @@ impl ApiServer {
                     .approvals
                     .request_explicit(attempt)
                     .map_err(approval_api_error)?;
+                if pin_sessions {
+                    controller.refresh_approval_pins();
+                }
                 Ok(json!({ "request": request }))
             }
             "permissions.requests" => {
@@ -2611,10 +3147,25 @@ impl ApiServer {
                 let Caller::Owner { client } = caller else {
                     return Err(ApiError::permission_denied());
                 };
+                let session_binding = if spec.id == "permissions.approve" {
+                    self.approvals
+                        .request_record(request_id)
+                        .filter(|request| request.capability == "sessions.resolve")
+                        .map(|request| session_approval_binding_for_request(&request, controller))
+                } else {
+                    None
+                };
                 let (request, grant) = self
                     .approvals
-                    .decide(request_id, scope, spec.id == "permissions.approve", client)
+                    .decide_with_session_binding(
+                        request_id,
+                        scope,
+                        spec.id == "permissions.approve",
+                        client,
+                        session_binding,
+                    )
                     .map_err(approval_api_error)?;
+                controller.prune_observed_imports();
                 if spec.id == "permissions.approve" {
                     let grant = grant.ok_or_else(|| {
                         ApiError::internal("approved request did not create its grant")
@@ -2821,6 +3372,7 @@ impl ApiServer {
                         .approvals
                         .revoke(id, client)
                         .map_err(approval_api_error)?;
+                    controller.prune_observed_imports();
                     return Ok(json!({ "grant": grant }));
                 }
                 let grant = self.grants.revoke(id).map_err(|message| {
@@ -3283,6 +3835,33 @@ fn absolute_workspace(value: &str) -> Result<PathBuf, ApiError> {
     Ok(path)
 }
 
+fn lexical_absolute_workspace(value: &str) -> Result<PathBuf, ApiError> {
+    let path = absolute_workspace(value)?;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => normalized.push(component.as_os_str()),
+            std::path::Component::Normal(part) => normalized.push(part),
+            std::path::Component::CurDir | std::path::Component::ParentDir => {
+                return Err(ApiError::invalid_params(
+                    "workspace must use a canonical absolute path",
+                ));
+            }
+            std::path::Component::Prefix(_) => {
+                return Err(ApiError::invalid_params(
+                    "workspace must use a canonical absolute path",
+                ));
+            }
+        }
+    }
+    if normalized.to_str() != Some(value) {
+        return Err(ApiError::invalid_params(
+            "workspace must use a canonical absolute path",
+        ));
+    }
+    Ok(normalized)
+}
+
 fn canonical_workspace_param(value: &str) -> Result<PathBuf, ApiError> {
     let path = absolute_workspace(value)?;
     canonical_workspace(&path).ok_or_else(|| {
@@ -3299,10 +3878,19 @@ fn workspace_scope(workspace: &Path) -> Result<String, ApiError> {
     Ok(format!("workspace:{path}"))
 }
 
+fn lexical_workspace_scope(workspace: &Path) -> Result<String, ApiError> {
+    let path = workspace
+        .to_str()
+        .ok_or_else(|| ApiError::invalid_params("workspace path must be valid Unicode"))?;
+    Ok(format!("workspace:{path}"))
+}
+
 fn in_scope_auto_allowed(operation: &str) -> bool {
     matches!(
         operation,
         "threads.list"
+            | "threads.resolve"
+            | "sessions.resolve"
             | "threads.read"
             | "threads.send"
             | "threads.stop"
@@ -3344,6 +3932,64 @@ fn canonical_workspace(path: &Path) -> Option<PathBuf> {
     }
     let canonical = std::fs::canonicalize(path).ok()?;
     canonical.is_absolute().then_some(canonical)
+}
+
+fn session_approval_binding_for_request(
+    request: &super::approvals::ApprovalRequest,
+    controller: &Controller,
+) -> SessionApprovalBinding {
+    let Some((connector, session_id)) = split_session_target(&request.target) else {
+        return SessionApprovalBinding::Unavailable;
+    };
+    let Some(workspace) = request.scope.strip_prefix("workspace:") else {
+        return SessionApprovalBinding::Unavailable;
+    };
+    let workspace = Path::new(workspace);
+    let Some(canonical_path) = canonical_workspace(workspace).filter(|path| path.is_dir()) else {
+        return SessionApprovalBinding::Unavailable;
+    };
+    let Some(session) = controller.observed_import_session(connector, session_id, &canonical_path)
+    else {
+        return SessionApprovalBinding::Unavailable;
+    };
+    SessionApprovalBinding::Resolved {
+        connector: connector.as_str().to_string(),
+        session_id: session_id.to_owned(),
+        canonical_workspace: canonical_path,
+        metadata: Some(SessionApprovalMetadata {
+            title: session.title,
+            updated_at: session.updated_at,
+        }),
+    }
+}
+
+fn split_session_target(target: &str) -> Option<(AgentId, &str)> {
+    target.match_indices(':').rev().find_map(|(delimiter, _)| {
+        let connector = AgentId::parse(&target[..delimiter])?;
+        let session_id = target.get(delimiter + 1..)?;
+        (!session_id.is_empty()).then_some((connector, session_id))
+    })
+}
+
+fn canonical_workspace_for_authority(path: &Path) -> Option<PathBuf> {
+    if let Some(canonical) = canonical_workspace(path) {
+        return Some(canonical);
+    }
+    let mut existing = path.to_path_buf();
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            let mut resolved = canonical;
+            for component in missing.iter().rev() {
+                resolved.push(component);
+            }
+            return Some(resolved);
+        }
+        missing.push(existing.file_name()?.to_os_string());
+        if !existing.pop() {
+            return None;
+        }
+    }
 }
 
 fn thread_id(params: &Params) -> Result<ThreadId, ApiError> {
@@ -3433,6 +4079,19 @@ fn thread_summary(controller: &Controller, thread: &Thread) -> Value {
         "handoff": thread.handoff,
         "cli_change_pending": controller.cli_change_pending(thread.id),
         "cli_change_error": controller.cli_change_error(thread.id)
+    })
+}
+
+fn thread_metadata(controller: &Controller, thread: &Thread) -> Value {
+    json!({
+        "id": thread.id.get(),
+        "title": thread.title,
+        "workspace": thread.workspace,
+        "agent": thread.agent.as_str(),
+        "state": controller.thread_state(thread.id),
+        "status": thread.status,
+        "updated_at": thread.updated_at,
+        "session_id": thread.current_segment().and_then(|segment| segment.session_id.clone())
     })
 }
 
@@ -3550,14 +4209,8 @@ fn import_json(state: &crate::app::ImportState) -> Value {
     json!({
         "status": state.status(),
         "agent": state.agent.map(AgentId::as_str),
-        "sessions": state.sessions.iter().map(|session| json!({
-            "agent": session.agent.as_str(),
-            "session_id": session.session_id,
-            "workspace": session.workspace,
-            "title": session.title,
-            "updated_at": session.updated_at,
-            "display_title": session.display_title()
-        })).collect::<Vec<_>>(),
+        "listing_id": state.listing_id,
+        "sessions": state.sessions.iter().map(import_session_json).collect::<Vec<_>>(),
         "next_cursor": state.next_cursor,
         "loading": state.loading,
         "unsupported": state.unsupported,
@@ -3565,9 +4218,81 @@ fn import_json(state: &crate::app::ImportState) -> Value {
     })
 }
 
-fn sessions_json(controller: &Controller, started: bool) -> Value {
-    let state = controller.import_state();
-    let mut value = import_json(state);
+fn import_session_json(session: &crate::app::ImportSession) -> Value {
+    json!({
+        "agent": session.agent.as_str(),
+        "session_id": session.session_id,
+        "workspace": session.workspace,
+        "title": session.title,
+        "updated_at": session.updated_at,
+        "display_title": session.display_title()
+    })
+}
+
+fn chat_import_scope(key: &ImportCallerKey) -> String {
+    format!("import:chat:{}:{}", key.thread.get(), key.credential)
+}
+
+fn import_listing_error(error: ImportListingError) -> ApiError {
+    match error {
+        ImportListingError::Changed => {
+            ApiError::conflict("Session listing changed or expired. List sessions again.")
+        }
+        ImportListingError::NotFound => ApiError::not_found("ACP session does not exist"),
+        ImportListingError::Failed(message) => ApiError::from_controller(message),
+    }
+}
+
+fn import_owner(caller: &Caller) -> Option<ImportOwner> {
+    match caller {
+        Caller::Owner { .. } => Some(ImportOwner::Owner),
+        Caller::Parent { thread, grant } => Some(ImportOwner::Chat(ImportCallerKey {
+            thread: *thread,
+            credential: grant.clone(),
+        })),
+        Caller::Agent { .. } => None,
+    }
+}
+
+fn import_state_for(caller: &Caller, controller: &Controller) -> crate::app::ImportState {
+    match import_owner(caller) {
+        Some(ImportOwner::Owner) => controller.import_state().clone(),
+        Some(ImportOwner::Chat(key)) => controller
+            .chat_import_state(&key)
+            .cloned()
+            .unwrap_or_default(),
+        None => crate::app::ImportState::default(),
+    }
+}
+
+fn import_json_for(server: &mut ApiServer, caller: &Caller, controller: &mut Controller) -> Value {
+    let Some(owner) = import_owner(caller) else {
+        return import_json(&crate::app::ImportState::default());
+    };
+    let mut visible_state = import_state_for(caller, controller);
+    let visible_sessions = if caller.is_owner() {
+        visible_state.sessions.clone()
+    } else {
+        server.visible_import_sessions(caller, controller, &visible_state.sessions)
+    };
+    visible_state.listing_id = controller.issue_import_listing(&owner, &visible_sessions);
+    visible_state.sessions = visible_sessions;
+    if !caller.is_owner() {
+        visible_state.next_cursor = None;
+        if visible_state.error.is_some() {
+            visible_state.error = Some("adapter session listing failed".into());
+        }
+    }
+    import_json(&visible_state)
+}
+
+fn sessions_json_for(
+    server: &mut ApiServer,
+    caller: &Caller,
+    controller: &mut Controller,
+    started: bool,
+) -> Value {
+    let mut value = import_json_for(server, caller, controller);
     value["started"] = json!(started);
     value
 }
@@ -3720,6 +4445,75 @@ fn host_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_session_target_parses_connector_ids_with_colons() {
+        let connector = AgentId::Connector {
+            template: crate::agents::ConnectorTemplate::Codex,
+            id: 0x1234,
+        };
+        let target = format!("{}:session:with:colons", connector.as_str());
+        assert_eq!(
+            split_session_target(&target),
+            Some((connector, "session:with:colons"))
+        );
+    }
+
+    #[test]
+    fn session_approval_binding_uses_durable_observations_not_picker_state() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("durable-session-observation-")
+            .tempdir_in(root)
+            .unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = std::fs::canonicalize(workspace).unwrap();
+        let approvals = ApprovalStore::load(directory.path().join("approvals.json")).unwrap();
+        let (request, created) = approvals
+            .request(ApprovalAttempt {
+                owning_thread: None,
+                requester: "test-credential".into(),
+                capability: "sessions.resolve".into(),
+                target: "opencode:picker-only-session".into(),
+                scope: format!("workspace:{}", workspace.display()),
+                reason: "Test a picker-only observation.".into(),
+            })
+            .unwrap();
+        assert!(created);
+
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(crate::agents::LaunchError::MissingCommand)),
+        );
+        controller.set_approval_store(approvals);
+        controller.set_import_state_for_test(crate::app::ImportState {
+            agent: Some(AgentId::OpenCode),
+            listing_id: Some("picker-only-listing".into()),
+            sessions: vec![ImportSession {
+                agent: AgentId::OpenCode,
+                session_id: "picker-only-session".into(),
+                workspace: workspace.clone(),
+                title: Some("Picker only".into()),
+                updated_at: None,
+            }],
+            ..crate::app::ImportState::default()
+        });
+
+        assert_eq!(
+            session_approval_binding_for_request(&request, &controller),
+            SessionApprovalBinding::Unavailable,
+            "a transient picker row is not decision evidence"
+        );
+        controller.close_import();
+        assert_eq!(
+            session_approval_binding_for_request(&request, &controller),
+            SessionApprovalBinding::Unavailable,
+            "clearing the picker does not create or change decision evidence"
+        );
+        controller.shutdown();
+    }
 
     fn chat_caller(server: &ApiServer, thread: ThreadId, agent: AgentId) -> Caller {
         let token = server.parent_grants.token(thread, agent, None).unwrap();
@@ -4055,6 +4849,134 @@ mod tests {
     }
 
     #[test]
+    fn parent_event_snapshots_filter_threads_selection_and_diffs() {
+        let temp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("authority-event-snapshot-")
+            .tempdir_in(temp_root)
+            .unwrap();
+        let base = directory.path().join("base");
+        let nested = base.join("nested");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let parent = controller.create_thread(AgentId::OpenCode, &base);
+        let child = controller.create_thread(AgentId::OpenCode, &nested);
+        let foreign = controller.create_thread(AgentId::OpenCode, &outside);
+        let caller = chat_caller(&server, parent, AgentId::OpenCode);
+        assert!(controller.select(foreign));
+
+        let scopes = BTreeSet::from(["all".to_owned()]);
+        let state = server.snapshot(&caller, &mut controller, &scopes);
+        let visible_ids = state["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|thread| thread["id"].as_u64())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(visible_ids, BTreeSet::from([parent.get(), child.get()]));
+        assert_eq!(state["selection"], Value::Null);
+        assert!(state.get("diffs").is_none());
+        controller.shutdown();
+    }
+
+    #[test]
+    fn terminal_grant_without_chat_binding_has_no_discovery_workspace() {
+        let temp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("terminal-grant-discovery-")
+            .tempdir_in(temp_root)
+            .unwrap();
+        let base = directory.path().join("base");
+        let foreign = directory.path().join("foreign");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&foreign).unwrap();
+
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        server
+            .grants
+            .set_policy(vec!["threads.list".into()])
+            .unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let local = controller.create_thread(AgentId::OpenCode, &base);
+        let hidden = controller.create_thread(AgentId::Codex, &foreign);
+        controller.select(hidden);
+        let grant = server
+            .grants
+            .issue(
+                "unbound-terminal-agent".into(),
+                Some(AgentId::OpenCode.as_str().into()),
+                vec!["threads.list".into()],
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let caller = Caller::Agent {
+            id: grant.caller,
+            grant: grant.id,
+            agent: grant.agent,
+        };
+
+        let listing = server
+            .dispatch(&caller, "threads.list", json!({}), &mut controller)
+            .unwrap();
+        assert_eq!(listing["threads"], json!([]));
+        assert_eq!(listing["selection"], Value::Null);
+        let owner = Caller::Owner {
+            client: "owner".into(),
+        };
+        let owner_listing = server
+            .dispatch(&owner, "threads.list", json!({}), &mut controller)
+            .unwrap();
+        let owner_ids = owner_listing["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|thread| thread["id"].as_u64())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(owner_ids, BTreeSet::from([local.get(), hidden.get()]));
+        assert_eq!(owner_listing["selection"], json!(hidden.get()));
+        let snapshot = server.snapshot(
+            &caller,
+            &mut controller,
+            &BTreeSet::from(["all".to_owned()]),
+        );
+        assert_eq!(snapshot["threads"], json!([]));
+        assert_eq!(snapshot["selection"], Value::Null);
+        let owner_import_rows = controller.import_state().sessions.clone();
+        assert!(
+            server
+                .visible_import_sessions(&caller, &controller, &owner_import_rows)
+                .is_empty()
+        );
+        assert!(
+            server
+                .event_scopes_for_caller(
+                    &caller,
+                    &controller,
+                    &[format!("thread:{}", hidden.get()), "threads".into()],
+                )
+                .is_empty()
+        );
+        assert!(controller.thread(local).is_some());
+        controller.shutdown();
+    }
+
+    #[test]
     fn parent_summaries_hide_content_and_content_routes_keep_the_transcript_gate() {
         use crate::domain::{IdGenerator, Message, MessageId, MessageKind};
 
@@ -4286,7 +5208,7 @@ mod tests {
                 json!({
                     "scopes": [format!("thread:{}", first.get()), format!("thread:{}", second.get())]
                 }),
-                &controller,
+                &mut controller,
                 &spec,
             )
             .unwrap();
@@ -4332,7 +5254,7 @@ mod tests {
             .subscribe(
                 index,
                 json!({"scopes":[format!("thread:{}", target.get())]}),
-                &controller,
+                &mut controller,
                 &catalog::operation("events.subscribe").unwrap(),
             )
             .unwrap_err();

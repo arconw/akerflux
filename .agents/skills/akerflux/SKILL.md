@@ -12,6 +12,12 @@ Use that inherited authority; never try to become the owner.
 
 ## Start with discovery
 
+An operation-wide terminal grant or profile allow names commands; it does not
+bind an unbound credential to a chat, workspace or target. An unbound credential
+therefore receives a successful empty filtered result from thread and session
+lists, even when the command is allowed. The empty list means the authorized
+set has no visible rows; it is not a permission denial.
+
 Run these before acting:
 
 ```sh
@@ -57,6 +63,7 @@ Do not scrape human-formatted output when the JSON form is available.
 
 ```sh
 akerflux --json threads list
+akerflux --json threads resolve 3
 akerflux --json threads read 3
 akerflux --json queue list 3
 akerflux --json workspace diff 3
@@ -65,9 +72,27 @@ akerflux --json permissions list 3
 akerflux --json plugins list
 ```
 
-`threads read` returns the transcript, queue, anchors, live session
-configuration, permission request and diff snapshot. Use stable IDs from the
-result, not display titles or row positions.
+`threads list` and `threads resolve` return metadata filtered to the
+authenticated chat's workspace authority. `threads resolve` takes a stable
+thread ID and does not return transcript content. Session lists and state are
+filtered the same way, including later pages; resolve one imported ACP session
+with its full identity tuple:
+
+```sh
+akerflux --json sessions resolve opencode SESSION_ID /absolute/workspace/path
+```
+
+Resolving an ACP session returns metadata and never selects a chat. Import uses
+the `listing_id` and index returned by that caller's latest `sessions.list` or
+`sessions.state`; pass both as `akerflux sessions import INDEX --listing-id ID`.
+Each chat credential has a separate listing, stable across CLI connections. The
+owner manual picker is separate from all chat listings. A thread or session lookup outside the chat's
+authority returns `permission_request_pending` before checking whether the
+target exists. Thread and session metadata do not authorize a transcript read;
+`threads read` passes the separate transcript gate and returns the transcript,
+queue, anchors, session configuration, permission request and diff snapshot.
+Use the stable IDs and exact session tuple from visible metadata, not display
+titles or row positions.
 
 ## Permitted mutation workflow
 
@@ -91,8 +116,13 @@ that work started. Follow progress with a bounded poll or an event stream.
 
 Bounded polling:
 
-1. Read the current state once with `threads read`, `queue list`,
-   `sessions state` or `sessions list`.
+1. For ACP sessions, start one `sessions list` call, then poll `sessions
+   state` until `loading` is false. Repeating `sessions list` for the same
+   connector joins an active bounded scan without restarting it; use the
+   read-only state operation to check its progress. Other work can read its
+   current state once with `threads read`, `queue list` or `sessions state`.
+   Keep the returned listing ID with every displayed row index. Another
+   caller's list, refresh or import does not replace your listing.
 2. Wait between checks. Do not spin in a tight loop.
 3. Stop when the thread is `idle` or no longer `running`, the queue drains, the
    requested import appears, or the task times out.
@@ -110,6 +140,32 @@ discard stale assumptions and restart from the returned sequence. Run a
 blocking watch with a bounded timeout and close it when the task finishes.
 
 ## Permission and failure handling
+
+For an unbound terminal credential, an explicit threads.read, threads.resolve
+or sessions.resolve allow still requires exact target approval. The request is
+bound to the authenticated credential and has owning_thread: null; approval
+does not reveal other rows or replace the separate transcript gate. After the
+owner decides, retry the same exact target. The same authority filter applies
+to list results, targeted metadata resolution and event resync snapshots.
+
+Global import agent, revision and seq fields are synchronization metadata and
+do not grant row access. Visible summaries may include message counts and
+active_turn; transcript and other protected content remain behind their
+separate gates.
+
+When importing, submit the exact `listing_id` and index together. The ID is
+generation-bound; if the listing was replaced, closed, expired, or belongs to
+another caller, retry listing and polling, then use the new ID. The CLI reports
+that case as `conflict` (-32003, exit 5) with `Session listing changed or
+expired. List sessions again.` and does not change selection or chats. A
+well-formed index absent from the current view is `not_found` (-32002, exit 5);
+malformed ID or index arguments are `invalid_argument` (-32602, exit 2).
+
+An approved session lookup is bound durably in `approvals.json` to the exact
+connector, session ID, canonical workspace and metadata row observed at the
+owner's decision. Other callers' listing activity does not affect that binding.
+A missing or unresolvable selector returns `not_found` without invalidating a
+resolved grant; a verified retarget invalidates it and needs a fresh approval.
 
 For any requestable capability, a missing grant or policy entry returns
 `permission_request_pending` with a `request_id` and no protected result. Wait
@@ -133,6 +189,8 @@ akerflux --json permissions request --capability threads.read --target 3 --scope
 MCP policy controls tool discovery only. A supported operation called
 directly through MCP still reaches the host evaluator and may return
 `permission_request_pending`; `mcp policy` shows the resolved exposed tools.
+Import-listing events and resync state are filtered to the authenticated
+caller, just like list and state responses.
 The catalog reports which operations are requestable and owner-only, and
 `terminal policy` shows the profile's default-deny entries.
 

@@ -186,6 +186,15 @@ pub fn operations() -> Vec<OperationSpec> {
             false,
         ),
         spec(
+            "threads.resolve",
+            "threads",
+            "Resolve a thread ID to metadata without reading its transcript; out-of-scope targets require approval before existence is checked.",
+            params(json!({ "thread": int() }), &["thread"]),
+            result(json!({ "thread": object() }), &["thread"]),
+            false,
+            false,
+        ),
+        spec(
             "threads.create",
             "threads",
             "Create and select a thread with an explicit agent and workspace.",
@@ -209,7 +218,7 @@ pub fn operations() -> Vec<OperationSpec> {
         spec(
             "threads.read",
             "threads",
-            "Read one thread, its transcript, queue, session options, diff and pending approval.",
+            "Read one thread, its transcript, queue, session options, diff and pending approval; out-of-scope targets require approval before existence is checked.",
             params(json!({ "thread": int() }), &["thread"]),
             result(
                 json!({
@@ -557,20 +566,28 @@ pub fn operations() -> Vec<OperationSpec> {
         spec(
             "sessions.list",
             "sessions",
-            "List adapter sessions for import, or request the next page.",
+            "List adapter sessions for import, or request the next page. Returns the caller's opaque listing_id for this generation; pass it with an index to sessions.import.",
             params(json!({ "agent": string(), "more": boolean() }), &["agent"]),
             result(
                 json!({
                     "started": boolean(),
                     "status": string(),
                     "agent": json!({ "type": ["string", "null"] }),
+                    "listing_id": json!({ "type": ["string", "null"] }),
                     "sessions": json!({ "type": "array" }),
                     "next_cursor": json!({ "type": ["string", "null"] }),
                     "loading": boolean(),
                     "unsupported": boolean(),
                     "error": json!({ "type": ["string", "null"] })
                 }),
-                &["started", "status", "sessions", "loading", "unsupported"],
+                &[
+                    "started",
+                    "status",
+                    "listing_id",
+                    "sessions",
+                    "loading",
+                    "unsupported",
+                ],
             ),
             true,
             false,
@@ -578,30 +595,50 @@ pub fn operations() -> Vec<OperationSpec> {
         spec(
             "sessions.state",
             "sessions",
-            "Read the latest import listing state without starting another listing.",
+            "Read the authenticated caller's latest import listing state without starting another listing. Returns its listing_id, or null when no current listing exists.",
             empty_params(),
             result(
                 json!({
                     "status": string(),
                     "agent": json!({ "type": ["string", "null"] }),
+                    "listing_id": json!({ "type": ["string", "null"] }),
                     "sessions": json!({ "type": "array" }),
                     "next_cursor": json!({ "type": ["string", "null"] }),
                     "loading": boolean(),
                     "unsupported": boolean(),
                     "error": json!({ "type": ["string", "null"] })
                 }),
-                &["status", "sessions", "loading", "unsupported"],
+                &["status", "listing_id", "sessions", "loading", "unsupported"],
             ),
+            false,
+            false,
+        ),
+        spec(
+            "sessions.resolve",
+            "sessions",
+            "Resolve an ACP session ID to metadata without selecting a chat or reading its transcript; out-of-scope targets require approval before existence is checked.",
+            params(
+                json!({
+                    "agent": string(),
+                    "session_id": string(),
+                    "workspace": string()
+                }),
+                &["agent", "session_id", "workspace"],
+            ),
+            result(json!({ "session": object() }), &["session"]),
             false,
             false,
         ),
         spec(
             "sessions.import",
             "sessions",
-            "Materialize or select one listed adapter session.",
+            "Materialize one adapter row by its index and the listing ID that issued it. CLI: sessions import INDEX --listing-id ID. An expired, replaced, closed or foreign listing ID returns conflict (-32003, exit 5) with 'Session listing changed or expired. List sessions again.' and changes nothing. A well-formed index absent from the current listing returns not_found (-32002, exit 5); malformed arguments return invalid_argument (-32602, exit 2).",
             params(
-                json!({ "index": json!({ "type": "integer", "minimum": 0 }) }),
-                &["index"],
+                json!({
+                    "index": json!({ "type": "integer", "minimum": 0 }),
+                    "listing_id": string()
+                }),
+                &["listing_id", "index"],
             ),
             result(
                 json!({ "thread": object(), "import": object() }),
@@ -851,7 +888,7 @@ pub fn operations() -> Vec<OperationSpec> {
         spec(
             "permissions.requests",
             "permissions",
-            "List approval requests belonging to the authenticated agent chat.",
+            "List approval requests belonging to the authenticated identity, including requests from an unbound terminal credential.",
             empty_params(),
             result(
                 json!({ "requests": json!({ "type": "array" }) }),
@@ -872,7 +909,7 @@ pub fn operations() -> Vec<OperationSpec> {
         spec(
             "permissions.pending",
             "permissions",
-            "List all user approval requests that are awaiting a decision.",
+            "List all pending approval requests, including requests from credentials not bound to a chat.",
             empty_params(),
             result(
                 json!({ "requests": json!({ "type": "array" }) }),
@@ -1169,11 +1206,12 @@ pub fn operation(id: &str) -> Option<OperationSpec> {
 #[must_use]
 pub fn chat_authority_capability(id: &str) -> Option<&'static str> {
     let capability = match id {
-        "threads.create" | "threads.select" | "threads.read" | "threads.rename"
-        | "threads.edit" | "threads.switch" | "threads.fork" | "threads.delete"
-        | "threads.send" | "threads.stop" | "threads.compact" | "queue.list" | "queue.edit"
-        | "queue.remove" | "queue.send_now" | "workspace.set" | "diff.get" | "diff.refresh"
-        | "session.options" | "session.configure" | "sessions.reconnect" | "permissions.list" => id,
+        "threads.create" | "threads.select" | "threads.read" | "threads.resolve"
+        | "threads.rename" | "threads.edit" | "threads.switch" | "threads.fork"
+        | "threads.delete" | "threads.send" | "threads.stop" | "threads.compact" | "queue.list"
+        | "queue.edit" | "queue.remove" | "queue.send_now" | "workspace.set" | "diff.get"
+        | "diff.refresh" | "session.options" | "session.configure" | "sessions.reconnect"
+        | "permissions.list" => id,
         "subagents.create" => id,
         "subagents.read" => "threads.read",
         "subagents.send" => "threads.send",
@@ -1341,11 +1379,11 @@ pub fn error_codes() -> Vec<Value> {
         json!({ "code": codes::PARSE_ERROR, "machine": "parse_error", "summary": "The JSON-RPC frame is not valid JSON." }),
         json!({ "code": codes::INVALID_REQUEST, "machine": "invalid_request", "summary": "The JSON-RPC envelope is invalid." }),
         json!({ "code": codes::METHOD_NOT_FOUND, "machine": "method_not_found", "summary": "The operation ID is unknown." }),
-        json!({ "code": codes::INVALID_PARAMS, "machine": "invalid_argument", "summary": "An argument, path, agent or value is invalid." }),
+        json!({ "code": codes::INVALID_PARAMS, "machine": "invalid_argument", "summary": "An argument, path, agent or value is invalid, including a malformed session listing ID or index; CLI exit 2." }),
         json!({ "code": codes::INTERNAL_ERROR, "machine": "internal_error", "summary": "The operation failed unexpectedly." }),
         json!({ "code": codes::PERMISSION_DENIED, "machine": "permission_denied", "summary": "The caller is not authorized for this operation." }),
-        json!({ "code": codes::NOT_FOUND, "machine": "not_found", "summary": "The requested thread, entry, grant or approval does not exist." }),
-        json!({ "code": codes::CONFLICT, "machine": "conflict", "summary": "The operation raced another state change." }),
+        json!({ "code": codes::NOT_FOUND, "machine": "not_found", "summary": "The requested thread, entry, grant or approval does not exist; a well-formed session index absent from its current listing returns not_found (-32002, CLI exit 5)." }),
+        json!({ "code": codes::CONFLICT, "machine": "conflict", "summary": "An expired, replaced, closed or foreign session listing ID returns conflict (-32003, CLI exit 5) with 'Session listing changed or expired. List sessions again.'; no selection or chat changes." }),
         json!({ "code": codes::UNSUPPORTED, "machine": "unsupported", "summary": "The adapter does not support the requested capability." }),
         json!({ "code": codes::INVALID_STATE, "machine": "invalid_state", "summary": "The application state does not allow the operation." }),
         json!({ "code": codes::RESYNC_REQUIRED, "machine": "resync_required", "summary": "The event stream fell behind and needs a full snapshot." }),

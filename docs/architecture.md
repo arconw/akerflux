@@ -70,6 +70,10 @@ Stopping a parent cancels only its current turn. Its children keep running, and 
 
 The API credential is bound to its chat, including subchats. A chat may act on itself and canonical strict workspace descendants; only a top-level chat also gets same-directory access to subchats. Parent links grant no authority. Agent-created chats receive workspace rules for their own chat type without inheriting the creating chat's approvals or authority. Create and move approvals bind `workspace:<canonical absolute path>` into the exact capability, target, requester, and scope. In-scope access still checks the profile allowlist, and actions beyond metadata, messaging, stopping, session options, and status reads require approval. Transcript, terminal, and owner gates remain separate.
 
+## Discovery and transcript disclosure
+
+Thread and ACP session lists expose metadata filtered by the authenticated chat's workspace authority, including on later pages and state reads. `threads.resolve` returns metadata only; `threads.read` uses a separate transcript gate. Session resolution binds agent, opaque session ID, and canonical workspace, and never selects a chat. In the caller's own directory, only its own bound session resolves without approval; other session IDs pend before existence is checked so a same-directory chat collision cannot leak. Discovery and chat event snapshots omit transcript messages, queue text, diffs, and foreign titles.
+
 ## Permission approval lifecycle
 
 ```mermaid

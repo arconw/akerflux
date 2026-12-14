@@ -2116,11 +2116,13 @@ impl AppBridge {
             ui.on_terminal_group_toggled(move |group, enabled| {
                 let Some(api) = api.upgrade() else { return };
                 let result = {
-                    let controller = controller.borrow();
+                    let mut controller = controller.borrow_mut();
                     let mut api = api.borrow_mut();
                     api.as_mut().map_or_else(
                         || Err("The local host is not running.".to_owned()),
-                        |server| server.set_terminal_group(&controller, group.as_str(), enabled),
+                        |server| {
+                            server.set_terminal_group(&mut controller, group.as_str(), enabled)
+                        },
                     )
                 };
                 let Some(ui) = weak.upgrade() else { return };
@@ -2143,11 +2145,13 @@ impl AppBridge {
             ui.on_terminal_action_toggled(move |action, enabled| {
                 let Some(api) = api.upgrade() else { return };
                 let result = {
-                    let controller = controller.borrow();
+                    let mut controller = controller.borrow_mut();
                     let mut api = api.borrow_mut();
                     api.as_mut().map_or_else(
                         || Err("The local host is not running.".to_owned()),
-                        |server| server.set_terminal_action(&controller, action.as_str(), enabled),
+                        |server| {
+                            server.set_terminal_action(&mut controller, action.as_str(), enabled)
+                        },
                     )
                 };
                 let Some(ui) = weak.upgrade() else { return };
@@ -2471,7 +2475,7 @@ fn service_api(api: &Shared<Option<ApiServer>>, controller: &Shared<Controller>)
     let changed = server.poll(&mut controller);
     // Publishing is revision-gated, so this also forwards changes applied by
     // controller polls and by the desktop itself, not only API requests.
-    server.publish(&controller);
+    server.publish(&mut controller);
     let stopped = server.shutdown_requested();
     drop(controller);
     (changed, stopped)

@@ -2,6 +2,7 @@
 
 use crate::domain::ThreadId;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -53,13 +54,29 @@ fn validate_scope(capability: &str, scope: &str) -> Result<(), ApprovalError> {
             "approval capability {capability} is not supported"
         )));
     }
-    if matches!(capability, "threads.create" | "workspace.set") {
+    if matches!(
+        capability,
+        "threads.create" | "workspace.set" | "sessions.resolve"
+    ) {
         let Some(destination) = scope.strip_prefix("workspace:") else {
             return Err(ApprovalError::Invalid(format!(
                 "scope for {capability} must be workspace:<canonical absolute path>"
             )));
         };
         let path = Path::new(destination);
+        if capability == "sessions.resolve" {
+            let normalized = lexical_absolute_path(path).ok_or_else(|| {
+                ApprovalError::Invalid(format!(
+                    "scope for {capability} must use a canonical absolute workspace path"
+                ))
+            })?;
+            if destination.is_empty() || normalized.to_str() != Some(destination) {
+                return Err(ApprovalError::Invalid(format!(
+                    "scope for {capability} must use a canonical absolute workspace path"
+                )));
+            }
+            return Ok(());
+        }
         let canonical = path.canonicalize().map_err(|_| {
             ApprovalError::Invalid(format!(
                 "scope for {capability} must name an existing canonical workspace"
@@ -97,6 +114,24 @@ fn validate_target(capability: &str, target: &str, scope: &str) -> Result<(), Ap
     if scope.starts_with("workspace:") {
         let destination = scope.strip_prefix("workspace:").unwrap_or_default();
         let path = Path::new(destination);
+        if capability == "sessions.resolve" {
+            if destination.is_empty()
+                || !lexical_absolute_path(path)
+                    .is_some_and(|normalized| normalized.to_str() == Some(destination))
+            {
+                return Err(ApprovalError::Invalid(
+                    "scope for sessions.resolve must use a canonical absolute workspace path"
+                        .into(),
+                ));
+            }
+            return if valid_resource_key(target) {
+                Ok(())
+            } else {
+                Err(ApprovalError::Invalid(
+                    "session target must be a non-empty resource key".into(),
+                ))
+            };
+        }
         let canonical = path.canonicalize().map_err(|_| {
             ApprovalError::Invalid(format!(
                 "scope for {capability} must name an existing canonical workspace"
@@ -122,6 +157,22 @@ fn validate_target(capability: &str, target: &str, scope: &str) -> Result<(), Ap
             "target is not valid for scope {scope}"
         ))),
     }
+}
+
+fn lexical_absolute_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => normalized.push(component.as_os_str()),
+            std::path::Component::Normal(part) => normalized.push(part),
+            std::path::Component::CurDir | std::path::Component::ParentDir => return None,
+            std::path::Component::Prefix(_) => return None,
+        }
+    }
+    normalized.is_absolute().then_some(normalized)
 }
 
 fn validate_thread_target(target: &str) -> Result<(), ApprovalError> {
@@ -284,6 +335,30 @@ pub struct ApprovalAuditEvent {
     pub grant_id: Option<String>,
 }
 
+/// Internal binding captured when an owner approves a read-only session lookup.
+/// It is persisted separately from public request metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "availability", rename_all = "snake_case")]
+pub(crate) enum SessionApprovalBinding {
+    Resolved {
+        connector: String,
+        session_id: String,
+        canonical_workspace: PathBuf,
+        /// Adapter metadata captured with the exact row at decision time.
+        /// Older records deserialize with no metadata and may only be served
+        /// from an independently observed exact row.
+        #[serde(default)]
+        metadata: Option<SessionApprovalMetadata>,
+    },
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SessionApprovalMetadata {
+    pub title: Option<String>,
+    pub updated_at: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApprovalError {
     Invalid(String),
@@ -317,6 +392,8 @@ struct ApprovalFile {
     grants: Vec<ApprovalGrant>,
     #[serde(default)]
     events: Vec<ApprovalAuditEvent>,
+    #[serde(default)]
+    session_bindings: BTreeMap<String, SessionApprovalBinding>,
 }
 
 impl Default for ApprovalFile {
@@ -326,6 +403,7 @@ impl Default for ApprovalFile {
             requests: Vec::new(),
             grants: Vec::new(),
             events: Vec::new(),
+            session_bindings: BTreeMap::new(),
         }
     }
 }
@@ -432,6 +510,17 @@ impl ApprovalStore {
         approve: bool,
         user: &str,
     ) -> Result<(ApprovalRequest, Option<ApprovalGrant>), ApprovalError> {
+        self.decide_with_session_binding(request_id, scope, approve, user, None)
+    }
+
+    pub(crate) fn decide_with_session_binding(
+        &self,
+        request_id: &str,
+        scope: &str,
+        approve: bool,
+        user: &str,
+        session_binding: Option<SessionApprovalBinding>,
+    ) -> Result<(ApprovalRequest, Option<ApprovalGrant>), ApprovalError> {
         if user.trim().is_empty() {
             return Err(ApprovalError::PermissionDenied);
         }
@@ -471,6 +560,14 @@ impl ApprovalStore {
             request.grant_id = Some(grant.id.clone());
             request.grant_status = Some(ApprovalGrantStatus::Active);
             inner.file.grants.push(grant.clone());
+            if request.capability == "sessions.resolve"
+                && let Some(binding) = session_binding
+            {
+                inner
+                    .file
+                    .session_bindings
+                    .insert(request.id.clone(), binding);
+            }
             Some(grant)
         } else {
             request.status = ApprovalStatus::Denied;
@@ -494,6 +591,64 @@ impl ApprovalStore {
             return Err(ApprovalError::Storage(error));
         }
         Ok((request, grant))
+    }
+
+    #[must_use]
+    pub(crate) fn session_binding(&self, request_id: &str) -> Option<SessionApprovalBinding> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .file
+            .session_bindings
+            .get(request_id)
+            .cloned()
+    }
+
+    /// Invalidates an active grant after its resolved session tuple changes.
+    pub(crate) fn invalidate_grant(
+        &self,
+        grant_id: &str,
+        actor: &str,
+    ) -> Result<bool, ApprovalError> {
+        let mut inner = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(grant_index) = inner
+            .file
+            .grants
+            .iter()
+            .position(|grant| grant.id == grant_id)
+        else {
+            return Err(ApprovalError::NotFound);
+        };
+        if inner.file.grants[grant_index].status != ApprovalGrantStatus::Active {
+            return Ok(false);
+        }
+        let request_id = inner.file.grants[grant_index].request_id.clone();
+        let request_index = inner
+            .file
+            .requests
+            .iter()
+            .position(|request| request.id == request_id)
+            .ok_or(ApprovalError::NotFound)?;
+        let previous = inner.file.clone();
+        let timestamp = super::grants::unix_now();
+        inner.file.grants[grant_index].status = ApprovalGrantStatus::Invalidated;
+        inner.file.grants[grant_index].ended_at = Some(timestamp);
+        inner.file.requests[request_index].grant_status = Some(ApprovalGrantStatus::Invalidated);
+        let grant = inner.file.grants[grant_index].clone();
+        let request = inner.file.requests[request_index].clone();
+        append_event(
+            &mut inner.file,
+            &request,
+            ApprovalEventKind::Invalidated,
+            timestamp,
+            actor.to_owned(),
+            Some(grant.id),
+        );
+        if let Err(error) = persist(&inner.path, &inner.file) {
+            inner.file = previous;
+            return Err(ApprovalError::Storage(error));
+        }
+        Ok(true)
     }
 
     /// Revocation is idempotent and takes effect on the next authorization
@@ -893,6 +1048,48 @@ mod tests {
             store.decide(&request.id, "workspace", true, owner_decision()),
             Err(ApprovalError::Settled)
         );
+    }
+
+    #[test]
+    fn session_resolution_binding_is_persisted_separately_from_request_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("approvals.json");
+        let store = ApprovalStore::load(&path).unwrap();
+        let workspace = directory.path().to_path_buf();
+        let attempt = ApprovalAttempt {
+            owning_thread: None,
+            requester: "terminal:grant-1".into(),
+            capability: "sessions.resolve".into(),
+            target: "codex:session-1".into(),
+            scope: format!("workspace:{}", workspace.display()),
+            reason: "Resolve one session.".into(),
+        };
+        let request = store.request(attempt).unwrap().0;
+        let binding = SessionApprovalBinding::Resolved {
+            connector: "codex".into(),
+            session_id: "session-1".into(),
+            canonical_workspace: workspace,
+            metadata: Some(SessionApprovalMetadata {
+                title: Some("Private adapter title".into()),
+                updated_at: Some("2026-01-02T03:04:05Z".into()),
+            }),
+        };
+        store
+            .decide_with_session_binding(
+                &request.id,
+                &request.scope,
+                true,
+                owner_decision(),
+                Some(binding.clone()),
+            )
+            .unwrap();
+        let public_request =
+            serde_json::to_value(store.request_record(&request.id).unwrap()).unwrap();
+        assert!(public_request.get("session_binding").is_none());
+        assert_eq!(store.session_binding(&request.id), Some(binding.clone()));
+
+        let reloaded = ApprovalStore::load(&path).unwrap();
+        assert_eq!(reloaded.session_binding(&request.id), Some(binding));
     }
 
     #[test]
