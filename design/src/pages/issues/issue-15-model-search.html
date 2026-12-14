@@ -1,0 +1,190 @@
+<!-- @title: #15 Searchable model selector -->
+<p class="lead">The model selector in the composer gets a search field. Filtering matches the model label, its provider group and its ID, ignoring case and punctuation. The field has focus when the popup opens; arrows move the highlight, Enter selects, Esc closes. Other dropdowns and short lists keep today’s plain list. Sample models and provider names are placeholders.</p>
+
+<div class="block">
+  <h2>What changes</h2>
+  <table class="table">
+    <tr><th>Element</th><th>Now</th><th>Proposed</th><th>Source</th></tr>
+    <tr><td>Trigger</td><td>26 px dropdown button, value and chevron</td><td>Unchanged</td><td class="source">ui/widgets.slint:219</td></tr>
+    <tr><td>Search field</td><td>—</td><td>Top of the popup, focused on open. Enabled per dropdown by a property; first used for the model option.</td><td class="source">ui/widgets.slint:262 (new property)</td></tr>
+    <tr><td>Matching</td><td>—</td><td>Case-insensitive, letters and digits only, matched against label, provider group and ID. “deepseek v4.1” matches <code>deepseek/deepseek-v4.1-flash-1017</code> and “DeepSeek V4.1 Flash”.</td><td class="source">issue #15</td></tr>
+    <tr><td>Provider headers</td><td>One per group, always</td><td>Kept for groups with a match; hidden when a group has none</td><td class="source">ui/widgets.slint:283</td></tr>
+    <tr><td>Keyboard</td><td>Mouse only (click)</td><td>Arrows move the highlight, Enter selects, Esc closes</td><td class="source">ui/widgets.slint:257</td></tr>
+    <tr><td>Selection</td><td><code>selected(index)</code> with the option index</td><td>Same callback and same index. The filtered list never changes the value sent.</td><td class="source">ui/chat.slint:1321</td></tr>
+    <tr><td>No match</td><td>—</td><td>“No models match “…”.” Enter does nothing.</td><td class="source">new</td></tr>
+    <tr><td>Current value not in the list</td><td>Trigger shows “—”: the label is <code>options[index]</code> and the index is −1</td><td>Trigger shows the current value label, as the agent panel already does</td><td class="source">ui/widgets.slint:244; ui/agent.slint:89; src/ui.rs:275</td></tr>
+    <tr><td>Adapter with no model list</td><td>Empty popup</td><td>No search field. Popup explains that the adapter did not list models.</td><td class="source">src/app/controller/session_config.rs:598</td></tr>
+  </table>
+</div>
+
+<div class="block">
+  <h2>Composer model selector · live</h2>
+  <p class="hint" style="margin:0 0 10px">Click the model, type to filter, use arrows and Enter. Esc or a click outside closes it. The composer value only changes on Enter or a click.</p>
+  <div class="specimen" style="display:block">
+    <div class="frame frame--open" data-model-mock style="max-width:720px">
+      <div class="chat-head"><span class="chat-head__title">Orchestrator Akerflux</span><span class="badge badge--agent" style="--c:var(--agent-opencode)">OpenCode</span><span class="chat-head__spacer"></span></div>
+      <div class="transcript" style="max-height:110px"><div class="transcript__inner"><div class="msg-agent"><p>Pick a model for the next turn.</p></div></div></div>
+      <div class="composer" style="margin:0 12px 12px">
+        <div class="composer__input">Ask Orchestrator Akerflux anything…</div>
+        <div class="composer__bar">
+          <span class="icon-btn" aria-hidden="true">{{icon:paperclip}}</span>
+          <span class="hint">Model</span>
+          <span class="model-pop-wrap">
+            <button class="dropdown__btn" type="button" data-model-trigger aria-haspopup="listbox" aria-expanded="false"><span data-model-label>Haiku 5.5</span>{{icon:chevron-down}}</button>
+            <div class="model-pop" data-model-pop hidden role="listbox" aria-label="Models">
+              <div class="model-pop__search"><input class="input" placeholder="Search models" aria-label="Search models" data-model-filter></div>
+              <div class="model-pop__list" data-model-list></div>
+              <div class="model-pop__foot" data-model-foot>↑↓ move · Enter select · Esc close</div>
+            </div>
+          </span>
+          <span class="hint">Effort</span>
+          <span class="dropdown__btn" style="display:inline-flex"><span>Xhigh</span>{{icon:chevron-down}}</span>
+          <span class="composer__spacer"></span>
+          <button class="composer__send" type="button" aria-label="Send">{{icon:send}}</button>
+        </div>
+      </div>
+    </div>
+    <template data-check-tpl>{{icon:check}}</template>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Popup states (static)</h2>
+  <div class="specimen specimen--col">
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Open, no filter</b> · search focused; every group shown; the current model checked and highlighted</div>
+      <div class="frame frame--open" style="max-width:360px;min-height:440px">
+        <div class="model-pop" style="position:relative;bottom:auto;left:auto;width:300px">
+          <div class="model-pop__search"><input class="input" placeholder="Search models" aria-label="Search models"></div>
+          <div class="model-pop__list">
+            <div class="model-pop__group">Anthropic</div>
+            <button class="model-pop__item" type="button"><span class="model-pop__label">Opus 5.5</span></button>
+            <button class="model-pop__item" type="button"><span class="model-pop__label">Sonnet 5.5</span></button>
+            <button class="model-pop__item" type="button"><span class="model-pop__label">Fable 5.2</span></button>
+            <button class="model-pop__item is-hl is-current" type="button"><span class="model-pop__label">Haiku 5.5</span>{{icon:check}}</button>
+            <button class="model-pop__item" type="button"><span class="model-pop__label">Haiku 4.5</span></button>
+            <div class="model-pop__group">DeepSeek</div>
+            <button class="model-pop__item" type="button"><span class="model-pop__label">DeepSeek V4.1 Flash</span></button>
+            <button class="model-pop__item" type="button"><span class="model-pop__label">DeepSeek V4 Pro</span></button>
+            <div class="model-pop__group">OpenAI</div>
+            <button class="model-pop__item" type="button"><span class="model-pop__label">GPT-6.2 Sol</span></button>
+            <button class="model-pop__item" type="button"><span class="model-pop__label">GPT-6.2 Mini</span></button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Filter “deepseek v4.1”</b> · one group left; the match is marked in the label; the other DeepSeek model is out</div>
+      <div class="frame frame--open" style="max-width:360px">
+        <div class="model-pop" style="position:relative;bottom:auto;left:auto;width:300px">
+          <div class="model-pop__search"><input class="input" value="deepseek v4.1" aria-label="Search models"></div>
+          <div class="model-pop__list">
+            <div class="model-pop__group">DeepSeek</div>
+            <button class="model-pop__item is-hl" type="button"><span class="model-pop__label"><mark>DeepSeek V4.1</mark> Flash</span></button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Filter “openai”</b> · a provider match keeps every model of that group</div>
+      <div class="frame frame--open" style="max-width:360px">
+        <div class="model-pop" style="position:relative;bottom:auto;left:auto;width:300px">
+          <div class="model-pop__search"><input class="input" value="openai" aria-label="Search models"></div>
+          <div class="model-pop__list">
+            <div class="model-pop__group"><mark style="background:none;color:inherit;padding:0">OpenAI</mark></div>
+            <button class="model-pop__item is-hl" type="button"><span class="model-pop__label">GPT-6.2 Sol</span></button>
+            <button class="model-pop__item" type="button"><span class="model-pop__label">GPT-6.2 Mini</span></button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>No match</b> · an empty state in the list; Enter does nothing</div>
+      <div class="frame frame--open" style="max-width:360px">
+        <div class="model-pop" style="position:relative;bottom:auto;left:auto;width:300px">
+          <div class="model-pop__search"><input class="input" value="gemini" aria-label="Search models"></div>
+          <div class="model-pop__list"><div class="model-pop__empty">No models match “gemini”.</div></div>
+        </div>
+      </div>
+    </div>
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Ungrouped list</b> · the adapter sent no provider groups: no headers, the search matches label and ID only</div>
+      <div class="frame frame--open" style="max-width:360px">
+        <div class="model-pop" style="position:relative;bottom:auto;left:auto;width:300px">
+          <div class="model-pop__search"><input class="input" placeholder="Search models" aria-label="Search models"></div>
+          <div class="model-pop__list">
+            <button class="model-pop__item" type="button"><span class="model-pop__label">Opus 5.5</span></button>
+            <button class="model-pop__item" type="button"><span class="model-pop__label">Haiku 5.5</span>{{icon:check}}</button>
+            <button class="model-pop__item" type="button"><span class="model-pop__label">Local Llama 4 8B</span></button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>No searchable catalog</h2>
+  <div class="specimen specimen--col">
+    <p class="hint" style="margin:0">Two cases. An adapter that sends no model list (legacy models with an empty choice list) has nothing to search. An adapter whose current model is not in its list shows that value in the trigger, not “—”.</p>
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px">
+      <div class="cell-card">
+        <div class="cell-card__title">Now · current model not in the list</div>
+        <div class="composer__bar" style="margin:0"><span class="dropdown__btn" style="display:inline-flex"><span>—</span>{{icon:chevron-down}}</span></div>
+        <p class="hint" style="margin:0">Trigger reads “—”. The popup opens empty.</p>
+      </div>
+      <div class="cell-card">
+        <div class="cell-card__title">Proposed · same case</div>
+        <div class="composer__bar" style="margin:0"><span class="dropdown__btn" style="display:inline-flex"><span>Haiku 5.5</span>{{icon:chevron-down}}</span></div>
+        <p class="hint" style="margin:0">Trigger reads the current value. No search field appears, because there is nothing to search.</p>
+      </div>
+    </div>
+    <div class="state" style="margin:0">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Adapter did not list models</b> · the trigger shows the current value; the popup explains; no search field</div>
+      <div class="frame frame--open" style="max-width:360px">
+        <div class="model-pop" style="position:relative;bottom:auto;left:auto;width:300px">
+          <div class="model-pop__empty">This adapter did not list models. The current model stays until it does.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Matching examples</h2>
+  <div class="specimen specimen--col">
+    <table class="table">
+      <tr><th>Query</th><th>Normalized</th><th>Matches</th><th>Does not match</th></tr>
+      <tr><td><code>deepseek v4.1</code></td><td><code>deepseekv41</code></td><td>DeepSeek V4.1 Flash; <code>deepseek/deepseek-v4.1-flash-1017</code></td><td>DeepSeek V4 Pro</td></tr>
+      <tr><td><code>haiku5.5</code></td><td><code>haiku55</code></td><td>Haiku 5.5</td><td>Haiku 4.5</td></tr>
+      <tr><td><code>opus-5</code></td><td><code>opus5</code></td><td>Opus 5.5</td><td>Sonnet 5.5</td></tr>
+      <tr><td><code>openai</code></td><td><code>openai</code></td><td>Every model in the OpenAI group</td><td>Models in other groups</td></tr>
+    </table>
+    <p class="hint" style="margin:0">A model matches when the normalized query is a substring of its normalized label, group and ID. The ID is included because the issue example matches it. Sample IDs are placeholders.</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Keyboard</h2>
+  <div class="specimen specimen--col">
+    <table class="table">
+      <tr><th>Key</th><th>Popup open</th><th>Source</th></tr>
+      <tr><td>Type</td><td>Filters; the field keeps focus</td><td class="source">new</td></tr>
+      <tr><td>↓ / ↑</td><td>Move the highlight across visible models only; group headers are skipped. Stops at the ends (open: wrap?)</td><td class="source">new</td></tr>
+      <tr><td>Enter</td><td>Selects the highlighted model, closes, focuses the trigger</td><td class="source">new</td></tr>
+      <tr><td>Esc</td><td>Closes without a change</td><td class="source">new</td></tr>
+      <tr><td>Click</td><td>Selects the model, as today</td><td class="source">ui/widgets.slint:257</td></tr>
+    </table>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Open questions</h2>
+  <ol class="open-questions">
+    <li>Show the search field for every model list, or only above a length (for example 8 models)? The sketch shows it on the model option whatever its length, as the issue asks.</li>
+    <li>Keyboard highlight at the ends of the list: stop (as drawn) or wrap?</li>
+    <li>Highlight on open: the current model (as drawn) or the first match?</li>
+    <li>Effort and Mode keep the plain list. Confirm that no other dropdown needs search.</li>
+    <li>The trigger shows the current value when the adapter’s list lacks it. Confirm that this is a fix in the dropdown, not a new state of the composer.</li>
+  </ol>
+</div>

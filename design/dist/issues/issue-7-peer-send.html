@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>#7 Peer send by thread ID · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div><div class="design-nav__group"><span class="design-nav__label">Issues</span><a href="../issues/issue-1-terminal.html">#1 Terminal surface</a><a href="../issues/issue-4-child-stop.html">#4 Stop a child and notify the parent</a><a href="../issues/issue-7-peer-send.html" class="is-active" aria-current="page">#7 Peer send by thread ID</a><a href="../issues/issue-8-discovery.html">#8 Discovery and reads</a><a href="../issues/issue-12-git-file-diff.html">#12 Git and File Diff tabs</a><a href="../issues/issue-13-child-interaction.html">#13 Message and change a subagent</a><a href="../issues/issue-15-model-search.html">#15 Searchable model selector</a><a href="../issues/issue-16-chat-scripts.html">#16 Chat scripts</a><a href="../issues/issue-18-stop-menu.html">#18 Stop all in a parent chat</a><a href="../issues/issue-19-approval-surface.html">#19 Approval surface</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>#7 Peer send by thread ID</h1></header>
+    <p class="lead">An agent sends a message to another chat by thread ID. Inside the caller’s authority it goes through with no prompt. Outside it, the request becomes an approval (#19). The recipient shows who sent it, and a loop guard limits peer traffic. Nothing here exists yet: <code>threads.send</code> takes a thread ID and text, the profile allowlist decides whether it runs, and no sender is recorded. Outcomes marked proposed are not in the code.</p>
+
+<div class="block">
+  <h2>What changes</h2>
+  <table class="table">
+    <tr><th>Element</th><th>Now</th><th>Proposed</th><th>Source</th></tr>
+    <tr><td>Default access</td><td>The profile allowlist decides. A missed entry creates an approval request.</td><td>Allowed by default inside the caller’s authority. The global policy can still turn it off.</td><td class="source">docs/tasks/22; issue #7</td></tr>
+    <tr><td>Authority</td><td>Canonical workspace ancestry. A link adds no access.</td><td>Same rule. A top-level chat messages its subchats in its directory without a prompt, and other top-level chats need approval.</td><td class="source">docs/tasks/22-chat-authority.md</td></tr>
+    <tr><td>Send result</td><td><code>status</code> is <code>started</code> or <code>queued</code>, with the queue entry</td><td>Adds <code>delivered</code> and <code>dropped</code> for queued entries, and a <code>rate_limited</code> error. Names are proposed.</td><td class="source">src/api/server.rs:2477</td></tr>
+    <tr><td>Sender provenance</td><td>Not recorded. Only the user’s message and host notices exist as items.</td><td>A peer item in the recipient transcript: sender title, thread ID and agent colour, marked as not typed by the user.</td><td class="source">ui/theme.slint:3 (ItemKind); ui/chat_transcript.slint</td></tr>
+    <tr><td>Loop guard</td><td>None</td><td>A per-recipient rate limit on peer messages, or a hop counter. Open question.</td><td class="source">issue #7</td></tr>
+    <tr><td>Blocked attempt</td><td>Approval request for an approvable capability</td><td>Follows #19: one request in the sender’s owning chat, approved or denied by the owner</td><td class="source">docs/tasks/21-permission-approvals.md</td></tr>
+    <tr><td>Docs</td><td>Subagents skill</td><td>Peer send and its limits described in the subagents skill</td><td class="source">issue #7</td></tr>
+  </table>
+</div>
+
+<div class="block" data-peer-mock>
+  <h2>Sender and recipient · live</h2>
+  <p class="hint" style="margin:0 0 10px">Pick an outcome. Both views update: the sender’s tool result and the recipient’s transcript.</p>
+  <div class="segmented" role="group" aria-label="Outcome" style="margin-bottom:12px">
+    <button type="button" class="is-active" data-scenario="started">Started</button>
+    <button type="button" data-scenario="queued">Queued</button>
+    <button type="button" data-scenario="delivered">Delivered (proposed)</button>
+    <button type="button" data-scenario="dropped">Dropped (proposed)</button>
+    <button type="button" data-scenario="limited">Rate limited (proposed)</button>
+  </div>
+  <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px;align-items:start">
+    <div class="frame frame--open" style="max-width:none">
+      <div class="chat-head"><span class="chat-head__title">Design</span><span class="badge badge--agent" style="--c:var(--agent-claude)">Claude Code (Private)</span><span class="chat-head__spacer"></span><span class="hint">Sender</span></div>
+      <div class="transcript" style="max-height:260px;padding:12px 0">
+        <div class="transcript__inner" style="gap:8px">
+          <div class="msg-user">Ask the architect to check the queue test before we merge.</div>
+          <div class="tool">
+            <div class="tool__head"><span><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg></span><span class="tool__cmd">call threads.send '{"thread":14,"text":"Check the queue test before the merge."}'</span><span class="badge" data-sender-chip>started</span></div>
+            <div class="tool__body"><div class="tool__out" data-sender-result>{"status":"started","queue_entry":null}</div></div>
+          </div>
+          <div class="msg-agent" data-sender-note><p>Sent to #14 Architect (Codex 6.2 Sol).</p></div>
+        </div>
+      </div>
+    </div>
+    <div class="frame frame--open" style="max-width:none">
+      <div class="chat-head"><span class="chat-head__title">Architect (Codex 6.2 Sol)</span><span class="badge badge--agent" style="--c:var(--agent-codex)">Codex</span><span class="chat-head__spacer"></span><span class="hint" data-recipient-status>Recipient · #14</span></div>
+      <div class="transcript" style="max-height:260px;padding:12px 0">
+        <div class="transcript__inner" data-recipient style="gap:8px">
+          <div class="msg-notice">Earlier turn finished.</div>
+        </div>
+      </div>
+      <div class="queue-row" data-recipient-queue hidden style="margin:0 12px 10px"><span data-queue-text></span></div>
+    </div>
+  </div>
+
+  <div class="block" style="margin:18px 0 0">
+    <div class="section-label" style="margin-top:0">Outcomes in both views</div>
+    <table class="table">
+      <tr><th>Outcome</th><th>Sender sees</th><th>Recipient sees</th><th>Status</th></tr>
+      <tr data-outcome-row="started"><td>started</td><td>Tool result <code>started</code>; the turn runs</td><td>Peer item with “Turn started”</td><td><span class="badge badge--ok">in code</span></td></tr>
+      <tr data-outcome-row="queued"><td>queued</td><td>Tool result <code>queued</code> with the entry number</td><td>Peer item in the queue row</td><td><span class="badge badge--ok">in code</span></td></tr>
+      <tr data-outcome-row="delivered"><td>delivered</td><td>The queued entry ran; a later update names the turn</td><td>Peer item as a turn, chip “delivered”</td><td><span class="badge badge--accent">proposed</span></td></tr>
+      <tr data-outcome-row="dropped"><td>dropped</td><td>Tool result <code>dropped</code> with a reason</td><td>Notice: a peer message was dropped; the queue entry is gone</td><td><span class="badge badge--accent">proposed</span></td></tr>
+      <tr data-outcome-row="limited"><td>rate_limited</td><td>Error with a retry time; nothing is queued</td><td>Notice with the limit; no new item</td><td><span class="badge badge--accent">proposed</span></td></tr>
+    </table>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Recipient row · sender provenance</h2>
+  <div class="specimen specimen--col">
+    <div class="state">
+      <div class="state__label"><span class="tag tag--now">Now</span> <b>User message</b> · right-aligned; a message the user typed, with no sender line</div>
+      <div class="msg-user" style="align-self:flex-end">Check the queue test before the merge.</div>
+    </div>
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Peer message</b> · left-aligned card in the sender’s colour; the header names the sender title and thread ID; the badge says it came from another chat</div>
+      <div class="peer-msg" style="--c:var(--agent-claude)">
+        <span class="avatar" style="--c:var(--agent-claude)">C</span>
+        <div class="peer-msg__card">
+          <div class="peer-msg__from"><b>Design</b><span class="peer-msg__id">#9</span><span class="badge badge--agent" style="--c:var(--agent-claude)">Peer message</span><span style="flex:1"></span><span class="badge badge--ok">Turn started</span></div>
+          <div>Check the queue test before the merge. Reply here; the reply goes back through a new peer send.</div>
+        </div>
+      </div>
+    </div>
+    <p class="hint" style="margin:0">Sample text. The sender title and thread ID come from the sender’s thread at send time. The card is not editable, and the user can tell it from their own input at a glance.</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Rate-limit state (proposed)</h2>
+  <div class="specimen specimen--col">
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Recipient notice</b> · the limit names the sender and the window; no new item is added</div>
+      <div class="msg-notice">Peer messages from #9 are limited to 5 per minute. Next one allowed in 42 s.</div>
+    </div>
+    <div class="state">
+      <div class="state__label"><span class="tag tag--new">New</span> <b>Sender result</b> · an error, not a queue entry; the sender can retry after the time shown</div>
+      <div class="msg-error">rate_limited: peer messages to thread 14 are limited. Retry in 42 s.</div>
+    </div>
+    <p class="hint" style="margin:0">The numbers are sample values. The limit is not decided: per sender and recipient, per recipient, or a hop counter in the message (open question).</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Outside authority · approval (#19)</h2>
+  <div class="specimen specimen--col">
+    <p class="hint" style="margin:0">Design (top-level, <code>/home/arcon/dev/akerflux</code>) messages Luna (top-level, <code>/home/arcon</code>). Same directory rules apply: a sibling or ancestor top-level chat needs approval (docs/tasks/22).</p>
+    <div class="approval-box" style="max-width:640px">
+      <div class="approval-box__title">Approval request · Claude Code</div>
+      <dl class="kv-list"><dt>Capability</dt><dd><code>threads.send</code></dd><dt>Target</dt><dd>Thread #3 · Luna (Chat/Data)</dd><dt>Scope</dt><dd><code>thread</code> · this request only</dd><dt>Reason</dt><dd>Ask Luna for the schema before the merge.</dd></dl>
+      <div class="approval-box__actions"><button class="btn" type="button">Deny</button><button class="btn btn--primary" type="button">Approve</button></div>
+    </div>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Who can send to whom</h2>
+  <div class="specimen specimen--col">
+    <table class="table">
+      <tr><th>Sender</th><th>Recipient</th><th>Result</th><th>Basis</th></tr>
+      <tr><td>Top-level chat</td><td>Its subchat, same directory</td><td>Sent, no prompt</td><td class="source">docs/tasks/22</td></tr>
+      <tr><td>Top-level chat</td><td>Another top-level chat, same directory</td><td>Approval request</td><td class="source">docs/tasks/22</td></tr>
+      <tr><td>Subchat</td><td>Top-level chat</td><td>Same directory: self only. Strict descendant: sent. Sibling or ancestor: approval request.</td><td class="source">docs/tasks/22</td></tr>
+      <tr><td>Subchat</td><td>Its own subchat, same directory</td><td>Self only; approval for others</td><td class="source">docs/tasks/22</td></tr>
+    </table>
+    <p class="hint" style="margin:0">A link between parent and child adds no access. Sending a message is not reading the reply: reading the target’s result is <code>threads.read</code> and uses the transcript gate (see #8).</p>
+  </div>
+</div>
+
+<div class="block">
+  <h2>Open questions</h2>
+  <ol class="open-questions">
+    <li>Loop guard: a per-recipient rate limit, a hop counter in each message, or both? The sketch uses a rate limit and draws no hop count.</li>
+    <li>Rate-limit scope: per sender and recipient pair, or per recipient? The numbers in the sketch are placeholders.</li>
+    <li>Does a peer message trigger an automatic reply? The sketch says no: a reply is a new peer send.</li>
+    <li>Should the user get a notice when agents message each other, or only the transcript item? The sketch shows the item only.</li>
+    <li>Dropped messages: which reasons exist? The sketch shows “queue entry removed”. Confirm the list before the field is named.</li>
+    <li>The names <code>delivered</code>, <code>dropped</code> and <code>rate_limited</code> are proposed. The catalog has no such fields yet.</li>
+  </ol>
+</div>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>
