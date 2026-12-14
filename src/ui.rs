@@ -176,6 +176,8 @@ fn thread_row(thread: &crate::domain::Thread, state: &str, agent_name: &str) -> 
         subagent: thread.subagent.is_some(),
         has_active_subagents: false,
         subagents_running: false,
+        direct_child_count: 0,
+        running_direct_child_count: 0,
         stopped_by: thread
             .subagent
             .as_ref()
@@ -470,6 +472,16 @@ fn save_if_dirty(controller: &Shared<Controller>) -> Result<bool, crate::store::
 
 fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     view.git.sync(ui, controller);
+    let mut child_counts = HashMap::<ThreadId, (i32, i32)>::new();
+    for child in controller.threads() {
+        if let Some(subagent) = child.subagent.as_ref() {
+            let counts = child_counts.entry(subagent.parent).or_default();
+            counts.0 += 1;
+            if controller.thread_state(child.id) == "running" {
+                counts.1 += 1;
+            }
+        }
+    }
     let running_parents = controller
         .threads()
         .iter()
@@ -492,6 +504,10 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
             );
             row.has_active_subagents = running_parents.contains(&thread.id);
             row.subagents_running = running_parents.contains(&thread.id);
+            let (direct_children, running_direct_children) =
+                child_counts.get(&thread.id).copied().unwrap_or_default();
+            row.direct_child_count = direct_children;
+            row.running_direct_child_count = running_direct_children;
             row
         })
         .collect();
@@ -1849,6 +1865,41 @@ impl AppBridge {
                     controller.borrow_mut().stop(id);
                     refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
                 }
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_stop_all(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let Some(parent) = current_thread(&ui, &view.borrow()) else {
+                    return;
+                };
+                let children = {
+                    let controller = controller.borrow();
+                    if controller
+                        .thread(parent)
+                        .is_none_or(|thread| thread.subagent.is_some())
+                    {
+                        return;
+                    }
+                    controller
+                        .threads()
+                        .iter()
+                        .filter(|thread| {
+                            thread.status == crate::domain::ThreadStatus::Running
+                                && thread
+                                    .subagent
+                                    .as_ref()
+                                    .is_some_and(|child| child.parent == parent)
+                        })
+                        .map(|thread| thread.id)
+                        .collect::<Vec<_>>()
+                };
+                for child in children {
+                    controller.borrow_mut().stop(child);
+                }
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
             });
         }
 

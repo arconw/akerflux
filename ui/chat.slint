@@ -65,6 +65,64 @@ component SelectAction inherits Rectangle {
     Tooltip { text: @markdown("\{root.label}"); }
 }
 
+component ChatActionMenuItem inherits Rectangle {
+    in property <image> icon;
+    in property <string> title;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    callback selected;
+
+    height: max(42px, hint-text.preferred-height + 22px);
+    border-radius: 5px;
+    background: touch.has-hover && root.enabled ? Theme.hover : transparent;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-description: root.hint;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.selected(); } }
+
+    Icon {
+        x: 9px;
+        y: (parent.height - self.height) / 2;
+        source: root.icon;
+        size: 15px;
+        colorize: root.danger ? Theme.danger : Theme.muted;
+    }
+    Text {
+        x: 33px;
+        y: 4px;
+        width: parent.width - 42px;
+        height: 16px;
+        text: root.title;
+        font-size: Theme.font-size-sm;
+        font-weight: 600;
+        color: root.danger ? Theme.danger : Theme.text;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    hint-text := Text {
+        x: 33px;
+        y: 20px;
+        width: parent.width - 42px;
+        height: self.preferred-height;
+        text: root.hint;
+        font-size: Theme.font-size-xs;
+        color: Theme.faint;
+        wrap: word-wrap;
+    }
+    touch := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        mouse-cursor: self.enabled ? pointer : default;
+        clicked => { root.selected(); }
+    }
+}
+
 export component ChatPane inherits Rectangle {
     in property <Thread> thread;
     in property <[ChatItem]> items;
@@ -105,6 +163,7 @@ export component ChatPane inherits Rectangle {
     callback preview-thumbnail(string, int);
     callback draft-edited;
     callback stop;
+    callback stop-all;
     callback voice-toggle;
     callback voice-cancel;
     callback voice-shortcut;
@@ -419,25 +478,92 @@ export component ChatPane inherits Rectangle {
                     bg: Theme.border;
                 }
                 Rectangle { horizontal-stretch: 1; }
-                if !root.thread.subagent: Button {
+                if !root.thread.subagent: actions-menu-anchor := Rectangle {
                     y: (parent.height - self.height) / 2;
-                    subtle: true;
-                    has-icon: true;
-                    icon: @image-url("icons/fork.svg");
-                    text: "Fork";
-                    clicked => { root.fork(); }
-                }
-                if !root.thread.subagent: Button {
-                    y: (parent.height - self.height) / 2;
-                    subtle: true;
-                    has-icon: true;
-                    enabled: root.can-compact;
-                    icon: @image-url("icons/compact.svg");
-                    text: "Compact";
-                    Tooltip {
-                        text: @markdown("\{root.can-compact ? "Compact the conversation context" : root.compact-disabled-reason}");
+                    width: 28px;
+                    height: 28px;
+                    actions-menu-button := IconButton {
+                        icon: @image-url("icons/more.svg");
+                        tooltip: "Actions";
+                        accessible-role: button;
+                        accessible-label: "Actions";
+                        clicked => { actions-popup.show(); }
                     }
-                    clicked => { root.compact(); }
+                    actions-popup := PopupWindow {
+                        x: -232px;
+                        y: 34px;
+                        width: 260px;
+                        height: actions-menu-layout.preferred-height;
+                        actions-menu-frame := Rectangle {
+                            border-radius: 7px;
+                            border-width: 1px;
+                            border-color: Theme.border-strong;
+                            background: Theme.elevated;
+                            drop-shadow-blur: 18px;
+                            drop-shadow-offset-y: 6px;
+                            drop-shadow-color: #00000066;
+                            actions-menu-layout := VerticalLayout {
+                                width: parent.width;
+                                padding: 4px;
+                                spacing: 2px;
+                                ChatActionMenuItem {
+                                    icon: @image-url("icons/fork.svg");
+                                    title: "Fork";
+                                    hint: "Start a new chat from this point.";
+                                    selected => {
+                                        actions-popup.close();
+                                        root.fork();
+                                    }
+                                }
+                                compact-action := ChatActionMenuItem {
+                                    icon: @image-url("icons/compact.svg");
+                                    title: "Compact";
+                                    hint: root.can-compact ? "Compact the conversation context."
+                                        : root.compact-disabled-reason;
+                                    enabled: root.can-compact;
+                                    selected => {
+                                        actions-popup.close();
+                                        root.compact();
+                                    }
+                                }
+                                if root.thread.running || root.thread.direct-child-count > 0: Rectangle {
+                                    height: 1px;
+                                    background: Theme.border;
+                                }
+                                if root.thread.running: parent-stop-menu-item := ChatActionMenuItem {
+                                    icon: @image-url("icons/stop.svg");
+                                    title: root.thread.state == "cancelling" ? "Stopping…" : "Stop";
+                                    hint: "Ends this chat’s turn. Children keep running.";
+                                    enabled: root.thread.state == "running";
+                                    danger: true;
+                                    selected => {
+                                        actions-popup.close();
+                                        root.stop();
+                                    }
+                                }
+                                if root.thread.running && root.thread.direct-child-count > 0: Rectangle {
+                                    height: 1px;
+                                    background: Theme.border;
+                                }
+                                if root.thread.direct-child-count > 0: stop-all-action := ChatActionMenuItem {
+                                    icon: @image-url("icons/stop.svg");
+                                    title: "Stop all";
+                                    hint: root.thread.running-direct-child-count > 0
+                                        ? "Ends " + root.thread.running-direct-child-count
+                                            + (root.thread.running-direct-child-count == 1
+                                                ? " running direct subagent."
+                                                : " running direct subagents.")
+                                        : "No running direct subagents.";
+                                    enabled: root.thread.running-direct-child-count > 0;
+                                    danger: true;
+                                    selected => {
+                                        actions-popup.close();
+                                        root.stop-all();
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 if root.thread.subagent && (root.thread.state == "running" || root.thread.state == "cancelling"): child-stop-action := Button {
                     y: (parent.height - self.height) / 2;
@@ -1150,25 +1276,6 @@ export component ChatPane inherits Rectangle {
                                     }
                                     Tooltip {
                                         text: @markdown("\{root.voice-hint()}");
-                                    }
-                                }
-                            }
-                            if root.thread.running: VerticalLayout {
-                                width: 30px;
-                                alignment: center;
-                                stop-action := Rectangle {
-                                    width: 30px;
-                                    height: 30px;
-                                    border-radius: 8px;
-                                    background: stop-ta.has-hover ? Theme.danger.with-alpha(28%) : Theme.danger.with-alpha(18%);
-                                    Icon {
-                                        source: @image-url("icons/stop.svg");
-                                        size: 14px;
-                                        colorize: Theme.danger;
-                                    }
-                                    stop-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.stop(); }
                                     }
                                 }
                             }

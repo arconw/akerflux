@@ -209,6 +209,7 @@ export component AppWindow inherits Window {
     callback attachment-preview-close;
     callback draft-edited;
     callback stop;
+    callback stop-all;
     callback fork;
     callback fork-close;
     callback fork-submit;
@@ -432,6 +433,7 @@ export component AppWindow inherits Window {
                 }
                 draft-edited => { root.draft-edited(); }
                 stop => { root.stop(); }
+                stop-all => { root.stop-all(); }
                 voice-toggle => { root.voice-toggle(); }
                 voice-cancel => { root.voice-cancel(); }
                 voice-shortcut => { root.voice-shortcut(); }

@@ -9,11 +9,11 @@ use akerflux::agents::AgentId;
 use akerflux::app::{Controller, LaunchProvider};
 use akerflux::domain::{MessageKind, ThreadId, TurnOutcome};
 use akerflux::store::{AgentSetting, PersistedState, Store, UiSettings};
-use akerflux::voice::{VoiceProvider, VoiceProviderKind, VoiceSettings};
 use akerflux::ui::{
     AgentConfig, AppBridge, AppWindow, ChatItem, ConfigOption, DiffFile, DiffLine, GitPanelModel,
     ItemKind, MarkdownBlock, NativePicker, Settings, Thread,
 };
+use akerflux::voice::{VoiceProvider, VoiceProviderKind, VoiceSettings};
 use i_slint_backend_testing::ElementHandle;
 use i_slint_core::items::StyledTextItem;
 use i_slint_core::platform::Clipboard;
@@ -179,6 +179,9 @@ fn slint_callbacks_cover_persistence_queue_edit_handoff_fork_and_diff() {
     multiline_tool_preview_respects_settings();
     subagent_chat_is_nested_and_read_only();
     subagent_stop_controls_follow_the_running_child();
+    stop_all_menu_stops_only_running_direct_children();
+    stop_all_menu_stays_visible_when_children_are_idle();
+    parent_stop_menu_is_disabled_while_cancelling();
     file_drop_uses_the_draft_insertion_point();
     new_chat_picker_filters_agents_and_remembers_default();
     named_connectors_in_the_chat_picker();
@@ -353,7 +356,10 @@ fn named_connectors_in_the_chat_picker() {
             .iter()
             .any(|config| config.id.starts_with("opencode:") && config.name == "OpenCode"),
         "the OpenCode template must create an OpenCode connector: {:?}",
-        configs.iter().map(|config| (config.id, config.name)).collect::<Vec<_>>()
+        configs
+            .iter()
+            .map(|config| (config.id, config.name))
+            .collect::<Vec<_>>()
     );
     let added = configs
         .iter()
@@ -928,9 +934,6 @@ fn voice_input_layout_and_shortcut() {
     let voice = ElementHandle::find_by_element_id(&ui, "ChatPane::voice-action")
         .next()
         .expect("voice action");
-    let stop = ElementHandle::find_by_element_id(&ui, "ChatPane::stop-action")
-        .next()
-        .expect("stop action");
     let send = ElementHandle::find_by_element_id(&ui, "ChatPane::send-action")
         .next()
         .expect("send action");
@@ -941,15 +944,10 @@ fn voice_input_layout_and_shortcut() {
         .next()
         .expect("composer scrollbar");
     let voice_position = voice.absolute_position();
-    let stop_position = stop.absolute_position();
     let send_position = send.absolute_position();
     assert!(
-        voice_position.x + voice.size().width <= stop_position.x + 0.5,
-        "the microphone sits left of stop"
-    );
-    assert!(
-        stop_position.x + stop.size().width <= send_position.x + 0.5,
-        "stop sits left of send"
+        voice_position.x + voice.size().width <= send_position.x + 0.5,
+        "the microphone sits left of send"
     );
     assert!(
         input.absolute_position().x + input.size().width <= voice_position.x + 0.5,
@@ -970,13 +968,13 @@ fn voice_input_layout_and_shortcut() {
         .next()
         .expect("recording activity");
     assert!(activity.size().width > 0.0);
-    assert!(voice.size().width > 30.0, "the elapsed label widens the action");
-    let stop = ElementHandle::find_by_element_id(&ui, "ChatPane::stop-action")
-        .next()
-        .expect("stop action");
     assert!(
-        voice.absolute_position().x + voice.size().width <= stop.absolute_position().x + 0.5,
-        "the recording pill stays left of stop at the minimum width"
+        voice.size().width > 30.0,
+        "the elapsed label widens the action"
+    );
+    assert!(
+        voice.absolute_position().x + voice.size().width <= send.absolute_position().x + 0.5,
+        "the recording pill stays left of send at the minimum width"
     );
 
     // A deterministic fake microphone exercises the shortcut, the pipeline and
@@ -1013,7 +1011,10 @@ fn voice_input_layout_and_shortcut() {
     let deadline = Instant::now() + TIMEOUT;
     while ui.get_voice_state().as_str() != "idle" {
         bridge.pump(&ui);
-        assert!(Instant::now() < deadline, "timed out transcribing fake audio");
+        assert!(
+            Instant::now() < deadline,
+            "timed out transcribing fake audio"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
@@ -1190,6 +1191,12 @@ fn subagent_stop_controls_follow_the_running_child() {
         1,
         "a running child shows its stop action"
     );
+    assert!(
+        ElementHandle::find_by_element_id(&ui, "ChatPane::actions-menu-button")
+            .next()
+            .is_none(),
+        "child chats do not show the parent actions menu"
+    );
     child_stop()
         .next()
         .unwrap()
@@ -1230,6 +1237,216 @@ fn subagent_stop_controls_follow_the_running_child() {
     );
 
     bridge.controller.borrow_mut().shutdown();
+}
+
+fn stop_all_menu_stops_only_running_direct_children() {
+    use akerflux::agents::ConnectorTemplate;
+
+    let dir = scratch();
+    let mut controller = Controller::load(None, fixture());
+    let parent = controller.create_thread(AgentId::OpenCode, dir.path());
+    let agent = controller
+        .create_connector(ConnectorTemplate::Codex, "Reviewer".into())
+        .expect("connector");
+    let stopping = controller
+        .create_subagent(parent, agent, "Stopping child", None, None)
+        .expect("stopping child");
+    let running = controller
+        .create_subagent(parent, agent, "Running child", None, None)
+        .expect("running child");
+    let idle = controller
+        .create_subagent(parent, agent, "Idle child", None, None)
+        .expect("idle child");
+    assert!(controller.send(parent, "cancel the parent turn"));
+    assert!(
+        controller
+            .send_subagent(stopping, "cancel the first child".into())
+            .expect("first child prompt")
+    );
+    assert!(
+        controller
+            .send_subagent(running, "cancel the second child".into())
+            .expect("second child prompt")
+    );
+    controller.select(parent);
+
+    let (ui, bridge) = window(controller);
+    ui.window().set_size(LogicalSize::new(1360.0, 900.0));
+    pump_until(&bridge, &ui, |controller| {
+        controller.thread_state(parent) == "running"
+            && controller.thread_state(stopping) == "running"
+            && controller.thread_state(running) == "running"
+    });
+    let session_id = |child| {
+        bridge
+            .controller
+            .borrow()
+            .thread(child)
+            .and_then(|thread| thread.segments.last())
+            .and_then(|segment| segment.session_id.clone())
+            .expect("running child session")
+    };
+    let sessions = (session_id(stopping), session_id(running));
+
+    let actions = || ElementHandle::find_by_element_id(&ui, "ChatPane::actions-menu-button");
+    actions()
+        .next()
+        .expect("parent actions button")
+        .mock_single_click(PointerEventButton::Left);
+    let parent_stop = ElementHandle::find_by_element_id(&ui, "ChatPane::parent-stop-menu-item")
+        .next()
+        .expect("Stop menu item while the parent runs");
+    assert_eq!(parent_stop.accessible_label().as_deref(), Some("Stop"));
+    assert_eq!(parent_stop.accessible_enabled(), Some(true));
+    let stop_all = || ElementHandle::find_by_element_id(&ui, "ChatPane::stop-all-action");
+    let stop_all_item = stop_all().next().expect("Stop all menu item");
+    assert_eq!(
+        stop_all_item.accessible_label().as_deref(),
+        Some("Stop all")
+    );
+    assert_eq!(stop_all_item.accessible_enabled(), Some(true));
+    let popup = ElementHandle::find_by_element_id(&ui, "ChatPane::actions-menu-frame")
+        .next()
+        .expect("actions popup frame");
+    for (label, row) in [("Stop", parent_stop), ("Stop all", stop_all_item)] {
+        let popup_top = popup.absolute_position().y;
+        let popup_bottom = popup_top + popup.size().height;
+        let row_top = row.absolute_position().y;
+        let row_bottom = row_top + row.size().height;
+        assert!(
+            row_top >= popup_top - 0.5 && row_bottom <= popup_bottom + 0.5,
+            "{label} row [{row_top}, {row_bottom}] must fit popup [{popup_top}, {popup_bottom}]"
+        );
+    }
+    // The testing backend does not route pointer clicks into PopupWindow content.
+    ui.invoke_stop_all();
+
+    let controller = bridge.controller.borrow();
+    assert_eq!(controller.thread_state(stopping), "cancelling");
+    assert_eq!(controller.thread_state(running), "cancelling");
+    assert_eq!(controller.thread_state(idle), "idle");
+    assert_eq!(controller.thread_state(parent), "running");
+    for child in [stopping, running] {
+        assert_eq!(
+            controller
+                .thread(child)
+                .and_then(|thread| thread.subagent.as_ref())
+                .and_then(|subagent| subagent.stopped_by),
+            Some(akerflux::domain::StoppedBy::User)
+        );
+    }
+    assert_eq!(
+        controller
+            .thread(idle)
+            .and_then(|thread| thread.subagent.as_ref())
+            .and_then(|subagent| subagent.stopped_by),
+        None
+    );
+    drop(controller);
+
+    pump_until(&bridge, &ui, |controller| {
+        controller.thread_state(stopping) == "idle" && controller.thread_state(running) == "idle"
+    });
+    {
+        let controller = bridge.controller.borrow();
+        let parent_thread = controller.thread(parent).expect("parent thread");
+        let notices = parent_thread
+            .queue
+            .iter()
+            .filter(|entry| entry.host)
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(notices.len(), 1, "child updates share one owner notice");
+        assert!(notices[0].contains("Stopping child"));
+        assert!(notices[0].contains("Running child"));
+        assert!(notices[0].contains("Wait for the user's instructions"));
+        assert_eq!(controller.thread_state(parent), "running");
+        for child in [stopping, running] {
+            assert!(
+                controller.thread(child).is_some_and(|thread| thread
+                    .messages
+                    .iter()
+                    .any(|message| { message.kind == MessageKind::User })),
+                "stopping keeps each child transcript"
+            );
+            assert!(
+                controller
+                    .thread(child)
+                    .and_then(|thread| thread.segments.last())
+                    .and_then(|segment| segment.session_id.as_deref())
+                    .is_some_and(|session| !session.is_empty()),
+                "stopping keeps each child session"
+            );
+        }
+        assert_eq!(
+            controller
+                .thread(stopping)
+                .and_then(|thread| thread.segments.last())
+                .and_then(|segment| segment.session_id.as_deref()),
+            Some(sessions.0.as_str())
+        );
+        assert_eq!(
+            controller
+                .thread(running)
+                .and_then(|thread| thread.segments.last())
+                .and_then(|segment| segment.session_id.as_deref()),
+            Some(sessions.1.as_str())
+        );
+    }
+    bridge.controller.borrow_mut().shutdown();
+}
+
+fn stop_all_menu_stays_visible_when_children_are_idle() {
+    let ui = AppWindow::new().expect("headless Slint window");
+    ui.window().set_size(LogicalSize::new(1360.0, 900.0));
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "parent".into(),
+        title: "Parent".into(),
+        direct_child_count: 1,
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
+
+    ElementHandle::find_by_element_id(&ui, "ChatPane::actions-menu-button")
+        .next()
+        .expect("parent actions button")
+        .mock_single_click(PointerEventButton::Left);
+    let stop_all = ElementHandle::find_by_element_id(&ui, "ChatPane::stop-all-action")
+        .next()
+        .expect("Stop all stays visible with idle children");
+    assert_eq!(stop_all.accessible_label().as_deref(), Some("Stop all"));
+    assert_eq!(stop_all.accessible_enabled(), Some(false));
+}
+
+fn parent_stop_menu_is_disabled_while_cancelling() {
+    let ui = AppWindow::new().expect("headless Slint window");
+    ui.window().set_size(LogicalSize::new(1360.0, 900.0));
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "parent".into(),
+        title: "Parent".into(),
+        running: true,
+        state: "cancelling".into(),
+        direct_child_count: 1,
+        running_direct_child_count: 1,
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
+
+    ElementHandle::find_by_element_id(&ui, "ChatPane::actions-menu-button")
+        .next()
+        .expect("parent actions button")
+        .mock_single_click(PointerEventButton::Left);
+    let stopping = ElementHandle::find_by_element_id(&ui, "ChatPane::parent-stop-menu-item")
+        .next()
+        .expect("Stopping menu item");
+    assert_eq!(stopping.accessible_label().as_deref(), Some("Stopping…"));
+    assert_eq!(stopping.accessible_enabled(), Some(false));
+    assert_eq!(
+        ElementHandle::find_by_element_id(&ui, "ChatPane::stop-all-action")
+            .next()
+            .and_then(|item| item.accessible_enabled()),
+        Some(true)
+    );
 }
 
 fn file_drop_uses_the_draft_insertion_point() {

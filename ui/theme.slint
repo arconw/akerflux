@@ -86,6 +86,8 @@ export struct Thread {
     subagent: bool,
     has-active-subagents: bool,
     subagents-running: bool,
+    direct-child-count: int,
+    running-direct-child-count: int,
     stopped-by: string,
     // False once the chat owns an ACP session; the workspace is fixed then.
     workspace-editable: bool,
