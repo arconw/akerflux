@@ -1,0 +1,8 @@
+# Issue #21 tester brief
+
+The clean HEAD reproduction is complete. After Wave 6.3 freezes, reproduce the existing `terminal_skill` test once against the unchanged accepted working tree before the test edit. Record the precise exit and first failure. [Clean baseline](spec.md#clean-baseline)
+
+1. With `AKERFLUX_CALLER`, `AKERFLUX_GRANT`, `AKERFLUX_PROFILE` and `AKERFLUX_ENDPOINT` unset, run `cargo test --test terminal_skill host_cli_terminal_policy_controls_live_agents_and_persists -- --exact --test-threads=1` on the accepted working tree. Capture the first failing assertion and compare owner-visible state and unbound output in disposable profiles if needed. Report a host setup failure separately. Keep product and source tests read-only in this phase.
+2. On the fixed, reviewed revision, run the focused case, full `terminal_skill`, `discovery_reads_spec`, `content_authority_spec`, and `permissions_spec` with the same cleared environment. Run `cargo test --no-fail-fast` once on the final revision. Record exact counts, commands and tracked diff and `tests/terminal_skill.rs` SHA-256. If another regression appears, capture its first failure and run it independently to distinguish timing from a deterministic failure.
+
+The legacy test uses a credential via `--grant`. Keep synthetic tokens in child environments for additional diagnostic calls and preserve the original clean reproduction source. No real credentials or default host are needed. [Terminal fixture](../../../tests/terminal_skill.rs#L26) · [Discovery control](../../../tests/discovery_reads_spec.rs) · [Content gates tests](../../../tests/content_authority_spec.rs)

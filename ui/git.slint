@@ -1,11 +1,10 @@
 import { ListView, ScrollView } from "std-widgets.slint";
-import { Theme, Settings, DiffFile } from "theme.slint";
+import { Theme, Settings, DiffFile, DiffBrowserRow } from "theme.slint";
 import { Icon, IconButton, Badge, Button, Divider, Field, Check } from "widgets.slint";
-import { GitDiffCard } from "diff.slint";
 
 export struct GitFileRow {
     key: string, name: string, directory: string, path: string, status: string,
-    added: int, removed: int, staged: bool,
+    added: int, removed: int, staged: bool, checked: bool,
 }
 export struct GitCommitRow {
     id: string, short-id: string, title: string, author: string, date: string,
@@ -15,6 +14,7 @@ struct GitMenuRow { label: string, action: string, enabled: bool, danger: bool }
 
 export global GitPanelModel {
     in-out property <bool> available;
+    in-out property <bool> not-repository;
     in-out property <bool> loading;
     in-out property <bool> busy;
     in-out property <bool> history-mode;
@@ -37,11 +37,28 @@ export global GitPanelModel {
     in-out property <[GitCommitRow]> commits;
     in-out property <[GitFileRow]> commit-files;
     in-out property <int> chosen-count;
+    in-out property <int> selected-count;
     in-out property <string> selected-file;
-    in-out property <DiffFile> diff;
-    in-out property <string> diff-label;
-    in-out property <bool> detail-loading;
-    in-out property <string> detail-status;
+    in-out property <bool> diff-history;
+    in-out property <string> diff-history-commit;
+    in-out property <string> diff-history-short;
+    in-out property <string> diff-history-title;
+    in-out property <string> diff-history-date;
+    in-out property <string> diff-history-branch;
+    in-out property <[DiffFile]> diff-history-files;
+    in-out property <string> diff-reveal-path;
+    in-out property <int> diff-reveal-token;
+    in-out property <int> diff-reveal-row: -1;
+    in-out property <string> diff-link-location;
+    in-out property <bool> diff-source;
+    in-out property <[DiffFile]> diff-source-files;
+    in-out property <string> diff-source-status;
+    in-out property <bool> diff-tree;
+    in-out property <bool> diff-all-files;
+    in-out property <[DiffBrowserRow]> diff-browser-rows;
+    in-out property <int> diff-browser-count;
+    in-out property <string> diff-browser-status;
+    callback diff-browser-action(string, string);
     in-out property <string> status: "Select a thread to open its repository.";
     in-out property <string> notice;
     in-out property <bool> notice-error;
@@ -56,7 +73,6 @@ export global GitPanelModel {
     callback action(string, string);
     callback filter-branches(string);
     pure callback has-message(string) -> bool;
-    pure callback reference(int, int) -> string;
 }
 
 component GitLabel inherits Text {
@@ -66,8 +82,39 @@ component GitLabel inherits Text {
     overflow: elide;
 }
 
-component GitActionIcon inherits IconButton {
+component GitActionButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> subtle: false;
     in property <bool> enabled: true;
+    callback clicked;
+
+    height: 26px;
+    horizontal-stretch: 0;
+    width: label.preferred-width + 16px;
+    border-radius: 6px;
+    opacity: root.enabled ? 1 : 0.45;
+    background: ta.has-hover && root.enabled ? Theme.hover : root.subtle ? transparent : Theme.surface;
+    border-width: root.subtle ? 0 : 1px;
+    border-color: Theme.border;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    label := Text {
+        x: (parent.width - self.width) / 2;
+        text: root.text;
+        font-size: Theme.font-size-sm;
+        font-weight: 500;
+        color: Theme.text;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component GitActionIcon inherits IconButton {
     in property <string> label;
     tooltip: root.label;
     accessible-role: button;
@@ -105,6 +152,7 @@ component GitFileLine inherits FocusScope {
     in property <GitFileRow> file;
     in property <bool> historical;
     callback open(string);
+    callback select(string);
     callback menu(string, Point);
     height: 35px;
     accessible-role: button;
@@ -119,11 +167,11 @@ component GitFileLine inherits FocusScope {
     }
 
     Rectangle {
-        background: root.file.key == GitPanelModel.selected-file ? Theme.selected
+        background: root.file.checked ? Theme.accent.with-alpha(12%)
             : row-touch.has-hover || root.has-focus ? Theme.hover : transparent;
     }
 
-    if root.file.key == GitPanelModel.selected-file: Rectangle {
+    if !root.historical && root.file.key == GitPanelModel.selected-file: Rectangle {
         width: 2px;
         height: parent.height;
         x: 0;
@@ -137,9 +185,21 @@ component GitFileLine inherits FocusScope {
     HorizontalLayout {
         x: 0;
         width: parent.width;
-        padding-left: 12px;
+        padding-left: root.historical ? 12px : 8px;
         padding-right: 6px;
         spacing: 5px;
+        if !root.historical: select-box := Check {
+            y: (parent.height - self.height) / 2;
+            width: 15px;
+            height: 15px;
+            size: 15px;
+            checked: root.file.checked;
+            accessible-role: checkbox;
+            accessible-label: "Select " + root.file.path;
+            accessible-checked: root.file.checked;
+            accessible-action-default => { root.select(root.file.key); }
+            toggled(on) => { root.select(root.file.key); }
+        }
         Icon { y: (parent.height - self.height) / 2; source: @image-url("icons/file.svg"); size: 14px; }
         Text {
             text: root.file.name;
@@ -190,6 +250,7 @@ component GitGroup inherits VerticalLayout {
     in property <[GitFileRow]> files;
     in property <bool> staged;
     in-out property <bool> collapsed;
+    callback select(string);
     callback menu(string, Point);
     HorizontalLayout {
         height: 33px;
@@ -213,21 +274,13 @@ component GitGroup inherits VerticalLayout {
             text: root.staged ? "" + GitPanelModel.staged-count : "" + root.files.length;
         }
         Rectangle { horizontal-stretch: 1; }
-        if root.files.length > 0: stage-group-button := Button {
-            y: (parent.height - self.height) / 2;
-            text: root.staged ? "Unstage all" : "Stage all";
-            font-size: Theme.font-size-sm;
-            height: 23px;
-            subtle: true;
-            enabled: !GitPanelModel.busy;
-            clicked => { GitPanelModel.action(root.staged ? "unstage-all" : "stage-all", ""); }
-        }
     }
     if !root.collapsed: VerticalLayout {
         spacing: 0;
         for file in root.files: GitFileLine {
             file: file;
             open(key) => { GitPanelModel.action("file", key); }
+            select(key) => { root.select(key); }
             menu(key, point) => { root.menu(key, point); }
         }
     }
@@ -323,28 +376,7 @@ component GitHistoryLine inherits FocusScope {
     }
 }
 
-component GitPreview inherits VerticalLayout {
-    callback ask(string);
-    padding-left: 8px;
-    padding-right: 8px;
-    padding-top: GitPanelModel.diff.path == "" ? 0px : 6px;
-    padding-bottom: GitPanelModel.diff.path == "" ? 0px : 9px;
-    if GitPanelModel.detail-loading || GitPanelModel.detail-status != "": GitLabel {
-        height: 25px;
-        text: GitPanelModel.detail-loading ? "Loading changes…" : GitPanelModel.detail-status;
-        horizontal-alignment: center;
-    }
-    if GitPanelModel.diff.path != "": GitDiffCard {
-        file: GitPanelModel.diff;
-        label: GitPanelModel.diff-label;
-        ask(from, to) => { root.ask(GitPanelModel.reference(from, to)); }
-        ask-reference(reference) => { root.ask(reference); }
-        close => { GitPanelModel.action("close-diff", ""); }
-    }
-}
-
 export component GitPane inherits Rectangle {
-    callback ask(string);
     background: Theme.panel;
     clip: true;
     property <bool> history: GitPanelModel.history-mode;
@@ -379,11 +411,14 @@ export component GitPane inherits Rectangle {
     function choose-commit(commit: GitCommitRow) {
         if root.selecting {
             GitPanelModel.action("pick", commit.id);
+        } else if root.commit-id == commit.id {
+            root.commit-detail-open = !root.commit-detail-open;
+            if root.commit-detail-open { GitPanelModel.action("commit-files", commit.id); }
         } else {
             root.commit-id = commit.id;
             root.selected-commit = commit;
-            root.commit-detail-open = false;
-            GitPanelModel.action("close-diff", "");
+            root.commit-detail-open = true;
+            GitPanelModel.action("commit-files", commit.id);
         }
     }
 
@@ -406,9 +441,6 @@ export component GitPane inherits Rectangle {
     function dispatch(action: string, target: string) {
         if action == "select-commits" {
             root.toggle-selection();
-        } else if action == "commit-diff" {
-            root.commit-detail-open = true;
-            GitPanelModel.action(action, target);
         } else {
             GitPanelModel.action(action, target);
         }
@@ -729,6 +761,70 @@ export component GitPane inherits Rectangle {
                 if root.width >= 305px: GitLabel { text: root.history ? "Commit graph" : "Working tree"; }
             }
             Divider { }
+            if !root.history: HorizontalLayout {
+                height: 40px;
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 4px;
+                Rectangle { horizontal-stretch: 1; }
+                if root.width >= 400px: HorizontalLayout {
+                    spacing: 4px;
+                    discard-selected-button := GitActionButton {
+                        text: "Discard Selected";
+                        subtle: true;
+                        enabled: GitPanelModel.selected-count > 0 && !GitPanelModel.busy;
+                        clicked => { GitPanelModel.action("discard-selected", ""); }
+                    }
+                    discard-all-button := GitActionButton {
+                        text: "Discard All";
+                        subtle: true;
+                        enabled: GitPanelModel.change-count > 0 && !GitPanelModel.busy;
+                        clicked => { GitPanelModel.action("discard-all", ""); }
+                    }
+                    if GitPanelModel.unstaged.length > 0: stage-all-button := GitActionButton {
+                        text: "Stage All";
+                        enabled: !GitPanelModel.busy;
+                        clicked => { GitPanelModel.action("stage-all", ""); }
+                    }
+                    if GitPanelModel.staged.length > 0: unstage-all-button := GitActionButton {
+                        text: "Unstage All";
+                        enabled: !GitPanelModel.busy;
+                        clicked => { GitPanelModel.action("unstage-all", ""); }
+                    }
+                    stash-changes-button := GitActionButton {
+                        text: "Stash changes";
+                        subtle: true;
+                        enabled: GitPanelModel.has-head && GitPanelModel.change-count > 0 && !GitPanelModel.busy;
+                        clicked => { GitPanelModel.action("stash", ""); }
+                    }
+                }
+                if root.width < 400px: HorizontalLayout {
+                    spacing: 4px;
+                    if GitPanelModel.unstaged.length > 0: stage-all-compact := GitActionButton {
+                        text: "Stage All";
+                        enabled: !GitPanelModel.busy;
+                        clicked => { GitPanelModel.action("stage-all", ""); }
+                    }
+                    if GitPanelModel.unstaged.length == 0 && GitPanelModel.staged.length > 0: unstage-all-compact := GitActionButton {
+                        text: "Unstage All";
+                        enabled: !GitPanelModel.busy;
+                        clicked => { GitPanelModel.action("unstage-all", ""); }
+                    }
+                    changes-more := GitActionIcon {
+                        y: (parent.height - self.height) / 2;
+                        label: "More actions";
+                        icon: @image-url("icons/more.svg");
+                        clicked => {
+                            root.menu([
+                                { label: "Discard Selected", action: "discard-selected", enabled: GitPanelModel.selected-count > 0 && !GitPanelModel.busy },
+                                { label: "Discard All", action: "discard-all", enabled: GitPanelModel.change-count > 0 && !GitPanelModel.busy },
+                                { label: "Unstage All", action: "unstage-all", enabled: GitPanelModel.staged.length > 0 && !GitPanelModel.busy },
+                                { label: "Stash changes", action: "stash", enabled: GitPanelModel.has-head && GitPanelModel.change-count > 0 && !GitPanelModel.busy },
+                            ], "", { x: self.absolute-position.x, y: self.absolute-position.y + self.height * Settings.content-zoom });
+                        }
+                    }
+                }
+            }
         }
 
         if GitPanelModel.operation != "" && GitPanelModel.available: HorizontalLayout {
@@ -766,7 +862,21 @@ export component GitPane inherits Rectangle {
             alignment: center;
             padding: 12px;
             spacing: 8px;
-            Text {
+            if !GitPanelModel.loading && GitPanelModel.not-repository: Text {
+                text: "Not a Git repository";
+                color: Theme.text;
+                font-size: Theme.font-size-md;
+                font-weight: 600;
+                horizontal-alignment: center;
+            }
+            if !GitPanelModel.loading && GitPanelModel.not-repository: Text {
+                text: "This workspace has no Git repository. Files and history appear once it does.";
+                color: Theme.muted;
+                font-size: Theme.font-size-sm;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+            }
+            if !GitPanelModel.not-repository: Text {
                 text: GitPanelModel.loading ? "Loading repository…" : GitPanelModel.status;
                 color: Theme.muted;
                 font-size: Theme.font-size-md;
@@ -781,7 +891,7 @@ export component GitPane inherits Rectangle {
             }
         }
 
-        if GitPanelModel.available && !root.history: ScrollView {
+        if GitPanelModel.available && !root.history: changes-list := ScrollView {
             min-height: 0px;
             min-width: 0px;
             vertical-stretch: 1;
@@ -790,27 +900,19 @@ export component GitPane inherits Rectangle {
             VerticalLayout {
                 spacing: 0;
                 alignment: start;
-                ScrollView {
-                    min-width: 0px;
-                    height: min(282px, 79px
-                        + (root.staged-collapsed ? 0 : GitPanelModel.staged.length) * 35px
-                        + (root.unstaged-collapsed ? 0 : GitPanelModel.unstaged.length) * 35px);
-                    content-width: self.visible-width;
-                    VerticalLayout {
-                        alignment: start;
-                        GitGroup {
-                            files: GitPanelModel.staged;
-                            staged: true;
-                            collapsed <=> root.staged-collapsed;
-                            menu(key, point) => { root.file-menu(key, point); }
-                        }
-                        Divider { }
-                        GitGroup {
-                            files: GitPanelModel.unstaged;
-                            collapsed <=> root.unstaged-collapsed;
-                            menu(key, point) => { root.file-menu(key, point); }
-                        }
-                    }
+                GitGroup {
+                    files: GitPanelModel.staged;
+                    staged: true;
+                    collapsed <=> root.staged-collapsed;
+                    select(key) => { GitPanelModel.action("select-file", key); }
+                    menu(key, point) => { root.file-menu(key, point); }
+                }
+                Divider { }
+                GitGroup {
+                    files: GitPanelModel.unstaged;
+                    collapsed <=> root.unstaged-collapsed;
+                    select(key) => { GitPanelModel.action("select-file", key); }
+                    menu(key, point) => { root.file-menu(key, point); }
                 }
                 if GitPanelModel.change-count == 0: GitLabel {
                     height: 58px;
@@ -821,9 +923,6 @@ export component GitPane inherits Rectangle {
                     height: 24px;
                     text: GitPanelModel.status;
                     horizontal-alignment: center;
-                }
-                GitPreview {
-                    ask(reference) => { root.ask(reference); }
                 }
             }
         }
@@ -950,7 +1049,6 @@ export component GitPane inherits Rectangle {
                             open(key) => { GitPanelModel.action("commit-file", key); }
                         }
                     }
-                    GitPreview { ask(reference) => { root.ask(reference); } }
                 }
             }
         }

@@ -1,0 +1,12 @@
+<!-- @title: #6 Peer completion updates -->
+<p class="lead">Subscribed peers receive a host update when a watched turn finishes. Several completions can appear in the same update.</p>
+
+<div class="block">
+  <div class="specimen">
+    <div class="frame" style="width:620px;max-width:100%;padding:16px">
+      <div class="msg-notice">[Akerflux] Peer update<br>• #19 “Release review” · turn 12 completed<br>• #23 “Import tests” · turn 15 completed</div>
+    </div>
+  </div>
+</div>
+
+<p class="hint">The update uses the existing host notice style in <code>ui/chat_transcript.slint</code>. It identifies the source and result. Reading the source transcript still follows its own permission check. Busy or stopped chats receive updates when they are idle and dispatch is active.</p>

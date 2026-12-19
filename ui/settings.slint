@@ -1,7 +1,8 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Settings, AgentConfig, CommandCandidate, Logic, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow, VoiceProviderRow, VoiceModelRow } from "theme.slint";
-import { Icon, IconButton, Button, Badge, Dropdown, Segmented, Stepper, Switch, Field, Divider, Check, PathPicker, NativePicker } from "widgets.slint";
+import { Theme, Settings, AgentConfig, CommandCandidate, Logic, SkillRow, PluginRow, PluginViewRow, PluginCommandRow, ApprovalRequestRow, ApprovalGrantRow, ApprovalAuditRow, VoiceProviderRow, VoiceModelRow } from "theme.slint";
+import { Icon, IconButton, Button, Badge, Dropdown, Segmented, Stepper, Switch, Field, TextArea, Divider, Check, PathPicker, NativePicker } from "widgets.slint";
 import { AgentColors } from "sidebar.slint";
+import { ApprovalSettings } from "approvals.slint";
 
 component Row inherits HorizontalLayout {
     in property <string> label;
@@ -33,89 +34,6 @@ component Px inherits Stepper {
     maximum: 24;
     value: size / 1px;
     changed value => { size = self.value * 1px; }
-}
-
-component TerminalGroup inherits Rectangle {
-    in property <TerminalGroupRow> group;
-    callback group-toggled(string, bool);
-    callback action-toggled(string, bool);
-    callback group-expanded(string, bool);
-
-    property <bool> open: root.group.expanded;
-
-    border-radius: 8px;
-    background: Theme.bg;
-    border-width: 1px;
-    border-color: Theme.border;
-
-    VerticalLayout {
-        HorizontalLayout {
-            height: 38px;
-            padding-left: 10px;
-            padding-right: 6px;
-            spacing: 8px;
-            Check {
-                y: (parent.height - self.height) / 2;
-                checked: root.group.checked;
-                mixed: root.group.mixed;
-                toggled(on) => { root.group-toggled(root.group.id, on); }
-            }
-            Text {
-                text: root.group.label;
-                font-size: Theme.font-size-md;
-                font-weight: 600;
-                color: Theme.text;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-                overflow: elide;
-            }
-            Text {
-                text: root.group.mixed ? "Mixed · " + root.group.allowed + "/" + root.group.total
-                    : root.group.allowed + "/" + root.group.total;
-                font-size: Theme.font-size-xs;
-                color: Theme.faint;
-                vertical-alignment: center;
-            }
-            IconButton {
-                y: (parent.height - self.height) / 2;
-                icon: root.open ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
-                icon-size: 13px;
-                clicked => { root.group-expanded(root.group.id, !root.open); }
-            }
-        }
-        if root.open: VerticalLayout {
-            padding-left: 34px;
-            padding-right: 10px;
-            padding-bottom: 8px;
-            spacing: 2px;
-            for a in root.group.actions: HorizontalLayout {
-                height: 30px;
-                spacing: 8px;
-                Check {
-                    y: (parent.height - self.height) / 2;
-                    checked: a.checked;
-                    toggled(on) => { root.action-toggled(a.id, on); }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 1;
-                    Text {
-                        text: a.id;
-                        font-family: Theme.font-mono;
-                        font-size: Theme.font-size-sm;
-                        color: Theme.text;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: a.summary;
-                        font-size: Theme.font-size-xs;
-                        color: Theme.faint;
-                        overflow: elide;
-                    }
-                }
-            }
-        }
-    }
 }
 
 component AppearancePage inherits VerticalLayout {
@@ -213,27 +131,17 @@ component AppearancePage inherits VerticalLayout {
 }
 
 component GeneralPage inherits VerticalLayout {
-    in property <[TerminalGroupRow]> terminal-groups;
-    in property <string> terminal-error;
-    callback terminal-group-toggled(string, bool);
-    callback terminal-action-toggled(string, bool);
-    callback terminal-group-expanded(string, bool);
+    in property <string> configuration-folder;
+    callback open-configuration-folder;
 
-    property <bool> terminal-open: false;
-    Section { text: "GIT"; }
-    Row {
-        label: "Git Manager";
-        hint: "Switch the right panel between Git and File Diff";
-        git-manager-check := Check {
-            y: (parent.height - self.height) / 2;
-            checked: Settings.git-manager-enabled;
-            accessible-role: checkbox;
-            accessible-label: "Git Manager";
-            accessible-checked: self.checked;
-            accessible-action-default => { Settings.git-manager-enabled = !self.checked; }
-            toggled(on) => { Settings.git-manager-enabled = on; }
-        }
-    }
+    in property <[ApprovalRequestRow]> approval-pending;
+    in property <[ApprovalGrantRow]> approval-grants;
+    in property <[ApprovalAuditRow]> approval-audit;
+    in property <string> approval-settings-error;
+    callback approval-settings-approve(string, string);
+    callback approval-settings-deny(string, string);
+    callback approval-revoke(string);
+    callback approval-dismiss-settings-error;
 
     Section { text: "SUBAGENTS"; }
     Row {
@@ -247,63 +155,26 @@ component GeneralPage inherits VerticalLayout {
         }
     }
 
-    Section { text: "AGENT TERMINAL"; }
-    Rectangle {
-        height: 38px;
-        border-radius: 8px;
-        background: terminal-ta.has-hover ? Theme.hover : Theme.bg;
-        border-width: 1px;
-        border-color: Theme.border;
-        HorizontalLayout {
-            padding-left: 10px;
-            padding-right: 10px;
-            spacing: 8px;
-            Text {
-                text: "Akerflux Terminal Command Permissions";
-                font-size: Theme.font-size-md;
-                font-weight: 600;
-                color: Theme.text;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-            }
-            Icon {
-                y: (parent.height - self.height) / 2;
-                source: root.terminal-open ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
-                size: 14px;
-                colorize: Theme.muted;
-            }
-        }
-        terminal-ta := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.terminal-open = !root.terminal-open; }
+    if root.configuration-folder != "": Section { text: "PROFILE STORAGE"; }
+    if root.configuration-folder != "": Row {
+        label: "Configuration folder";
+        hint: root.configuration-folder;
+        Button {
+            text: "Open folder";
+            clicked => { root.open-configuration-folder(); }
         }
     }
-    if root.terminal-open: Text {
-        text: "Controls Akerflux CLI actions available to agent callers. Each caller's grant still scopes it; owner-only grants, approvals and plugin lifecycle stay with the owner.";
-        font-size: Theme.font-size-sm;
-        color: Theme.faint;
-        wrap: word-wrap;
-    }
-    if root.terminal-open && root.terminal-error != "": Text {
-        text: root.terminal-error;
-        font-size: Theme.font-size-sm;
-        color: Theme.danger;
-        wrap: word-wrap;
-    }
-    if root.terminal-open && root.terminal-groups.length == 0: Text {
-        text: "The local host is not running, so the terminal policy cannot be loaded.";
-        font-size: Theme.font-size-sm;
-        color: Theme.faint;
-        wrap: word-wrap;
-    }
-    if root.terminal-open: VerticalLayout {
-        spacing: 6px;
-        for g in root.terminal-groups: TerminalGroup {
-            group: g;
-            group-toggled(id, on) => { root.terminal-group-toggled(id, on); }
-            action-toggled(id, on) => { root.terminal-action-toggled(id, on); }
-            group-expanded(id, open) => { root.terminal-group-expanded(id, open); }
-        }
+
+    Section { text: "APPROVALS"; }
+    ApprovalSettings {
+        pending: root.approval-pending;
+        grants: root.approval-grants;
+        audit: root.approval-audit;
+        error: root.approval-settings-error;
+        approve(id, scope) => { root.approval-settings-approve(id, scope); }
+        deny(id, scope) => { root.approval-settings-deny(id, scope); }
+        revoke(id) => { root.approval-revoke(id); }
+        dismiss-error => { root.approval-dismiss-settings-error(); }
     }
 }
 
@@ -624,6 +495,31 @@ component AgentCard inherits Rectangle {
                     : Theme.muted;
                 wrap: word-wrap;
             }
+            HorizontalLayout {
+                height: 38px;
+                spacing: 12px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    alignment: center;
+                    Text {
+                        text: "Steer running turns";
+                        font-size: Theme.font-size-md;
+                        font-weight: 600;
+                        color: Theme.text;
+                    }
+                    Text {
+                        text: "Allow queued input to reach an active turn on this connector.";
+                        font-size: Theme.font-size-sm;
+                        color: Theme.faint;
+                    }
+                }
+                steering-switch := Switch {
+                    y: (parent.height - self.height) / 2;
+                    checked: root.agent.steering;
+                    toggled(on) => { root.edited("steering", on ? "1" : "0"); }
+                }
+            }
         }
 
         if root.open: VerticalLayout {
@@ -723,6 +619,231 @@ component AgentsPage inherits VerticalLayout {
         install => { root.install(i); }
         remove => { root.remove(i); }
         command-focused => { root.command-focused(i); }
+    }
+}
+
+component SkillsPage inherits VerticalLayout {
+    in property <[SkillRow]> skills;
+    in property <string> notice;
+    in property <string> error;
+    in property <bool> confirm-open;
+    in property <string> confirm-title;
+    in property <string> confirm-detail;
+    callback add(string, string, string);
+    callback edit(string, string, string, string);
+    callback toggle(string, bool);
+    callback request-delete(string);
+    callback confirm;
+    callback cancel-confirm;
+
+    property <bool> adding: false;
+    property <string> add-name;
+    property <string> add-description;
+    property <string> add-body;
+    property <string> editing-name;
+    property <string> edit-name;
+    property <string> edit-description;
+    property <string> edit-body;
+
+    spacing: 10px;
+
+    HorizontalLayout {
+        padding-top: 14px;
+        spacing: 10px;
+        Text {
+            text: "Manage skills for every connector. Enabled skills are listed to agents by name and description; agents open the Markdown body with akerflux skill show NAME when they need it.";
+            font-size: Theme.font-size-md;
+            color: Theme.muted;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+        skill-add-toggle := Button {
+            y: (parent.height - self.height) / 2;
+            text: root.adding ? "Cancel" : "Add skill";
+            clicked => { root.adding = !root.adding; }
+        }
+    }
+
+    if root.adding: Rectangle {
+        border-radius: 10px;
+        background: Theme.bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            Text { text: "Name"; font-size: Theme.font-size-sm; font-weight: 600; color: Theme.faint; }
+            skill-add-name := Field {
+                text <=> root.add-name;
+                placeholder: "test-results";
+            }
+            Text { text: "Description"; font-size: Theme.font-size-sm; font-weight: 600; color: Theme.faint; }
+            skill-add-description := Field {
+                text <=> root.add-description;
+                placeholder: "Summarize failed tests";
+            }
+            Text { text: "Skill body"; font-size: Theme.font-size-sm; font-weight: 600; color: Theme.faint; }
+            skill-add-body := TextArea {
+                text <=> root.add-body;
+                placeholder: "Markdown instructions";
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Button {
+                    text: "Save skill";
+                    primary: true;
+                    clicked => {
+                        root.add(root.add-name, root.add-description, root.add-body);
+                        root.adding = false;
+                        root.add-name = "";
+                        root.add-description = "";
+                        root.add-body = "";
+                    }
+                }
+                Button {
+                    text: "Cancel";
+                    subtle: true;
+                    clicked => {
+                        root.adding = false;
+                        root.add-name = "";
+                        root.add-description = "";
+                        root.add-body = "";
+                    }
+                }
+            }
+        }
+    }
+
+    if root.notice != "": Text {
+        text: root.notice;
+        font-size: Theme.font-size-sm;
+        color: Theme.success;
+        wrap: word-wrap;
+    }
+    if root.error != "": Text {
+        text: root.error;
+        font-size: Theme.font-size-sm;
+        color: Theme.danger;
+        wrap: word-wrap;
+    }
+
+    if root.confirm-open: Rectangle {
+        border-radius: 8px;
+        background: Theme.elevated;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        VerticalLayout {
+            padding: 10px;
+            spacing: 8px;
+            Text { text: root.confirm-title; font-size: Theme.font-size-md; font-weight: 600; color: Theme.text; }
+            Text { text: root.confirm-detail; font-size: Theme.font-size-sm; color: Theme.muted; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                skill-cancel-confirm := Button { text: "Cancel"; subtle: true; clicked => { root.cancel-confirm(); } }
+                skill-confirm := Button { text: "Confirm"; primary: true; clicked => { root.confirm(); } }
+            }
+        }
+    }
+
+    if root.skills.length == 0: Text {
+        text: "No skills yet. Add one to share instructions with every connector.";
+        font-size: Theme.font-size-md;
+        color: Theme.faint;
+    }
+
+    for s in root.skills: Rectangle {
+        border-radius: 10px;
+        background: Theme.bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        opacity: s.enabled ? 1 : 0.78;
+
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 10px;
+                height: 30px;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text {
+                        text: s.name;
+                        font-size: Theme.font-size-xl;
+                        font-weight: 600;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: s.description;
+                        font-size: Theme.font-size-sm;
+                        color: Theme.muted;
+                        overflow: elide;
+                    }
+                }
+                skill-toggle := Switch {
+                    y: (parent.height - self.height) / 2;
+                    checked: s.enabled;
+                    toggled(on) => { root.toggle(s.name, on); }
+                }
+                skill-edit := Button {
+                    y: (parent.height - self.height) / 2;
+                    text: "Edit";
+                    subtle: true;
+                    clicked => {
+                        root.editing-name = s.name;
+                        root.edit-name = s.name;
+                        root.edit-description = s.description;
+                        root.edit-body = s.body;
+                    }
+                }
+                skill-delete := Button {
+                    y: (parent.height - self.height) / 2;
+                    text: "Delete";
+                    subtle: true;
+                    clicked => { root.request-delete(s.name); }
+                }
+            }
+
+            if root.editing-name == s.name: VerticalLayout {
+                padding-top: 4px;
+                spacing: 8px;
+                Text { text: "Name"; font-size: Theme.font-size-sm; font-weight: 600; color: Theme.faint; }
+                skill-edit-name := Field {
+                    text <=> root.edit-name;
+                    placeholder: "test-results";
+                }
+                Text { text: "Description"; font-size: Theme.font-size-sm; font-weight: 600; color: Theme.faint; }
+                skill-edit-description := Field {
+                    text <=> root.edit-description;
+                    placeholder: "Summarize failed tests";
+                }
+                Text { text: "Skill body"; font-size: Theme.font-size-sm; font-weight: 600; color: Theme.faint; }
+                skill-edit-body := TextArea {
+                    text <=> root.edit-body;
+                    placeholder: "Markdown instructions";
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button {
+                        text: "Save skill";
+                        primary: true;
+                        clicked => {
+                            root.edit(s.name, root.edit-name, root.edit-description, root.edit-body);
+                            root.editing-name = "";
+                        }
+                    }
+                    Button {
+                        text: "Cancel";
+                        subtle: true;
+                        clicked => { root.editing-name = ""; }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1274,7 +1395,7 @@ component VoicePage inherits VerticalLayout {
         padding-top: 14px;
         spacing: 10px;
         Text {
-            text: "Dictate into the composer with a local whisper.cpp model or an OpenAI-compatible transcription API. The microphone is inserted at the caret and never sends the prompt.";
+            text: "Dictate into the composer with a local model or an OpenAI-compatible API. Dictation inserts text at the caret.";
             font-size: Theme.font-size-md;
             color: Theme.muted;
             wrap: word-wrap;
@@ -1368,7 +1489,7 @@ component VoicePage inherits VerticalLayout {
 
     Section { text: "LOCAL MODELS"; }
     Text {
-        text: "Models are pinned from the official ggerganov/whisper.cpp repository, verified with SHA-256, and installed under the Akerflux profile. Quantized multilingual models keep Russian and English working.";
+        text: "Managed models come from the upstream projects, are verified with SHA-256, and are stored under the Akerflux profile.";
         font-size: Theme.font-size-sm;
         color: Theme.faint;
         wrap: word-wrap;
@@ -1394,6 +1515,9 @@ component VoicePage inherits VerticalLayout {
 }
 
 export component SettingsDialog inherits Rectangle {
+    in property <string> configuration-folder;
+    callback open-configuration-folder;
+
     in property <[AgentConfig]> agents;
     in property <[PluginRow]> plugins;
     in property <[PluginViewRow]> plugin-views;
@@ -1404,8 +1528,16 @@ export component SettingsDialog inherits Rectangle {
     in property <bool> plugin-confirm-open;
     in property <string> plugin-confirm-title;
     in property <string> plugin-confirm-detail;
-    in property <[TerminalGroupRow]> terminal-groups;
-    in property <string> terminal-error;
+    in property <[SkillRow]> skills;
+    in property <string> skill-notice;
+    in property <string> skill-error;
+    in property <bool> skill-confirm-open;
+    in property <string> skill-confirm-title;
+    in property <string> skill-confirm-detail;
+    in property <[ApprovalRequestRow]> approval-pending;
+    in property <[ApprovalGrantRow]> approval-grants;
+    in property <[ApprovalAuditRow]> approval-audit;
+    in property <string> approval-settings-error;
     in property <[VoiceProviderRow]> voice-providers;
     in property <[VoiceModelRow]> voice-models;
     in property <[string]> voice-model-names;
@@ -1414,7 +1546,7 @@ export component SettingsDialog inherits Rectangle {
     in property <string> voice-notice;
     in property <string> voice-error;
     in-out property <int> page: 0;
-    property <[string]> pages: ["General", "Appearance", "Agents", "Plugins", "Voice input"];
+    property <[string]> pages: ["General", "Appearance", "Agents", "Skills", "Plugins", "Voice input"];
     changed page => { page-scroll.content-y = 0px; }
     callback close;
     callback agent-edited(int, string, string);
@@ -1424,9 +1556,10 @@ export component SettingsDialog inherits Rectangle {
     callback agent-install(int);
     callback agents-rescan;
     callback agent-command-focused(int);
-    callback terminal-group-toggled(string, bool);
-    callback terminal-action-toggled(string, bool);
-    callback terminal-group-expanded(string, bool);
+    callback approval-settings-approve(string, string);
+    callback approval-settings-deny(string, string);
+    callback approval-revoke(string);
+    callback approval-dismiss-settings-error;
     callback plugin-install(string);
     callback plugin-inspect-source(string);
     callback plugin-refresh;
@@ -1439,6 +1572,12 @@ export component SettingsDialog inherits Rectangle {
     callback plugin-cancel-confirm;
     callback plugin-open-view(string);
     callback plugin-run-command(string, string);
+    callback skill-add(string, string, string);
+    callback skill-edit(string, string, string, string);
+    callback skill-toggle(string, bool);
+    callback skill-request-delete(string);
+    callback skill-confirm;
+    callback skill-cancel-confirm;
     callback voice-add(string, string);
     callback voice-remove(string);
     callback voice-default(string);
@@ -1511,7 +1650,8 @@ export component SettingsDialog inherits Rectangle {
                                 source: i == 0 ? @image-url("icons/settings.svg")
                                     : i == 1 ? @image-url("icons/sparkle.svg")
                                     : i == 2 ? @image-url("icons/terminal.svg")
-                                    : i == 3 ? @image-url("icons/panel.svg")
+                                    : i == 3 ? @image-url("icons/pencil.svg")
+                                    : i == 4 ? @image-url("icons/panel.svg")
                                     : @image-url("icons/mic.svg");
                                 size: 14px;
                                 colorize: i == root.page ? Theme.text : Theme.muted;
@@ -1563,11 +1703,16 @@ export component SettingsDialog inherits Rectangle {
                         padding-right: 22px;
                         padding-bottom: 20px;
                         if root.page == 0: GeneralPage {
-                            terminal-groups: root.terminal-groups;
-                            terminal-error: root.terminal-error;
-                            terminal-group-toggled(id, on) => { root.terminal-group-toggled(id, on); }
-                            terminal-action-toggled(id, on) => { root.terminal-action-toggled(id, on); }
-                            terminal-group-expanded(id, open) => { root.terminal-group-expanded(id, open); }
+                            configuration-folder: root.configuration-folder;
+                            open-configuration-folder => { root.open-configuration-folder(); }
+                            approval-pending: root.approval-pending;
+                            approval-grants: root.approval-grants;
+                            approval-audit: root.approval-audit;
+                            approval-settings-error: root.approval-settings-error;
+                            approval-settings-approve(id, scope) => { root.approval-settings-approve(id, scope); }
+                            approval-settings-deny(id, scope) => { root.approval-settings-deny(id, scope); }
+                            approval-revoke(id) => { root.approval-revoke(id); }
+                            approval-dismiss-settings-error => { root.approval-dismiss-settings-error(); }
                         }
                         if root.page == 1: AppearancePage { }
                         if root.page == 2: AgentsPage {
@@ -1580,7 +1725,21 @@ export component SettingsDialog inherits Rectangle {
                             rescan => { root.agents-rescan(); }
                             command-focused(i) => { root.agent-command-focused(i); }
                         }
-                        if root.page == 3: PluginsPage {
+                        if root.page == 3: SkillsPage {
+                            skills: root.skills;
+                            notice: root.skill-notice;
+                            error: root.skill-error;
+                            confirm-open: root.skill-confirm-open;
+                            confirm-title: root.skill-confirm-title;
+                            confirm-detail: root.skill-confirm-detail;
+                            add(name, description, body) => { root.skill-add(name, description, body); }
+                            edit(original, name, description, body) => { root.skill-edit(original, name, description, body); }
+                            toggle(name, enabled) => { root.skill-toggle(name, enabled); }
+                            request-delete(name) => { root.skill-request-delete(name); }
+                            confirm => { root.skill-confirm(); }
+                            cancel-confirm => { root.skill-cancel-confirm(); }
+                        }
+                        if root.page == 4: PluginsPage {
                             plugins: root.plugins;
                             views: root.plugin-views;
                             commands: root.plugin-commands;
@@ -1603,7 +1762,7 @@ export component SettingsDialog inherits Rectangle {
                             open-view(id) => { root.plugin-open-view(id); }
                             run-command(plugin, id) => { root.plugin-run-command(plugin, id); }
                         }
-                        if root.page == 4: VoicePage {
+                        if root.page == 5: VoicePage {
                             providers: root.voice-providers;
                             models: root.voice-models;
                             model-names: root.voice-model-names;

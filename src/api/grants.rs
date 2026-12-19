@@ -2,9 +2,10 @@
 
 use crate::agents::AgentId;
 use crate::domain::ThreadId;
+use crate::store::{PermissionRule, PermissionRules, validate_rules};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -112,14 +113,15 @@ struct GrantFile {
     policy: TerminalPolicy,
 }
 
-/// The profile-wide ceiling applied to every agent caller. A missing value
-/// means the legacy unrestricted default; any explicit list is an exact
-/// allowlist of grantable operation IDs. Per-caller grants still apply, so the
-/// effective access is the intersection of both.
+/// Legacy standalone terminal policy and persisted per-chat rules.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TerminalPolicy {
     #[serde(default)]
     allow: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    chat_blocks: BTreeMap<u64, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    chat_asks: BTreeMap<u64, BTreeSet<String>>,
 }
 
 impl TerminalPolicy {
@@ -373,6 +375,58 @@ impl GrantStore {
     #[must_use]
     pub fn policy_allow(&self) -> Vec<String> {
         self.policy.effective_allow()
+    }
+
+    pub(crate) fn chat_blocks(&self, thread: ThreadId, action: &str) -> bool {
+        self.policy
+            .chat_blocks
+            .get(&thread.get())
+            .is_some_and(|actions| actions.contains(action))
+    }
+
+    pub(crate) fn chat_rule(&self, thread: ThreadId, action: &str) -> PermissionRule {
+        if self.chat_blocks(thread, action) {
+            PermissionRule::Block
+        } else if self.policy.chat_asks.get(&thread.get()).is_some_and(|actions| actions.contains(action)) {
+            PermissionRule::Ask
+        } else {
+            PermissionRule::Default
+        }
+    }
+
+    pub(crate) fn chat_rules(&self, thread: ThreadId) -> PermissionRules {
+        self.policy.chat_asks.get(&thread.get()).into_iter().flatten()
+            .map(|action| (action.clone(), PermissionRule::Ask))
+            .chain(self.policy.chat_blocks.get(&thread.get()).into_iter().flatten()
+                .map(|action| (action.clone(), PermissionRule::Block)))
+            .collect()
+    }
+
+    pub(crate) fn set_chat_rule(&mut self, thread: ThreadId, action: &str, rule: PermissionRule) -> Result<(), String> {
+        let mut rules = self.chat_rules(thread);
+        rules.insert(action.into(), rule);
+        self.replace_chat_rules(thread, &rules)
+    }
+
+    pub(crate) fn replace_chat_rules(&mut self, thread: ThreadId, rules: &PermissionRules) -> Result<(), String> {
+        validate_rules(rules)?;
+        let previous = self.policy.clone();
+        let id = thread.get();
+        self.policy.chat_asks.remove(&id);
+        self.policy.chat_blocks.remove(&id);
+        for (action, rule) in rules {
+            let map = match rule {
+                PermissionRule::Ask => &mut self.policy.chat_asks,
+                PermissionRule::Block => &mut self.policy.chat_blocks,
+                PermissionRule::Default => continue,
+            };
+            map.entry(id).or_default().insert(action.clone());
+        }
+        if let Err(error) = self.save() {
+            self.policy = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Replaces the profile terminal policy. Group names and `group.*` expand

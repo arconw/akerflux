@@ -1,9 +1,11 @@
 import { ListView } from "std-widgets.slint";
-import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Queued, Thread, ConfigOption, DraftAttachment, DraftSelection } from "theme.slint";
+import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Queued, Thread, ConfigOption, DraftAttachment, DraftSelection, ApprovalRequestRow, ScriptRow } from "theme.slint";
 import { Icon, IconButton, Button, Dropdown, Badge, Divider, Switch, VerticalScrollbar, NativePicker, PixelActivity } from "widgets.slint";
 import { AgentColors } from "sidebar.slint";
+import { ApprovalPrompt, ApprovalError, ChatPermissionsModel } from "approvals.slint";
 import { QueueRow } from "chat_queue.slint";
 import { TranscriptRow, TranscriptText, MarkdownSelection, SelectionSpan, TranscriptSelection } from "chat_transcript.slint";
+import { ScriptSquareButton, ScriptRunPopup } from "scripts.slint";
 
 export { MarkdownSelection, SelectionSpan, TranscriptSelection }
 
@@ -37,24 +39,28 @@ component ConfigToggle inherits Rectangle {
     }
 }
 
-// Small square action used by the floating transcript select controls.
+// Small square action used by the transcript selection toolbar.
 component SelectAction inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     in property <bool> confirmed: false;
+    in property <bool> emphasized: false;
     callback clicked;
 
     width: 30px;
     height: 30px;
     border-radius: 6px;
     background: root.confirmed ? Theme.success.with-alpha(18%)
-        : action-ta.has-hover ? Theme.elevated : Theme.surface;
+        : action-ta.has-hover ? Theme.elevated
+        : root.emphasized ? Theme.accent.with-alpha(12%) : Theme.surface;
     border-width: 1px;
-    border-color: root.confirmed ? Theme.success.with-alpha(45%) : Theme.border;
+    border-color: root.confirmed ? Theme.success.with-alpha(45%)
+        : root.emphasized ? Theme.accent.with-alpha(45%) : Theme.border;
     Icon {
         source: root.icon;
         size: 15px;
-        colorize: root.confirmed ? Theme.success : action-ta.has-hover ? Theme.text : Theme.muted;
+        colorize: root.confirmed ? Theme.success : action-ta.has-hover ? Theme.text
+            : root.emphasized ? Theme.accent : Theme.muted;
     }
     action-ta := TouchArea {
         mouse-cursor: pointer;
@@ -71,6 +77,7 @@ component ChatActionMenuItem inherits Rectangle {
     in property <string> hint;
     in property <bool> enabled: true;
     in property <bool> danger: false;
+    in property <string> disabled-tooltip;
     callback selected;
 
     height: max(42px, hint-text.preferred-height + 22px);
@@ -82,6 +89,9 @@ component ChatActionMenuItem inherits Rectangle {
     accessible-description: root.hint;
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.selected(); } }
+    if !root.enabled && root.disabled-tooltip != "": Tooltip {
+        text: @markdown("\{root.disabled-tooltip}");
+    }
 
     Icon {
         x: 9px;
@@ -124,6 +134,7 @@ component ChatActionMenuItem inherits Rectangle {
 }
 
 export component ChatPane inherits Rectangle {
+    in property <bool> transcript-loading;
     in property <Thread> thread;
     in property <[ChatItem]> items;
     in property <[Queued]> queue;
@@ -149,11 +160,26 @@ export component ChatPane inherits Rectangle {
     in property <bool> permission-open;
     in property <string> permission-title;
     in property <[string]> permission-options;
+    in property <[ApprovalRequestRow]> approvals;
+    in property <string> approval-error;
     in property <string> startup-notice;
+    // Live connection error of the shown thread, connector name first.
+    in property <string> connection-notice;
+    callback dismiss-connection-notice;
+    in property <bool> child-confirm-open;
+    in property <string> child-confirm-parent-title;
+    // Scripts applicable to this chat's workspace.
+    in property <[ScriptRow]> run-scripts;
+    in property <bool> scripts-available;
+    in property <string> scripts-error;
+    in-out property <bool> scripts-run-open;
+    in-out property <string> scripts-filter;
     // Stable QueueEntryId being edited, or "".
     in-out property <string> editing-queue;
 
     callback send(string) -> bool;
+    callback child-confirm-send;
+    callback child-confirm-cancel;
     callback paste-attachment(int, int) -> int;
     callback attach-files(int, int) -> int;
     callback drop-files(data-transfer, DraftSelection) -> int;
@@ -170,6 +196,7 @@ export component ChatPane inherits Rectangle {
     callback fork;
     callback compact;
     callback toggle-right-panel;
+    callback queue-steer(int);
     callback queue-send-now(int);
     callback queue-cancel(int);
     callback queue-edit(int, string);
@@ -179,7 +206,15 @@ export component ChatPane inherits Rectangle {
     callback workspace-updated(string);
     callback permission-choice(int);
     callback permission-cancel;
+    callback approval-approve(string, string);
+    callback approval-deny(string, string);
+    callback approval-dismiss-error;
     callback toggle-expanded(int, string, bool);
+    callback scripts-manage-clicked;
+    callback scripts-run-toggle;
+    callback scripts-run-closed;
+    callback scripts-filter-changed(string);
+    callback scripts-run-script(string, string, string);
 
     background: Theme.bg;
     // The virtualized transcript derives a finite implicit maximum; the chat
@@ -192,7 +227,7 @@ export component ChatPane inherits Rectangle {
 
     // Appends a reference to the draft without sending it.
     public function append-draft(text: string) {
-        if !root.has-thread || root.thread.subagent { return; }
+        if !root.has-thread { return; }
         input.text = input.text == "" ? text + " " : input.text + (input.text.ends-with(" ") ? "" : " ") + text + " ";
         input.focus();
         input.set-selection-offsets(input.text.character-count * 4, input.text.character-count * 4);
@@ -200,7 +235,7 @@ export component ChatPane inherits Rectangle {
 
     // Appends a Markdown quote on a new paragraph without sending it.
     public function append-quote(text: string) {
-        if !root.has-thread || root.thread.subagent { return; }
+        if !root.has-thread { return; }
         input.text = input.text == "" ? text : input.text + "\n\n" + text;
         input.focus();
         input.set-selection-offsets(input.text.character-count * 4, input.text.character-count * 4);
@@ -209,7 +244,7 @@ export component ChatPane inherits Rectangle {
     // Inserts text at the current caret or replaces the current selection.
     // Dictation must never send the prompt.
     public function insert-draft(text: string) {
-        if !root.has-thread || root.thread.subagent { return; }
+        if !root.has-thread { return; }
         let insertion = Logic.insert-text(input.text,
             input.anchor-position-byte-offset, input.cursor-position-byte-offset, text);
         input.text = insertion.text;
@@ -232,7 +267,7 @@ export component ChatPane inherits Rectangle {
     }
 
     function submit() {
-        if root.has-thread && !root.thread.subagent && root.has-draft && root.send(input.text) {
+        if root.has-thread && root.has-draft && root.send(input.text) {
             input.text = "";
         }
     }
@@ -478,7 +513,7 @@ export component ChatPane inherits Rectangle {
                     bg: Theme.border;
                 }
                 Rectangle { horizontal-stretch: 1; }
-                if !root.thread.subagent: actions-menu-anchor := Rectangle {
+                if !root.thread.subagent || ChatPermissionsModel.available: actions-menu-anchor := Rectangle {
                     y: (parent.height - self.height) / 2;
                     width: 28px;
                     height: 28px;
@@ -506,7 +541,7 @@ export component ChatPane inherits Rectangle {
                                 width: parent.width;
                                 padding: 4px;
                                 spacing: 2px;
-                                ChatActionMenuItem {
+                                if !root.thread.subagent: ChatActionMenuItem {
                                     icon: @image-url("icons/fork.svg");
                                     title: "Fork";
                                     hint: "Start a new chat from this point.";
@@ -515,7 +550,7 @@ export component ChatPane inherits Rectangle {
                                         root.fork();
                                     }
                                 }
-                                compact-action := ChatActionMenuItem {
+                                if !root.thread.subagent: compact-action := ChatActionMenuItem {
                                     icon: @image-url("icons/compact.svg");
                                     title: "Compact";
                                     hint: root.can-compact ? "Compact the conversation context."
@@ -526,11 +561,11 @@ export component ChatPane inherits Rectangle {
                                         root.compact();
                                     }
                                 }
-                                if root.thread.running || root.thread.direct-child-count > 0: Rectangle {
+                                if !root.thread.subagent && (root.thread.running || root.thread.direct-child-count > 0): Rectangle {
                                     height: 1px;
                                     background: Theme.border;
                                 }
-                                if root.thread.running: parent-stop-menu-item := ChatActionMenuItem {
+                                if !root.thread.subagent && root.thread.running: parent-stop-menu-item := ChatActionMenuItem {
                                     icon: @image-url("icons/stop.svg");
                                     title: root.thread.state == "cancelling" ? "Stopping…" : "Stop";
                                     hint: "Ends this chat’s turn. Children keep running.";
@@ -561,6 +596,19 @@ export component ChatPane inherits Rectangle {
                                         root.stop-all();
                                     }
                                 }
+                                if !root.thread.subagent && ChatPermissionsModel.available: Rectangle {
+                                    height: 1px;
+                                    background: Theme.border;
+                                }
+                                if ChatPermissionsModel.available: ChatActionMenuItem {
+                                    icon: @image-url("icons/settings.svg");
+                                    title: "Permissions";
+                                    hint: "Review access and approvals for this chat.";
+                                    selected => {
+                                        actions-popup.close();
+                                        ChatPermissionsModel.open-dialog();
+                                    }
+                                }
                             }
                         }
                     }
@@ -587,6 +635,84 @@ export component ChatPane inherits Rectangle {
             Divider { y: parent.height - 1px; width: parent.width; }
         }
 
+        if root.has-thread: Rectangle {
+            height: 42px;
+            background: Theme.bg;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 6px;
+                scripts-manage-button := ScriptSquareButton {
+                    icon: @image-url("icons/settings.svg");
+                    label: "Manage scripts";
+                    clicked => { root.scripts-manage-clicked(); }
+                }
+                if root.scripts-available: scripts-run-button := ScriptSquareButton {
+                    icon: @image-url("icons/terminal.svg");
+                    label: "Run a script";
+                    active: root.scripts-run-open;
+                    clicked => { root.scripts-run-toggle(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.item-count > 0: select-controls := HorizontalLayout {
+                    spacing: 6px;
+                    if !TranscriptSelection.active: select-button := SelectAction {
+                        icon: @image-url("icons/check.svg");
+                        label: root.copied ? "Copied" : "Select";
+                        confirmed: root.copied;
+                        emphasized: true;
+                        clicked => {
+                            TranscriptSelection.begin();
+                            select-mode-focus.focus();
+                        }
+                    }
+                    if TranscriptSelection.active: SelectAction {
+                        icon: @image-url("icons/close.svg");
+                        label: "Cancel";
+                        clicked => { TranscriptSelection.cancel(); }
+                    }
+                    if TranscriptSelection.active: SelectAction {
+                        icon: @image-url("icons/copy.svg");
+                        label: "Copy chat";
+                        clicked => {
+                            TranscriptSelection.copy-chat();
+                            root.show-copied();
+                        }
+                    }
+                    if TranscriptSelection.active && TranscriptSelection.checked-count > 0: SelectAction {
+                        icon: @image-url("icons/copy.svg");
+                        label: "Copy selected";
+                        clicked => {
+                            TranscriptSelection.copy-selected();
+                            root.show-copied();
+                        }
+                    }
+                    if TranscriptSelection.active && TranscriptSelection.checked-count > 0: SelectAction {
+                        icon: @image-url("icons/chat.svg");
+                        label: "Quote";
+                        clicked => { TranscriptSelection.quote(); }
+                    }
+                }
+            }
+            Divider { y: parent.height - 1px; width: parent.width; }
+        }
+
+        if root.scripts-error != "": Rectangle {
+            height: max(24px, scripts-error-text.preferred-height + 6px);
+            background: Theme.danger.with-alpha(10%);
+            scripts-error-text := TranscriptText {
+                x: 20px;
+                y: (parent.height - self.height) / 2;
+                width: parent.width - 40px;
+                height: self.preferred-height;
+                text: root.scripts-error;
+                font-size: Theme.font-size-sm;
+                color: Theme.danger;
+            }
+        }
+
         if root.workspace-error != "": Rectangle {
             height: max(24px, workspace-error-text.preferred-height + 6px);
             background: Theme.danger.with-alpha(10%);
@@ -598,6 +724,31 @@ export component ChatPane inherits Rectangle {
                 text: root.workspace-error;
                 font-size: Theme.font-size-sm;
                 color: Theme.danger;
+            }
+        }
+
+        if root.connection-notice != "": Rectangle {
+            height: max(26px, connection-notice-text.preferred-height + 8px);
+            background: Theme.danger.with-alpha(10%);
+            connection-notice-text := TranscriptText {
+                x: 20px;
+                y: max(4px, (parent.height - self.height) / 2);
+                width: parent.width - 20px - 38px;
+                height: self.preferred-height;
+                text: root.connection-notice;
+                font-size: Theme.font-size-sm;
+                color: Theme.danger;
+            }
+            IconButton {
+                x: parent.width - self.width - 6px;
+                y: 1px;
+                size: 24px;
+                icon-size: 14px;
+                icon: @image-url("icons/close.svg");
+                tint: Theme.danger;
+                accessible-role: button;
+                accessible-label: "Close notice";
+                clicked => { root.dismiss-connection-notice(); }
             }
         }
 
@@ -623,7 +774,7 @@ export component ChatPane inherits Rectangle {
                 height: parent.height + (root.item-count > 0 ? 12px : 0px);
                 spacing: 0;
 
-                if root.items.length == 0 && root.activity == "": empty-state := VerticalLayout {
+                if root.items.length == 0 && root.activity == "" && !root.transcript-loading: empty-state := VerticalLayout {
                     alignment: center;
                     spacing: 10px;
                     padding-top: 120px;
@@ -728,6 +879,22 @@ export component ChatPane inherits Rectangle {
                     }
                 }
             }
+            if root.transcript-loading && root.activity == "": transcript-loader := HorizontalLayout {
+                width: parent.width;
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                alignment: center;
+                spacing: 8px;
+                accessible-role: text;
+                accessible-label: "Loading messages…";
+                PixelActivity { y: (parent.height - self.height) / 2; }
+                Text {
+                    text: "Loading messages…";
+                    color: Theme.muted;
+                    font-size: Theme.font-size-md;
+                    vertical-alignment: center;
+                }
+            }
             if root.activity != "": chat-progress := Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: root.item-count == 0 ? (parent.height - self.height) / 2
@@ -755,49 +922,6 @@ export component ChatPane inherits Rectangle {
                 }
             }
 
-            // Floating whole-message selection controls in the right margin,
-            // fixed over the transcript instead of scrolling with its rows.
-            if root.item-count > 0: select-controls := VerticalLayout {
-                x: parent.width - self.width - 14px;
-                y: 12px;
-                width: 30px;
-                spacing: 6px;
-                if !TranscriptSelection.active: select-button := SelectAction {
-                    icon: @image-url("icons/check.svg");
-                    label: root.copied ? "Copied" : "Select";
-                    confirmed: root.copied;
-                    clicked => {
-                        TranscriptSelection.begin();
-                        select-mode-focus.focus();
-                    }
-                }
-                if TranscriptSelection.active: SelectAction {
-                    icon: @image-url("icons/close.svg");
-                    label: "Cancel";
-                    clicked => { TranscriptSelection.cancel(); }
-                }
-                if TranscriptSelection.active: SelectAction {
-                    icon: @image-url("icons/copy.svg");
-                    label: "Copy chat";
-                    clicked => {
-                        TranscriptSelection.copy-chat();
-                        root.show-copied();
-                    }
-                }
-                if TranscriptSelection.active && TranscriptSelection.checked-count > 0: SelectAction {
-                    icon: @image-url("icons/copy.svg");
-                    label: "Copy selected";
-                    clicked => {
-                        TranscriptSelection.copy-selected();
-                        root.show-copied();
-                    }
-                }
-                if TranscriptSelection.active && TranscriptSelection.checked-count > 0: SelectAction {
-                    icon: @image-url("icons/chat.svg");
-                    label: "Quote";
-                    clicked => { TranscriptSelection.quote(); }
-                }
-            }
             // Floating tail control above the composer, clear of the scrollbar.
             scroll-bottom-button := Rectangle {
                 x: parent.width - self.width - 22px;
@@ -849,7 +973,7 @@ export component ChatPane inherits Rectangle {
 
         // Composer
         composer := VerticalLayout {
-            visible: root.has-thread && (!root.thread.subagent || root.permission-open);
+            visible: root.has-thread;
             height: self.visible ? self.preferred-height : 0px;
             vertical-stretch: 0;
             padding-left: 20px;
@@ -890,8 +1014,20 @@ export component ChatPane inherits Rectangle {
                 }
             }
 
+            // Shared approval requests bound to this chat, in the same slot as
+            // the adapter-specific permission prompt above.
+            if root.approval-error != "": ApprovalError {
+                message: root.approval-error;
+                dismiss => { root.approval-dismiss-error(); }
+            }
+            for approval in root.approvals: ApprovalPrompt {
+                request: approval;
+                approve(id, scope) => { root.approval-approve(id, scope); }
+                deny(id, scope) => { root.approval-deny(id, scope); }
+            }
+
             // Queue
-            if !root.thread.subagent && root.queue.length > 0: Rectangle {
+            if root.queue.length > 0: Rectangle {
                 min-width: 0px;
                 border-radius: 10px;
                 background: Theme.panel;
@@ -950,6 +1086,7 @@ export component ChatPane inherits Rectangle {
                                     entry: q;
                                     position: i;
                                     editing: root.editing-queue == q.id;
+                                    steer => { root.queue-steer(i); }
                                     send-now => { root.queue-send-now(i); }
                                     edit-start => { root.editing-queue = q.id; }
                                     edit-cancel => { root.editing-queue = ""; }
@@ -974,7 +1111,7 @@ export component ChatPane inherits Rectangle {
                 }
             }
 
-            if !root.thread.subagent && root.context-usage != "": HorizontalLayout {
+            if root.context-usage != "": HorizontalLayout {
                 height: 16px;
                 padding-right: 6px;
                 alignment: end;
@@ -1013,8 +1150,8 @@ export component ChatPane inherits Rectangle {
 
             // Input box
             composer-box := Rectangle {
-                visible: !root.thread.subagent;
-                height: root.thread.subagent ? 0px : self.preferred-height;
+                visible: true;
+                height: self.preferred-height;
                 border-radius: 12px;
                 background: Theme.surface;
                 border-width: 1px;
@@ -1030,49 +1167,159 @@ export component ChatPane inherits Rectangle {
                     padding-bottom: 8px;
                     spacing: 10px;
 
-                    if root.draft-attachments.length > 0: FlexboxLayout {
-                        spacing-horizontal: 8px;
-                        spacing-vertical: 8px;
-                        for item in root.draft-attachments: draft-attachment := Rectangle {
-                            width: item.is-image ? 88px : 138px;
-                            height: item.is-image ? 64px : 34px;
-                            border-radius: 6px;
-                            clip: true;
-                            background: Theme.panel;
-                            if item.is-image: Image {
-                                width: parent.width;
-                                height: parent.height - 17px;
-                                source: item.preview;
-                                image-fit: contain;
-                                accessible-role: image;
-                                accessible-label: "Attached screenshot";
+                    if root.draft-attachments.length > 0: attachment-strip := Rectangle {
+                        property <bool> overflow: attachment-cards.preferred-width > self.width;
+                        property <length> gutter: self.overflow ? 26px : 0px;
+                        property <length> min-offset: min(0px, attachment-view.width - attachment-view.content-width);
+                        property <int> attachment-count: root.draft-attachments.length;
+                        height: self.overflow ? 72px : 64px;
+
+                        function pan(delta: length) {
+                            attachment-view.content-x = clamp(attachment-view.content-x + delta, self.min-offset, 0px);
+                        }
+
+                        changed min-offset => {
+                            attachment-view.content-x = clamp(attachment-view.content-x, self.min-offset, 0px);
+                        }
+                        changed attachment-count => {
+                            if self.attachment-count > self.previous-count {
+                                attachment-reveal.restart();
                             }
-                            Text {
-                                x: 6px;
-                                y: item.is-image ? parent.height - 17px : 0px;
-                                width: parent.width - (item.is-image ? 12px : 34px);
-                                height: item.is-image ? 17px : parent.height;
-                                vertical-alignment: center;
-                                text: item.marker;
-                                color: Theme.text;
-                                font-size: Theme.font-size-xs;
-                                overflow: elide;
+                            self.previous-count = self.attachment-count;
+                        }
+                        property <int> previous-count;
+                        init => { self.previous-count = self.attachment-count; }
+                        attachment-reveal := Timer {
+                            interval: 1ms;
+                            running: false;
+                            triggered => {
+                                self.stop();
+                                attachment-view.content-x = attachment-strip.min-offset;
                             }
-                            remove-attachment := IconButton {
-                                x: parent.width - self.width - 2px;
-                                y: item.is-image ? 2px : (parent.height - self.height) / 2;
-                                size: 20px;
-                                icon-size: 12px;
-                                icon: @image-url("icons/close.svg");
-                                accessible-role: button;
-                                accessible-label: "Remove " + item.marker;
-                                clicked => {
-                                    let selection = root.remove-draft-attachment(item.marker, {
-                                        anchor: input.anchor-position-byte-offset,
-                                        cursor: input.cursor-position-byte-offset,
-                                    });
-                                    root.select-draft(selection.anchor, selection.cursor);
+                        }
+
+                        if self.overflow: IconButton {
+                            y: 20px;
+                            size: 24px;
+                            icon: @image-url("icons/chevron-left.svg");
+                            enabled: attachment-view.content-x < -1px;
+                            accessible-role: button;
+                            accessible-label: "Scroll to earlier attachments";
+                            accessible-enabled: self.enabled;
+                            accessible-action-default => { if self.enabled { attachment-strip.pan(attachment-view.width); } }
+                            clicked => { attachment-strip.pan(attachment-view.width); }
+                        }
+                        if self.overflow: IconButton {
+                            x: parent.width - self.width;
+                            y: 20px;
+                            size: 24px;
+                            icon: @image-url("icons/chevron-right.svg");
+                            enabled: attachment-view.content-x > attachment-strip.min-offset + 1px;
+                            accessible-role: button;
+                            accessible-label: "Scroll to later attachments";
+                            accessible-enabled: self.enabled;
+                            accessible-action-default => { if self.enabled { attachment-strip.pan(-attachment-view.width); } }
+                            clicked => { attachment-strip.pan(-attachment-view.width); }
+                        }
+
+                        attachment-view := Flickable {
+                            x: attachment-strip.gutter;
+                            width: max(0px, parent.width - 2 * attachment-strip.gutter);
+                            height: 64px;
+                            content-width: max(self.width, attachment-cards.preferred-width);
+                            content-height: self.height;
+                            mouse-drag-pan-enabled: false;
+                            animate content-x { duration: 130ms; easing: ease-out; }
+
+                            attachment-cards := HorizontalLayout {
+                                x: 0px;
+                                width: self.preferred-width;
+                                height: parent.height;
+                                spacing: 8px;
+                                for item in root.draft-attachments: draft-attachment := Rectangle {
+                                    y: (parent.height - self.height) / 2;
+                                    width: item.is-image ? 88px : 138px;
+                                    height: item.is-image ? 64px : 34px;
+                                    border-radius: 6px;
+                                    clip: true;
+                                    background: Theme.panel;
+                                    if item.is-image: Image {
+                                        width: parent.width;
+                                        height: parent.height - 17px;
+                                        source: item.preview;
+                                        image-fit: contain;
+                                        accessible-role: image;
+                                        accessible-label: "Attached screenshot";
+                                    }
+                                    Text {
+                                        x: 6px;
+                                        y: item.is-image ? parent.height - 17px : 0px;
+                                        width: parent.width - (item.is-image ? 12px : 34px);
+                                        height: item.is-image ? 17px : parent.height;
+                                        vertical-alignment: center;
+                                        text: item.marker;
+                                        color: Theme.text;
+                                        font-size: Theme.font-size-xs;
+                                        overflow: elide;
+                                    }
+                                    remove-attachment := IconButton {
+                                        x: parent.width - self.width - 2px;
+                                        y: item.is-image ? 2px : (parent.height - self.height) / 2;
+                                        size: 20px;
+                                        icon-size: 12px;
+                                        icon: @image-url("icons/close.svg");
+                                        accessible-role: button;
+                                        accessible-label: "Remove " + item.marker;
+                                        clicked => {
+                                            let selection = root.remove-draft-attachment(item.marker, {
+                                                anchor: input.anchor-position-byte-offset,
+                                                cursor: input.cursor-position-byte-offset,
+                                            });
+                                            root.select-draft(selection.anchor, selection.cursor);
+                                        }
+                                    }
                                 }
+                            }
+                        }
+
+                        if self.overflow: attachment-scrollbar := Rectangle {
+                            x: attachment-view.x;
+                            y: attachment-view.height;
+                            width: attachment-view.width;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: Theme.bg;
+                            property <length> thumb-width: min(self.width,
+                                max(24px, self.width * self.width / max(1px, attachment-view.content-width)));
+                            property <length> thumb-x: (self.width - self.thumb-width)
+                                * attachment-view.content-x / min(-1px, attachment-strip.min-offset);
+                            Rectangle {
+                                x: attachment-scrollbar.thumb-x;
+                                y: 2px;
+                                width: attachment-scrollbar.thumb-width;
+                                height: 4px;
+                                border-radius: 2px;
+                                background: scroll-thumb.has-hover || scroll-thumb.pressed ? Theme.muted : Theme.border-strong;
+                            }
+                            scroll-thumb := TouchArea {
+                                property <length> grab-offset;
+                                function seek() {
+                                    let fraction = clamp((self.mouse-x - self.grab-offset)
+                                        / max(1px, attachment-scrollbar.width - attachment-scrollbar.thumb-width), 0, 1);
+                                    attachment-view.content-x = fraction * attachment-strip.min-offset;
+                                }
+                                pointer-event(event) => {
+                                    if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                                        let local = self.mouse-x - attachment-scrollbar.thumb-x;
+                                        if local >= 0px && local <= attachment-scrollbar.thumb-width {
+                                            self.grab-offset = local;
+                                        } else {
+                                            self.grab-offset = attachment-scrollbar.thumb-width / 2;
+                                            self.seek();
+                                        }
+                                    }
+                                }
+                                moved => { if self.pressed { self.seek(); } }
                             }
                         }
                     }
@@ -1107,8 +1354,9 @@ export component ChatPane inherits Rectangle {
                                         line-height-factor: Settings.text-spacing;
                                         page-height: input-scroll.height;
                                         single-line: false;
-                                        enabled: root.has-thread && !root.thread.subagent;
-                                        accessible-label: "Message input";
+                                        enabled: root.has-thread;
+                                        accessible-label: root.thread.subagent
+                                            ? "Message to " + root.thread.title : "Message input";
                                         edited => { root.draft-edited(); }
                                         property <length> line-height: (self.font-metrics.ascent
                                             - self.font-metrics.descent) * self.line-height-factor;
@@ -1213,10 +1461,12 @@ export component ChatPane inherits Rectangle {
                                     x: 0;
                                     y: 0;
                                     width: max(40px, input-area.width - 10px);
-                                    text: root.thread.state == "disconnected"
-                                        ? "Disconnected — create a new thread to continue"
-                                        : root.thread.running ? "Agent is working — your message will be queued"
-                                        : "Ask " + root.thread.agent + " anything…  (Enter to send, Shift+Enter for newline)";
+                                    text: root.thread.subagent
+                                        ? "Message " + root.thread.title
+                                        : root.thread.state == "disconnected"
+                                            ? "Disconnected — create a new thread to continue"
+                                            : root.thread.running ? "Agent is working — your message will be queued"
+                                            : "Ask " + root.thread.agent + " anything…  (Enter to send, Shift+Enter for newline)";
                                     font-size: Settings.input-font;
                                     color: Theme.faint;
                                     overflow: elide;
@@ -1283,19 +1533,40 @@ export component ChatPane inherits Rectangle {
                                 width: 30px;
                                 alignment: center;
                                 send-action := Rectangle {
+                                    property <bool> stops-turn: root.thread.running && !root.has-draft;
+                                    property <bool> can-stop: root.thread.state == "running";
                                     width: 30px;
                                     height: 30px;
                                     border-radius: 8px;
-                                    background: !root.has-draft ? Theme.hover : send-ta.has-hover ? Theme.accent.brighter(8%) : Theme.accent;
+                                    background: self.stops-turn
+                                        ? Theme.danger.with-alpha(self.can-stop && send-ta.has-hover ? 28% : 18%)
+                                        : !root.has-draft ? Theme.hover : send-ta.has-hover ? Theme.accent.brighter(8%) : Theme.accent;
+                                    accessible-role: button;
+                                    accessible-label: self.stops-turn
+                                        ? (self.can-stop ? "Stop this chat" : "Stopping…")
+                                        : root.thread.running ? "Add to queue" : "Send";
+                                    accessible-enabled: self.stops-turn ? self.can-stop : root.has-draft;
+                                    accessible-action-default => { self.activate(); }
+                                    function activate() {
+                                        if self.stops-turn {
+                                            if self.can-stop { root.stop(); }
+                                        } else {
+                                            root.submit();
+                                        }
+                                    }
                                     Icon {
-                                        source: root.thread.running ? @image-url("icons/queue.svg") : @image-url("icons/send.svg");
+                                        source: send-action.stops-turn ? @image-url("icons/stop.svg")
+                                            : root.thread.running ? @image-url("icons/queue.svg") : @image-url("icons/send.svg");
                                         size: 15px;
-                                        colorize: !root.has-draft ? Theme.faint : Theme.accent-fg;
+                                        colorize: send-action.stops-turn
+                                            ? (send-action.can-stop ? Theme.danger : Theme.danger.with-alpha(45%))
+                                            : !root.has-draft ? Theme.faint : Theme.accent-fg;
                                     }
                                     send-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.submit(); }
+                                        mouse-cursor: send-action.accessible-enabled ? pointer : default;
+                                        clicked => { send-action.activate(); }
                                     }
+                                    Tooltip { text: @markdown("\{send-action.accessible-label}"); }
                                 }
                             }
                         }
@@ -1324,6 +1595,10 @@ export component ChatPane inherits Rectangle {
                                 groups: option.groups;
                                 group-count: option.group-count;
                                 index: option.current-index;
+                                value-label: option.value-label;
+                                searchable: option.category == "model";
+                                search-values: option.values;
+                                search-noun: "models";
                                 dot: option.category == "mode"
                                     ? (option.value == "bypass" ? Theme.danger
                                        : option.value == "plan" ? Theme.info
@@ -1349,6 +1624,107 @@ export component ChatPane inherits Rectangle {
                     }
                 }
             }
+        }
+    }
+
+    if root.child-confirm-open: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: Theme.scrim;
+        child-confirm-overlay := TouchArea { }
+        FocusScope {
+            width: min(parent.width - 32px, 420px);
+            height: confirm-content.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.child-confirm-cancel();
+                    return accept;
+                }
+                return reject;
+            }
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-radius: 12px;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                drop-shadow-blur: 32px;
+                drop-shadow-offset-y: 10px;
+                drop-shadow-color: #00000066;
+                TouchArea { }
+                confirm-content := VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        spacing: 3px;
+                        child-confirm-heading := Text {
+                            text: "Send directly to subagent";
+                            font-size: Theme.font-size-xl;
+                            font-weight: 700;
+                            color: Theme.text;
+                        }
+                        child-confirm-subtitle := Text {
+                            text: root.thread.title + " · " + root.thread.agent;
+                            font-size: Theme.font-size-sm;
+                            color: Theme.muted;
+                            overflow: elide;
+                        }
+                    }
+                    child-confirm-body := Text {
+                        text: "Are you sure? This message will be delivered to the subagent directly, bypassing the orchestrator «"
+                            + root.child-confirm-parent-title + "».";
+                        font-size: Theme.font-size-lg;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle { horizontal-stretch: 1; }
+                        child-confirm-cancel := Button {
+                            text: "Cancel";
+                            subtle: true;
+                            accessible-role: button;
+                            accessible-label: "Cancel";
+                            clicked => { root.child-confirm-cancel(); }
+                        }
+                        child-confirm-send := Button {
+                            text: "Send";
+                            primary: true;
+                            accessible-role: button;
+                            accessible-label: "Send";
+                            clicked => { root.child-confirm-send(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.scripts-run-open: Rectangle {
+        width: 100%;
+        height: 100%;
+        scripts-backdrop := TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.scripts-run-closed(); }
+        }
+        ScriptRunPopup {
+            x: 16px;
+            y: 86px;
+            width: min(parent.width - 32px, 400px);
+            scripts: root.run-scripts;
+            filter <=> root.scripts-filter;
+            close => { root.scripts-run-closed(); }
+            filter-changed(text) => { root.scripts-filter-changed(text); }
+            run(scope, folder, name) => { root.scripts-run-script(scope, folder, name); }
         }
     }
 }

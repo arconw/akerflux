@@ -1,6 +1,6 @@
 // Shared data types, theme palette, user settings and Rust-backed helpers.
 
-export enum ItemKind { user, agent, thinking, tool, compacted, plan, error, notice }
+export enum ItemKind { user, agent, thinking, tool, compacted, plan, error, notice, peer }
 
 export struct MarkdownCell {
     rich-text: styled-text,
@@ -55,6 +55,13 @@ export struct ChatItem {
     status: string,
     // short trailing info: duration, exit code, …
     meta: string,
+    // Peer sender snapshotted at send time. Empty for every other kind.
+    // peer-thread is formatted as "#<thread ID>"; peer-role is empty when it
+    // would duplicate peer-title; peer-agent is the display name for AgentColors.
+    peer-title: string,
+    peer-thread: string,
+    peer-role: string,
+    peer-agent: string,
     // Per-row expansion overrides. Without an override the delegate uses
     // Settings.thinking-expanded or Settings.tool-expanded.
     thinking-expanded: bool,
@@ -94,6 +101,7 @@ export struct Thread {
     // Lifecycle only: "idle" | "running" | "cancelling" | "failed" | "disconnected".
     // `stopped-by` separately records "user" or "agent" for a cancelled child turn.
     state: string,
+    needs-approval: bool,
 }
 
 // Indices into the canonical thread model, independent of sidebar order.
@@ -146,7 +154,34 @@ export struct TerminalColors {
 }
 
 // `id` is the stable QueueEntryId; editing state must survive model updates.
-export struct Queued { id: string, text: string, preview: string, screenshot-count: int, host: bool }
+// `peer` marks an immutable peer entry, with the sender fields snapshotted from
+// its queued origin (empty for user and host entries).
+export struct Queued {
+    id: string,
+    text: string,
+    preview: string,
+    screenshot-count: int,
+    host: bool,
+    peer: bool,
+    peer-title: string,
+    peer-thread: string,
+    peer-role: string,
+    peer-agent: string,
+    can-steer: bool,
+    steering: bool,
+    steer-error: string,
+}
+
+// One user-managed shell script shown in Manage and Run.
+export struct ScriptRow {
+    key: string,
+    name: string,
+    description: string,
+    command: string,
+    scope: string,
+    folder: string,
+    selected: bool,
+}
 
 // One adapter session offered by the sidebar import picker.
 export struct ImportRow {
@@ -154,7 +189,12 @@ export struct ImportRow {
     title: string,
     workspace: string,
     updated: string,
+    updated-local: string,
     agent: string,
+    selected: bool,
+    imported: bool,
+    opening: bool,
+    error: string,
 }
 
 // kind: 0 context, 1 added, 2 removed, 3 hunk header
@@ -164,6 +204,11 @@ export struct DiffLine { kind: int, old-no: string, new-no: string, text: string
 export struct DiffFile {
     path: string, added: int, removed: int, lines: [DiffLine], body: string,
     collapsed: bool,
+}
+
+export struct DiffBrowserRow {
+    path: string, name: string, level: int, directory: bool, expanded: bool,
+    changed: bool, source: bool, notice: string, file: DiffFile,
 }
 
 // One selectable value in adapter-advertised session configuration.
@@ -228,10 +273,31 @@ export struct VoiceModelRow {
     installed: bool,
 }
 
+// A row of a searchable select popup: a group header (`index` is -1) or an
+// option with its original index.
+export struct SearchRow {
+    index: int,
+    group: string,
+}
+
+export struct SearchRows {
+    rows: [SearchRow],
+    items: int,
+    headers: int,
+}
+
 export struct TextInsertion {
     text: string,
     anchor: int,
     cursor: int,
+}
+
+// One profile-owned skill shown in Settings → Skills.
+export struct SkillRow {
+    name: string,
+    description: string,
+    body: string,
+    enabled: bool,
 }
 
 // One installed plugin row in the Settings plugin manager.
@@ -270,23 +336,50 @@ export struct PluginCommandRow {
     title: string,
 }
 
-// One grantable operation in the agent terminal command policy.
-export struct TerminalActionRow {
+// One pending shared approval request.
+export struct ApprovalRequestRow {
     id: string,
-    summary: string,
-    checked: bool,
+    requester: string,
+    // Owning chat title when the request is bound to a known chat.
+    requester-title: string,
+    // Requester plus chat title or unbound-credential note for compact rows.
+    requester-detail: string,
+    capability: string,
+    target: string,
+    scope: string,
+    scope-label: string,
+    reason: string,
+    time: string,
+    bound: bool,
 }
 
-// One catalog group with its all/none/mixed state.
-export struct TerminalGroupRow {
+export struct ApprovalGrantRow {
     id: string,
+    request-id: string,
+    requester: string,
+    requester-title: string,
+    requester-detail: string,
+    capability: string,
+    target: string,
+    scope: string,
+    // "active" | "revoked" | "invalidated"
+    status: string,
+    status-label: string,
+    detail: string,
+    time: string,
+    active: bool,
+}
+
+export struct ApprovalAuditRow {
+    key: string,
+    // "requested" | "approved" | "denied" | "revoked" | "invalidated"
+    event: string,
     label: string,
-    checked: bool,
-    mixed: bool,
-    allowed: int,
-    total: int,
-    expanded: bool,
-    actions: [TerminalActionRow],
+    actor: string,
+    capability: string,
+    target: string,
+    detail: string,
+    time: string,
 }
 
 export struct CommandCandidate {
@@ -313,6 +406,8 @@ export struct AgentConfig {
     // Discovered executables for the adapter name, filled when the field opens.
     command-candidates: [CommandCandidate],
     enabled: bool,
+    // Per-connector opt-in for steering queued input into a running turn.
+    steering: bool,
     // "ready" | "no-adapter" | "missing" | "checking" | "connected" | "login-required" | "failed"
     status: string,
     // Actionable explanation for the current status; never contains env values.
@@ -415,7 +510,6 @@ export global Theme {
 export global Settings {
     in-out property <int> scale-percent: 100;
     in property <float> content-zoom: 1;
-    in-out property <bool> git-manager-enabled: false;
     in-out property <int> thread-group-by: 0;
     in-out property <int> thread-sort-by: 1;
     in-out property <bool> thread-sort-ascending: false;
@@ -434,7 +528,6 @@ export global Settings {
     callback settings-changed;
 
     changed scale-percent => { settings-changed(); }
-    changed git-manager-enabled => { settings-changed(); }
     changed thread-group-by => { settings-changed(); }
     changed thread-sort-by => { settings-changed(); }
     changed thread-sort-ascending => { settings-changed(); }
@@ -463,6 +556,12 @@ export global Logic {
     // First non-empty line, suffixed with " …" when another non-empty line follows.
     pure callback first-line(string) -> string;
     pure callback line-count(string) -> int;
+    // Searchable select projection. Arguments: query, groups, labels, value IDs.
+    // Matching ignores case and anything but letters and digits.
+    pure callback search-rows(string, [string], [string], [string]) -> SearchRows;
+    // Highlight after a change over projected rows: from (original index),
+    // step (0 keep or first, 1 down, -1 up). -1 if none.
+    pure callback search-step([SearchRow], int, int) -> int;
     // First letter, uppercased.
     pure callback initial(string) -> string;
     // Inserts `insertion` into `text` between byte offsets `anchor` and

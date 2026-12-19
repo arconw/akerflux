@@ -2,7 +2,7 @@
 //! serde defaults so a newer build can still read an older store.
 
 use crate::agents::AgentId;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeSet, HashSet};
 
 pub const MIN_SCALE_PERCENT: i32 = 75;
@@ -39,8 +39,7 @@ pub struct ThreadListSettings {
 
 /// Interface settings owned by the settings task. The prototype's `ui-scale`
 /// file is the only pre-store value and is migrated on first load.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct UiSettings {
     pub default_agent: Option<AgentId>,
     pub scale_percent: i32,
@@ -49,8 +48,14 @@ pub struct UiSettings {
     pub thread_list: ThreadListSettings,
     pub collapsed_thread_groups: BTreeSet<String>,
     pub right_visible: bool,
+    /// 0 Agent, 1 Git, 2 File Diff, 3 Terminal (alpha).
     pub right_tab: i32,
+    /// Layout schema of `right_tab`. Older stores omitted it and used the
+    /// combined Git/File Diff tab and a terminal tab at index 2.
+    pub right_tab_version: u8,
     pub right_width: f32,
+    /// Loaded from older stores and ignored. Kept so existing profiles still
+    /// deserialize and round-trip without losing the preference.
     pub git_manager_enabled: bool,
     pub chat_font_size: f32,
     pub input_font_size: f32,
@@ -61,6 +66,21 @@ pub struct UiSettings {
     pub tool_expanded: bool,
     pub thinking_lines: usize,
     pub tool_lines: usize,
+}
+
+impl UiSettings {
+    pub const CURRENT_RIGHT_TAB_VERSION: u8 = 2;
+
+    fn migrate_legacy(mut self) -> Self {
+        if self.right_tab_version < Self::CURRENT_RIGHT_TAB_VERSION {
+            self.right_tab = match self.right_tab {
+                2 => 3,
+                other => other,
+            };
+            self.right_tab_version = Self::CURRENT_RIGHT_TAB_VERSION;
+        }
+        self
+    }
 }
 
 impl Default for UiSettings {
@@ -74,6 +94,7 @@ impl Default for UiSettings {
             collapsed_thread_groups: BTreeSet::new(),
             right_visible: true,
             right_tab: 1,
+            right_tab_version: Self::CURRENT_RIGHT_TAB_VERSION,
             right_width: 420.0,
             git_manager_enabled: false,
             chat_font_size: 13.0,
@@ -86,6 +107,91 @@ impl Default for UiSettings {
             thinking_lines: 3,
             tool_lines: 2,
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct LegacyUiSettings {
+    default_agent: Option<AgentId>,
+    scale_percent: i32,
+    theme: String,
+    sidebar_width: f32,
+    thread_list: ThreadListSettings,
+    collapsed_thread_groups: BTreeSet<String>,
+    right_visible: bool,
+    right_tab: i32,
+    right_tab_version: u8,
+    right_width: f32,
+    git_manager_enabled: bool,
+    chat_font_size: f32,
+    input_font_size: f32,
+    agent_font_size: f32,
+    user_font_size: f32,
+    text_spacing_percent: i32,
+    thinking_expanded: bool,
+    tool_expanded: bool,
+    thinking_lines: usize,
+    tool_lines: usize,
+}
+
+impl Default for LegacyUiSettings {
+    fn default() -> Self {
+        let ui = UiSettings::default();
+        Self {
+            default_agent: ui.default_agent,
+            scale_percent: ui.scale_percent,
+            theme: ui.theme,
+            sidebar_width: ui.sidebar_width,
+            thread_list: ui.thread_list,
+            collapsed_thread_groups: ui.collapsed_thread_groups,
+            right_visible: ui.right_visible,
+            right_tab: ui.right_tab,
+            right_tab_version: 1,
+            right_width: ui.right_width,
+            git_manager_enabled: ui.git_manager_enabled,
+            chat_font_size: ui.chat_font_size,
+            input_font_size: ui.input_font_size,
+            agent_font_size: ui.agent_font_size,
+            user_font_size: ui.user_font_size,
+            text_spacing_percent: ui.text_spacing_percent,
+            thinking_expanded: ui.thinking_expanded,
+            tool_expanded: ui.tool_expanded,
+            thinking_lines: ui.thinking_lines,
+            tool_lines: ui.tool_lines,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for UiSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let ui = LegacyUiSettings::deserialize(deserializer)?;
+        Ok(UiSettings {
+            default_agent: ui.default_agent,
+            scale_percent: ui.scale_percent,
+            theme: ui.theme,
+            sidebar_width: ui.sidebar_width,
+            thread_list: ui.thread_list,
+            collapsed_thread_groups: ui.collapsed_thread_groups,
+            right_visible: ui.right_visible,
+            right_tab: ui.right_tab,
+            right_tab_version: ui.right_tab_version,
+            right_width: ui.right_width,
+            git_manager_enabled: ui.git_manager_enabled,
+            chat_font_size: ui.chat_font_size,
+            input_font_size: ui.input_font_size,
+            agent_font_size: ui.agent_font_size,
+            user_font_size: ui.user_font_size,
+            text_spacing_percent: ui.text_spacing_percent,
+            thinking_expanded: ui.thinking_expanded,
+            tool_expanded: ui.tool_expanded,
+            thinking_lines: ui.thinking_lines,
+            tool_lines: ui.tool_lines,
+        }
+        .migrate_legacy())
     }
 }
 
@@ -137,7 +243,7 @@ impl UiSettings {
                 return Err(format!("{name} must be a positive finite number"));
             }
         }
-        if !(0..=2).contains(&self.right_tab) {
+        if !(0..=3).contains(&self.right_tab) {
             return Err(format!("right tab {} is out of range", self.right_tab));
         }
         if self.thinking_lines == 0 || self.tool_lines == 0 {
@@ -203,6 +309,21 @@ pub struct AgentSetting {
     pub command: String,
     pub args: String,
     pub env: String,
+    #[serde(default)]
+    pub peer_send: PeerSendPolicy,
+    /// Per-connector opt-in for `_session/steering`. Defaults off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steering: bool,
+}
+
+/// Owner-configured admission policy for sends made by chats using a connector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerSendPolicy {
+    #[default]
+    Default,
+    Approval,
+    Deny,
 }
 
 impl AgentSetting {

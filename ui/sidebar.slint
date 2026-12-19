@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Thread, ThreadGroup, ThreadChildren, Settings, Logic } from "theme.slint";
-import { Icon, IconButton, Divider, Segmented, SingleLineInput, PixelActivity } from "widgets.slint";
+import { Theme, Thread, ThreadGroup, ThreadChildren, Settings, Logic, Motion } from "theme.slint";
+import { Icon, IconButton, Divider, Segmented, SingleLineInput, PixelActivity, Badge } from "widgets.slint";
 
 export global AgentColors {
     public pure function of(agent: string) -> color {
@@ -93,13 +93,36 @@ component ThreadRow inherits Rectangle {
                         }
                         HorizontalLayout {
                             spacing: 6px;
+                            if root.thread.needs-approval: approval-alert := Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                width: 10px;
+                                height: 12px;
+                                accessible-role: button;
+                                accessible-label: "Action required";
+                                accessible-action-default => { root.select(); }
+                                Tooltip { text: @markdown("Action required"); }
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    background: Theme.warning;
+                                    opacity: mod(Motion.phase, 12) < 6 ? 1 : 0.35;
+                                    animate opacity { duration: 180ms; }
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select(); }
+                                }
+                            }
                             Text {
-                                text: root.thread.subagent ? root.child-status
+                                text: root.thread.needs-approval ? "Needs approval"
+                                    : root.thread.subagent ? root.child-status
                                     : root.thread.running ? (root.thread.state == "cancelling" ? "Stopping…" : "Running…")
                                     : root.thread.agent;
                                 font-size: Theme.font-size-sm;
                                 font-weight: root.thread.subagent ? 600 : 400;
-                                color: root.thread.subagent ? root.child-status-color
+                                color: root.thread.needs-approval ? Theme.warning
+                                    : root.thread.subagent ? root.child-status-color
                                     : root.thread.running ? Theme.success : Theme.faint;
                                 overflow: elide;
                                 horizontal-stretch: 1;
@@ -114,7 +137,7 @@ component ThreadRow inherits Rectangle {
 
                     // Running rows get an orbit column; hover actions replace it
                     // so they never overlap and the title keeps its room back.
-                    if root.thread.running && !root.row-hover: activity-column := PixelActivity {
+                    if root.thread.running && !root.thread.needs-approval && !root.row-hover: activity-column := PixelActivity {
                         y: (parent.height - self.height) / 2;
                         pattern: "orbit";
                         cell-size: root.activity-cell;
@@ -250,6 +273,7 @@ export component Sidebar inherits Rectangle {
     in property <[ThreadChildren]> children;
     in-out property <int> current;
     in property <[string]> import-sources;
+    in property <int> unbound-approval-count: 0;
     callback select(int);
     callback edit(int);
     callback remove(int);
@@ -391,7 +415,7 @@ export component Sidebar inherits Rectangle {
                                     text: group.title;
                                     font-size: Theme.font-size-sm;
                                     font-weight: 700;
-                                    color: Theme.muted;
+                                    color: Theme.text;
                                     overflow: elide;
                                 }
                                 if group.path != "": Text {
@@ -467,6 +491,17 @@ export component Sidebar inherits Rectangle {
                         font-weight: 500;
                         color: settings-ta.has-hover ? Theme.text : Theme.muted;
                         vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.unbound-approval-count > 0: settings-approval-badge := Badge {
+                        y: (parent.height - self.height) / 2;
+                        text: root.unbound-approval-count > 9 ? "9+" : "" + root.unbound-approval-count;
+                        fg: Theme.warning;
+                        bg: Theme.warning.with-alpha(16%);
+                        accessible-role: text;
+                        accessible-label: root.unbound-approval-count == 1
+                            ? "1 approval needs attention in Settings"
+                            : root.unbound-approval-count + " approvals need attention in Settings";
                     }
                 }
                 settings-ta := TouchArea {

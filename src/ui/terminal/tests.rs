@@ -56,10 +56,14 @@ fn models<T: Clone>(model: &slint::ModelRc<T>) -> Vec<T> {
 #[cfg(unix)]
 fn ui_rows_text(ui: &AppWindow) -> String {
     let mut text = String::new();
+    let cell_width = ui.get_terminal_cell_width().max(1.0);
     for row in ui.get_terminal_rows().iter() {
+        let mut column = 0;
         for run in row.runs.iter() {
+            let start = (run.x / cell_width).round() as usize;
+            text.extend(std::iter::repeat_n(' ', start.saturating_sub(column)));
             text.push_str(&run.text);
-            text.push(' ');
+            column = start + unicode_width::UnicodeWidthStr::width(run.text.as_str());
         }
         text.push('\n');
     }
@@ -372,7 +376,7 @@ fn testing_ui() -> AppWindow {
     ));
     let ui = AppWindow::new().unwrap();
     ui.set_right_visible(true);
-    ui.set_right_tab(2);
+    ui.set_right_tab(3);
     ui.window().set_size(slint::LogicalSize::new(1280.0, 800.0));
     ui.show().unwrap();
     ui
@@ -393,7 +397,6 @@ fn terminal_ui_pumps_pty_output_into_the_window_rows() {
     session.write(b"printf 'ui-render-check\\n'\n");
     let workspace = directory.path().to_path_buf();
     let mut terminal = TerminalUi::new();
-    terminal.resized(400.0, 320.0);
     terminal.slots.insert(
         workspace.clone(),
         WorkspaceTerminal {
@@ -456,6 +459,70 @@ fn terminal_ui_pumps_pty_output_into_the_window_rows() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    let before = terminal.last_geometry.expect("initial terminal geometry");
+    ui.window()
+        .set_size(slint::LogicalSize::new(1660.0, 1000.0));
+    ui.set_right_width(760.0);
+    terminal.pump_active(&ui);
+    let after = terminal.last_geometry.expect("resized terminal geometry");
+    assert!(after.cols > before.cols && after.rows > before.rows);
+    let pane =
+        i_slint_backend_testing::ElementHandle::find_by_element_type_name(&ui, "TerminalPane")
+            .next()
+            .expect("visible terminal pane")
+            .size();
+    assert_eq!(
+        after.cols,
+        ((pane.width - 2.0 * PADDING) / after.cell_width) as usize
+    );
+    assert_eq!(
+        after.rows,
+        ((pane.height - 2.0 * PADDING) / after.cell_height) as usize
+    );
+    assert_eq!(ui.get_terminal_rows().row_count(), after.rows);
+
+    let session = terminal.slots[&workspace].session.as_ref().unwrap();
+    session.write(b"stty size\n");
+    wait_for(
+        session,
+        &format!("{} {}", after.rows, after.cols),
+        Duration::from_secs(5),
+    );
+
+    let row = after.rows - 1;
+    let col = after.cols - 4;
+    session.write(format!("printf '\\033[{};{}Hedge\\033[1;1H'\n", row + 1, col + 1).as_bytes());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        terminal.pump_active(&ui);
+        let last_row = ui.get_terminal_rows().row_data(row).expect("last row");
+        if last_row.runs.iter().any(|run| run.text.ends_with("edge")) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "output never reached the bottom of the expanded pane"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let x = PADDING + (col as f32 + 0.1) * after.cell_width;
+    let y = PADDING + (row as f32 + 0.5) * after.cell_height;
+    let modifiers = KeyModifiers::default();
+    terminal.mouse_pressed(&ui, 0, x, y, modifiers);
+    terminal.mouse_moved(x + after.cell_width * 3.8, y, modifiers);
+    terminal.mouse_released(&ui, x + after.cell_width * 3.8, y, modifiers);
+    assert_eq!(
+        terminal.slots[&workspace]
+            .session
+            .as_ref()
+            .unwrap()
+            .term
+            .lock()
+            .selection_to_string()
+            .as_deref(),
+        Some("edge")
+    );
+
     {
         let slot = terminal.slots.get_mut(&workspace).expect("slot");
         if let Some(mut session) = slot.session.take() {
@@ -474,6 +541,120 @@ fn terminal_ui_pumps_pty_output_into_the_window_rows() {
 
 #[cfg(unix)]
 #[test]
+fn script_runs_multiline_input_in_the_workspace_shell() {
+    let ui = testing_ui();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+    let directory = tempfile::tempdir_in(root).unwrap();
+    let workspace = directory.path();
+    let session = TerminalSession::spawn("/bin/sh", workspace, 60, 20).unwrap();
+    let mut terminal = TerminalUi::new();
+    terminal.slots.insert(
+        workspace.to_path_buf(),
+        WorkspaceTerminal {
+            session: Some(session),
+            view: TerminalView::default(),
+            exited: false,
+            spawn_error: String::new(),
+        },
+    );
+    terminal
+        .run_script_command(
+            &ui,
+            workspace,
+            "printf 'first\\n' > script-result\nprintf 'second\\n' >> script-result\nexit",
+        )
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let session = terminal.slots[workspace].session.as_ref().unwrap();
+    while !session
+        .drain()
+        .iter()
+        .any(|event| matches!(event, TerminalEvent::ChildExit(_) | TerminalEvent::Exit))
+    {
+        assert!(Instant::now() < deadline, "script shell did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("script-result")).unwrap(),
+        "first\nsecond\n"
+    );
+    terminal
+        .slots
+        .get_mut(workspace)
+        .unwrap()
+        .session
+        .as_mut()
+        .unwrap()
+        .shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn sgr_mouse_reports_pointer_release_at_its_cell_and_shift_drag_selects() {
+    let ui = testing_ui();
+    ui.window().set_size(slint::LogicalSize::new(1660.0, 900.0));
+    ui.set_right_width(760.0);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+    std::fs::create_dir_all(&root).expect("scratch root");
+    let directory = tempfile::tempdir_in(root).expect("scratch directory");
+    let workspace = directory.path().to_path_buf();
+    let session = TerminalSession::spawn("/bin/sh", &workspace, 60, 20).expect("test shell");
+    session.write(b"stty -icanon -echo; printf '\\033[?1002h\\033[?1006h'; od -An -tx1 -N28 | tr -d ' \\n'; printf '\\n'\n");
+    let mut slot = WorkspaceTerminal::new();
+    slot.session = Some(session);
+    let mut terminal = TerminalUi::new();
+    terminal.slots.insert(workspace.clone(), slot);
+    terminal.active = Some(workspace.clone());
+    terminal.pump_active(&ui);
+    let geometry = terminal.last_geometry.expect("terminal geometry");
+    let session = terminal.slots[&workspace].session.as_ref().unwrap();
+    let modes = TermMode::SGR_MOUSE | TermMode::MOUSE_DRAG;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !session.term().lock().mode().contains(modes) {
+        assert!(
+            Instant::now() < deadline,
+            "shell did not enable mouse reporting"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let cell_x = |col: f32| PADDING + (col + 0.5) * geometry.cell_width;
+    let cell_y = |row: f32| PADDING + (row + 0.5) * geometry.cell_height;
+    let shift = KeyModifiers {
+        shift: true,
+        ..KeyModifiers::default()
+    };
+    terminal.mouse_pressed(&ui, 0, cell_x(1.0), cell_y(0.0), shift);
+    terminal.mouse_moved(cell_x(3.0), cell_y(0.0), shift);
+    terminal.mouse_released(&ui, cell_x(3.0), cell_y(0.0), shift);
+    assert!(
+        terminal.slots[&workspace]
+            .session
+            .as_ref()
+            .unwrap()
+            .term()
+            .lock()
+            .selection
+            .is_some()
+    );
+
+    let plain = KeyModifiers::default();
+    terminal.mouse_pressed(&ui, 0, cell_x(1.0), cell_y(1.0), plain);
+    terminal.mouse_moved(cell_x(2.0), cell_y(1.0), plain);
+    // The release arrives in another cell without an intervening move event.
+    terminal.mouse_released(&ui, cell_x(4.0), cell_y(3.0), plain);
+    let session = terminal.slots[&workspace].session.as_ref().unwrap();
+    let expected: String = b"\x1b[<0;2;2M\x1b[<32;3;2M\x1b[<0;5;4m"
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    wait_for(session, &expected, Duration::from_secs(5));
+    session.write(b"exit\n");
+}
+
+#[cfg(unix)]
+#[test]
 fn selection_starts_after_drag_and_clears_on_input() {
     let ui = testing_ui();
 
@@ -486,7 +667,6 @@ fn selection_starts_after_drag_and_clears_on_input() {
     let session = TerminalSession::spawn("/bin/sh", directory.path(), 40, 12).unwrap();
     let workspace = directory.path().to_path_buf();
     let mut terminal = TerminalUi::new();
-    terminal.resized(400.0, 320.0);
     terminal.slots.insert(
         workspace.clone(),
         WorkspaceTerminal {
@@ -515,7 +695,7 @@ fn selection_starts_after_drag_and_clears_on_input() {
     // A click with no movement must not leave a one-cell selection behind.
     terminal.mouse_pressed(&ui, 0, x, y, KeyModifiers::default());
     terminal.mouse_moved(x, y, KeyModifiers::default());
-    terminal.mouse_released(&ui);
+    terminal.mouse_released(&ui, x, y, KeyModifiers::default());
     assert!(!has_selection(&terminal));
 
     // Click history survives release, so repeated clicks select a word and line.
@@ -541,7 +721,7 @@ fn selection_starts_after_drag_and_clears_on_input() {
                 selection_type
             );
         }
-        terminal.mouse_released(&ui);
+        terminal.mouse_released(&ui, x, y, KeyModifiers::default());
         assert_eq!(
             terminal
                 .slots
@@ -558,13 +738,16 @@ fn selection_starts_after_drag_and_clears_on_input() {
     // Dragging to another cell selects text.
     let drag_x = x + geometry.cell_width * 6.0;
     terminal.mouse_pressed(&ui, 0, drag_x, y, KeyModifiers::default());
-    terminal.mouse_moved(
-        drag_x + geometry.cell_width * 4.0,
-        y,
-        KeyModifiers::default(),
-    );
-    terminal.mouse_released(&ui);
+    let end_x = drag_x + geometry.cell_width * 4.0;
+    terminal.mouse_moved(end_x, y, KeyModifiers::default());
+    terminal.mouse_released(&ui, end_x, y, KeyModifiers::default());
     assert!(has_selection(&terminal));
+
+    assert!(terminal.mouse_pressed(&ui, 2, drag_x, y, KeyModifiers::default()));
+    assert!(
+        has_selection(&terminal),
+        "the context menu keeps the current selection"
+    );
 
     // Typing clears the selection.
     terminal.key(&ui, "x", KeyModifiers::default());
@@ -581,6 +764,21 @@ fn selection_starts_after_drag_and_clears_on_input() {
     {
         let slot = terminal.slots.get_mut(&workspace).expect("slot");
         if let Some(mut session) = slot.session.take() {
+            // End the fixture's shell with a command after the typing check.
+            // PTY shutdown alone waits on a shell that can ignore SIGHUP.
+            session.write(b"\x15exit\n");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if session
+                    .drain()
+                    .iter()
+                    .any(|event| matches!(event, TerminalEvent::ChildExit(_) | TerminalEvent::Exit))
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the fixture shell did not exit");
+                std::thread::sleep(Duration::from_millis(10));
+            }
             session.shutdown();
         }
     }
@@ -615,7 +813,7 @@ fn terminal_render_benchmark() {
     let palette = palette();
     let ui = AppWindow::new().unwrap();
     ui.set_right_visible(true);
-    ui.set_right_tab(2);
+    ui.set_right_tab(3);
     ui.set_right_width(420.0);
     ui.window().set_size(slint::LogicalSize::new(1280.0, 800.0));
     ui.show().unwrap();
@@ -743,4 +941,98 @@ fn terminal_render_benchmark() {
         );
         session.shutdown();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the isolated akerflux-test Wayland compositor and Vim/htop packages"]
+fn wayland_terminal_paints_fullscreen_apps_and_fast_output() {
+    use std::cell::RefCell;
+
+    assert_eq!(
+        std::env::var("WAYLAND_DISPLAY").as_deref(),
+        Ok("akerflux-test")
+    );
+    let packages = PathBuf::from(std::env::var_os("AKERFLUX_TUI_SMOKE_ROOT").unwrap());
+    let binary = |name| {
+        shell_words::quote(packages.join("usr/bin").join(name).to_str().unwrap()).into_owned()
+    };
+    let vim = binary("vim");
+    let htop = binary("htop");
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("skia".into())
+        .select()
+        .unwrap();
+    let ui = AppWindow::new().unwrap();
+    ui.set_right_tab(3);
+    ui.set_right_width(560.0);
+    ui.window().set_size(slint::LogicalSize::new(1024.0, 768.0));
+    ui.show().unwrap();
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+    let scratch = tempfile::tempdir_in(root).unwrap();
+    let workspace = scratch.path().to_path_buf();
+    std::fs::write(workspace.join("smoke.txt"), "akerflux-wayland-vim\n").unwrap();
+    let session = TerminalSession::spawn("/bin/sh", &workspace, 74, 34).unwrap();
+    session.write(format!("LC_ALL=C {vim} -u NONE -i NONE -n smoke.txt && LC_ALL=C {htop} -p $$ && seq 1 200000 && printf '\\nFAST-OUTPUT-END\\n'\n").as_bytes());
+    let mut terminal = TerminalUi::new();
+    terminal.active = Some(workspace.clone());
+    terminal.slots.insert(
+        workspace.clone(),
+        WorkspaceTerminal {
+            session: Some(session),
+            view: TerminalView::default(),
+            exited: false,
+            spawn_error: String::new(),
+        },
+    );
+
+    let start = Instant::now();
+    let mut stage = 0;
+    let outcome = Rc::new(RefCell::new(None));
+    let result = outcome.clone();
+    let weak = ui.as_weak();
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(16),
+        move || {
+            let ui = weak.upgrade().unwrap();
+            terminal.pump_active(&ui);
+            let rendered = ui_rows_text(&ui);
+            let command = match stage {
+                0 if rendered.contains("akerflux-wayland-vim") => Some(":qa!\r"),
+                1 if rendered.contains("Tasks:") => Some("q"),
+                2 if rendered
+                    .lines()
+                    .any(|line| line.trim() == "FAST-OUTPUT-END")
+                    && rendered.lines().any(|line| line.trim() == "200000") =>
+                {
+                    Some("exit\n")
+                }
+                _ => None,
+            };
+            if let Some(command) = command {
+                let session = terminal.slots[&workspace].session.as_ref().unwrap();
+                session.write(command.as_bytes());
+                stage += 1;
+            }
+            if stage == 3 && terminal.slots[&workspace].exited {
+                result.replace(Some(Ok(start.elapsed())));
+                slint::quit_event_loop().unwrap();
+            } else if start.elapsed() >= Duration::from_secs(30) {
+                result.replace(Some(Err(format!(
+                    "timed out at TUI stage {stage}\n{rendered}"
+                ))));
+                slint::quit_event_loop().unwrap();
+            }
+        },
+    );
+    slint::run_event_loop().unwrap();
+    timer.stop();
+    eprintln!(
+        "Vim, htop and 200,000 lines painted in {:?}",
+        outcome.take().unwrap().unwrap()
+    );
 }

@@ -1,6 +1,6 @@
 use super::{ChatItem, ItemKind, MarkdownBlock, MarkdownCell, MarkdownRow, Shared, screenshots};
 use crate::app::Controller;
-use crate::domain::{Message, MessageId, MessageKind, ThreadId, ToolStatus};
+use crate::domain::{Message, MessageId, MessageKind, MessageOrigin, ThreadId, ToolStatus};
 use i_slint_core::styled_text::get_raw_text;
 use slint::{Model, ModelNotify, ModelRc, ModelTracker, SharedString, VecModel};
 use std::{
@@ -50,9 +50,51 @@ fn tool_details(message: &Message) -> (String, String) {
     (command, sections.join("\n\n"))
 }
 
+/// A distinct peer role label, or empty when it duplicates the snapped title.
+pub(super) fn sender_role(title: &str, role: Option<&str>) -> String {
+    let title = title.trim();
+    let Some(role) = role.map(str::trim).filter(|role| !role.is_empty()) else {
+        return String::new();
+    };
+    if role == title {
+        String::new()
+    } else {
+        role.to_owned()
+    }
+}
+
+/// Connector display name used by the shared AgentColors mapping.
+pub(super) fn sender_agent(agent: &str) -> String {
+    crate::agents::AgentId::parse(agent)
+        .map_or_else(|| agent.to_owned(), |id| id.display_name().to_owned())
+}
+
 pub(super) fn chat_item(message: &Message) -> ChatItem {
+    let agent_origin = match &message.origin {
+        Some(MessageOrigin::Agent {
+            thread,
+            title,
+            role,
+            agent,
+        }) => Some((
+            title.clone(),
+            format!("#{}", thread.get()),
+            sender_role(title, role.as_deref()),
+            sender_agent(agent),
+        )),
+        _ => None,
+    };
     let (kind, title, status) = match message.kind {
         MessageKind::User if message.host => (ItemKind::Notice, "", ""),
+        MessageKind::User if agent_origin.is_some() => (
+            ItemKind::Peer,
+            if message.peer.is_some() {
+                "Peer message"
+            } else {
+                "Agent message"
+            },
+            "",
+        ),
         MessageKind::User => (ItemKind::User, "", ""),
         MessageKind::Agent => (ItemKind::Agent, "", ""),
         MessageKind::Thinking => (ItemKind::Thinking, "Thinking", ""),
@@ -85,6 +127,11 @@ pub(super) fn chat_item(message: &Message) -> ChatItem {
         .filter(|item| !item.marker.is_empty())
         .map(|item| item.marker.clone())
         .collect::<Vec<_>>();
+    let (peer_title, peer_thread, peer_role, peer_agent) = if kind == ItemKind::Peer {
+        agent_origin.unwrap_or_default()
+    } else {
+        (String::new(), String::new(), String::new(), String::new())
+    };
     ChatItem {
         id: message.id.to_string().into(),
         kind,
@@ -116,6 +163,10 @@ pub(super) fn chat_item(message: &Message) -> ChatItem {
         title: title.into(),
         status: status.into(),
         meta: "".into(),
+        peer_title: peer_title.into(),
+        peer_thread: peer_thread.into(),
+        peer_role: peer_role.into(),
+        peer_agent: peer_agent.into(),
         thinking_expanded: false,
         thinking_overridden: false,
         tool_expanded: false,
@@ -239,6 +290,7 @@ pub(super) fn visible_segments(item: &ChatItem, options: &SegmentOptions) -> Vec
             }
             segments
         }
+        ItemKind::Peer => vec![segment(item.text.to_string())],
         _ => vec![segment(item.text.to_string())],
     };
     segments
@@ -260,20 +312,20 @@ struct TranscriptExpansion {
 
 #[derive(Default)]
 struct TranscriptCache {
-    entries: HashMap<MessageId, (u64, ChatItem)>,
-    segments: HashMap<(MessageId, SegmentOptions), (u64, Rc<Vec<VisibleSegment>>)>,
-    order: VecDeque<MessageId>,
+    entries: HashMap<(ThreadId, MessageId), (u64, ChatItem)>,
+    segments: HashMap<((ThreadId, MessageId), SegmentOptions), (u64, Rc<Vec<VisibleSegment>>)>,
+    order: VecDeque<(ThreadId, MessageId)>,
 }
 
 impl TranscriptCache {
-    fn get(&mut self, id: MessageId) -> Option<(u64, ChatItem)> {
+    fn get(&mut self, id: (ThreadId, MessageId)) -> Option<(u64, ChatItem)> {
         let item = self.entries.get(&id)?.clone();
         self.touch(id);
         Some(item)
     }
 
-    fn insert(&mut self, row: TranscriptRow, item: ChatItem) {
-        let id = row.id;
+    fn insert(&mut self, thread: ThreadId, row: TranscriptRow, item: ChatItem) {
+        let id = (thread, row.id);
         if self.entries.insert(id, (row.revision, item)).is_none() {
             self.order.push_back(id);
         } else {
@@ -284,17 +336,18 @@ impl TranscriptCache {
                 break;
             };
             self.entries.remove(&oldest);
+            self.segments.retain(|(cached, _), _| *cached != oldest);
         }
     }
 
-    fn remove(&mut self, id: MessageId) {
+    fn remove(&mut self, id: (ThreadId, MessageId)) {
         if self.entries.remove(&id).is_some() {
             self.order.retain(|candidate| *candidate != id);
             self.segments.retain(|(cached, _), _| *cached != id);
         }
     }
 
-    fn touch(&mut self, id: MessageId) {
+    fn touch(&mut self, id: (ThreadId, MessageId)) {
         if let Some(index) = self.order.iter().position(|candidate| *candidate == id) {
             self.order.remove(index);
         }
@@ -322,7 +375,7 @@ pub struct TranscriptModel {
     thread: RefCell<Option<ThreadId>>,
     rows: RefCell<Vec<TranscriptRow>>,
     cache: RefCell<TranscriptCache>,
-    expansions: RefCell<HashMap<MessageId, TranscriptExpansion>>,
+    expansions: RefCell<HashMap<(ThreadId, MessageId), TranscriptExpansion>>,
     #[cfg(test)]
     materializations: std::cell::Cell<u64>,
 }
@@ -360,7 +413,6 @@ impl TranscriptModel {
     pub(super) fn reconcile(&self, controller: &Controller, thread: Option<ThreadId>) {
         if *self.thread.borrow() != thread {
             *self.thread.borrow_mut() = thread;
-            self.cache.borrow_mut().clear();
             let rows = thread.map_or_else(Vec::new, |id| Self::indexed_rows(controller, id));
             *self.rows.borrow_mut() = rows;
             self.notify.reset();
@@ -370,10 +422,10 @@ impl TranscriptModel {
             return;
         };
         let next = Self::indexed_rows(controller, thread);
-        self.reconcile_rows(next);
+        self.reconcile_rows(thread, next);
     }
 
-    fn reconcile_rows(&self, next: Vec<TranscriptRow>) {
+    fn reconcile_rows(&self, thread: ThreadId, next: Vec<TranscriptRow>) {
         let current = {
             let mut rows = self.rows.borrow_mut();
             if *rows == next {
@@ -428,7 +480,7 @@ impl TranscriptModel {
                 start -= 1;
             }
             for row in &current[start..end] {
-                self.cache.borrow_mut().remove(row.id);
+                self.cache.borrow_mut().remove((thread, row.id));
             }
             self.rows.borrow_mut().drain(start..end);
             self.notify.row_removed(start, end - start);
@@ -478,7 +530,7 @@ impl TranscriptModel {
         options: SegmentOptions,
     ) -> Option<Rc<Vec<VisibleSegment>>> {
         let entry = *self.rows.borrow().get(row)?;
-        let key = (entry.id, options);
+        let key = (((*self.thread.borrow())?, entry.id), options);
         if let Some((revision, segments)) = self.cache.borrow().segments.get(&key)
             && *revision == entry.revision
         {
@@ -499,6 +551,8 @@ impl TranscriptModel {
         let Some(id) = self.rows.borrow().get(row).map(|row| row.id) else {
             return false;
         };
+        let Some(thread) = *self.thread.borrow() else { return false };
+        let id = (thread, id);
         let mut expansions = self.expansions.borrow_mut();
         let expansion = expansions.entry(id).or_default();
         match kind {
@@ -536,7 +590,8 @@ impl Model for TranscriptModel {
 
     fn row_data(&self, row: usize) -> Option<Self::Data> {
         let entry = *self.rows.borrow().get(row)?;
-        let cached = self.cache.borrow_mut().get(entry.id);
+        let thread = (*self.thread.borrow())?;
+        let cached = self.cache.borrow_mut().get((thread, entry.id));
         if let Some((revision, item)) = &cached
             && *revision == entry.revision
         {
@@ -544,7 +599,6 @@ impl Model for TranscriptModel {
         }
         let controller = self.controller.upgrade()?;
         let controller = controller.try_borrow().ok()?;
-        let thread = (*self.thread.borrow())?;
         let messages = &controller.thread(thread)?.messages;
         // A notification can read rows while an insertion or removal is being
         // reconciled. The UI index and the domain indices may briefly differ.
@@ -562,7 +616,7 @@ impl Model for TranscriptModel {
         }
         #[cfg(test)]
         self.materializations.set(self.materializations.get() + 1);
-        if let Some(expansion) = self.expansions.borrow().get(&entry.id).copied() {
+        if let Some(expansion) = self.expansions.borrow().get(&(thread, entry.id)).copied() {
             if let Some(value) = expansion.thinking {
                 item.thinking_expanded = value;
                 item.thinking_overridden = true;
@@ -572,7 +626,7 @@ impl Model for TranscriptModel {
                 item.tool_overridden = true;
             }
         }
-        self.cache.borrow_mut().insert(entry, item.clone());
+        self.cache.borrow_mut().insert(thread, entry, item.clone());
         Some(item)
     }
 

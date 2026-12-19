@@ -1,6 +1,7 @@
 //! Thread selection, bindings, titles, and forks.
 
 use super::*;
+use crate::api::approvals::LiveSessionState;
 
 impl Controller {
     /// A display state that combines the turn status with the live connection.
@@ -25,11 +26,9 @@ impl Controller {
                         RuntimeState::Alive => {}
                     }
                 }
-                if thread
-                    .completed_turns
-                    .last()
-                    .is_some_and(|turn| turn.outcome == TurnOutcome::Failed)
-                {
+                if thread.completed_turns.last().is_some_and(|turn| {
+                    turn.outcome == TurnOutcome::Failed && thread.recovered_turn != Some(turn.id)
+                }) {
                     "failed"
                 } else {
                     "idle"
@@ -52,9 +51,50 @@ impl Controller {
         self.parent_grants = Some(grants);
     }
 
+    /// Attaches the approval store. A reopened chat first settles deletions
+    /// whose chat commit was durable before their grants were invalidated. A
+    /// failure stays blocked until the next deletion retries it.
     pub(crate) fn set_approval_store(&mut self, approvals: crate::api::approvals::ApprovalStore) {
         self.approval_store = Some(approvals);
+        if self.store.is_some() {
+            let _ = self.settle_pending_deletions();
+        }
+        let _ = self.settle_session_identities();
         self.refresh_approval_pins();
+    }
+
+    /// The chat's effective session for a live-session target.
+    pub(crate) fn live_session_state(&self, thread: ThreadId) -> LiveSessionState {
+        match self.chat.thread(thread) {
+            None => LiveSessionState::Absent,
+            Some(thread) => thread
+                .session_identity()
+                .map_or(LiveSessionState::Unbound, LiveSessionState::Bound),
+        }
+    }
+
+    /// Ends live-session grants whose captured session the chat no longer
+    /// holds. Runs after controller updates and before each API call, so the
+    /// owner sees the audit before any retry. A session change is written to
+    /// the chat before any grant ends, so a restart never finds an audited
+    /// invalidation for a session the chat still holds. If that write fails,
+    /// the affected grants are fenced and the next call reports `store_error`.
+    pub(crate) fn settle_session_identities(&mut self) -> Result<(), String> {
+        let Some(approvals) = self.approval_store.clone() else {
+            return Ok(());
+        };
+        if self.startup_error.is_some() {
+            return Ok(());
+        }
+        if approvals.session_change_pending(|thread| self.live_session_state(thread)) {
+            if let Err(error) = self.persist_now() {
+                approvals.fence_session_changes(|thread| self.live_session_state(thread));
+                return Err(error);
+            }
+        }
+        approvals
+            .settle_live_sessions(|thread| self.live_session_state(thread))
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn mark_agent_created(&mut self, id: ThreadId) {
@@ -321,6 +361,7 @@ impl Controller {
         let agent = thread.agent;
         let workspace = thread.workspace.clone();
         let active = thread.active_segment;
+        let mut created = false;
         let segment = if let Some(segment) = active {
             if self
                 .workers
@@ -334,10 +375,11 @@ impl Controller {
                 return Ok(());
             }
             if let Some(thread) = self.chat.thread_mut(id) {
-                thread.unbind_session(segment);
+                thread.set_session_replacement(segment, true);
             }
             segment
         } else {
+            created = true;
             let ChatState { threads, ids, .. } = &mut self.chat;
             let thread = threads
                 .iter_mut()
@@ -355,10 +397,14 @@ impl Controller {
             .map_or(1, |segment| segment.generation);
         if let Err(error) = self.launch_worker(segment, agent, workspace, generation, None, None) {
             if let Some(thread) = self.chat.thread_mut(id) {
-                if thread.active_segment == Some(segment) {
-                    thread.active_segment = None;
+                if created {
+                    if thread.active_segment == Some(segment) {
+                        thread.active_segment = None;
+                    }
+                    thread.discard_segment(segment);
+                } else {
+                    thread.set_session_replacement(segment, false);
                 }
-                thread.discard_segment(segment);
             }
             self.stop_worker(segment);
             return Err(error);
@@ -417,6 +463,9 @@ impl Controller {
             .thread(id)
             .and_then(|thread| thread.segment(segment))
             .map_or(1, |segment| segment.generation);
+        if let Some(thread) = self.chat.thread_mut(id) {
+            thread.set_session_replacement(segment, false);
+        }
         self.launch_worker(
             segment,
             agent,
@@ -562,39 +611,129 @@ impl Controller {
 
     /// Deletes a thread locally, stops its workers and drops its permissions.
     pub fn delete(&mut self, id: ThreadId) -> bool {
-        if self.chat.thread(id).is_none() {
-            return false;
-        }
-        if self
-            .approval_store
-            .as_ref()
-            .is_some_and(|approvals| approvals.invalidate_target(id).is_err())
-        {
-            return false;
-        }
-        let selected = self.chat.selection == Some(id);
-        let Some(removed) = self.chat.remove_thread(id) else {
-            return false;
+        self.delete_checked(id).unwrap_or(false)
+    }
+
+    /// Deletes a thread and its child chats. Queued peer drops and the removal
+    /// are committed before workers stop. A store failure restores the chat and
+    /// the grants staged for it.
+    pub(crate) fn delete_checked(&mut self, id: ThreadId) -> Result<bool, String> {
+        Ok(matches!(
+            self.delete_recoverable(id, DeleteCut::Run)?,
+            DeleteOutcome::Removed
+        ))
+    }
+
+    /// Settles chat deletions whose grants are not yet invalidated. The chat is
+    /// authoritative only when it was loaded without a startup error.
+    pub(super) fn settle_pending_deletions(&self) -> Result<(), String> {
+        let Some(approvals) = &self.approval_store else {
+            return Ok(());
         };
-        if selected && let Some(child) = &removed.subagent {
-            self.chat.select(child.parent);
+        if self.startup_error.is_some() {
+            return Ok(());
         }
+        approvals
+            .settle_pending_deletions(|target| {
+                self.chat
+                    .threads
+                    .iter()
+                    .any(|thread| thread.id.get().to_string() == target)
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    /// Commit order for a deletion: prepare any approval record, commit the chat
+    /// removal before side effects, then settle the grants. A crash after each
+    /// step is recovered by `settle_pending_deletions` when the store is reopened.
+    pub(super) fn delete_recoverable(
+        &mut self,
+        id: ThreadId,
+        cut: DeleteCut,
+    ) -> Result<DeleteOutcome, String> {
+        #[cfg(not(test))]
+        let _ = cut;
+        self.settle_pending_deletions()?;
+        if self.chat.thread(id).is_none() {
+            return Ok(DeleteOutcome::Absent);
+        }
+        let subtree = self.deletion_subtree(id);
+        let approvals = self.approval_store.clone();
+        let grants = approvals
+            .as_ref()
+            .is_some_and(|approvals| approvals.has_active_target_grants(&subtree));
+        let pending = match &approvals {
+            Some(approvals) if grants => Some(
+                approvals
+                    .prepare_target_deletion(&subtree)
+                    .map_err(|error| error.to_string())?,
+            ),
+            _ => None,
+        };
+        #[cfg(test)]
+        if cut == DeleteCut::AfterPrepare {
+            return Ok(DeleteOutcome::Interrupted);
+        }
+        let saved = self.chat.clone();
+        for thread in &subtree {
+            self.drop_undelivered_peer_entries(*thread, "deleted", false, None);
+        }
+        let mut removed = Vec::with_capacity(subtree.len());
+        for thread in subtree {
+            let selected = self.chat.selection == Some(thread);
+            let Some(thread_removed) = self.chat.remove_thread(thread) else {
+                continue;
+            };
+            if selected && let Some(child) = &thread_removed.subagent {
+                self.chat.select(child.parent);
+            }
+            removed.push((thread, thread_removed));
+        }
+        if let Err(error) = self.commit_or_restore(saved) {
+            return Err(cancel_pending_deletion(approvals.as_ref(), pending, error));
+        }
+        #[cfg(test)]
+        if cut == DeleteCut::AfterChatCommit {
+            return Ok(DeleteOutcome::Interrupted);
+        }
+        for (id, removed) in removed {
+            self.release_deleted_thread(id, removed);
+        }
+        if let Some(selected) = self.chat.selection {
+            self.refresh_diff(selected);
+        }
+        self.touch();
+        self.settle_pending_deletions()?;
+        Ok(DeleteOutcome::Removed)
+    }
+
+    /// The thread and its child chats, breadth first.
+    fn deletion_subtree(&self, id: ThreadId) -> Vec<ThreadId> {
+        let mut subtree = vec![id];
+        let mut next = 0;
+        while next < subtree.len() {
+            let parent = subtree[next];
+            subtree.extend(
+                self.chat
+                    .threads
+                    .iter()
+                    .filter(|thread| {
+                        thread
+                            .subagent
+                            .as_ref()
+                            .is_some_and(|child| child.parent == parent)
+                    })
+                    .map(|thread| thread.id),
+            );
+            next += 1;
+        }
+        subtree
+    }
+
+    /// Tears down runtime state for a thread already removed from the chat.
+    fn release_deleted_thread(&mut self, id: ThreadId, removed: crate::domain::Thread) {
         if let Some(grants) = &self.parent_grants {
             grants.remove(id);
-        }
-        let children = self
-            .threads()
-            .iter()
-            .filter(|thread| {
-                thread
-                    .subagent
-                    .as_ref()
-                    .is_some_and(|child| child.parent == id)
-            })
-            .map(|thread| thread.id)
-            .collect::<Vec<_>>();
-        for child in children {
-            self.delete(child);
         }
         for segment in &removed.segments {
             if let Some(worker) = self.workers.remove(&segment.id) {
@@ -606,6 +745,7 @@ impl Controller {
         self.pending_cli.remove(&id);
         self.stop_issuers.remove(&id);
         self.cli_errors.remove(&id);
+        self.connection_notices.remove(&id);
         if let Some(file) = removed.handoff.and_then(|handoff| handoff.file) {
             handoff::remove(&file);
         }
@@ -618,10 +758,40 @@ impl Controller {
         self.diffs.remove(&id);
         self.diff_requests.remove(&id);
         self.transcript_revisions.remove(&id);
-        if let Some(selected) = self.chat.selection {
-            self.refresh_diff(selected);
-        }
-        self.touch();
-        true
+    }
+}
+
+/// Where a deletion stops. Production always runs to completion. Tests stop at
+/// a commit boundary and reopen the persisted files, as a crash would leave them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeleteCut {
+    Run,
+    #[cfg(test)]
+    AfterPrepare,
+    #[cfg(test)]
+    AfterChatCommit,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DeleteOutcome {
+    Absent,
+    Removed,
+    #[cfg(test)]
+    Interrupted,
+}
+
+/// Removes the record for a deletion whose chat commit failed. A failure here is
+/// reported with the chat error, and the record is reconciled on reopen.
+fn cancel_pending_deletion(
+    approvals: Option<&crate::api::approvals::ApprovalStore>,
+    pending: Option<Vec<String>>,
+    error: String,
+) -> String {
+    match (approvals, pending) {
+        (Some(approvals), Some(targets)) => match approvals.cancel_target_deletion(&targets) {
+            Ok(()) => error,
+            Err(restore) => format!("{error}; approval state could not be restored: {restore}"),
+        },
+        _ => error,
     }
 }

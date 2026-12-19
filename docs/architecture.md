@@ -25,12 +25,14 @@ flowchart LR
 | `src/shell_env.rs` | One-time login-shell PATH import for desktop and host launches. |
 | `src/markdown.rs` | CommonMark block parsing and normalization for styled chat paragraphs, headings, tables, quotes, lists and code blocks. |
 | `src/managed/` | Pinned ACP distribution catalog, bounded verified downloads, staged installation, rollback and persisted managed selection. |
+| `src/skills.rs`, `src/ui/skills.rs` | Profile-owned validated skills, Settings editing, API/CLI CRUD and enabled-only agent metadata; bodies expand explicitly through `skills.show` / `skill show NAME`. |
 | `src/voice/`, `src/ui/voice.rs` | Voice provider settings, pinned GGML model downloads, microphone capture, local and API transcription workers, and the composer microphone. |
 | `src/store/` | Versioned local application state, atomic writes and restoration. ACP session IDs are scoped to agent identity and workspace. |
 | `src/git_diff.rs` | Read-only Git status and diff projection for an explicit workspace. |
 | `src/git_panel.rs`, `src/ui/git_panel.rs` | Repository status, history and explicit desktop Git actions. Workers keep Git I/O off the UI thread, and the bridge scopes results to the selected workspace. |
 | `src/ui_scale.rs` | Platform window scaling. The settings store owns the persisted scale value. |
-| `src/ui/terminal.rs`, `ui/terminal.slint` | Alpha-only terminal tab: `alacritty_terminal` grid and pty, damaged rows rebuilt as Slint text runs and rectangles, key, pointer and mouse-report translation, one shell per workspace. |
+| `src/ui/terminal.rs`, `ui/terminal.slint` | Terminal tab: `alacritty_terminal` grid and pty, damaged rows rebuilt as Slint text runs and rectangles, key, pointer and mouse-report translation, one shell per workspace. |
+| `src/scripts.rs`, `src/ui/scripts.rs`, `ui/scripts.slint` | Versioned global and exact-folder script stores, chat Manage/Run surfaces, and verbatim delivery to the desktop workspace terminal. |
 
 Module boundaries follow responsibility. Keep leaf helpers in their owning block and compose use cases in the controller.
 
@@ -66,9 +68,40 @@ A child thread carries `Subagent { parent, model, effort, stopped_by }`. `stoppe
 
 Stopping a parent cancels only its current turn. Its children keep running, and their coalesced host notices stay in the parent's paused queue until an explicit send resumes dispatch. An agent stop does not notify the owner that issued it. `subagents wait` blocks inside the parent's turn instead and returns as soon as the child stops.
 
+## Peer send
+
+Chat callers send through `threads.send`; the host applies #17 workspace authority and the exact `threads.send` approval before it looks up or queues the recipient. A pending attempt stores no message text, and approval grants send authority only, never transcript access. Accepted messages keep host-snapshotted origin and a sender receipt; a busy recipient receives the message in its normal FIFO queue, while Stop and delete settle queued receipts as dropped and add transcript-only notices that never schedule turns.
+
+```mermaid
+sequenceDiagram
+    participant A as Sender chat
+    participant H as Host authority and queue
+    participant O as Owner
+    participant B as Recipient chat
+    A->>H: threads.send(thread, text)
+    alt Exact grant or in-scope policy allows
+        H->>B: Start or queue peer prompt
+        H-->>A: started/queued receipt
+    else Approval required
+        H-->>A: permission_request_pending(request_id)
+        O->>H: approve exact threads.send target and thread scope
+        A->>H: Explicit retry with same target and text
+        H->>B: Start or queue peer prompt
+        H-->>A: started/queued receipt
+    end
+```
+
 ## Chat authority
 
-The API credential is bound to its chat, including subchats. A chat may act on itself and canonical strict workspace descendants; only a top-level chat also gets same-directory access to subchats. Parent links grant no authority. Agent-created chats receive workspace rules for their own chat type without inheriting the creating chat's approvals or authority. Create and move approvals bind `workspace:<canonical absolute path>` into the exact capability, target, requester, and scope. In-scope access still checks the profile allowlist, and actions beyond metadata, messaging, stopping, session options, and status reads require approval. Transcript, terminal, and owner gates remain separate.
+The host binds CLI and MCP calls to the requesting chat. Chat scope covers its own workspace and canonical strict descendants. Top-level chats also have same-directory access to subchats. Chat rules can require approval or block individual operations. Create and move approvals bind the canonical workspace and exact operation to the requesting chat. A verified independent local connection gets a separate non-owner identity.
+
+```mermaid
+flowchart LR
+    Chat[Chat CLI or MCP] -->|Chat credential| Host
+    Local[Independent CLI or MCP] -->|OS peer identity| Host
+    Host --> Access[Scope, chat rules and exact approvals]
+    Presets[Profile preset file] -->|Apply copies rules| Access
+```
 
 ## Discovery and transcript disclosure
 
@@ -93,7 +126,17 @@ sequenceDiagram
     end
 ```
 
-Requests, grants, and audit events persist in the profile's `approvals.json` across restarts. Deleting a target thread invalidates its active grants, so a later read requires a fresh request.
+Requests, grants, and audit events persist in the profile's `approvals.json` across restarts. Deleting a target thread invalidates its active grants, so a later read requires a fresh request. Deletion commits the chat removal first and invalidates the grants after it. The diagram shows where a storage error leaves state.
+
+```mermaid
+flowchart TD
+    Prepare[Record pending deletion] -->|storage error| Early[store_error: chat, queue, receipts and approvals unchanged]
+    Prepare --> Commit[Commit chat removal with dropped receipts]
+    Commit -->|storage error| Restored[store_error: chat restored, pending record cancelled]
+    Commit --> Finalize[Invalidate target grants once, clear pending record]
+    Finalize -->|storage error| Late[store_error: chat absent, exact grants blocked until finalization succeeds]
+    Finalize --> Removed[Deleted]
+```
 
 ## Voice input
 
@@ -125,7 +168,7 @@ Use the adapter's advertised list, load, resume, fork, configuration, commands, 
 
 ## Build channels
 
-The `alpha` Cargo feature builds the alpha channel (`./install.sh --alpha`, desktop name "Akerflux Alpha"). It is the same binary layout and profile as stable, so the installs replace each other. `src/ui.rs` reads `cfg!(feature = "alpha")` once at startup and sets the Slint properties `channel` (window title) and `terminal-enabled`. Alpha-only UI is gated on these properties, not on separate Slint files. Stable maps a persisted alpha-only state, such as `right_tab == 2`, to a stable value at load. The Slint default of `terminal-enabled` is `true`, so tests cover the alpha UI.
+The right tabs persist as 0 Agent, 1 Git, 2 File Diff, 3 Terminal. When loading an older store without `right_tab_version`, the terminal index 2 migrates to 3 and the old Git Manager switch is ignored. The `alpha` Cargo feature and the installer flag are compatibility aliases.
 
 [ACP v1](https://agentclientprotocol.com/protocol/v1/overview) · [OpenCode ACP](https://opencode.ai/docs/cli/acp/) · [Codex adapter](https://github.com/agentclientprotocol/codex-acp) · [Claude Code adapter](https://github.com/agentclientprotocol/claude-agent-acp)
 

@@ -1,32 +1,40 @@
 import { Theme, Settings, Queued } from "theme.slint";
-import { Icon, IconButton, Button, SingleLineInput } from "widgets.slint";
+import { Badge, Icon, IconButton, Button, SingleLineInput } from "widgets.slint";
+import { AgentColors } from "sidebar.slint";
 
 export component QueueRow inherits Rectangle {
     in property <Queued> entry;
     in property <int> position;
     in property <bool> editing;
+    callback steer;
     callback send-now;
     callback edit-start;
     callback edit-cancel;
     callback edit(string);
     callback cancel;
 
-    height: 34px;
+    height: root.entry.steer-error == "" ? 34px : 52px;
+    property <bool> locked: root.entry.steering;
     min-width: 0px;
     border-radius: 6px;
     background: ta.has-hover ? Theme.hover : transparent;
+    property <bool> sender: root.entry.peer || root.entry.peer-title != "";
+    property <string> sender-label: root.entry.peer-title != ""
+        ? root.entry.peer-title + (root.entry.peer-thread != "" ? " " + root.entry.peer-thread : "")
+        : root.entry.peer-thread != "" ? "Peer " + root.entry.peer-thread : "Peer message";
+    property <color> sender-tint: AgentColors.of(root.entry.peer-agent);
 
     ta := TouchArea { }
 
     // Keep the editor usable when the queue model resets for an unrelated row.
     init => {
-        if root.editing {
+        if root.editing && !root.entry.peer {
             row-input.focus();
             row-input.select-all();
         }
     }
     changed editing => {
-        if root.editing {
+        if root.editing && !root.entry.peer {
             row-input.focus();
             row-input.select-all();
         }
@@ -44,23 +52,39 @@ export component QueueRow inherits Rectangle {
             vertical-alignment: center;
             width: 12px;
         }
+        if root.sender: sender-badge := Badge {
+            text: root.sender-label;
+            fg: root.sender-tint;
+            bg: root.sender-tint.with-alpha(14%);
+        }
         Rectangle {
             min-width: 0px;
             preferred-width: 0px;
             horizontal-stretch: 1;
             clip: true;
-            if !root.editing: queue-preview := Text {
-                text: root.entry.preview;
-                width: parent.width;
-                height: parent.height;
-                font-size: Theme.font-size-lg;
-                color: Theme.text;
-                vertical-alignment: center;
-                overflow: elide;
+            if !root.editing: VerticalLayout {
+                spacing: 1px;
+                alignment: center;
+                queue-preview := Text {
+                    text: root.entry.steering ? "Steering…" : root.entry.preview;
+                    height: 18px;
+                    font-size: Theme.font-size-lg;
+                    color: root.entry.steering ? Theme.muted : Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.entry.steer-error != "": Text {
+                    text: root.entry.steer-error;
+                    height: 12px;
+                    font-size: Theme.font-size-xs;
+                    color: Theme.danger;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
             }
             row-input := SingleLineInput {
-                visible: root.editing;
-                enabled: root.editing;
+                visible: root.editing && !root.entry.peer;
+                enabled: root.editing && !root.entry.peer && !root.locked;
                 y: (parent.height - self.height) / 2;
                 width: parent.width;
                 height: 24px;
@@ -79,16 +103,28 @@ export component QueueRow inherits Rectangle {
                 }
             }
         }
-        HorizontalLayout {
+        if !root.entry.peer: HorizontalLayout {
             height: 24px;
             width: self.preferred-width;
             spacing: 8px;
+            if root.entry.can-steer || root.entry.steering: steer-button := Button {
+                height: 24px;
+                subtle: true;
+                text: root.entry.steering ? "Steering…" : "Steer";
+                enabled: root.entry.can-steer && !root.entry.steering;
+                accessible-role: button;
+                accessible-label: root.entry.steering ? "Steering…" : "Steer";
+                Tooltip { text: @markdown("Steer the running turn"); }
+                font-size: Theme.font-size-sm;
+                clicked => { root.steer(); }
+            }
             send-now-button := Button {
                 height: 24px;
                 subtle: true;
                 has-icon: true;
                 icon: @image-url("icons/send.svg");
                 text: root.width < 230px ? "" : "Send now";
+                enabled: !root.locked;
                 accessible-role: button;
                 accessible-label: "Send now";
                 Tooltip { text: @markdown("Send now"); }
@@ -99,6 +135,7 @@ export component QueueRow inherits Rectangle {
                 size: 24px;
                 icon-size: 13px;
                 icon: @image-url("icons/pencil.svg");
+                enabled: !root.locked;
                 accessible-role: button;
                 accessible-label: "Edit queued message";
                 clicked => { root.edit-start(); row-input.focus(); row-input.select-all(); }
@@ -107,6 +144,7 @@ export component QueueRow inherits Rectangle {
                 size: 24px;
                 icon-size: 13px;
                 icon: @image-url("icons/close.svg");
+                enabled: !root.locked;
                 accessible-role: button;
                 accessible-label: "Remove queued message";
                 clicked => { root.cancel(); }

@@ -6,11 +6,16 @@
 //! overwriting it.
 
 mod settings;
+mod permission_presets;
 
+pub use permission_presets::{PermissionPreset, PermissionPresets, PermissionRule, PermissionRules};
+pub(crate) use permission_presets::{FILE_NAME as PERMISSION_PRESETS_FILE, validate_rules};
+
+pub use crate::skills::{Skill, SkillError, SkillsSettings, normalize_skill_name};
 pub use settings::{
     AgentSetting, AgentSettings, DEFAULT_MAX_SUBAGENTS, MAX_MAX_SUBAGENTS, MAX_SCALE_PERCENT,
-    MIN_MAX_SUBAGENTS, MIN_SCALE_PERCENT, PolicySettings, ThreadGroupBy, ThreadListSettings,
-    ThreadSortBy, UiSettings,
+    MIN_MAX_SUBAGENTS, MIN_SCALE_PERCENT, PeerSendPolicy, PolicySettings, ThreadGroupBy,
+    ThreadListSettings, ThreadSortBy, UiSettings,
 };
 
 use crate::domain::{ChatState, IdGenerator, Thread, ThreadId};
@@ -22,6 +27,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 pub const CURRENT_VERSION: u32 = 1;
 pub const STORE_FILE_NAME: &str = "state.json";
@@ -44,6 +50,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub policy: PolicySettings,
     #[serde(default)]
+    pub skills: SkillsSettings,
+    #[serde(default)]
     pub ui: UiSettings,
 }
 
@@ -59,6 +67,7 @@ impl PersistedState {
             managed: ManagedSettings::default(),
             voice: VoiceSettings::default(),
             policy: PolicySettings::default(),
+            skills: SkillsSettings::default(),
             ui,
         }
     }
@@ -84,6 +93,7 @@ impl PersistedState {
             managed,
             voice: VoiceSettings::default(),
             policy: PolicySettings::default(),
+            skills: SkillsSettings::default(),
             ui,
         }
     }
@@ -131,6 +141,7 @@ impl PersistedState {
         self.managed.validate()?;
         self.voice.validate()?;
         self.policy.validate()?;
+        self.skills.validate()?;
         self.ui.validate()
     }
 }
@@ -191,6 +202,16 @@ impl std::error::Error for StoreError {}
 pub struct Store {
     path: PathBuf,
     legacy_scale: Option<PathBuf>,
+    profile: Option<PathBuf>,
+    settings_path: Option<PathBuf>,
+    settings_saved: Arc<Mutex<Option<PortableSettings>>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+struct PortableSettings {
+    version: u32,
+    ui: UiSettings,
+    policy: PolicySettings,
 }
 
 impl Store {
@@ -200,7 +221,13 @@ impl Store {
         let legacy_scale = path
             .parent()
             .map(|directory| directory.join(LEGACY_SCALE_FILE_NAME));
-        Self { path, legacy_scale }
+        Self {
+            path,
+            legacy_scale,
+            profile: None,
+            settings_path: None,
+            settings_saved: Arc::default(),
+        }
     }
 
     /// Overrides where the prototype's scale value is read from.
@@ -210,16 +237,29 @@ impl Store {
         self
     }
 
-    /// `$XDG_CONFIG_HOME/akerflux/state.json` on Linux, `%APPDATA%` on Windows
-    /// and Application Support on macOS.
+    pub(crate) fn with_profile(mut self, profile: PathBuf, settings_path: PathBuf) -> Self {
+        self.profile = Some(profile);
+        self.settings_path = Some(settings_path);
+        self
+    }
+
+    #[must_use]
+    pub fn profile_dir(&self) -> Option<&Path> {
+        self.profile.as_deref().or_else(|| self.path.parent())
+    }
+
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
+        crate::api::Profile::default_profile().ok().map(|profile| profile.store_path())
+    }
+
+    pub(crate) fn legacy_default_path() -> Option<PathBuf> {
         config_directory().map(|directory| directory.join("akerflux").join(STORE_FILE_NAME))
     }
 
     #[must_use]
     pub fn open_default() -> Option<Self> {
-        Self::default_path().map(Self::new)
+        crate::api::Profile::default_profile().ok().map(|profile| profile.store())
     }
 
     #[must_use]
@@ -231,6 +271,25 @@ impl Store {
     /// legacy scale migrated in. Loaded in-flight turns are interrupted and
     /// dispatch is paused, so opening a store never sends a prompt.
     pub fn load(&self) -> Result<PersistedState, StoreError> {
+        let mut state = self.load_local()?;
+        self.apply_portable_settings(&mut state)?;
+        Ok(state)
+    }
+
+    fn apply_portable_settings(&self, state: &mut PersistedState) -> Result<(), StoreError> {
+        let Some(path) = &self.settings_path else { return Ok(()) };
+        let Some(settings) = read_portable_settings(path)? else { return Ok(()) };
+        if let Ok(mut saved) = self.settings_saved.lock() {
+            *saved = Some(settings.clone());
+        }
+        let collapsed_groups = std::mem::take(&mut state.ui.collapsed_thread_groups);
+        state.ui = settings.ui;
+        state.ui.collapsed_thread_groups = collapsed_groups;
+        state.policy = settings.policy;
+        Ok(())
+    }
+
+    fn load_local(&self) -> Result<PersistedState, StoreError> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -280,6 +339,7 @@ impl Store {
             managed,
             voice,
             policy,
+            skills,
             ui,
             ..
         } = state;
@@ -294,6 +354,7 @@ impl Store {
             managed,
             voice,
             policy,
+            skills,
             ui,
         })
     }
@@ -302,8 +363,11 @@ impl Store {
     /// start fresh while surfacing the problem instead of overwriting it.
     #[must_use]
     pub fn load_recovering(&self) -> (PersistedState, Option<StoreError>) {
-        match self.load() {
-            Ok(state) => (state, None),
+        match self.load_local() {
+            Ok(mut state) => {
+                let error = self.apply_portable_settings(&mut state).err();
+                (state, error)
+            }
             Err(error) => (self.empty_state(), Some(error)),
         }
     }
@@ -324,44 +388,23 @@ impl Store {
             path: self.path.clone(),
             message,
         })?;
-        let Some(directory) = self.path.parent() else {
-            return Err(StoreError::Io {
-                path: self.path.clone(),
-                message: "store path has no parent directory".into(),
-            });
-        };
-        fs::create_dir_all(directory).map_err(|error| StoreError::Io {
-            path: self.path.clone(),
-            message: error.to_string(),
-        })?;
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(directory).map_err(|error| StoreError::Io {
-                path: self.path.clone(),
-                message: error.to_string(),
-            })?;
-        serde_json::to_writer_pretty(&mut temporary, state).map_err(|error| StoreError::Io {
-            path: self.path.clone(),
-            message: error.to_string(),
-        })?;
-        temporary.write_all(b"\n").map_err(|error| StoreError::Io {
-            path: self.path.clone(),
-            message: error.to_string(),
-        })?;
-        temporary
-            .as_file()
-            .sync_all()
-            .map_err(|error| StoreError::Io {
-                path: self.path.clone(),
-                message: error.to_string(),
-            })?;
-        temporary
-            .persist(&self.path)
-            .map_err(|error| StoreError::Io {
-                path: self.path.clone(),
-                message: error.error.to_string(),
-            })?;
-        sync_directory(directory);
-        Ok(())
+        if let Some(path) = &self.settings_path {
+            let mut ui = state.ui.clone();
+            ui.collapsed_thread_groups.clear();
+            let settings = PortableSettings {
+                version: CURRENT_VERSION,
+                ui,
+                policy: state.policy.clone(),
+            };
+            let mut saved = self.settings_saved.lock().unwrap_or_else(|error| error.into_inner());
+            if saved.as_ref() != Some(&settings) {
+                if read_portable_settings(path)?.as_ref() != Some(&settings) {
+                    write_json(path, &settings)?;
+                }
+                *saved = Some(settings);
+            }
+        }
+        write_json(&self.path, state)
     }
 
     fn legacy_scale(&self) -> Option<i32> {
@@ -370,6 +413,39 @@ impl Store {
         let percent = value.trim().parse::<i32>().ok()?;
         UiSettings::valid_scale(percent).then_some(percent)
     }
+}
+
+fn read_portable_settings(path: &Path) -> Result<Option<PortableSettings>, StoreError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StoreError::Io { path: path.into(), message: error.to_string() }),
+    };
+    let invalid = |message| StoreError::Invalid { path: path.into(), message };
+    let settings: PortableSettings = serde_json::from_slice(&bytes)
+        .map_err(|error| invalid(error.to_string()))?;
+    if settings.version != CURRENT_VERSION {
+        return Err(StoreError::UnsupportedVersion {
+            path: path.into(), version: settings.version.into(), supported: CURRENT_VERSION,
+        });
+    }
+    settings.ui.validate().map_err(invalid)?;
+    settings.policy.validate().map_err(invalid)?;
+    Ok(Some(settings))
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<(), StoreError> {
+    let io_error = |message| StoreError::Io { path: path.into(), message };
+    let directory = path.parent().ok_or_else(|| io_error("file has no parent directory".into()))?;
+    fs::create_dir_all(directory).map_err(|error| io_error(error.to_string()))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)
+        .map_err(|error| io_error(error.to_string()))?;
+    serde_json::to_writer_pretty(&mut temporary, value).map_err(|error| io_error(error.to_string()))?;
+    temporary.write_all(b"\n").map_err(|error| io_error(error.to_string()))?;
+    temporary.as_file().sync_all().map_err(|error| io_error(error.to_string()))?;
+    temporary.persist(path).map_err(|error| io_error(error.error.to_string()))?;
+    sync_directory(directory);
+    Ok(())
 }
 
 fn config_directory() -> Option<PathBuf> {

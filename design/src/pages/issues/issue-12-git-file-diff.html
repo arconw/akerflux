@@ -5,10 +5,11 @@
   <h2>What changes</h2>
   <table class="table">
     <tr><th>Element</th><th>Now</th><th>Proposed</th><th>Source</th></tr>
-    <tr><td>Right pane tabs</td><td>Agent, then Git or File Diff depending on the setting, then Terminal</td><td>Agent, Git, File Diff, Terminal (alpha)</td><td class="source">ui/app.slint:467–471</td></tr>
+    <tr><td>Right pane tabs</td><td>Agent, then Git or File Diff depending on the setting, then Terminal</td><td>Agent, Git, File Diff, Terminal</td><td class="source">ui/app.slint</td></tr>
     <tr><td>Git Manager switch</td><td>Settings → General → Git</td><td>Removed. Old stored value is loaded and ignored.</td><td class="source">ui/settings.slint:227</td></tr>
     <tr><td>File row checkbox</td><td>—</td><td>Left edge. Only toggles selection.</td><td class="source">ui/git.slint:104</td></tr>
-    <tr><td>File row click</td><td>Inline diff preview in the Git tab</td><td>Opens File Diff at the working-tree diff, scrolled to the file. Header clicks do nothing.</td><td class="source">ui/git.slint:104, 326</td></tr>
+    <tr><td>File row click</td><td>Inline diff preview in the Git tab</td><td>Opens File Diff at the selected working-tree file. The file stays in view when the background refresh finishes.</td><td class="source">src/ui/git_panel.rs, ui/diff.slint</td></tr>
+    <tr><td>Changes list height</td><td>The file list has a fixed height cap</td><td>Staged and unstaged files share one scroll area that fills the pane below the actions.</td><td class="source">ui/git.slint</td></tr>
     <tr><td>Selected row</td><td>—</td><td>Light tint, distinct from hover. Open row keeps the accent bar.</td><td class="source">new</td></tr>
     <tr><td>Stage All</td><td>Button in the CHANGES group header</td><td>Moves to the action bar, shown when unstaged changes exist</td><td class="source">ui/git.slint:189</td></tr>
     <tr><td>Action bar</td><td>—</td><td>Between the Changes | History tabs and STAGED CHANGES, right-aligned. Discard Selected, Discard All, Stage All or Unstage All, Stash changes. Overflow menu on narrow panes.</td><td class="source">new</td></tr>
@@ -21,7 +22,6 @@
 <div class="block">
   <h2>Right pane tabs</h2>
   <div class="specimen specimen--col">
-    <div class="specimen-title">Tabs as proposed, Terminal shown for the alpha build</div>
     <div class="segmented" style="display:inline-flex">
       <button type="button" class="is-active">Agent</button><button type="button">Git 110</button><button type="button">File Diff</button><button type="button">Terminal</button>
     </div>
@@ -32,7 +32,7 @@
 <div class="block">
   <h2>Git tab · Changes view · live mock</h2>
   <div class="specimen" style="display:block">
-    <div class="frame frame--open" data-git-mock style="max-width:440px">
+    <div class="frame frame--open" data-git-mock style="max-width:440px;height:340px;display:flex;flex-direction:column">
       <div class="git-tab-bar">
         <span class="segmented"><button type="button" class="is-active">Changes 110</button><button type="button">History</button></span>
       </div>
@@ -42,13 +42,15 @@
         <button class="btn" type="button">Stage All</button>
         <button class="btn btn--subtle" type="button">Stash changes</button>
       </div>
-      <div class="group-head"><span>STAGED CHANGES</span><span class="badge">0</span></div>
-      <div class="group-head"><span>CHANGES</span><span class="badge">5</span></div>
-      <div class="git-file" data-file="subagents.md"><span class="check" role="checkbox" aria-checked="false" aria-label="Select subagents.md"></span>{{icon:file}}<span class="git-file__name" data-open>subagents.md <span class="git-file__dir">.agents/skills/akerflux</span></span><span class="git-file__stat" style="color:var(--c-add-fg)">+2</span><span class="git-file__stat" style="color:var(--c-del-fg)">−1</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
-      <div class="git-file" data-file="AGENTS.md"><span class="check" role="checkbox" aria-checked="false" aria-label="Select AGENTS.md"></span>{{icon:file}}<span class="git-file__name" data-open>AGENTS.md</span><span class="git-file__stat" style="color:var(--c-add-fg)">+7</span><span class="git-file__stat" style="color:var(--c-del-fg)">−0</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
-      <div class="git-file is-open" data-file="Cargo.lock"><span class="check" role="checkbox" aria-checked="false" aria-label="Select Cargo.lock"></span>{{icon:file}}<span class="git-file__name" data-open>Cargo.lock</span><span class="git-file__stat" style="color:var(--c-del-fg)">−22</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
-      <div class="git-file" data-file="Cargo.toml"><span class="check" role="checkbox" aria-checked="false" aria-label="Select Cargo.toml"></span>{{icon:file}}<span class="git-file__name" data-open>Cargo.toml</span><span class="git-file__stat" style="color:var(--c-del-fg)">−1</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
-      <div class="git-file" data-file="architecture.md"><span class="check" role="checkbox" aria-checked="false" aria-label="Select architecture.md"></span>{{icon:file}}<span class="git-file__name" data-open>architecture.md <span class="git-file__dir">docs</span></span><span class="git-file__stat" style="color:var(--c-add-fg)">+24</span><span class="git-file__stat" style="color:var(--c-del-fg)">−2</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+      <div style="flex:1;min-height:0;overflow-y:auto">
+        <div class="group-head"><span>STAGED CHANGES</span><span class="badge">0</span></div>
+        <div class="group-head"><span>CHANGES</span><span class="badge">5</span></div>
+        <div class="git-file" data-file="subagents.md"><span class="check" role="checkbox" aria-checked="false" aria-label="Select subagents.md"></span>{{icon:file}}<span class="git-file__name" data-open>subagents.md <span class="git-file__dir">.agents/skills/akerflux</span></span><span class="git-file__stat" style="color:var(--c-add-fg)">+2</span><span class="git-file__stat" style="color:var(--c-del-fg)">−1</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+        <div class="git-file" data-file="AGENTS.md"><span class="check" role="checkbox" aria-checked="false" aria-label="Select AGENTS.md"></span>{{icon:file}}<span class="git-file__name" data-open>AGENTS.md</span><span class="git-file__stat" style="color:var(--c-add-fg)">+7</span><span class="git-file__stat" style="color:var(--c-del-fg)">−0</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+        <div class="git-file is-open" data-file="Cargo.lock"><span class="check" role="checkbox" aria-checked="false" aria-label="Select Cargo.lock"></span>{{icon:file}}<span class="git-file__name" data-open>Cargo.lock</span><span class="git-file__stat" style="color:var(--c-del-fg)">−22</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+        <div class="git-file" data-file="Cargo.toml"><span class="check" role="checkbox" aria-checked="false" aria-label="Select Cargo.toml"></span>{{icon:file}}<span class="git-file__name" data-open>Cargo.toml</span><span class="git-file__stat" style="color:var(--c-del-fg)">−1</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+        <div class="git-file" data-file="architecture.md"><span class="check" role="checkbox" aria-checked="false" aria-label="Select architecture.md"></span>{{icon:file}}<span class="git-file__name" data-open>architecture.md <span class="git-file__dir">docs</span></span><span class="git-file__stat" style="color:var(--c-add-fg)">+24</span><span class="git-file__stat" style="color:var(--c-del-fg)">−2</span><span class="badge badge--warn">M</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Stage">{{icon:plus}}</button><button class="icon-btn icon-btn--sm" type="button" aria-label="File actions">{{icon:more}}</button></div>
+      </div>
       <div class="frame__foot" data-git-status>No files selected</div>
     </div>
     <p class="hint" style="margin-top:8px">Checkbox: selection only. Name click: opens File Diff (the accent bar marks the open file). Discard Selected is enabled by the selection. Hovering a row only highlights it: there is no Ask in the Git tab.</p>

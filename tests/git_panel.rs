@@ -388,3 +388,64 @@ fn squash_rewrites_consecutive_local_commits_and_preserves_the_tree() {
     );
     assert!(repo.snapshot().unwrap().stashes);
 }
+
+#[test]
+fn batch_discard_selected_and_all_respect_the_selection() {
+    let scratch = scratch();
+    let repo = init(scratch.path());
+    let root = repo.root();
+    commit(&repo, "tracked.txt", "one\n", "Initial");
+    std::fs::write(root.join("tracked.txt"), "one\ntwo\n").unwrap();
+    let staged = repo
+        .snapshot()
+        .unwrap()
+        .files
+        .into_iter()
+        .find(|file| file.path == "tracked.txt")
+        .unwrap();
+    repo.execute(Action::Stage(staged)).unwrap();
+    std::fs::write(root.join("tracked.txt"), "one\nthree\n").unwrap();
+    std::fs::write(root.join("other.txt"), "other\n").unwrap();
+    std::fs::write(root.join("keep.txt"), "keep\n").unwrap();
+
+    let snapshot = repo.snapshot().unwrap();
+    let both = snapshot
+        .files
+        .iter()
+        .filter(|file| file.path == "tracked.txt")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(both.len(), 2, "tracked.txt has staged and worktree rows");
+    repo.execute(Action::DiscardSelected(both)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "one\n"
+    );
+    assert!(root.join("other.txt").exists());
+    assert!(root.join("keep.txt").exists());
+
+    std::fs::write(root.join("tracked.txt"), "one\nchanged\n").unwrap();
+    let snapshot = repo.snapshot().unwrap();
+    let selected = snapshot
+        .files
+        .iter()
+        .find(|file| file.path == "tracked.txt")
+        .cloned()
+        .unwrap();
+    repo.execute(Action::DiscardSelected(vec![selected])).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "one\n"
+    );
+    assert!(
+        root.join("other.txt").exists(),
+        "unchecked files are not discarded"
+    );
+    assert!(root.join("keep.txt").exists());
+
+    let all = repo.snapshot().unwrap().files;
+    repo.execute(Action::DiscardAll(all)).unwrap();
+    assert!(!root.join("other.txt").exists());
+    assert!(!root.join("keep.txt").exists());
+    assert_eq!(repo.snapshot().unwrap().changed_count, 0);
+}

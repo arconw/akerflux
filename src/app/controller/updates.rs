@@ -62,6 +62,7 @@ impl Controller {
                 models,
                 replay,
                 supports_images,
+                supports_steering,
             } => {
                 let Some(thread_id) = self.thread_for_segment(event.segment) else {
                     self.stop_worker(event.segment);
@@ -78,6 +79,24 @@ impl Controller {
                     worker.state = RuntimeState::Alive;
                     worker.setting_up = false;
                     worker.supports_images = supports_images;
+                    worker.supports_steering = supports_steering;
+                }
+                let loaded_agent = self
+                    .chat
+                    .thread(thread_id)
+                    .and_then(|thread| thread.segment(event.segment))
+                    .map(|segment| segment.agent);
+                if let Some(agent) = loaded_agent {
+                    self.clear_connection_notice(thread_id, agent);
+                    if let Some(thread) = self.chat.thread_mut(thread_id)
+                        && let Some(turn) = thread.completed_turns.last()
+                        && turn.outcome == TurnOutcome::Failed
+                        && thread
+                            .segment(turn.segment)
+                            .is_some_and(|segment| segment.agent == agent)
+                    {
+                        thread.recovered_turn = Some(turn.id);
+                    }
                 }
                 for notification in &replay {
                     if notification.session_id != session {
@@ -204,6 +223,12 @@ impl Controller {
                     .thread_mut(thread_id)
                     .is_some_and(|thread| thread.mark_handoff_delivered(ticket))
             }
+            WorkerEventKind::SteerFinished {
+                ticket,
+                entry,
+                session,
+                result,
+            } => self.finish_steer(event.segment, ticket, entry, session, result),
             WorkerEventKind::Update {
                 session,
                 ticket,
@@ -308,8 +333,7 @@ impl Controller {
                 ticket,
                 local_id,
                 title,
-                option_ids,
-                labels,
+                options,
             } => {
                 let Some(thread_id) = self.thread_for_segment(event.segment) else {
                     return false;
@@ -325,7 +349,7 @@ impl Controller {
                 else {
                     return false;
                 };
-                if !session_ok || option_ids.len() != labels.len() {
+                if !session_ok || options.is_empty() {
                     self.cancel_permission(event.segment, local_id);
                     return false;
                 }
@@ -352,9 +376,69 @@ impl Controller {
                     };
                     ticket
                 };
+                let Some(identity) = self
+                    .chat
+                    .thread(thread_id)
+                    .and_then(|thread| thread.session_identity())
+                    .filter(|identity| {
+                        identity.segment == event.segment
+                            && identity.session_id == session.to_string()
+                    })
+                else {
+                    self.cancel_permission(event.segment, local_id);
+                    return false;
+                };
                 self.touch_agent_turn(thread_id, ticket);
                 let Some(worker) = self.workers.get(&event.segment) else {
                     return false;
+                };
+                let worker_id = worker.worker;
+                let worker_tx = worker.tx.clone();
+                if self.permissions.iter().any(|pending| {
+                    pending.segment == event.segment
+                        && pending.ticket == ticket
+                        && pending.local_id == local_id
+                }) {
+                    return false;
+                }
+                let option_ids: Vec<String> = options
+                    .iter()
+                    .map(|option| option.option_id.clone())
+                    .collect();
+                let labels: Vec<String> =
+                    options.iter().map(|option| option.name.clone()).collect();
+                let request_id = if let Some(approvals) = self.approval_store.clone() {
+                    let reason = if title.trim().is_empty() {
+                        "Permission requested".to_owned()
+                    } else {
+                        title.clone()
+                    };
+                    let attempt = crate::api::approvals::ApprovalAttempt {
+                        owning_thread: Some(thread_id),
+                        requester: identity.agent.as_str().into_owned(),
+                        capability: NATIVE_PERMISSION_CAPABILITY.to_owned(),
+                        target: thread_id.get().to_string(),
+                        scope: "thread".to_owned(),
+                        reason,
+                    };
+                    let binding = AdapterPermissionBinding {
+                        thread: thread_id,
+                        turn: ticket.turn,
+                        generation: ticket.generation,
+                        session: identity,
+                        worker: worker_id,
+                        local_id,
+                        options: options.clone(),
+                    };
+                    match approvals.request_adapter_permission(attempt, binding) {
+                        Ok(request) => Some(request.id),
+                        Err(_) => {
+                            self.cancel_permission(event.segment, local_id);
+                            return false;
+                        }
+                    }
+                } else {
+                    None
                 };
                 let id = PermissionId(self.next_permission);
                 self.next_permission = self.next_permission.wrapping_add(1);
@@ -364,12 +448,14 @@ impl Controller {
                         thread: thread_id,
                         title,
                         options: labels,
+                        request_id: request_id.clone(),
                     },
                     segment: event.segment,
                     ticket,
                     option_ids,
                     local_id,
-                    tx: worker.tx.clone(),
+                    request_id,
+                    tx: worker_tx,
                 });
                 true
             }
@@ -455,6 +541,15 @@ impl Controller {
                         ),
                     );
                     return true;
+                }
+                if !matches!(error, SetupError::WorkspaceMissing(_))
+                    && let Some(agent) = self
+                        .chat
+                        .thread(thread_id)
+                        .and_then(|thread| thread.segment(event.segment))
+                        .map(|segment| segment.agent)
+                {
+                    self.report_connection_error(thread_id, agent, &message);
                 }
                 let Some(ticket) = ticket.or_else(|| {
                     self.chat
@@ -638,7 +733,7 @@ impl Controller {
         self.finish_prompt(ticket.segment, ticket, result)
     }
 
-    fn finish_prompt(
+    pub(super) fn finish_prompt(
         &mut self,
         segment: SegmentId,
         ticket: TurnTicket,
@@ -667,15 +762,14 @@ impl Controller {
         let cancel_requested = thread
             .active_turn()
             .is_some_and(|active| active.cancel_requested);
+        let user_started = user_started_child_turn(thread);
         let stopped_by = thread
             .subagent
             .as_ref()
             .and_then(|subagent| subagent.stopped_by);
         let send_now = thread.pending_send_now.is_some();
-        let agent = thread
-            .segment(segment)
-            .map(|segment| segment.agent.display_name())
-            .unwrap_or("agent");
+        let agent_id = thread.segment(segment).map(|segment| segment.agent);
+        let agent = agent_id.map_or("agent", AgentId::display_name);
 
         let cancel_notice = if send_now {
             "Interrupted to send a queued message"
@@ -738,6 +832,13 @@ impl Controller {
                 MessageKind::Error,
                 format!("{agent} prompt failed: {message}"),
             );
+            if let Some(agent_id) = agent_id {
+                self.report_connection_error(
+                    thread_id,
+                    agent_id,
+                    &format!("prompt failed: {message}"),
+                );
+            }
         } else if let Some(notice) = notice {
             let kind = if outcome == TurnOutcome::Failed {
                 MessageKind::Error
@@ -746,7 +847,13 @@ impl Controller {
             };
             self.push_notice(thread_id, kind, notice);
         }
+        if outcome == TurnOutcome::Completed
+            && let Some(agent_id) = agent_id
+        {
+            self.clear_connection_notice(thread_id, agent_id);
+        }
 
+        let checkpoint = self.peer_dispatch_checkpoint(thread_id);
         match self.chat.finish_turn(thread_id, ticket, outcome) {
             Some(FinishOutcome::Applied(finished)) => {
                 self.agent_turns.remove(&thread_id);
@@ -758,7 +865,7 @@ impl Controller {
                     .and_then(|subagent| subagent.stopped_by);
                 let issuer = self.stop_issuers.remove(&thread_id);
                 if let Some(effect) = finished.next {
-                    self.dispatch(effect);
+                    self.dispatch_queued(checkpoint, ticket, outcome, effect);
                 }
                 if outcome == TurnOutcome::Completed {
                     self.request_adapter_title(thread_id, segment);
@@ -772,6 +879,7 @@ impl Controller {
                     failure_reason.as_deref(),
                     stopped_by,
                     issuer,
+                    user_started,
                 );
                 true
             }
@@ -793,6 +901,10 @@ impl Controller {
             .thread(thread_id)
             .and_then(Thread::active_turn)
             .is_some_and(|active| active.cancel_requested);
+        let user_started = self
+            .chat
+            .thread(thread_id)
+            .is_some_and(user_started_child_turn);
         let (outcome, kind, text) = if let Some(error) = run.error {
             (
                 TurnOutcome::Failed,
@@ -846,12 +958,13 @@ impl Controller {
         if settled.is_none() {
             self.push_notice(thread_id, kind, text);
         }
+        let checkpoint = self.peer_dispatch_checkpoint(thread_id);
         match self.chat.finish_turn(thread_id, ticket, outcome) {
             Some(FinishOutcome::Applied(finished)) => {
                 self.agent_turns.remove(&thread_id);
                 self.record_agent_tail(thread_id, outcome);
                 if let Some(effect) = finished.next {
-                    self.dispatch(effect);
+                    self.dispatch_queued(checkpoint, ticket, outcome, effect);
                 }
                 if self.chat.selection == Some(thread_id) {
                     self.refresh_diff(thread_id);
@@ -860,6 +973,7 @@ impl Controller {
                     thread_id,
                     SubagentOutcome::from_turn(outcome),
                     failure_reason.as_deref(),
+                    user_started,
                 );
                 true
             }
@@ -874,6 +988,10 @@ impl Controller {
         message: String,
     ) -> bool {
         let failure_reason = message.clone();
+        let user_started = self
+            .chat
+            .thread(thread_id)
+            .is_some_and(user_started_child_turn);
         let compaction = self
             .compactions
             .remove(&thread_id)
@@ -915,6 +1033,7 @@ impl Controller {
                     thread_id,
                     SubagentOutcome::Failed,
                     Some(failure_reason.as_str()),
+                    user_started,
                 );
                 true
             }
@@ -930,6 +1049,12 @@ impl Controller {
         let Some(thread_id) = self.thread_for_segment(segment) else {
             return false;
         };
+        let steer_changed = self.chat.thread_mut(thread_id).is_some_and(|thread| {
+            thread.fail_pending_steers(
+                segment,
+                "The connection closed while steering; delivery is uncertain.",
+            )
+        });
         let pending_agent = self
             .pending_cli
             .get(&thread_id)
@@ -951,14 +1076,15 @@ impl Controller {
                     agent.display_name()
                 ),
             );
+            let _ = steer_changed;
             return true;
         }
-        let agent = self
+        let agent_id = self
             .chat
             .thread(thread_id)
             .and_then(|thread| thread.segment(segment))
-            .map(|segment| segment.agent.display_name())
-            .unwrap_or("agent");
+            .map(|segment| segment.agent);
+        let agent = agent_id.map_or("agent", AgentId::display_name);
         if let Some(worker) = self.workers.get_mut(&segment) {
             worker.state = RuntimeState::Disconnected;
         }
@@ -977,6 +1103,13 @@ impl Controller {
                 MessageKind::Error,
                 format!("Disconnected from {agent}: {reason}"),
             );
+            if let Some(agent_id) = agent_id {
+                self.report_connection_error(
+                    thread_id,
+                    agent_id,
+                    &format!("disconnected: {reason}"),
+                );
+            }
         }
         let ticket = self
             .chat
@@ -984,8 +1117,12 @@ impl Controller {
             .and_then(Thread::active_ticket)
             .filter(|ticket| ticket.segment == segment);
         let Some(ticket) = ticket else {
-            return was_alive;
+            return was_alive || steer_changed;
         };
+        let user_started = self
+            .chat
+            .thread(thread_id)
+            .is_some_and(user_started_child_turn);
         if compaction == Some(ticket) {
             let settled = self.chat.thread_mut(thread_id).and_then(|thread| {
                 thread.settle_compaction(MessageKind::Notice, "Compaction interrupted.")
@@ -1002,7 +1139,7 @@ impl Controller {
         }) {
             handoff::remove(&file);
         }
-        match self.chat.disconnect(thread_id, ticket) {
+        let disconnected = match self.chat.disconnect(thread_id, ticket) {
             Some(FinishOutcome::Applied(finished)) => {
                 self.agent_turns.remove(&thread_id);
                 self.record_agent_tail(thread_id, TurnOutcome::Interrupted);
@@ -1013,22 +1150,30 @@ impl Controller {
                     thread_id,
                     SubagentOutcome::Disconnected,
                     Some(reason.as_str()),
+                    user_started,
                 );
                 true
             }
             Some(FinishOutcome::Stale) | None => false,
-        }
+        };
+        disconnected || steer_changed
     }
 
     /// Wakes the owner of a finished child turn through the normal queue.
-    fn notify_parent(&mut self, child: ThreadId, outcome: SubagentOutcome, reason: Option<&str>) {
+    fn notify_parent(
+        &mut self,
+        child: ThreadId,
+        outcome: SubagentOutcome,
+        reason: Option<&str>,
+        user_started: bool,
+    ) {
         let stopped_by = self
             .chat
             .thread(child)
             .and_then(|thread| thread.subagent.as_ref())
             .and_then(|subagent| subagent.stopped_by);
         let issuer = self.stop_issuers.remove(&child);
-        self.notify_parent_for_turn(child, outcome, reason, stopped_by, issuer);
+        self.notify_parent_for_turn(child, outcome, reason, stopped_by, issuer, user_started);
     }
 
     fn notify_parent_for_turn(
@@ -1038,6 +1183,7 @@ impl Controller {
         reason: Option<&str>,
         stopped_by: Option<StoppedBy>,
         issuer: Option<ThreadId>,
+        user_started: bool,
     ) {
         let Some(child_thread) = self.chat.thread(child) else {
             return;
@@ -1057,20 +1203,15 @@ impl Controller {
         let Some(parent) = self.chat.thread(parent_id) else {
             return;
         };
-        if parent.subagent.is_some() || parent.agent_created || self.agents.is_missing(parent.agent)
+        // Agent-created owners get no completion notices, but they must learn
+        // that a different agent stopped their child.
+        let agent_created_blocks =
+            parent.agent_created && !user_started && outcome != SubagentOutcome::StoppedByAgent;
+        if parent.subagent.is_some() || agent_created_blocks || self.agents.is_missing(parent.agent)
         {
             return;
         }
-        let mut title = child_thread
-            .title
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if title.is_empty() {
-            title = "untitled".into();
-        } else if title.chars().count() > 80 {
-            title = format!("{}…", title.chars().take(80).collect::<String>());
-        }
+        let title = child_title(child_thread);
         let mut line = format!(
             "- #{} \"{}\" ({}): turn {}",
             child_thread.id.get(),
@@ -1079,9 +1220,7 @@ impl Controller {
             outcome.label()
         );
         if outcome == SubagentOutcome::StoppedByUser {
-            line.push_str(
-                ". Wait for the user's instructions; do not resend or recreate this subagent on your own.",
-            );
+            line.push_str(". Wait for the user's instructions before resuming the child.");
         } else if outcome == SubagentOutcome::StoppedByAgent {
             let issuer = issuer
                 .and_then(|id| {
@@ -1091,7 +1230,7 @@ impl Controller {
                 })
                 .unwrap_or_else(|| "an agent chat".into());
             line.push_str(&format!(
-                ". Agent chat {issuer} issued the stop; read the child before continuing."
+                ". Agent chat {issuer} issued the stop. Read the child before continuing."
             ));
         }
         if matches!(
@@ -1104,9 +1243,11 @@ impl Controller {
             line.push_str(": ");
             line.push_str(&reason);
         }
-        let text = format!(
-            "[Akerflux] Subagent update:\n{line}\nRead results with `\"$AKERFLUX_CLI\" --json subagents read THREAD_ID`. If you already handled this result, continue without repeating work."
-        );
+        if user_started {
+            line.push_str("; started by the user directly.");
+        }
+        const FOOTER: &str = "Read results with `\"$AKERFLUX_CLI\" --json subagents read THREAD_ID`. If you already handled this result, continue without repeating work.";
+        let text = format!("[Akerflux] Subagent update:\n{line}\n{FOOTER}");
         let start_now = parent.status == ThreadStatus::Idle
             && !parent.dispatch_paused
             && !self.pending_cli.contains_key(&parent_id);
@@ -1115,12 +1256,90 @@ impl Controller {
             let Some(parent) = threads.iter_mut().find(|thread| thread.id == parent_id) else {
                 return;
             };
-            parent.deliver_host_prompt(ids, text, &line, start_now)
+            parent.deliver_host_prompt(ids, text, &line, FOOTER, start_now)
         };
         if let HostPromptOutcome::Started(effect) = delivered {
             self.dispatch(effect);
         }
         self.touch();
+    }
+
+    pub(crate) fn can_deliver_peer_update(&self, thread_id: ThreadId) -> bool {
+        self.chat.thread(thread_id).is_some_and(|thread| {
+            thread.status == ThreadStatus::Idle
+                && !thread.dispatch_paused
+                && thread.queue.is_empty()
+                && !self.pending_cli.contains_key(&thread_id)
+                && !self.agents.is_missing(thread.agent)
+        })
+    }
+
+    pub(crate) fn deliver_peer_update(&mut self, thread_id: ThreadId, text: String) {
+        let Some(index) = self.chat.index_of(thread_id) else {
+            return;
+        };
+        let ChatState { threads, ids, .. } = &mut self.chat;
+        if let HostPromptOutcome::Started(effect) =
+            threads[index].deliver_host_prompt(ids, text, "", "", true)
+        {
+            self.dispatch(effect);
+            self.touch();
+        }
+    }
+
+    /// Reports one successfully applied user option change to the child's
+    /// parent. The update is coalesced through the normal host-prompt queue.
+    pub(super) fn notify_parent_option_change(
+        &mut self,
+        child: ThreadId,
+        option: &str,
+        old: &str,
+        new: &str,
+    ) -> bool {
+        const GUIDANCE: &str = "If this conflicts with an agreed setup, ask the user whether to apply it to all children, only to this kind of task, or only to this child. Otherwise, continue.";
+        let Some((parent_id, title, start_now)) = ({
+            let Some(child_thread) = self.chat.thread(child) else {
+                return false;
+            };
+            let Some(subagent) = child_thread.subagent.as_ref() else {
+                return false;
+            };
+            let parent_id = subagent.parent;
+            let Some(parent) = self.chat.thread(parent_id) else {
+                return false;
+            };
+            if parent.subagent.is_some() || self.agents.is_missing(parent.agent) {
+                return false;
+            }
+            let title = child_title(child_thread);
+            let start_now = parent.status == ThreadStatus::Idle
+                && !parent.dispatch_paused
+                && !self.pending_cli.contains_key(&parent_id);
+            Some((parent_id, title, start_now))
+        }) else {
+            return false;
+        };
+        let line = format!(
+            "[Akerflux] Subagent update: the user changed #{} \"{}\" options: {} {} → {}.",
+            child.get(),
+            title,
+            option,
+            old,
+            new
+        );
+        let text = format!("{line}\n{GUIDANCE}");
+        let delivered = {
+            let ChatState { threads, ids, .. } = &mut self.chat;
+            let Some(parent) = threads.iter_mut().find(|thread| thread.id == parent_id) else {
+                return false;
+            };
+            parent.deliver_host_prompt(ids, text, &line, GUIDANCE, start_now)
+        };
+        if let HostPromptOutcome::Started(effect) = delivered {
+            self.dispatch(effect);
+        }
+        self.touch();
+        true
     }
 
     fn resume_host_notifications(&mut self, thread_id: ThreadId) {
@@ -1139,6 +1358,29 @@ impl Controller {
             self.touch();
         }
     }
+}
+
+fn user_started_child_turn(thread: &Thread) -> bool {
+    thread.subagent.is_some()
+        && thread.active_turn().is_some_and(|turn| {
+            thread.messages.iter().any(|message| {
+                message.id == turn.prompt && message.origin == Some(MessageOrigin::User)
+            })
+        })
+}
+
+fn child_title(thread: &Thread) -> String {
+    let mut title = thread
+        .title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if title.is_empty() {
+        title = "untitled".into();
+    } else if title.chars().count() > 80 {
+        title = format!("{}…", title.chars().take(80).collect::<String>());
+    }
+    title
 }
 
 fn concise_reason(reason: &str) -> String {
@@ -1480,6 +1722,7 @@ mod tests {
             None,
             Some(StoppedBy::Agent),
             Some(issuer),
+            false,
         );
 
         let queue = &controller.thread(parent).unwrap().queue;
@@ -1488,5 +1731,69 @@ mod tests {
         assert!(queue[0].text.contains("turn stopped by the agent"));
         assert!(queue[0].text.contains("Agent chat #"));
         assert!(queue[0].text.contains("Other issuer"));
+    }
+
+    fn stopped_child_notice_count(agent_created_owner: bool, owner_issues: bool) -> usize {
+        let workspace = std::env::temp_dir();
+        let mut controller = Controller::load(None, Arc::new(|_| Err(LaunchError::MissingCommand)));
+        let parent = controller.create_thread(AgentId::OpenCode, workspace.clone());
+        let child = controller
+            .chat
+            .create_thread("Child", workspace.clone(), AgentId::Codex);
+        let other = controller
+            .chat
+            .create_thread("Other issuer", workspace, AgentId::OpenCode);
+        controller.chat.thread_mut(parent).unwrap().agent_created = agent_created_owner;
+        controller.chat.thread_mut(parent).unwrap().dispatch_paused = true;
+        controller.chat.thread_mut(child).unwrap().subagent = Some(crate::domain::Subagent {
+            parent,
+            model: None,
+            effort: None,
+            stopped_by: Some(StoppedBy::Agent),
+        });
+        let issuer = if owner_issues { parent } else { other };
+        controller.notify_parent_for_turn(
+            child,
+            SubagentOutcome::Cancelled,
+            None,
+            Some(StoppedBy::Agent),
+            Some(issuer),
+            false,
+        );
+        controller.thread(parent).unwrap().queue.len()
+    }
+
+    #[test]
+    fn agent_created_owner_is_told_only_about_another_agents_stop() {
+        assert_eq!(stopped_child_notice_count(true, false), 1);
+        assert_eq!(stopped_child_notice_count(true, true), 0);
+        assert_eq!(stopped_child_notice_count(false, true), 0);
+    }
+
+    #[test]
+    fn agent_created_owner_still_gets_no_completion_notice() {
+        let workspace = std::env::temp_dir();
+        let mut controller = Controller::load(None, Arc::new(|_| Err(LaunchError::MissingCommand)));
+        let parent = controller.create_thread(AgentId::OpenCode, workspace.clone());
+        let child = controller
+            .chat
+            .create_thread("Child", workspace, AgentId::Codex);
+        controller.chat.thread_mut(parent).unwrap().agent_created = true;
+        controller.chat.thread_mut(parent).unwrap().dispatch_paused = true;
+        controller.chat.thread_mut(child).unwrap().subagent = Some(crate::domain::Subagent {
+            parent,
+            model: None,
+            effort: None,
+            stopped_by: None,
+        });
+        controller.notify_parent_for_turn(
+            child,
+            SubagentOutcome::Completed,
+            None,
+            None,
+            None,
+            false,
+        );
+        assert!(controller.thread(parent).unwrap().queue.is_empty());
     }
 }

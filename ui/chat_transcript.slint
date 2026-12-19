@@ -1,5 +1,6 @@
 import { Theme, Settings, Logic, ChatItem, ItemKind } from "theme.slint";
 import { Icon, IconButton, Badge, Check, Divider } from "widgets.slint";
+import { AgentColors } from "sidebar.slint";
 
 export struct SelectionSpan {
     from: int,
@@ -8,6 +9,7 @@ export struct SelectionSpan {
 
 export global MarkdownSelection {
     callback pointer(PointerEventKind, Point, bool) -> string;
+    callback open-file-link(string) -> bool;
     callback select-word(Point);
     callback select-all;
     callback copy;
@@ -123,7 +125,7 @@ component SelectionArea inherits TouchArea {
         } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
             let url = MarkdownSelection.pointer(event.kind, self.position(), false);
             if url != "" {
-                Platform.open-url(url);
+                if !MarkdownSelection.open-file-link(url) { Platform.open-url(url); }
             } else if root.tap-enabled && !root.dragged {
                 root.tapped();
             }
@@ -276,6 +278,115 @@ component UserMessage inherits Rectangle {
                 marker-links: root.item.markers.length > 0;
                 focus-row => { root.focus-row(); }
                 scroll-selection(delta) => { root.scroll-selection(delta); }
+            }
+        }
+    }
+}
+
+component PeerMessage inherits Rectangle {
+    in property <ChatItem> item;
+    in property <int> index;
+    callback focus-row;
+    callback scroll-selection(length);
+    property <bool> selected: TranscriptSelection.active
+        && TranscriptSelection.is-selected(root.item.id, TranscriptSelection.revision);
+    property <color> tint: AgentColors.of(root.item.peer-agent);
+    property <string> sender-title: root.item.peer-title != "" ? root.item.peer-title : "Peer";
+
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+
+        Rectangle {
+            width: 26px;
+            height: 26px;
+            border-radius: 7px;
+            background: root.tint.with-alpha(18%);
+            Text {
+                text: Logic.initial(root.sender-title);
+                font-size: Theme.font-size-md;
+                font-weight: 700;
+                color: root.tint;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            border-radius: 8px;
+            background: root.selected ? Theme.selected : Theme.panel;
+            border-width: 1px;
+            border-color: Theme.border;
+            clip: true;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 2px;
+                height: parent.height;
+                background: root.tint;
+            }
+
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px * Settings.text-spacing;
+                padding-bottom: self.padding-top;
+                spacing: 5px * Settings.text-spacing;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.sender-title;
+                        min-width: 0px;
+                        font-size: Theme.font-size-sm;
+                        font-weight: 600;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.item.peer-thread != "": Text {
+                        text: root.item.peer-thread;
+                        font-family: Theme.font-mono;
+                        font-size: Theme.font-size-sm;
+                        color: Theme.faint;
+                        vertical-alignment: center;
+                    }
+                    if root.item.peer-role != "": Badge {
+                        text: root.item.peer-role;
+                        fg: Theme.muted;
+                        bg: Theme.hover;
+                    }
+                    Badge {
+                        text: root.item.title;
+                        fg: root.tint;
+                        bg: root.tint.with-alpha(14%);
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+
+                if root.item.text != "": Rectangle {
+                    height: peer-text.preferred-height;
+                    peer-text := TranscriptText {
+                        width: parent.width;
+                        height: self.preferred-height;
+                        text: root.item.text;
+                        font-size: Settings.agent-font;
+                        color: Theme.text;
+                        selection-row: root.item.id;
+                        selection-index: root.index;
+                        selection-segment: 0;
+                    }
+                    SelectionArea {
+                        width: parent.width;
+                        height: parent.height;
+                        selection-row: root.item.id;
+                        focus-row => { root.focus-row(); }
+                        scroll-selection(delta) => { root.scroll-selection(delta); }
+                    }
+                }
             }
         }
     }
@@ -937,6 +1048,12 @@ export component TranscriptRow inherits VerticalLayout {
                             item: root.item;
                             index: root.index;
                             streaming: root.streaming;
+                            scroll-selection(delta) => { root.scroll-selection(delta); }
+                        }
+                        if root.item.kind == ItemKind.peer: PeerMessage {
+                            item: root.item;
+                            index: root.index;
+                            focus-row => { selection-focus.focus(); }
                             scroll-selection(delta) => { root.scroll-selection(delta); }
                         }
                         if root.item.kind == ItemKind.thinking: Thinking {

@@ -1,70 +1,593 @@
-// Proposal mocks for issues #1, #4, #7, #8, #13, #15, #18 and #19. They show the proposed behavior, not the current app.
+// Interactive previews for issue proposals.
 (() => {
   const AK = window.AK;
   if (!AK) return;
 
-  // Issue #18: parent stop menu. Stop cancels only the parent turn; Stop all stops running direct children.
+  function initDiffAskPreview(output) {
+    output.closest('.frame').addEventListener('click', (event) => {
+      const ask = event.target.closest('[data-preview-ask]');
+      if (!ask) return;
+      event.preventDefault();
+      output.textContent = `Added to draft: ${ask.dataset.previewAsk}`;
+      output.hidden = false;
+    });
+  }
+
+  // Issue #18: stop in the composer’s action slot.
   function initStopMenu(root) {
-    const state = {
-      parent: true,
-      children: [
-        { name: 'Git Manager (DeepSeek 1…)', running: true },
-        { name: 'Architect (Codex 6.2 Sol)', running: true },
-        { name: 'Dev B1 (Luna)', running: false },
-      ],
-    };
-    const log = root.querySelector('[data-log]');
-    const note = (text) => { const li = document.createElement('li'); li.textContent = text; log.prepend(li); };
+    const scenario = document.getElementById('stop-preview-scenario');
+    const rows = [...root.querySelectorAll('[data-stop-row]')];
+    const parent = rows[0];
+    const children = rows.slice(1, 3);
+    const family = root.querySelector('[data-stop-family]');
+    const composerStop = root.querySelector('[data-composer-stop]');
+    const badge = root.querySelector('[data-stop-badge]');
+    const compact = root.querySelector('[data-stop-compact]');
+    const compactHint = root.querySelector('[data-stop-compact-hint]');
+    const headerStop = root.querySelector('[data-header-stop]');
+    const headerStopLabel = root.querySelector('[data-header-stop-label]');
+    const headerStopAll = root.querySelector('[data-action="stop-children"]');
+    const headerStopSeparator = root.querySelector('[data-header-stop-separator]');
+    const queueButton = root.querySelector('[data-preview-queue]');
+    const sendButton = root.querySelector('[data-preview-send]');
+    const queueCount = root.querySelector('[data-stop-queue-count]');
+    const draft = root.querySelector('[data-stop-draft]');
+    const timers = new Set();
+    let queued = 0;
+    const running = (row) => row.dataset.status === 'running';
 
     function render() {
-      const anyChild = state.children.some((c) => c.running);
-      root.querySelector('[data-item="compact"]').disabled = state.parent;
-      root.querySelector('[data-item-hint="compact"]').textContent = state.parent
+      const hasChildren = scenario.value !== 'solo';
+      const parentRunning = running(parent);
+      const parentStopping = parent.dataset.status === 'stopping';
+      const childrenRunning = hasChildren && children.some(running);
+      const busy = parentRunning || parentStopping;
+      family.hidden = !hasChildren;
+
+      rows.forEach((row) => {
+        const stopping = row.dataset.status === 'stopping';
+        const status = row.querySelector('[data-stop-status]');
+        status.textContent = stopping ? 'Stopping…' : running(row) ? 'Running…' : 'Idle';
+        status.classList.toggle('is-run', running(row));
+        status.classList.toggle('is-warn', stopping);
+      });
+
+      badge.hidden = !busy;
+      badge.textContent = parentStopping ? '● stopping' : '● running';
+      badge.classList.toggle('badge--warn', parentStopping);
+      badge.classList.toggle('badge--ok', parentRunning);
+      compact.disabled = busy;
+      compactHint.textContent = busy
         ? 'Wait for the active turn to finish or stop it before compacting.'
         : 'Compact the conversation context.';
-      root.querySelector('[data-running-badge]').hidden = !state.parent;
-      root.querySelector('[data-item="stop"]').hidden = !state.parent;
-      root.querySelector('[data-item="stop-all"]').disabled = !anyChild;
-      root.querySelector('[data-item-hint="stop-all"]').textContent = anyChild
-        ? `Ends ${state.children.filter((c) => c.running).length} running direct subagents.`
-        : 'No running direct subagents.';
-      root.querySelector('[data-sep]').hidden = !state.parent;
-      root.querySelector('[data-children]').innerHTML = state.children.map((c) =>
-        `<div class="sb-row sb-row--sub"><span class="avatar" style="--c:var(--agent-opencode)">O</span>` +
-        `<div class="sb-row__body"><div class="sb-row__title">${c.name}</div>` +
-        `<div class="sb-row__meta ${c.running ? 'is-run' : 'is-muted'}">${c.running ? 'Running…' : 'Idle'}</div></div></div>`).join('');
-      root.querySelector('[data-parent-status]').textContent = state.parent ? 'Running…' : 'Idle';
+      headerStopSeparator.hidden = !busy && !hasChildren;
+      headerStop.hidden = !busy;
+      headerStop.disabled = parentStopping;
+      headerStopLabel.textContent = parentStopping ? 'Stopping…' : 'Stop';
+      headerStopAll.hidden = !hasChildren;
+      headerStopAll.disabled = !childrenRunning;
+      const hasDraft = draft.value !== '';
+      composerStop.hidden = !busy || hasDraft;
+      composerStop.disabled = parentStopping;
+      composerStop.title = parentStopping ? 'Stopping…' : 'Stop this chat';
+      composerStop.setAttribute('aria-label', composerStop.title);
+      queueButton.hidden = !busy || !hasDraft;
+      draft.placeholder = busy ? 'Agent is working — your message will be queued' : 'Ask OpenCode anything…';
+      sendButton.hidden = busy;
+      sendButton.disabled = !draft.value.trim();
+      queueCount.hidden = queued === 0;
+      queueCount.value = `${queued} queued`;
     }
 
-    root.addEventListener('click', (e) => {
-      const action = e.target.closest('[data-action]')?.dataset.action;
-      if (!action) return;
-      if (action === 'stop') {
-        state.parent = false;
-        note('Stop: parent turn cancelled. Children keep running.');
-      } else if (action === 'stop-all') {
-        const stopped = state.children.filter((c) => c.running);
-        stopped.forEach((c) => { c.running = false; });
-        note(`Stop all: ${stopped.length} children stopped by user. Parent gets one update each.`);
-      } else if (action === 'start-parent') {
-        state.parent = true;
-        note('Parent turn started.');
-      } else if (action === 'start-child') {
-        const idle = state.children.find((c) => !c.running);
-        if (idle) { idle.running = true; note(`${idle.name} started.`); }
-      } else if (action === 'fork') {
-        note('Fork: opens the Fork dialog from the current point.');
-      } else if (action === 'compact') {
-        note('Compact: requested for this chat.');
-      } else if (action === 'reset') {
-        state.parent = true;
-        state.children.forEach((c, i) => { c.running = i < 2; });
-        log.innerHTML = '';
-        note('Reset.');
-      }
+    function stop(targets) {
+      const affected = targets.filter(running);
+      if (!affected.length) return;
+      affected.forEach((row) => { row.dataset.status = 'stopping'; });
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        affected.forEach((row) => { row.dataset.status = 'idle'; });
+        if (affected.includes(parent) && queued > 0) {
+          queued--;
+          parent.dataset.status = 'running';
+        }
+        render();
+      }, 700);
+      timers.add(timer);
       render();
+    }
+
+    function reset() {
+      timers.forEach((timer) => clearTimeout(timer));
+      timers.clear();
+      queued = 0;
+      draft.value = '';
+      parent.dataset.status = ['both', 'parent', 'solo'].includes(scenario.value) ? 'running' : 'idle';
+      const childStatus = ['both', 'children'].includes(scenario.value) ? 'running' : 'idle';
+      children.forEach((child) => { child.dataset.status = childStatus; });
+      root.querySelector('[data-stop-row="release"]').dataset.status = 'running';
+
+      render();
+    }
+
+    root.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-action]');
+      switch (button?.dataset.action) {
+        case 'stop-this':
+          stop([parent]);
+          break;
+        case 'stop-children':
+          stop(children);
+          break;
+        case 'submit':
+          if (!draft.value.trim()) break;
+          if (parent.dataset.status === 'idle') {
+            parent.dataset.status = 'running';
+          } else {
+            queued++;
+          }
+          draft.value = '';
+          render();
+          break;
+      }
+    });
+    draft.addEventListener('input', render);
+    scenario.addEventListener('change', reset);
+    scenario.form.addEventListener('reset', (event) => {
+      event.preventDefault();
+      reset();
+    });
+    reset();
+  }
+
+  // Issue #23: file and line links open the right pane at the selected row.
+  function initFileLinkPreview(root) {
+    const pane = root.querySelector('[data-preview-file-pane]');
+    const scroll = root.querySelector('[data-preview-file-scroll]');
+    const mode = root.querySelector('[data-preview-file-mode]');
+    const location = root.querySelector('[data-preview-file-location]');
+    const sections = [...root.querySelectorAll('[data-preview-mode]')];
+    const rows = [...root.querySelectorAll('[data-line-target]')];
+
+    root.addEventListener('click', (event) => {
+      if (event.target.closest('[data-preview-close]')) {
+        pane.hidden = true;
+        return;
+      }
+      const link = event.target.closest('[data-preview-target]');
+      if (!link) return;
+      event.preventDefault();
+      const target = link.dataset.previewTarget;
+      const row = rows.find((line) => line.id === target);
+      sections.forEach((section) => { section.hidden = section.dataset.previewMode !== target; });
+      rows.forEach((line) => {
+        line.classList.toggle('is-revealed', line === row);
+        if (line === row) {
+          line.setAttribute('aria-current', 'location');
+        } else {
+          line.removeAttribute('aria-current');
+        }
+      });
+      mode.textContent = target === 'diff-line' ? 'Changes' : 'File preview';
+      location.textContent = link.textContent;
+      pane.hidden = false;
+      const rowTop = row.getBoundingClientRect().top - scroll.getBoundingClientRect().top + scroll.scrollTop;
+      scroll.scrollTop = rowTop - (scroll.clientHeight - row.offsetHeight) / 2;
+    });
+  }
+
+  // Issue #24: per-chat policy and exact approvals.
+  function initChatPermissionsPreview(root) {
+    const trigger = root.querySelector('[data-open-chat-permissions]');
+    const dialog = root.querySelector('dialog');
+    const policy = root.querySelector('[data-chat-permission-policy]');
+    const status = root.querySelector('[data-chat-permission-status]');
+    trigger.addEventListener('click', () => dialog.showModal());
+    dialog.addEventListener('close', () => root.querySelector('[data-toggle="#permissions-preview-actions"]').focus());
+    policy.addEventListener('change', () => {
+      const blocked = policy.value === 'block';
+      status.textContent = blocked ? 'Blocked' : 'Allowed';
+      status.classList.toggle('badge--danger', blocked);
+      status.classList.toggle('badge--ok', !blocked);
+    });
+    root.querySelector('[data-preview-revoke]').addEventListener('click', () => {
+      root.querySelector('[data-preview-active-grant]').hidden = true;
+      root.querySelector('[data-preview-permission-notice]').hidden = false;
+      dialog.querySelector('[aria-label="Close permissions"]').focus();
+    });
+  }
+
+  function initPermissionPresets(root) {
+    const find = (name) => root.querySelector(`[data-preset-${name}]`);
+    const select = find('select');
+    const form = find('editor');
+    const nameInput = form.querySelector('input');
+    const message = find('message');
+    const file = find('file');
+    const controls = ['apply', 'edit', 'delete'].map(find);
+    const states = { default: 'Use chat default', ask: 'Ask', block: 'Blocked' };
+    const key = (name) => name.trim().toLowerCase();
+    const presets = window.AK.store.get('permission-presets', [
+      { name: 'No new subagents', rules: { 'threads.read': 'ask', 'subagents.create': 'block' } },
+      { name: 'Ask before acting', rules: {
+        'threads.list': 'ask', 'threads.read': 'ask', 'diff.get': 'ask', 'subagents.create': 'ask',
+      } },
+    ]);
+    let activeRules = {};
+    let editingIndex = null;
+    const rows = [...root.querySelectorAll('[data-preset-rule]')].map((row) => {
+      const badge = row.querySelector('.badge');
+      const rule = document.createElement('select');
+      rule.className = 'input';
+      rule.setAttribute('aria-label', row.querySelector('.row-list__main span').textContent);
+      for (const [value, label] of Object.entries(states)) rule.add(new Option(label, value));
+      rule.hidden = true;
+      row.append(rule);
+      return { id: row.dataset.presetRule, defaultStatus: row.dataset.defaultStatus, badge, rule };
+    });
+
+    function render(selected = '') {
+      select.replaceChildren(new Option('Choose a preset', ''));
+      presets.forEach(({ name }, index) => select.add(new Option(name, String(index))));
+      select.add(new Option('New preset…', 'new'));
+      select.value = String(selected);
+      controls.forEach((button) => { button.disabled = !select.value || select.value === 'new' || !form.hidden; });
+      select.disabled = !form.hidden;
+      find('import').disabled = !form.hidden;
+      for (const { id, defaultStatus, badge, rule } of rows) {
+        const state = activeRules[id] || 'default';
+        const label = state === 'default' ? defaultStatus : states[state];
+        badge.textContent = label;
+        badge.classList.toggle('badge--ok', label === 'Allowed');
+        badge.classList.toggle('badge--warn', label === 'Ask');
+        badge.classList.toggle('badge--danger', label === 'Blocked');
+        badge.hidden = !form.hidden;
+        rule.hidden = form.hidden;
+      }
+    }
+
+    function startEditing(index, rules) {
+      editingIndex = index;
+      form.hidden = false;
+      nameInput.value = presets[index]?.name || '';
+      nameInput.setCustomValidity('');
+      rows.forEach(({ id, rule }) => { rule.value = rules[id] || 'default'; });
+      root.querySelectorAll('details').forEach((section) => { section.open = true; });
+      render(select.value);
+      nameInput.focus();
+    }
+
+    function saveList() {
+      window.AK.store.set('permission-presets', presets);
+    }
+
+    select.addEventListener('change', () => {
+      if (select.value === 'new') startEditing(presets.length, activeRules);
+      else render(select.value);
+    });
+    find('apply').addEventListener('click', () => {
+      const chosen = presets[Number(select.value)];
+      activeRules = { ...chosen.rules };
+      message.textContent = `${chosen.name} applied to App review.`;
+      render(select.value);
+    });
+    find('edit').addEventListener('click', () => {
+      const index = Number(select.value);
+      startEditing(index, presets[index].rules);
+    });
+    find('delete').addEventListener('click', () => {
+      const index = Number(select.value);
+      const { name } = presets[index];
+      if (!window.confirm(`Delete “${name}” from the shared presets?`)) return;
+      presets.splice(index, 1);
+      saveList();
+      render();
+      message.textContent = `${name} deleted.`;
+      select.focus();
+    });
+    nameInput.addEventListener('input', () => nameInput.setCustomValidity(''));
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const name = nameInput.value.trim();
+      if (!name || presets.some((preset, index) => index !== editingIndex && key(preset.name) === key(name))) {
+        nameInput.setCustomValidity(name ? 'A preset with this name already exists.' : 'Enter a preset name.');
+        nameInput.reportValidity();
+        return;
+      }
+      const rules = { ...presets[editingIndex]?.rules, ...Object.fromEntries(rows.map(({ id, rule }) => [id, rule.value])) };
+      presets[editingIndex] = { name, rules };
+      saveList();
+      form.hidden = true;
+      render(editingIndex);
+      message.textContent = `${name} saved.`;
+      select.focus();
+    });
+    find('cancel').addEventListener('click', () => {
+      form.hidden = true;
+      render(select.value === 'new' ? '' : select.value);
+      select.focus();
+    });
+
+    find('export').addEventListener('click', () => {
+      const blob = new Blob([JSON.stringify({ version: 1, presets }, null, 2) + '\n'], { type: 'application/json' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = 'permission-presets.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    });
+    find('import').addEventListener('click', () => file.click());
+    file.addEventListener('change', () => {
+      const chosen = file.files[0];
+      if (!chosen) return;
+      file.value = '';
+      const reader = new FileReader();
+      const showError = () => { message.textContent = 'Could not import presets. Choose a valid permission-presets.json file.'; };
+      reader.addEventListener('error', showError);
+      reader.addEventListener('load', () => {
+        let data;
+        try { data = JSON.parse(reader.result); } catch { showError(); return; }
+        const valid = ({ name, rules } = {}) => typeof name === 'string' && key(name) && name.length <= 80
+          && rules && typeof rules === 'object' && !Array.isArray(rules)
+          && Object.entries(rules).every(([op, state]) => /^[a-z][a-z_.]*\.[a-z][a-z_.]*$/.test(op) && Object.hasOwn(states, state));
+        if (data?.version !== 1 || !Array.isArray(data.presets)
+            || !data.presets.every((item) => item && valid(item))) {
+          showError();
+          return;
+        }
+        const names = new Set(presets.map(({ name }) => key(name)));
+        let imported = 0;
+        for (const { name, rules } of data.presets) {
+          if (names.has(key(name))) continue;
+          names.add(key(name));
+          presets.push({ name: name.trim(), rules });
+          imported++;
+        }
+        saveList();
+        render(select.value);
+        const skipped = data.presets.length - imported;
+        message.textContent = `Imported ${imported}. Skipped ${skipped} with names already in use.`;
+      });
+      reader.readAsText(chosen);
     });
     render();
+  }
+
+  // Issue #26: a bounded draft and a scrollable strip of attachment cards.
+  function initAttachmentPreview(root) {
+    const strip = root.querySelector('[data-attachment-strip]');
+    const track = strip.parentElement;
+    const template = root.querySelector('[data-attachment-card]');
+    const limitNotice = root.querySelector('[data-attachment-limit]');
+    const previous = root.querySelector('[data-attachment-scroll="-1"]');
+    const next = root.querySelector('[data-attachment-scroll="1"]');
+    const limit = 50;
+    let serial = 0;
+
+    function updateArrows() {
+      const max = strip.scrollWidth - strip.clientWidth;
+      track.classList.toggle('is-overflowing', max > 1);
+      previous.disabled = strip.scrollLeft <= 1;
+      next.disabled = strip.scrollLeft >= max - 1;
+    }
+
+    function add(count, reveal) {
+      if (strip.childElementCount + count > limit) {
+        limitNotice.hidden = false;
+        return;
+      }
+      const cards = document.createDocumentFragment();
+      for (let index = 0; index < count; index++) {
+        serial++;
+        const card = template.content.cloneNode(true);
+        const image = serial % 3 === 1;
+        const name = image ? `Screenshot ${serial}.png` : `Notes ${serial}.md`;
+        const label = card.querySelector('.attachment-preview__label');
+        label.textContent = name;
+        label.title = name;
+        card.querySelector('.attachment-preview__thumbnail').hidden = !image;
+        card.querySelector('.attachment-preview__file').hidden = image;
+        card.querySelector('.attachment-preview__remove').setAttribute('aria-label', `Remove ${name}`);
+        cards.append(card);
+      }
+      strip.append(cards);
+      if (reveal) strip.scrollLeft = strip.scrollWidth;
+      limitNotice.hidden = true;
+      updateArrows();
+    }
+
+    function reset() {
+      strip.replaceChildren();
+      serial = 0;
+      add(10, false);
+    }
+
+    root.querySelector('[data-attachment-add]').addEventListener('click', () => add(1, true));
+    root.querySelector('[data-attachment-fill]').addEventListener('click', () => add(limit - strip.childElementCount, true));
+    root.querySelector('[data-attachment-reset]').addEventListener('click', reset);
+    strip.addEventListener('click', (event) => {
+      const remove = event.target.closest('.attachment-preview__remove');
+      if (!remove) return;
+      const card = remove.closest('.attachment-preview__card');
+      const adjacent = card.nextElementSibling || card.previousElementSibling;
+      card.remove();
+      if (adjacent) adjacent.querySelector('.attachment-preview__remove').focus();
+      else strip.focus();
+      limitNotice.hidden = true;
+      updateArrows();
+    });
+    strip.addEventListener('scroll', updateArrows);
+    [previous, next].forEach((arrow) => arrow.addEventListener('click', () => {
+      strip.scrollBy({ left: Number(arrow.dataset.attachmentScroll) * strip.clientWidth, behavior: 'smooth' });
+    }));
+    const resize = new ResizeObserver(updateArrows);
+    resize.observe(strip);
+    reset();
+  }
+
+  // Issue #27: browse files and reveal an explicit path in either list layout.
+  function initDiffNavigationPreview(root) {
+    const scroll = root.querySelector('[data-diff-scroll]');
+    const location = root.querySelector('[data-diff-location]');
+    const tree = root.querySelector('[data-diff-tree]');
+    const all = root.querySelector('[data-diff-all]');
+    const mode = root.querySelector('[data-diff-list-mode]');
+    const files = [...scroll.querySelectorAll('[data-diff-file]')];
+    const folders = [...scroll.querySelectorAll('[data-folder-button]')];
+    const tabs = [...root.querySelectorAll('[data-preview-tab]')];
+    const panels = [...root.querySelectorAll('[data-preview-panel]')];
+    let activeTab = 'diff';
+    let target = null;
+    let refreshed = false;
+    let refreshTimer;
+
+    function render() {
+      const byFolder = tree.getAttribute('aria-pressed') === 'true';
+      const showAll = all.getAttribute('aria-pressed') === 'true';
+      scroll.dataset.tree = String(byFolder);
+      scroll.dataset.allFiles = String(showAll);
+      mode.textContent = showAll ? 'All files' : 'Changes';
+      files.forEach((file) => {
+        const path = file.dataset.diffFile;
+        file.hidden = (file.hasAttribute('data-refresh-file') && !refreshed)
+          || (file.hasAttribute('data-unchanged') && !showAll && target?.file !== file);
+        file.querySelector('.diff-file__name').textContent = byFolder ? path.split('/').at(-1) : path;
+      });
+      folders.forEach((button) => {
+        const body = button.nextElementSibling;
+        button.dataset.folderButton = String(byFolder);
+        button.hidden = !body.querySelector('[data-diff-file]:not([hidden])');
+        body.hidden = byFolder && button.getAttribute('aria-expanded') === 'false';
+      });
+      location.hidden = target === null;
+      location.textContent = target?.label ?? '';
+      tabs.forEach((tab) => {
+        const active = tab.dataset.previewTab === activeTab;
+        tab.classList.toggle('is-active', active);
+        if (active) tab.setAttribute('aria-current', 'true');
+        else tab.removeAttribute('aria-current');
+      });
+      panels.forEach((panel) => { panel.hidden = panel.dataset.previewPanel !== activeTab; });
+    }
+
+    function reveal() {
+      const anchor = target?.anchor;
+      if (!anchor || activeTab !== 'diff' || anchor.closest('[hidden]')) return;
+      const rectangle = anchor.getBoundingClientRect();
+      const viewport = scroll.getBoundingClientRect();
+      scroll.scrollTop += rectangle.top - viewport.top
+        - (target.line ? (scroll.clientHeight - rectangle.height) / 2 : 0);
+    }
+
+    function refresh() {
+      clearTimeout(refreshTimer);
+      scroll.setAttribute('aria-busy', 'true');
+      refreshTimer = setTimeout(() => {
+        const rectangle = target?.anchor.getBoundingClientRect();
+        const viewport = scroll.getBoundingClientRect();
+        const keepInView = activeTab === 'diff' && target?.file.open && rectangle?.height > 0
+          && rectangle.top >= viewport.top && rectangle.bottom <= viewport.bottom;
+        refreshed = true;
+        render();
+        if (keepInView) reveal();
+        scroll.removeAttribute('aria-busy');
+      }, 240);
+    }
+
+    function setExpanded(expanded) {
+      if (!expanded) {
+        target?.anchor.removeAttribute('aria-current');
+        target = null;
+        render();
+      }
+      files.filter((file) => !file.hidden).forEach((file) => { file.open = expanded; });
+      if (tree.getAttribute('aria-pressed') === 'true') {
+        folders.forEach((folder) => { folder.setAttribute('aria-expanded', String(expanded)); });
+      }
+      render();
+    }
+
+    root.addEventListener('click', (event) => {
+      const link = event.target.closest('[data-jump-file]');
+      if (link) {
+        event.preventDefault();
+        const path = link.dataset.jumpFile;
+        const line = link.dataset.jumpLine;
+        const file = files.find((item) => item.dataset.diffFile === path);
+        if (!file) return;
+        target?.anchor.removeAttribute('aria-current');
+        const anchor = file.querySelector(line ? `[data-line="${line}"]` : 'summary');
+        if (!anchor) return;
+        target = { file, line, anchor, label: line ? `${path}:${line}` : path };
+        for (let folder = file.parentElement.closest('[data-diff-folder]'); folder;
+          folder = folder.parentElement.closest('[data-diff-folder]')) {
+          folder.firstElementChild.setAttribute('aria-expanded', 'true');
+        }
+        anchor.setAttribute('aria-current', 'location');
+        file.open = true;
+        activeTab = 'diff';
+        render();
+        reveal();
+        if (link.closest('[data-preview-panel="git"]')) refresh();
+      } else if (event.target.closest('[data-diff-expand]')) {
+        setExpanded(true);
+      } else if (event.target.closest('[data-diff-collapse]')) {
+        setExpanded(false);
+      } else if (event.target.closest('[data-diff-refresh]')) {
+        refresh();
+      } else {
+        const toggle = event.target.closest('[data-diff-tree], [data-diff-all]');
+        const folder = event.target.closest('[data-folder-button]');
+        const tab = event.target.closest('[data-preview-tab]');
+        if (toggle) toggle.setAttribute('aria-pressed', String(toggle.getAttribute('aria-pressed') === 'false'));
+        if (folder) folder.setAttribute('aria-expanded', String(folder.getAttribute('aria-expanded') === 'false'));
+        if (tab) activeTab = tab.dataset.previewTab;
+        if (toggle || folder || tab) render();
+      }
+    });
+    render();
+  }
+
+  // Issue #28: selection updates before an unavailable transcript arrives.
+  function initChatSwitchPreview(root) {
+    const buttons = [...root.querySelectorAll('[data-preview-chat]')];
+    const title = root.querySelector('[data-chat-switch-title]');
+    const transcript = root.querySelector('[data-chat-switch-transcript]');
+    const message = root.querySelector('[data-chat-switch-message]');
+    const loading = root.querySelector('[data-chat-switch-loading]');
+    const composer = root.querySelector('[data-chat-switch-composer]');
+    const historyMessage = 'I found the previous release notes and the matching commit.';
+    let historyLoaded = false;
+    let timer;
+
+    function showMessage(text) {
+      transcript.setAttribute('aria-busy', 'false');
+      loading.hidden = true;
+      message.hidden = false;
+      message.querySelector('p').textContent = text;
+    }
+
+    buttons.forEach((button) => button.addEventListener('click', () => {
+      clearTimeout(timer);
+      buttons.forEach((item) => {
+        item.classList.toggle('is-selected', item === button);
+        if (item === button) item.setAttribute('aria-current', 'true');
+        else item.removeAttribute('aria-current');
+      });
+      title.textContent = button.querySelector('.sb-row__title').textContent;
+      const history = button.dataset.previewChat === 'history';
+      composer.textContent = history ? 'Ask OpenCode anything…' : 'Ask Codex anything…';
+      if (history && !historyLoaded) {
+        transcript.setAttribute('aria-busy', 'true');
+        loading.hidden = false;
+        message.hidden = true;
+        timer = setTimeout(() => {
+          historyLoaded = true;
+          showMessage(historyMessage);
+        }, 700);
+      } else {
+        showMessage(history ? historyMessage : 'I found the controls in the chat toolbar and the transcript.');
+      }
+    }));
   }
 
   // Issue #4: child chat stop. Stop ends only this child's turn and keeps the session; send resumes it.
@@ -595,7 +1118,14 @@
   }
 
   document.addEventListener('DOMContentLoaded', () => {
+    document.querySelectorAll('[data-preview-ask-reference]').forEach(initDiffAskPreview);
     document.querySelectorAll('[data-stop-menu]').forEach(initStopMenu);
+    document.querySelectorAll('[data-file-link-preview]').forEach(initFileLinkPreview);
+    document.querySelectorAll('[data-chat-permissions-preview]').forEach(initChatPermissionsPreview);
+    document.querySelectorAll('[data-permission-presets]').forEach(initPermissionPresets);
+    document.querySelectorAll('[data-attachment-preview]').forEach(initAttachmentPreview);
+    document.querySelectorAll('[data-diff-navigation-preview]').forEach(initDiffNavigationPreview);
+    document.querySelectorAll('[data-chat-switch-preview]').forEach(initChatSwitchPreview);
     document.querySelectorAll('[data-child-stop-mock]').forEach(initChildStop);
     document.querySelectorAll('[data-git-mock]').forEach(initGitMock);
     document.querySelectorAll('[data-scripts-mock]').forEach(initRunPopup);

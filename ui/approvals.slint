@@ -1,0 +1,548 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, ApprovalRequestRow, ApprovalGrantRow, ApprovalAuditRow } from "theme.slint";
+import { Button, Badge, IconButton, Divider, Dropdown, Field } from "widgets.slint";
+
+export struct ChatCapabilityGrant { id: string, label: string }
+export struct ChatCapabilityAction { id: string, summary: string, state: string, rule: int }
+export struct ChatCapabilityGroup {
+    id: string,
+    title: string,
+    expanded: bool,
+    actions: [ChatCapabilityAction],
+    grants: [ChatCapabilityGrant],
+}
+
+export global ChatPermissionsModel {
+    in-out property <bool> available;
+    in-out property <bool> open;
+    in-out property <string> chat-id;
+    in-out property <string> chat-title;
+    in-out property <string> context;
+    in-out property <string> error;
+    in-out property <string> message;
+    in-out property <[ChatCapabilityGroup]> groups;
+    in-out property <[string]> preset-options;
+    in-out property <int> preset-index: -1;
+    in-out property <bool> editing-preset;
+    in-out property <bool> confirming-delete;
+    in-out property <string> preset-name;
+    callback open-dialog;
+    callback select-preset(int);
+    callback preset-action(string);
+    callback set-rule(string, int);
+    callback expand(string, bool);
+    callback revoke(string);
+}
+
+export component ChatPermissionsDialog inherits Rectangle {
+    background: Theme.scrim;
+    TouchArea { clicked => { ChatPermissionsModel.open = false; } }
+
+    panel := Rectangle {
+        width: min(680px, parent.width - 32px);
+        height: min(540px, parent.height - 32px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Theme.panel;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        TouchArea { }
+        focus := FocusScope {
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    ChatPermissionsModel.open = false;
+                    return accept;
+                }
+                return reject;
+            }
+        }
+        VerticalLayout {
+            padding: 14px;
+            spacing: 8px;
+            HorizontalLayout {
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Text {
+                        text: "Permissions · " + ChatPermissionsModel.chat-title;
+                        font-size: Theme.font-size-lg;
+                        font-weight: 700;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+                    Text { text: ChatPermissionsModel.context; color: Theme.faint; overflow: elide; }
+                }
+                IconButton {
+                    icon: @image-url("icons/close.svg");
+                    accessible-role: button;
+                    accessible-label: "Close permissions";
+                    clicked => { ChatPermissionsModel.open = false; }
+                }
+            }
+            Divider { }
+            if !ChatPermissionsModel.editing-preset: HorizontalLayout {
+                spacing: 6px;
+                preset-selector := Dropdown {
+                    options: ChatPermissionsModel.preset-options;
+                    index: ChatPermissionsModel.preset-index;
+                    value-label: "Choose a preset";
+                    searchable: true;
+                    opens-down: true;
+                    search-noun: "presets";
+                    accessible-role: button;
+                    accessible-label: "Permission preset";
+                    selected(index) => { ChatPermissionsModel.select-preset(index); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if !ChatPermissionsModel.confirming-delete: Button {
+                    text: "Apply";
+                    primary: true;
+                    enabled: ChatPermissionsModel.preset-index >= 0;
+                    clicked => { ChatPermissionsModel.preset-action("apply"); }
+                }
+                if !ChatPermissionsModel.confirming-delete: Button {
+                    text: "Edit";
+                    enabled: ChatPermissionsModel.preset-index >= 0;
+                    clicked => { ChatPermissionsModel.preset-action("edit"); }
+                }
+                Button {
+                    text: ChatPermissionsModel.confirming-delete ? "Confirm delete" : "Delete";
+                    enabled: ChatPermissionsModel.preset-index >= 0;
+                    clicked => { ChatPermissionsModel.preset-action(
+                        ChatPermissionsModel.confirming-delete ? "delete" : "confirm-delete"); }
+                }
+                if ChatPermissionsModel.confirming-delete: Button {
+                    text: "Cancel";
+                    subtle: true;
+                    clicked => { ChatPermissionsModel.preset-action("cancel"); }
+                }
+            }
+            if !ChatPermissionsModel.editing-preset: HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: ChatPermissionsModel.message == "" ?
+                        "Available in all chats in this profile." : ChatPermissionsModel.message;
+                    color: Theme.muted;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                Button {
+                    text: "Import presets";
+                    subtle: true;
+                    clicked => { ChatPermissionsModel.preset-action("import"); }
+                }
+                Button {
+                    text: "Export presets";
+                    subtle: true;
+                    clicked => { ChatPermissionsModel.preset-action("export"); }
+                }
+            }
+            if ChatPermissionsModel.editing-preset: HorizontalLayout {
+                spacing: 6px;
+                Field {
+                    text <=> ChatPermissionsModel.preset-name;
+                    placeholder: "Preset name";
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "Save preset";
+                    primary: true;
+                    clicked => { ChatPermissionsModel.preset-action("save"); }
+                }
+                Button {
+                    text: "Cancel";
+                    subtle: true;
+                    clicked => { ChatPermissionsModel.preset-action("cancel"); }
+                }
+            }
+            if ChatPermissionsModel.error != "": Text {
+                text: ChatPermissionsModel.error;
+                color: Theme.danger;
+                wrap: word-wrap;
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding-right: 6px;
+                    spacing: 6px;
+                    for group in ChatPermissionsModel.groups: VerticalLayout {
+                        spacing: 2px;
+                        Button {
+                            text: group.title;
+                            has-icon: true;
+                            icon: group.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                            accessible-role: button;
+                            accessible-expanded: group.expanded;
+                            clicked => { ChatPermissionsModel.expand(group.id, !group.expanded); }
+                        }
+                        if group.expanded: VerticalLayout {
+                            padding-left: 10px;
+                            spacing: 4px;
+                            for action in group.actions: HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: action.id;
+                                    font-family: Theme.font-mono;
+                                    color: Theme.text;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    Tooltip { text: @markdown("\{action.summary}"); }
+                                }
+                                if !ChatPermissionsModel.editing-preset: Badge {
+                                    y: (parent.height - self.height) / 2;
+                                    text: action.state;
+                                    fg: action.state == "Blocked" ? Theme.danger : action.state == "Allowed" ? Theme.success : Theme.warning;
+                                    bg: self.fg.with-alpha(12%);
+                                }
+                                Dropdown {
+                                    options: ["Use chat default", "Ask", "Block"];
+                                    index: action.rule;
+                                    accessible-role: button;
+                                    accessible-label: "Rule for " + action.id;
+                                    selected(index) => { ChatPermissionsModel.set-rule(action.id, index); }
+                                }
+                            }
+                            for grant in !ChatPermissionsModel.editing-preset ? group.grants : []: HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: grant.label;
+                                    color: Theme.muted;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                Button {
+                                    subtle: true;
+                                    text: "Revoke";
+                                    clicked => { ChatPermissionsModel.revoke(grant.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component ApprovalDetail inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> mono: false;
+    spacing: 8px;
+
+    Text {
+        width: 72px;
+        text: root.label;
+        font-size: Theme.font-size-sm;
+        color: Theme.muted;
+        vertical-alignment: center;
+    }
+    Text {
+        horizontal-stretch: 1;
+        text: root.value;
+        font-size: Theme.font-size-md;
+        font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+        color: Theme.text;
+        wrap: word-wrap;
+    }
+}
+
+export component ApprovalError inherits Rectangle {
+    in property <string> message;
+    callback dismiss;
+
+    horizontal-stretch: 1;
+    height: max(28px, error-text.preferred-height + 12px);
+    border-radius: 8px;
+    background: Theme.danger.with-alpha(10%);
+    border-width: 1px;
+    border-color: Theme.danger.with-alpha(35%);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 6px;
+        spacing: 8px;
+        error-text := Text {
+            horizontal-stretch: 1;
+            text: root.message;
+            font-size: Theme.font-size-sm;
+            color: Theme.danger;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            accessible-role: text;
+            accessible-label: root.message;
+        }
+        dismiss-approval-error := Button {
+            y: (parent.height - self.height) / 2;
+            text: "Dismiss";
+            subtle: true;
+            clicked => { root.dismiss(); }
+        }
+    }
+}
+
+export component ApprovalPrompt inherits Rectangle {
+    in property <ApprovalRequestRow> request;
+    callback approve(string, string);
+    callback deny(string, string);
+
+    horizontal-stretch: 1;
+    border-radius: 10px;
+    background: Theme.warning.with-alpha(8%);
+    border-width: 1px;
+    border-color: Theme.warning.with-alpha(35%);
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+
+        Text {
+            text: "Approval request · " + root.request.requester;
+            font-size: Theme.font-size-md;
+            font-weight: 700;
+            color: Theme.warning;
+            wrap: word-wrap;
+        }
+        if root.request.requester-title != "": Text {
+            text: "Requester chat · " + root.request.requester-title;
+            font-size: Theme.font-size-sm;
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+        ApprovalDetail {
+            label: "Capability";
+            value: root.request.capability;
+            mono: true;
+        }
+        ApprovalDetail {
+            label: "Target";
+            value: root.request.target;
+        }
+        ApprovalDetail {
+            label: "Scope";
+            value: root.request.scope-label + " · this request only";
+            mono: true;
+        }
+        if root.request.reason != "": ApprovalDetail {
+            label: "Reason";
+            value: root.request.reason;
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 6px;
+            deny-button := Button {
+                text: "Deny";
+                clicked => { root.deny(root.request.id, root.request.scope); }
+            }
+            approve-button := Button {
+                primary: true;
+                text: "Approve";
+                clicked => { root.approve(root.request.id, root.request.scope); }
+            }
+        }
+    }
+}
+
+export component ApprovalSettings inherits VerticalLayout {
+    in property <[ApprovalRequestRow]> pending;
+    in property <[ApprovalGrantRow]> grants;
+    in property <[ApprovalAuditRow]> audit;
+    in property <string> error;
+    callback approve(string, string);
+    callback deny(string, string);
+    callback revoke(string);
+    callback dismiss-error;
+
+    spacing: 8px;
+
+    if root.error != "": ApprovalError {
+        message: root.error;
+        dismiss => { root.dismiss-error(); }
+    }
+
+    Text {
+        text: "Pending requests";
+        font-size: Theme.font-size-md;
+        font-weight: 700;
+        color: Theme.text;
+        height: 22px;
+        vertical-alignment: bottom;
+    }
+    if root.pending.length == 0: Text {
+        text: "No pending approval requests.";
+        font-size: Theme.font-size-sm;
+        color: Theme.faint;
+    }
+    for r in root.pending: Rectangle {
+        horizontal-stretch: 1;
+        border-radius: 8px;
+        background: Theme.bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        VerticalLayout {
+            padding: 8px;
+            spacing: 5px;
+            Text {
+                text: r.capability + " · " + r.target;
+                font-size: Theme.font-size-md;
+                font-weight: 600;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "requested by " + r.requester-detail + " · scope " + r.scope-label;
+                font-size: Theme.font-size-xs;
+                font-family: Theme.font-mono;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+            if r.reason != "": Text {
+                text: "Reason: " + r.reason;
+                font-size: Theme.font-size-sm;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Rectangle { horizontal-stretch: 1; }
+                pending-deny := Button {
+                    text: "Deny";
+                    clicked => { root.deny(r.id, r.scope); }
+                }
+                pending-approve := Button {
+                    primary: true;
+                    text: "Approve";
+                    clicked => { root.approve(r.id, r.scope); }
+                }
+            }
+        }
+    }
+
+    Text {
+        text: "Grants";
+        font-size: Theme.font-size-md;
+        font-weight: 700;
+        color: Theme.text;
+        height: 26px;
+        vertical-alignment: bottom;
+    }
+    if root.grants.length == 0: Text {
+        text: "No approval grants. Approving a request creates one.";
+        font-size: Theme.font-size-sm;
+        color: Theme.faint;
+    }
+    for g in root.grants: Rectangle {
+        horizontal-stretch: 1;
+        border-radius: 8px;
+        background: Theme.bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        HorizontalLayout {
+            padding: 8px;
+            spacing: 8px;
+            Badge {
+                y: (parent.height - self.height) / 2;
+                text: g.status-label;
+                fg: g.status == "active" ? Theme.success
+                    : g.status == "revoked" ? Theme.warning : Theme.faint;
+                bg: (g.status == "active" ? Theme.success
+                    : g.status == "revoked" ? Theme.warning : Theme.faint).with-alpha(14%);
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text {
+                    text: g.capability + " · " + g.target;
+                    font-size: Theme.font-size-md;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: g.detail;
+                    font-size: Theme.font-size-xs;
+                    font-family: Theme.font-mono;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+            }
+            Text {
+                text: g.time;
+                font-size: Theme.font-size-xs;
+                color: Theme.faint;
+                vertical-alignment: center;
+            }
+            if g.active: revoke-button := Button {
+                y: (parent.height - self.height) / 2;
+                subtle: true;
+                text: "Revoke";
+                clicked => { root.revoke(g.id); }
+            }
+        }
+    }
+
+    Text {
+        text: "Audit history";
+        font-size: Theme.font-size-md;
+        font-weight: 700;
+        color: Theme.text;
+        height: 26px;
+        vertical-alignment: bottom;
+    }
+    if root.audit.length == 0: Text {
+        text: "No approval events yet.";
+        font-size: Theme.font-size-sm;
+        color: Theme.faint;
+    }
+    for event in root.audit: Rectangle {
+        horizontal-stretch: 1;
+        border-radius: 8px;
+        background: Theme.bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        HorizontalLayout {
+            padding: 8px;
+            spacing: 8px;
+            Badge {
+                y: (parent.height - self.height) / 2;
+                text: event.label;
+                fg: event.event == "approved" ? Theme.success
+                    : event.event == "denied" ? Theme.danger
+                    : event.event == "revoked" || event.event == "invalidated" ? Theme.warning
+                    : Theme.muted;
+                bg: (event.event == "approved" ? Theme.success
+                    : event.event == "denied" ? Theme.danger
+                    : event.event == "revoked" || event.event == "invalidated" ? Theme.warning
+                    : Theme.muted).with-alpha(14%);
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text {
+                    text: event.capability + " · " + event.target;
+                    font-size: Theme.font-size-md;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: event.actor + " · " + event.detail;
+                    font-size: Theme.font-size-xs;
+                    font-family: Theme.font-mono;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+            }
+            Text {
+                text: event.time;
+                font-size: Theme.font-size-xs;
+                color: Theme.faint;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

@@ -1,6 +1,6 @@
 ---
 name: akerflux
-description: Operate a running Akerflux desktop or headless host through the akerflux CLI. Use when a task needs Akerflux threads, transcripts, queues, workspace diffs, adapter sessions, agents, plugins, or scoped change events, especially when AKERFLUX_GRANT is present or the project contains .agents/skills/akerflux. Discover operation IDs from the live catalog instead of guessing them.
+description: Operate a running Akerflux desktop or headless host through the akerflux CLI. Use when a task needs Akerflux threads, transcripts, queues, workspace diffs, adapter sessions, agents, plugins, chat scripts, or scoped change events, especially when AKERFLUX_GRANT is present or the project contains .agents/skills/akerflux. Discover operation IDs from the live catalog instead of guessing them.
 ---
 
 # Akerflux
@@ -9,6 +9,12 @@ Akerflux exposes its typed application operations through the `akerflux` CLI.
 When explicitly asked to use subagents, run `akerflux skill show subagents` before creating any.
 An ACP-launched agent receives a scoped terminal grant in the environment.
 Use that inherited authority; never try to become the owner.
+
+When referring to workspace code in a chat reply, use a Markdown link such as
+`[src/main.rs:42](/absolute/workspace/path/src/main.rs:42)`. Akerflux opens
+File Diff and highlights that one-based line. For paths containing spaces, use
+angle brackets around the destination, as in
+`[notes.md:7](</workspace/Project Notes/notes.md:7>)`.
 
 ## Start with discovery
 
@@ -48,14 +54,16 @@ Do not scrape human-formatted output when the JSON form is available.
 - Keep `AKERFLUX_GRANT` private. Do not print it, write it to files or pass it
   to unrelated processes.
 - Never pass `--owner`, read `owner.token`, or start a competing host.
-- Grant issuance, approval resolution, plugin lifecycle, MCP policy and the
-  terminal policy remain owner-only. If one is requestable, approval records
+- Grant issuance, approval resolution, plugin lifecycle and MCP policy require
+  the owner. If one is requestable, approval records
   permission but does not let you execute it; the owner must run it separately.
 - `permissions.approve`, `permissions.deny` and `permissions.resolve` are
   owner decisions and cannot be requested.
 - ACP-launched MCP inherits the same authenticated chat identity as the CLI.
   MCP uses an inherited grant regardless of caller marker and fails closed if
   the grant is missing. Never try another route to get broader authority.
+- Akerflux chat Permissions apply to CLI and MCP calls. An independent local
+  agent uses its local profile's agent access.
 - The desktop chat controls the adapter's own mode, reasoning, permissions and
   sandbox. This CLI authority covers only Akerflux application operations.
 
@@ -71,6 +79,18 @@ akerflux --json session options 3
 akerflux --json permissions list 3
 akerflux --json plugins list
 ```
+
+Profile skills are listed by name and description in your prompt when enabled.
+Expand a body only when needed:
+
+```sh
+akerflux --json skills list
+akerflux skill show NAME
+```
+
+`skill show NAME` requires the enabled skill; disabled skills are hidden.
+`akerflux skill show` and `akerflux skill show subagents` remain available
+offline.
 
 `threads list` and `threads resolve` return metadata filtered to the
 authenticated chat's workspace authority. `threads resolve` takes a stable
@@ -109,6 +129,33 @@ akerflux --json threads select 3
 `threads send` starts a turn or appends to the queue and returns `status` and
 the updated thread. Mutations are durable and visible to the desktop at once.
 
+For an addressed peer message, use the same command with the recipient's
+authorized thread ID:
+
+```sh
+akerflux --json threads send THREAD_ID "Please review the failing test"
+```
+
+The host checks workspace authority and the exact `threads.send` target. A
+pending request stores no text and enqueues nothing; wait for the owner, then
+retry the command explicitly. An accepted peer result contains `status`
+(`started` or `queued`), `queue_entry`, `peer_message_id`, and only
+`thread.id`. It grants no transcript access. Read the outgoing receipt through
+your own authorized `threads read`; the recipient transcript stays behind its
+separate read gate. Busy recipients receive the message in FIFO order. Stop
+drops undelivered peer entries and preserves the existing user-message
+handoff; deletion drops remaining entries. Receipts settle as delivered or
+dropped, and host notices are transcript records that never start turns.
+
+The owner may set a sender connector's `peer_send` mode with
+`akerflux --json --owner agents config CONNECTOR_ID --peer-send default|approval|deny`.
+An exact grant wins. `default` uses workspace authority and chat rules,
+`approval` requests each uncovered send, and `deny` returns a
+rule-naming error. A per-pair burst is limited to five accepted sends in 60
+seconds; loop or stopped-recipient rejections include a reason and create no
+receipt. A direct owned-child `subagents send` remains explicit delegation;
+peer messages never auto-forward a child reply.
+
 ## Async work and events
 
 When the catalog marks an operation `async`, the immediate result may only say
@@ -139,6 +186,29 @@ resuming. If a subscription returns `"resync": true`, use its `state` snapshot,
 discard stale assumptions and restart from the returned sequence. Run a
 blocking watch with a bounded timeout and close it when the task finishes.
 
+## Chat scripts
+
+Akerflux stores named multiline shell commands in global profile scope or an
+exact canonical folder scope. Each command requires the matching script
+permission. A chat may need approval for the specific target:
+
+```sh
+akerflux --json scripts list
+akerflux --json scripts list --folder /absolute/canonical/workspace
+akerflux --json scripts add --name build --scope global --command "cargo build"
+akerflux --json scripts add --name test --scope folder --folder /abs/workspace --command "cargo test"
+akerflux --json scripts edit build --command "cargo fmt"
+akerflux --json scripts remove build
+akerflux --json scripts run test --folder /abs/workspace
+```
+
+Folder paths must be canonical absolute directories. Names are unique
+case-insensitively per scope; an ambiguous name across global and folder scope
+needs `--scope`. `scripts.run` sends the stored command verbatim plus a newline
+to the desktop terminal for the canonical workspace. A headless host or build
+without a writable desktop terminal returns `invalid_state`; do not expect or
+start another shell.
+
 ## Permission and failure handling
 
 For an unbound terminal credential, an explicit threads.read, threads.resolve
@@ -167,12 +237,11 @@ owner's decision. Other callers' listing activity does not affect that binding.
 A missing or unresolvable selector returns `not_found` without invalidating a
 resolved grant; a verified retarget invalidates it and needs a fresh approval.
 
-For any requestable capability, a missing grant or policy entry returns
+For any requestable capability, an operation requiring approval returns
 `permission_request_pending` with a `request_id` and no protected result. Wait
 for the owner to decide, then retry the same operation. A matching approval
-grant allows that exact capability, target and scope; a profile allowlist miss
-does not override it. Workspace, transcript, terminal and owner gates remain
-separate. An approved owner-only operation still returns `permission_denied`
+grant allows that exact capability, target and scope unless a chat rule blocks
+it. An approved owner-only operation still returns `permission_denied`
 with a message that the owner must execute it separately.
 
 Use `akerflux --json permissions requests` to list requests for this chat and
@@ -191,8 +260,7 @@ directly through MCP still reaches the host evaluator and may return
 `permission_request_pending`; `mcp policy` shows the resolved exposed tools.
 Import-listing events and resync state are filtered to the authenticated
 caller, just like list and state responses.
-The catalog reports which operations are requestable and owner-only, and
-`terminal policy` shows the profile's default-deny entries.
+The catalog reports which operations are requestable and owner-only.
 
 Stable failures look like:
 
@@ -201,13 +269,33 @@ Stable failures look like:
 ```
 
 Exit status `4` covers permission denials and approval requests. Exit `2` is an
-argument or usage error, `3` means the host is unavailable, and `5` is an
+argument or usage error, `3` is a host startup or transport failure, and `5` is an
 operation failure. A missing standing grant is generic; explicit configured
 policy denials name the rule. Report the decision and wait for the owner. Do
 not retry with owner credentials.
 
-If the host is unavailable, ask the user to start Akerflux or its headless host.
-Do not start one yourself from an agent context.
+Exit `3` is a host startup or transport failure, not an authorization result. It
+covers a failed initial connection or an interrupted event stream. The socket
+codes below describe the initial connection:
+
+- `host_unavailable`: the selected socket is missing or refused. Check the
+  selected profile and host, then ask the operator to check them.
+- `host_access_denied`: the operating system denied access to the endpoint
+  (for example `os error 13`). The host may still be running. Report the
+  endpoint and the OS error to the operator, and stay in your current
+  authorization context.
+- `host_connection_failed`: any other initial connection failure. Report the
+  endpoint and the OS error to the operator.
+
+Exit `3` alone does not establish that the host is stopped. Locally generated
+connection and stream-read failures carry no `rpc_code`. `permission_denied` with
+exit `4` can come from a local guard that rejects `--owner` before any
+connection, a credential failure while reading the owner token, or a host
+authorization decision. A permission denial
+alone does not show whether the command reached the host. Never pass `--owner`,
+read `owner.token`, start a host or change socket permissions to work around a
+transport failure, and never retry with owner authority. Do not start a host
+yourself from an agent context.
 
 ## Installing this skill
 

@@ -1,0 +1,24 @@
+<!-- @title: #20 Host connection diagnostics -->
+<p class="lead">Exit 3 means a host startup or transport failure. A failed initial connection or an interrupted event stream can return it even when the host is running.</p>
+
+<div class="block">
+  <h2>Connection denied by the operating system</h2>
+  <pre class="code-block">$ akerflux --json version
+{"error":{"code":"host_access_denied","message":"Access to the Akerflux socket at unix:/profile/host.sock was denied: Operation not permitted (os error 1). The host may be running; report the endpoint and OS error to the operator."}}
+Exit 3</pre>
+</div>
+
+<div class="block">
+  <h2>Initial connection failures</h2>
+  <table class="table">
+    <tr><th>Observation</th><th>Code</th><th>Exit</th><th>Guidance</th></tr>
+    <tr><td>Socket path missing or connection refused</td><td><code>host_unavailable</code></td><td>3</td><td>Check the selected profile. An agent asks the operator to check the host. An owner may start it if needed.</td></tr>
+    <tr><td>Other initial connection failure or unsupported local transport</td><td><code>host_connection_failed</code></td><td>3</td><td>Report the socket and the error or platform limitation.</td></tr>
+  </table>
+  <p class="hint">The same message appears in stderr and the JSON error. Locally generated connection and stream-read failures carry no <code>rpc_code</code>.</p>
+</div>
+
+<div class="block">
+  <h2>Authorization failures</h2>
+  <p><code>permission_denied</code> returns exit 4 for a local authorization guard, a missing owner credential, or a host authorization denial. The code alone cannot tell you whether the command reached the host. Report the specific failure and keep the agent’s inherited authorization.</p>
+</div>

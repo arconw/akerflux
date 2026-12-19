@@ -2007,3 +2007,75 @@ fn host_start_failure_cleans_endpoint_and_lock() {
     let _host = Host::start(&profile);
     assert!(profile.join("host.lock").exists());
 }
+
+#[test]
+fn workspace_scripts_cli_lists_scopes_and_uses_the_desktop_terminal() {
+    let scratch = scratch();
+    let profile = scratch.path().join("profile");
+    let folder = workspace(scratch.path(), "commands");
+    let folder = folder.to_str().unwrap();
+    let _host = Host::start(&profile);
+    let command = "printf 'first\\n'\nprintf 'second\\n'";
+    cli_json(
+        &profile,
+        None,
+        &[
+            "scripts",
+            "add",
+            "--name",
+            "global-check",
+            "--command",
+            "true",
+        ],
+    );
+    cli_json(
+        &profile,
+        None,
+        &[
+            "scripts",
+            "add",
+            "--name",
+            "folder-check",
+            "--scope",
+            "folder",
+            "--folder",
+            folder,
+            "--description",
+            "Verify the workspace",
+            "--command",
+            command,
+        ],
+    );
+    let listed = cli_json(&profile, None, &["scripts", "list", "--folder", folder]);
+    let scripts = listed["scripts"].as_array().unwrap();
+    assert_eq!(scripts.len(), 2);
+    assert!(scripts.iter().all(|entry| entry.get("command").is_none()));
+    let edited = cli_json(
+        &profile,
+        None,
+        &[
+            "scripts",
+            "edit",
+            "folder-check",
+            "--folder",
+            folder,
+            "--description",
+            "Updated",
+        ],
+    );
+    assert_eq!(edited["script"]["command"], command);
+    let (_, error, _) = cli_failure(
+        &profile,
+        None,
+        &["scripts", "run", "folder-check", "--folder", folder],
+    );
+    assert_eq!(error["error"]["code"], "invalid_state", "{error}");
+    let removed = cli_json(
+        &profile,
+        None,
+        &["scripts", "remove", "folder-check", "--folder", folder],
+    );
+    assert_eq!(removed["removed"], true);
+    let listed = cli_json(&profile, None, &["scripts", "list", "--folder", folder]);
+    assert_eq!(listed["scripts"].as_array().unwrap().len(), 1);
+}

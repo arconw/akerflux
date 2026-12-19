@@ -1,5 +1,5 @@
 use super::{
-    AppWindow, DiffFile, GitCommitRow, GitFileRow, GitPanelModel, Settings, Shared, ViewState,
+    AppWindow, DiffFile, GitCommitRow, GitFileRow, GitPanelModel, MarkdownSelection, Shared, ViewState,
 };
 use crate::acp::{self, Connection, Event, SessionUpdate};
 use crate::app::Controller;
@@ -10,7 +10,8 @@ use i_slint_core::window::WindowInner;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -22,16 +23,44 @@ struct Context {
     workspace: PathBuf,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Detail {
-    File(String),
-    Commit(String),
-    CommitFile(String, String),
+struct CommitFilesJob {
+    context: Context,
+    job: Job<Vec<Change>>,
 }
 
-enum DetailResult {
-    Files(Vec<Change>),
-    Diff(crate::git_diff::DiffFile, &'static str),
+struct HistoryResult {
+    files: Vec<Change>,
+    diffs: Vec<crate::git_diff::DiffFile>,
+}
+
+struct HistoryRequest {
+    context: Context,
+    commit_id: String,
+    short: String,
+    title: String,
+    date: String,
+    branch: String,
+    target: Option<String>,
+    job: Job<HistoryResult>,
+}
+
+struct HistoryState {
+    commit: String,
+    short: String,
+    title: String,
+    date: String,
+    branch: String,
+    files: Vec<crate::git_diff::DiffFile>,
+}
+
+struct FileLinkRequest {
+    line: Option<usize>,
+    job: Job<FileLink>,
+}
+
+struct FileLink {
+    path: String,
+    source: Result<crate::git_diff::DiffFile, String>,
 }
 
 enum Outcome {
@@ -42,6 +71,7 @@ enum Outcome {
 struct Dialog {
     action: String,
     target: String,
+    targets: Vec<String>,
     branch: Option<String>,
     head: Option<String>,
 }
@@ -53,26 +83,30 @@ struct Running {
     completed_message: String,
     mutating: bool,
     squashing: bool,
+    clear_selection: bool,
 }
 
 #[derive(Default)]
 pub(super) struct GitPanel {
-    enabled: bool,
     context: Option<Context>,
     revision: Option<u64>,
     snapshot: Option<Snapshot>,
     read: Option<Job<Snapshot>>,
     reload: bool,
-    detail: Option<Detail>,
-    detail_job: Option<Job<DetailResult>>,
     commit_files: Vec<Change>,
-    displayed: Option<DiffFile>,
+    commit_files_job: Option<CommitFilesJob>,
+    commit_files_for: Option<String>,
+    history_job: Option<HistoryRequest>,
+    history: Option<HistoryState>,
     action: Option<Running>,
     dialog: Option<Dialog>,
     picks: HashSet<String>,
+    selected_files: HashSet<String>,
     drafts: HashMap<PathBuf, (SharedString, bool)>,
-    auto_select: bool,
     working_selection: Option<String>,
+    reveal_nonce: i32,
+    file_link: Option<FileLinkRequest>,
+    pending_tab: Option<i32>,
     workspace_refresh: Option<Context>,
 }
 
@@ -80,20 +114,6 @@ impl GitPanel {
     /// Called from the UI poll loop as well as immediate thread and tab changes.
     pub(super) fn sync(&mut self, ui: &AppWindow, controller: &Controller) {
         let model = ui.global::<GitPanelModel>();
-        let enabled = ui.global::<Settings>().get_git_manager_enabled();
-        if self.enabled && !enabled {
-            self.read = None;
-            self.snapshot = None;
-            self.reload = true;
-            self.close_detail(&model);
-            self.close_dialog(&model);
-            self.picks.clear();
-            model.set_available(false);
-            model.set_loading(false);
-            model.set_history_mode(false);
-            model.set_selection_mode(false);
-        }
-        self.enabled = enabled;
         let context = controller.selection().and_then(|id| {
             controller.thread(id).map(|thread| Context {
                 thread: id,
@@ -112,10 +132,13 @@ impl GitPanel {
             self.snapshot = None;
             self.read = None;
             self.reload = true;
-            self.auto_select = true;
             self.working_selection = None;
-            self.picks.clear();
-            self.close_detail(&model);
+            self.selected_files.clear();
+            self.commit_files.clear();
+            self.commit_files_job = None;
+            self.commit_files_for = None;
+            self.history_job = None;
+            self.history = None;
             self.close_dialog(&model);
             let draft = self
                 .context
@@ -125,7 +148,9 @@ impl GitPanel {
             model.set_amend(draft.is_some_and(|draft| draft.1));
             model.set_context_revision(model.get_context_revision().wrapping_add(1));
             model.set_history_mode(false);
+            model.set_selection_mode(false);
             model.set_notice("".into());
+            model.set_not_repository(false);
             model.set_status(
                 if self.context.is_some() {
                     "Loading repository…"
@@ -143,6 +168,11 @@ impl GitPanel {
             model.set_unstaged(ModelRc::default());
             model.set_commits(ModelRc::default());
             model.set_branches(ModelRc::default());
+            model.set_commit_files(ModelRc::default());
+            model.set_selected_file("".into());
+            model.set_selected_count(0);
+            self.publish_history(&model);
+            self.reveal(&model, None);
         }
 
         if let Some(result) = self
@@ -164,6 +194,10 @@ impl GitPanel {
                             model.set_selection_mode(false);
                             self.picks.clear();
                             self.publish_picks(&model);
+                        }
+                        if running.clear_selection {
+                            self.selected_files.clear();
+                            self.publish_file_selection(&model);
                         }
                         self.notice(&model, notice, false);
                     }
@@ -188,62 +222,91 @@ impl GitPanel {
             self.reload = true;
         }
 
-        if !enabled {
-            return;
-        }
-
         if let Some(result) = self.read.as_ref().and_then(poll) {
             self.read = None;
             model.set_loading(false);
             match result {
                 Ok(snapshot) => {
                     self.snapshot = Some(snapshot);
+                    model.set_not_repository(false);
                     self.publish_snapshot(&model);
                 }
                 Err(error) => {
                     self.snapshot = None;
-                    self.close_detail(&model);
+                    model.set_not_repository(is_not_repository(&error));
                     model.set_available(false);
                     model.set_status(error.into());
                     model.set_change_count(0);
+                    model.set_staged_count(0);
                     model.set_staged(ModelRc::default());
                     model.set_unstaged(ModelRc::default());
                     model.set_commits(ModelRc::default());
+                    model.set_commit_files(ModelRc::default());
+                    model.set_selected_count(0);
+                    model.set_selected_file("".into());
+                    self.selected_files.clear();
+                    self.commit_files.clear();
+                    self.commit_files_job = None;
+                    self.commit_files_for = None;
+                    self.history_job = None;
+                    self.history = None;
+                    self.publish_history(&model);
                 }
             }
         }
 
-        if let Some(result) = self.detail_job.as_ref().and_then(poll) {
-            self.detail_job = None;
-            model.set_detail_loading(false);
+        if let Some(result) = self.file_link.as_ref().and_then(|request| poll(&request.job)) {
+            let request = self.file_link.take().expect("the file link just completed");
             match result {
-                Ok(DetailResult::Files(files)) => {
-                    self.commit_files = files;
-                    model.set_commit_files(rows(self.commit_files.iter().map(file_row)));
-                    if let Some(change) = self.commit_files.first()
-                        && let Some(Detail::Commit(id)) = &self.detail
-                    {
-                        self.open_detail(
-                            &model,
-                            Detail::CommitFile(id.clone(), change.key.clone()),
-                        );
+                Ok(link) => self.show_file_link(ui, controller, link, request.line),
+                Err(error) => model.set_diff_source_status(error.into()),
+            }
+        }
+
+        if let Some(result) = self
+            .commit_files_job
+            .as_ref()
+            .and_then(|job| poll(&job.job))
+        {
+            let job = self.commit_files_job.take().unwrap();
+            if self.context.as_ref() == Some(&job.context) {
+                match result {
+                    Ok(files) => {
+                        self.commit_files = files;
+                        model.set_commit_files(rows(
+                            self.commit_files.iter().map(|change| file_row(change, false)),
+                        ));
                     }
+                    Err(error) => self.notice(&model, error, true),
                 }
-                Ok(DetailResult::Diff(diff, label)) => {
-                    let unchanged = self.displayed.as_ref().is_some_and(|file| {
-                        file.path == diff.path
-                            && file.body == diff.body
-                            && file.added == diff.added as i32
-                            && file.removed == diff.removed as i32
-                    });
-                    if !unchanged {
-                        let file = super::workspace_file(&diff);
-                        model.set_diff(file.clone());
-                        self.displayed = Some(file);
+            }
+        }
+
+        if let Some(result) = self.history_job.as_ref().and_then(|job| poll(&job.job)) {
+            let request = self.history_job.take().unwrap();
+            if self.context.as_ref() == Some(&request.context) {
+                match result {
+                    Ok(HistoryResult { files, diffs }) => {
+                        self.commit_files = files;
+                        model.set_commit_files(rows(
+                            self.commit_files.iter().map(|change| file_row(change, false)),
+                        ));
+                        self.commit_files_for = Some(request.commit_id.clone());
+                        self.history = Some(HistoryState {
+                            commit: request.commit_id,
+                            short: request.short,
+                            title: request.title,
+                            date: request.date,
+                            branch: request.branch,
+                            files: diffs,
+                        });
+                        self.publish_history(&model);
+                        model.set_selected_file("".into());
+                        self.reveal(&model, request.target);
+                        self.pending_tab = Some(2);
                     }
-                    model.set_diff_label(label.into());
+                    Err(error) => self.notice(&model, error, true),
                 }
-                Err(error) => model.set_detail_status(error.into()),
             }
         }
 
@@ -291,19 +354,22 @@ impl GitPanel {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
+        let changed_keys = snapshot
+            .files
+            .iter()
+            .map(|file| file.key.clone())
+            .collect::<HashSet<_>>();
+        self.selected_files.retain(|key| changed_keys.contains(key));
+        if self
+            .working_selection
+            .as_ref()
+            .is_some_and(|key| !changed_keys.contains(key))
+        {
+            self.working_selection = None;
+        }
         model.set_available(true);
-        model.set_branch(
-            snapshot
-                .branch
-                .clone()
-                .unwrap_or_else(|| {
-                    snapshot.head.as_ref().map_or_else(
-                        || "No branch".into(),
-                        |id| format!("Detached @ {}", &id[..7]),
-                    )
-                })
-                .into(),
-        );
+        model.set_not_repository(false);
+        model.set_branch(branch_label(snapshot).into());
         model.set_has_head(snapshot.head.is_some());
         model.set_head_message(
             snapshot
@@ -341,52 +407,162 @@ impl GitPanel {
                 .files
                 .iter()
                 .filter(|file| file.side == Side::Staged)
-                .map(file_row),
+                .map(|file| file_row(file, self.selected_files.contains(&file.key))),
         ));
         model.set_unstaged(rows(
             snapshot
                 .files
                 .iter()
                 .filter(|file| file.side == Side::Worktree)
-                .map(file_row),
+                .map(|file| file_row(file, self.selected_files.contains(&file.key))),
         ));
         model.set_branches(super::strings(snapshot.branches.clone()));
+        model.set_selected_count(self.selected_files.len() as i32);
         self.picks
             .retain(|id| snapshot.commits.iter().any(|commit| &commit.id == id));
         self.publish_commits(model);
-
-        if !model.get_history_mode() {
-            self.open_working_selection(model);
-        }
+        self.sync_selected_file(model);
     }
 
-    fn open_working_selection(&mut self, model: &GitPanelModel<'_>) {
-        let Some(snapshot) = &self.snapshot else {
+    fn publish_file_selection(&self, model: &GitPanelModel<'_>) {
+        for list in [model.get_staged(), model.get_unstaged()] {
+            for index in 0..list.row_count() {
+                if let Some(mut row) = list.row_data(index) {
+                    let checked = self.selected_files.contains(row.key.as_str());
+                    if row.checked != checked {
+                        row.checked = checked;
+                        list.set_row_data(index, row);
+                    }
+                }
+            }
+        }
+        model.set_selected_count(self.selected_files.len() as i32);
+    }
+
+    fn sync_selected_file(&self, model: &GitPanelModel<'_>) {
+        let selected = if self.history.is_some() {
+            None
+        } else {
+            self.working_selection
+                .as_ref()
+                .filter(|key| {
+                    self.snapshot.as_ref().is_some_and(|snapshot| {
+                        snapshot.files.iter().any(|file| &file.key == *key)
+                    })
+                })
+                .cloned()
+        };
+        model.set_selected_file(selected.unwrap_or_default().into());
+    }
+
+    fn publish_history(&self, model: &GitPanelModel<'_>) {
+        let Some(state) = &self.history else {
+            model.set_diff_history(false);
+            model.set_diff_history_commit("".into());
+            model.set_diff_history_short("".into());
+            model.set_diff_history_title("".into());
+            model.set_diff_history_date("".into());
+            model.set_diff_history_branch("".into());
+            model.set_diff_history_files(ModelRc::default());
             return;
         };
-        let file = if let Some(key) = &self.working_selection {
-            snapshot
-                .files
-                .iter()
-                .find(|file| &file.key == key)
-                .or_else(|| {
-                    snapshot
-                        .files
-                        .iter()
-                        .find(|file| file.key.get(1..) == key.get(1..))
-                })
-        } else if self.auto_select {
-            snapshot.files.first()
-        } else {
-            None
+        model.set_diff_history(true);
+        model.set_diff_history_commit(state.commit.as_str().into());
+        model.set_diff_history_short(state.short.as_str().into());
+        model.set_diff_history_title(state.title.as_str().into());
+        model.set_diff_history_date(short_date(&state.date).into());
+        model.set_diff_history_branch(state.branch.as_str().into());
+        model.set_diff_history_files(rows(
+            state.files.iter().map(super::workspace_file),
+        ));
+    }
+
+    fn clear_history(&mut self, model: &GitPanelModel<'_>) {
+        self.history_job = None;
+        self.history = None;
+        self.publish_history(model);
+        self.sync_selected_file(model);
+    }
+
+    fn reveal(&mut self, model: &GitPanelModel<'_>, path: Option<String>) {
+        self.clear_file_link(model);
+        self.reveal_at(model, path, -1);
+    }
+
+    fn reveal_at(&mut self, model: &GitPanelModel<'_>, path: Option<String>, row: i32) {
+        self.reveal_nonce = self.reveal_nonce.wrapping_add(1);
+        model.set_diff_reveal_path(path.unwrap_or_default().into());
+        model.set_diff_reveal_row(row);
+        model.set_diff_reveal_token(self.reveal_nonce);
+    }
+
+    fn clear_file_link(&mut self, model: &GitPanelModel<'_>) {
+        self.file_link = None;
+        model.set_diff_source(false);
+        model.set_diff_source_files(ModelRc::default());
+        model.set_diff_source_status("".into());
+        model.set_diff_link_location("".into());
+    }
+
+    fn open_file_link(&mut self, ui: &AppWindow, destination: &str) -> bool {
+        let Some((path, line)) = parse_file_link(destination) else {
+            return false;
         };
-        if let Some(file) = file {
-            self.working_selection = Some(file.key.clone());
-            self.auto_select = false;
-            self.open_detail(model, Detail::File(file.key.clone()));
+        let model = ui.global::<GitPanelModel>();
+        self.clear_history(&model);
+        self.reveal(&model, None);
+        model.set_diff_source(true);
+        ui.set_right_visible(true);
+        ui.set_right_tab(2);
+        let Some(context) = self.context.as_ref() else {
+            model.set_diff_source_status("Select a chat to open its file.".into());
+            return true;
+        };
+        model.set_diff_source_status("Loading file…".into());
+        let workspace = context.workspace.clone();
+        let git_root = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.repository.root().to_path_buf());
+        let (sender, job) = mpsc::channel();
+        match std::thread::Builder::new().name("file-link".into()).spawn(move || {
+            let _ = sender.send(resolve_file_link(&workspace, git_root.as_deref(), &path, line));
+        }) {
+            Ok(_) => self.file_link = Some(FileLinkRequest { line, job }),
+            Err(error) => model.set_diff_source_status(format!("Could not open the file. {error}").into()),
+        }
+        true
+    }
+
+    fn show_file_link(
+        &mut self,
+        ui: &AppWindow,
+        controller: &Controller,
+        link: FileLink,
+        line: Option<usize>,
+    ) {
+        let model = ui.global::<GitPanelModel>();
+        let location = line.map_or_else(|| link.path.clone(), |line| format!("{}:{line}", link.path));
+        model.set_diff_link_location(location.into());
+        let thread = self.context.as_ref().map(|context| context.thread);
+        let diff_target = thread
+            .and_then(|thread| controller.diff_snapshot(thread))
+            .and_then(|snapshot| snapshot.files.iter().find(|file| file.path == link.path))
+            .and_then(|file| linked_row(file, line));
+        if let Some(row) = diff_target {
+            expand_diff_file(&ui.get_diff_files(), &link.path);
+            model.set_diff_source(false);
+            self.reveal_at(&model, Some(link.path), row);
         } else {
-            self.working_selection = None;
-            self.close_detail(model);
+            match link.source {
+                Ok(file) => {
+                    let row = linked_row(&file, line).unwrap_or(-1);
+                    model.set_diff_source_files(rows(std::iter::once(super::workspace_file(&file))));
+                    model.set_diff_source_status("".into());
+                    self.reveal_at(&model, Some(link.path), row);
+                }
+                Err(error) => model.set_diff_source_status(error.into()),
+            }
         }
     }
 
@@ -426,77 +602,48 @@ impl GitPanel {
         model.set_chosen_count(self.picks.len() as i32);
     }
 
-    fn open_detail(&mut self, model: &GitPanelModel<'_>, detail: Detail) {
-        let Some(snapshot) = &self.snapshot else {
+    fn open_history(
+        &mut self,
+        model: &GitPanelModel<'_>,
+        id: &str,
+        target: Option<String>,
+    ) {
+        let (Some(context), Some(snapshot)) = (self.context.clone(), self.snapshot.clone()) else {
+            return;
+        };
+        let Some(commit) = snapshot
+            .commits
+            .iter()
+            .find(|commit| commit.id == id)
+            .cloned()
+        else {
+            self.notice(model, "The selected commit is no longer available.", true);
             return;
         };
         let repo = snapshot.repository.clone();
-        let receiver = match &detail {
-            Detail::File(key) => {
-                let Some(change) = snapshot.files.iter().find(|file| &file.key == key).cloned()
-                else {
-                    return;
-                };
-                model.set_selected_file(key.as_str().into());
-                model.set_commit_files(ModelRc::default());
-                self.commit_files.clear();
-                let label = if change.side == Side::Staged {
-                    "Staged"
-                } else {
-                    "Unstaged"
-                };
-                job("git diff", move || {
-                    repo.file_diff(&change)
-                        .map(|diff| DetailResult::Diff(diff, label))
-                })
+        let branch = branch_label(&snapshot);
+        let commit_id = commit.id.clone();
+        let job = job("git commit diff", move || {
+            let files = repo.commit_files(&commit_id)?;
+            let mut diffs = Vec::with_capacity(files.len());
+            for change in &files {
+                diffs.push(repo.commit_diff(&commit_id, change)?);
             }
-            Detail::Commit(id) => {
-                let id = id.clone();
-                model.set_selected_file("".into());
-                model.set_commit_files(ModelRc::default());
-                self.commit_files.clear();
-                job("git commit files", move || {
-                    repo.commit_files(&id).map(DetailResult::Files)
-                })
-            }
-            Detail::CommitFile(id, key) => {
-                let Some(file) = self
-                    .commit_files
-                    .iter()
-                    .find(|file| &file.key == key)
-                    .cloned()
-                else {
-                    return;
-                };
-                let id = id.clone();
-                model.set_selected_file(key.as_str().into());
-                job("git commit diff", move || {
-                    repo.commit_diff(&id, &file)
-                        .map(|diff| DetailResult::Diff(diff, "Commit"))
-                })
-            }
-        };
-        let changed = self.detail.as_ref() != Some(&detail);
-        self.detail = Some(detail);
-        self.detail_job = Some(receiver);
-        if changed {
-            self.displayed = None;
-            model.set_diff(DiffFile::default());
-        }
-        model.set_detail_loading(self.displayed.is_none());
-        model.set_detail_status("".into());
-    }
-
-    fn close_detail(&mut self, model: &GitPanelModel<'_>) {
-        self.detail = None;
-        self.detail_job = None;
-        self.commit_files.clear();
-        self.displayed = None;
-        model.set_diff(DiffFile::default());
-        model.set_selected_file("".into());
-        model.set_commit_files(ModelRc::default());
-        model.set_detail_loading(false);
-        model.set_detail_status("".into());
+            Ok(HistoryResult { files, diffs })
+        });
+        self.history = None;
+        self.publish_history(model);
+        self.commit_files_for = Some(commit.id.clone());
+        self.history_job = Some(HistoryRequest {
+            context,
+            commit_id: commit.id,
+            short: commit.short,
+            title: commit.title,
+            date: commit.date,
+            branch,
+            target,
+            job,
+        });
     }
 
     fn close_dialog(&mut self, model: &GitPanelModel<'_>) {
@@ -510,62 +657,111 @@ impl GitPanel {
         model.set_notice_error(error);
     }
 
-    fn request(&mut self, ui: &AppWindow, controller: &Controller, command: &str, target: &str) {
-        if !ui.global::<Settings>().get_git_manager_enabled() {
-            return;
-        }
+    fn request(
+        &mut self,
+        ui: &AppWindow,
+        controller: &mut Controller,
+        command: &str,
+        target: &str,
+    ) {
         let model = ui.global::<GitPanelModel>();
         match command {
             "refresh" => {
                 self.reload = true;
                 return;
             }
-            "close-diff" => {
-                if let Some(Detail::CommitFile(id, _)) = &self.detail {
-                    self.detail = Some(Detail::Commit(id.clone()));
-                    self.detail_job = None;
-                    self.displayed = None;
-                    model.set_diff(DiffFile::default());
-                    model.set_detail_loading(false);
-                    model.set_selected_file("".into());
-                } else {
-                    if !model.get_history_mode() {
-                        self.auto_select = false;
-                        self.working_selection = None;
-                    }
-                    self.close_detail(&model);
-                }
-                return;
-            }
             "show-changes" => {
-                if model.get_history_mode() {
-                    model.set_history_mode(false);
-                    self.close_detail(&model);
-                    self.open_working_selection(&model);
-                }
+                model.set_history_mode(false);
                 return;
             }
             "show-history" => {
-                if !model.get_history_mode() {
-                    model.set_history_mode(true);
-                    self.close_detail(&model);
+                model.set_history_mode(true);
+                return;
+            }
+            "select-file" => {
+                if self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.files.iter().any(|file| file.key == target))
+                    && !self.selected_files.remove(target)
+                {
+                    self.selected_files.insert(target.into());
                 }
+                self.publish_file_selection(&model);
                 return;
             }
             "file" => {
-                self.auto_select = false;
-                self.working_selection = Some(target.into());
-                self.open_detail(&model, Detail::File(target.into()));
+                let Some(change) = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.files.iter().find(|file| file.key == target))
+                    .cloned()
+                else {
+                    return;
+                };
+                self.working_selection = Some(change.key.clone());
+                self.clear_history(&model);
+                expand_diff_file(&ui.get_diff_files(), &change.path);
+                self.reveal(&model, Some(change.path));
+                self.pending_tab = Some(2);
+                if let Some(context) = self.context.clone()
+                    && controller.selection() == Some(context.thread)
+                {
+                    controller.refresh_diff(context.thread);
+                }
+                return;
+            }
+            "commit-files" => {
+                let Some(snapshot) = self.snapshot.clone() else {
+                    return;
+                };
+                if !snapshot.commits.iter().any(|commit| commit.id == target) {
+                    return;
+                }
+                let Some(context) = self.context.clone() else {
+                    return;
+                };
+                let repo = snapshot.repository.clone();
+                let id = target.to_owned();
+                self.commit_files.clear();
+                model.set_commit_files(ModelRc::default());
+                self.commit_files_for = Some(id.clone());
+                self.commit_files_job = Some(CommitFilesJob {
+                    context,
+                    job: job("git commit files", move || repo.commit_files(&id)),
+                });
                 return;
             }
             "commit-diff" => {
-                self.open_detail(&model, Detail::Commit(target.into()));
+                self.open_history(&model, target, None);
                 return;
             }
             "commit-file" => {
-                if let Some(Detail::Commit(id) | Detail::CommitFile(id, _)) = &self.detail {
-                    self.open_detail(&model, Detail::CommitFile(id.clone(), target.into()));
+                let (commit_id, key) = target
+                    .split_once(':')
+                    .map_or_else(
+                        || (self.commit_files_for.clone().unwrap_or_default(), target),
+                        |(id, key)| (id.to_owned(), key),
+                    );
+                if commit_id.is_empty() {
+                    self.notice(&model, "Select a commit first.", true);
+                    return;
                 }
+                let Some(file) = self
+                    .commit_files
+                    .iter()
+                    .find(|file| file.key == key)
+                    .cloned()
+                else {
+                    self.notice(&model, "The selected commit file is no longer available.", true);
+                    return;
+                };
+                self.open_history(&model, &commit_id, Some(file.path));
+                return;
+            }
+            "close-history-diff" => {
+                self.clear_history(&model);
+                self.reveal(&model, None);
                 return;
             }
             "copy" => {
@@ -613,7 +809,11 @@ impl GitPanel {
         }
         if command == "confirm" {
             let Some(dialog) = &self.dialog else { return };
-            let (action, subject) = (dialog.action.clone(), dialog.target.clone());
+            let (action, subject, targets) = (
+                dialog.action.clone(),
+                dialog.target.clone(),
+                dialog.targets.clone(),
+            );
             let value = model.get_dialog_input().trim().to_owned();
             if !model.get_dialog_placeholder().is_empty() && value.is_empty() {
                 model.set_dialog_error("Enter a value first.".into());
@@ -631,13 +831,13 @@ impl GitPanel {
                 return;
             }
             self.close_dialog(&model);
-            self.execute(ui, controller, &action, &subject, &value);
+            self.execute(ui, controller, &action, &subject, &targets, &value);
             return;
         }
         if self.confirm(&model, command, target) {
             return;
         }
-        self.execute(ui, controller, command, target, "");
+        self.execute(ui, controller, command, target, &[], "");
     }
 
     fn belongs_to_selection(&self, controller: &Controller) -> bool {
@@ -740,6 +940,45 @@ impl GitPanel {
                     true,
                 )
             }
+            "discard-selected" => {
+                let files = snapshot
+                    .files
+                    .iter()
+                    .filter(|file| self.selected_files.contains(&file.key))
+                    .collect::<Vec<_>>();
+                if files.is_empty() {
+                    return false;
+                }
+                let description = if files.len() == 1 {
+                    format!("Remove changes in {}.", files[0].path)
+                } else {
+                    format!(
+                        "Remove changes in {} selected files: {}.",
+                        files.len(),
+                        files
+                            .iter()
+                            .map(|file| file.path.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                ("Discard changes?", description, "", "", true)
+            }
+            "discard-all" => {
+                if snapshot.files.is_empty() {
+                    return false;
+                }
+                (
+                    "Discard changes?",
+                    format!(
+                        "Remove all staged and working-tree changes in {} changed files.",
+                        snapshot.files.len()
+                    ),
+                    "",
+                    "",
+                    true,
+                )
+            }
             "merge" => (
                 "Merge branch",
                 "Merge another local branch into the current branch.".into(),
@@ -814,6 +1053,11 @@ impl GitPanel {
         self.dialog = Some(Dialog {
             action: action.into(),
             target: target.into(),
+            targets: if action == "discard-selected" {
+                self.selected_files.iter().cloned().collect()
+            } else {
+                Vec::new()
+            },
             branch: snapshot.branch.clone(),
             head: snapshot.head.clone(),
         });
@@ -832,6 +1076,7 @@ impl GitPanel {
         controller: &Controller,
         command: &str,
         target: &str,
+        targets: &[String],
         value: &str,
     ) {
         let model = ui.global::<GitPanelModel>();
@@ -856,6 +1101,7 @@ impl GitPanel {
         let amend = model.get_amend();
         let clear_message = matches!(command, "commit" | "commit-all" | "commit-push")
             && !message.trim().is_empty();
+        let clear_selection = matches!(command, "discard-selected" | "discard-all");
         let repo = snapshot.repository.clone();
         let action = match command {
             "stage" => file()
@@ -867,6 +1113,18 @@ impl GitPanel {
             "stage-all" => Some(Action::StageAll),
             "unstage-all" => Some(Action::UnstageAll),
             "discard" => file().map(Action::Discard),
+            "discard-selected" => {
+                let changes = snapshot
+                    .files
+                    .iter()
+                    .filter(|file| targets.iter().any(|key| key == &file.key))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (!changes.is_empty()).then_some(Action::DiscardSelected(changes))
+            }
+            "discard-all" => {
+                (!snapshot.files.is_empty()).then_some(Action::DiscardAll(snapshot.files.clone()))
+            }
             "checkout" => snapshot
                 .branches
                 .iter()
@@ -949,34 +1207,171 @@ impl GitPanel {
             completed_message: message,
             mutating: command != "suggest",
             squashing: command == "squash",
+            clear_selection,
         });
+    }
+
+    pub(super) fn reference(
+        &self,
+        workspace: Option<&DiffFile>,
+        file: i32,
+        from: i32,
+        to: i32,
+    ) -> String {
+        if let Some(state) = &self.history {
+            let Some(file) = state.files.get(file.max(0) as usize) else {
+                return String::new();
+            };
+            super::annotate_reference(
+                super::diff_reference_raw_base(file, from, to),
+                &history_note(state),
+            )
+        } else {
+            super::diff_reference(workspace, from, to)
+        }
+    }
+
+    pub(super) fn take_pending_tab(&mut self) -> Option<i32> {
+        self.pending_tab.take()
+    }
+
+    pub(super) fn annotate_reference(&self, reference: &str) -> String {
+        let note = self
+            .history
+            .as_ref()
+            .map(history_note)
+            .unwrap_or_else(|| "uncommitted changes".into());
+        super::annotate_reference(reference.to_owned(), &note)
+    }
+}
+
+fn parse_file_link(destination: &str) -> Option<(PathBuf, Option<usize>)> {
+    let (path, line) = destination
+        .rsplit_once(':')
+        .and_then(|(path, line)| Some((path, Some(line.parse::<usize>().ok()?))))
+        .unwrap_or((destination, None));
+    if path.starts_with("//") || !Path::new(path).is_absolute() || line == Some(0) {
+        return None;
+    }
+    let path = path.replace('#', "%23").replace('?', "%3F");
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    let url = url::Url::parse(&format!("file://{slash}{path}")).ok()?;
+    Some((url.to_file_path().ok()?, line))
+}
+
+fn resolve_file_link(
+    workspace: &Path,
+    git_root: Option<&Path>,
+    path: &Path,
+    line: Option<usize>,
+) -> Result<FileLink, String> {
+    let workspace = workspace.canonicalize().map_err(|error| error.to_string())?;
+    let path = path.canonicalize().map_err(|error| format!("Could not find the file. {error}"))?;
+    if !path.starts_with(&workspace) || !path.is_file() {
+        return Err("The link must point to a file in this chat’s workspace.".into());
+    }
+    let relative = git_root
+        .and_then(|root| path.strip_prefix(root).ok())
+        .or_else(|| path.strip_prefix(workspace).ok())
+        .expect("the file is inside the workspace");
+    let label = relative.to_string_lossy().to_string();
+    let source = read_source_excerpt(&path, &label, line.unwrap_or(1));
+    Ok(FileLink { path: label, source })
+}
+
+fn read_source_excerpt(
+    path: &Path,
+    label: &str,
+    line: usize,
+) -> Result<crate::git_diff::DiffFile, String> {
+    use crate::git_diff::{DiffFile, DiffLine, LineKind, MAX_DIFF_BYTES};
+
+    let file = std::fs::File::open(path).map_err(|error| format!("Could not open the file. {error}"))?;
+    let mut reader = BufReader::new(file);
+    let start = line.saturating_sub(20).max(1);
+    for _ in 1..start {
+        if reader.skip_until(b'\n').map_err(|error| error.to_string())? == 0 {
+            return Err("The file does not reach that line.".into());
+        }
+    }
+    let lines = reader
+        .take(MAX_DIFF_BYTES as u64)
+        .lines()
+        .take(41)
+        .enumerate()
+        .map(|(index, text)| {
+            Ok(DiffLine {
+                kind: LineKind::Context,
+                old_no: None,
+                new_no: u32::try_from(start + index).ok(),
+                text: text.map_err(|error| format!("Could not preview the file as text. {error}"))?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if line > 1 && line.saturating_sub(start) >= lines.len() {
+        return Err("The file does not reach that line.".into());
+    }
+    if lines.iter().any(|line| line.text.contains('\0')) {
+        return Err("This file cannot be previewed as text.".into());
+    }
+    let body = lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+    Ok(DiffFile {
+        path: label.into(),
+        added: 0,
+        removed: 0,
+        lines,
+        body,
+        binary: false,
+        truncated: false,
+    })
+}
+
+fn linked_row(file: &crate::git_diff::DiffFile, line: Option<usize>) -> Option<i32> {
+    let Some(line) = line else { return Some(-1) };
+    let line = u32::try_from(line).ok()?;
+    i32::try_from(file.lines.iter().position(|row| row.new_no == Some(line))?).ok()
+}
+
+fn expand_diff_file(files: &ModelRc<DiffFile>, path: &str) {
+    if let Some((index, mut file)) = files
+        .iter()
+        .enumerate()
+        .find(|(_, file)| file.path.as_str() == path)
+        && file.collapsed
+    {
+        file.collapsed = false;
+        files.set_row_data(index, file);
     }
 }
 
 pub(super) fn attach(ui: &AppWindow, controller: &Shared<Controller>, view: &Shared<ViewState>) {
     let model = ui.global::<GitPanelModel>();
+    {
+        let weak = ui.as_weak();
+        let view = view.clone();
+        ui.global::<MarkdownSelection>().on_open_file_link(move |destination| {
+            weak.upgrade().is_some_and(|ui| {
+                view.borrow_mut().git.open_file_link(&ui, &destination)
+            })
+        });
+    }
     model.on_has_message(|text| !text.trim().is_empty());
     {
         let (ui, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
         model.on_action(move |command, target| {
             if let Some(ui) = ui.upgrade() {
-                let controller = controller.borrow();
-                let mut view = view.borrow_mut();
-                view.git.request(&ui, &controller, &command, &target);
-                view.git.sync(&ui, &controller);
+                let pending = {
+                    let mut controller = controller.borrow_mut();
+                    let mut view = view.borrow_mut();
+                    view.git.request(&ui, &mut controller, &command, &target);
+                    view.git.sync(&ui, &controller);
+                    view.sync_diff_browser(&ui);
+                    view.git.take_pending_tab()
+                };
+                if let Some(tab) = pending {
+                    ui.set_right_tab(tab);
+                }
             }
-        });
-    }
-    {
-        let view = view.clone();
-        model.on_reference(move |from, to| {
-            let view = view.borrow();
-            view.git
-                .displayed
-                .as_ref()
-                .map_or_else(SharedString::default, |file| {
-                    super::diff_reference(Some(file), from, to).into()
-                })
         });
     }
     {
@@ -1008,7 +1403,7 @@ fn rows<T: Clone + 'static>(rows: impl Iterator<Item = T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(rows.collect::<Vec<_>>()))
 }
 
-fn file_row(change: &Change) -> GitFileRow {
+fn file_row(change: &Change, checked: bool) -> GitFileRow {
     let (parent, name) = change.path.rsplit_once('/').unwrap_or(("", &change.path));
     GitFileRow {
         key: change.key.as_str().into(),
@@ -1019,11 +1414,63 @@ fn file_row(change: &Change) -> GitFileRow {
         added: change.added as i32,
         removed: change.removed as i32,
         staged: change.side == Side::Staged,
+        checked,
     }
 }
 
 fn short(id: &str) -> &str {
     id.get(..7).unwrap_or(id)
+}
+
+fn branch_label(snapshot: &Snapshot) -> String {
+    snapshot.branch.clone().unwrap_or_else(|| {
+        snapshot
+            .head
+            .as_ref()
+            .map_or_else(|| "No branch".into(), |id| format!("Detached @ {}", short(id)))
+    })
+}
+
+fn history_note(state: &HistoryState) -> String {
+    format!(
+        "commit {}, branch {}, \"{}\"",
+        state.commit, state.branch, state.title
+    )
+}
+
+fn short_date(date: &str) -> String {
+    let mut parts = date.split('-');
+    let (Some(_year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next()) else {
+        return date.to_owned();
+    };
+    let month = match month {
+        "01" => "Jan",
+        "02" => "Feb",
+        "03" => "Mar",
+        "04" => "Apr",
+        "05" => "May",
+        "06" => "Jun",
+        "07" => "Jul",
+        "08" => "Aug",
+        "09" => "Sep",
+        "10" => "Oct",
+        "11" => "Nov",
+        "12" => "Dec",
+        _ => return date.to_owned(),
+    };
+    let day = day.trim_start_matches('0');
+    if day.is_empty() {
+        date.to_owned()
+    } else {
+        format!("{month} {day}")
+    }
+}
+
+fn is_not_repository(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("not a git repository")
+        || error.contains("outside a git working tree")
+        || error.contains("gitfile does not point to a valid repository")
 }
 
 fn job<T: Send + 'static>(

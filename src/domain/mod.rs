@@ -12,11 +12,13 @@ mod thread;
 pub use attachment::{Attachment, AttachmentContent};
 pub use ids::{IdGenerator, MessageId, QueueEntryId, SegmentId, ThreadId, TurnId};
 pub use message::{
-    HistoryEntry, Message, MessageKind, Screenshot, ToolState, ToolStatus, ToolUpdate,
+    HistoryEntry, Message, MessageKind, MessageOrigin, PeerDirection, PeerMessage, PeerNotice,
+    PeerStatus, Screenshot, ToolState, ToolStatus, ToolUpdate,
 };
 pub use state::ChatState;
 pub use thread::{
     ActiveTurn, Branch, CompletedTurn, ContextHandoff, FinishOutcome, FinishedTurn,
-    HostPromptOutcome, QueueEntry, Segment, SendNowOutcome, SendOutcome, StopOutcome, StoppedBy,
-    Subagent, Thread, ThreadStatus, TurnEffect, TurnOutcome, TurnTicket,
+    HostPromptOutcome, QueueEntry, QueuedPeerMetadata, Segment, SendNowOutcome, SendOutcome,
+    SessionIdentity, SteerAttempt, SteerRequest, StopOutcome, StoppedBy, Subagent, Thread,
+    ThreadStatus, TurnEffect, TurnOutcome, TurnTicket,
 };

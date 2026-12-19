@@ -1,0 +1,22 @@
+<!-- @title: #2 Steer a running turn -->
+<p class="lead">A connector can opt into steering. Its queued messages offer a Steer action during a running turn when the adapter advertises support.</p>
+
+<div class="block">
+  <div class="specimen specimen--col">
+    <div class="frame" style="width:620px;max-width:100%;padding:12px;display:flex;align-items:center;justify-content:space-between;gap:12px">
+      <label for="steering-enabled"><b>Steer running turns</b><div class="hint">Allow queued input to reach an active turn on this connector.</div></label>
+      <input id="steering-enabled" type="checkbox" role="switch" checked>
+    </div>
+    <div class="frame" style="width:620px;max-width:100%;padding:12px;display:flex;align-items:center;justify-content:space-between;gap:12px">
+      <span>Check the Linux failure before the release.</span>
+      <span style="display:flex;gap:6px"><button type="button" class="btn btn--subtle">Steer</button><button type="button" class="btn btn--subtle">Send now</button></span>
+    </div>
+  </div>
+</div>
+
+<ul>
+  <li>Steer preserves the running turn. While the adapter is replying, the selected row shows “Steering…” and its actions are disabled.</li>
+  <li>On confirmed delivery the message appears in the active turn. If the adapter confirms it did not consume the message, it stays queued for normal delivery.</li>
+  <li>If delivery is uncertain, the row shows the error and waits for the user's next action.</li>
+</ul>
+<p class="hint">The connector option lives in Settings. <code>ui/chat_queue.slint</code> supplies the row actions. <code>src/app/controller/worker.rs</code> owns the prompt lifetime and calls the advertised ACP extension.</p>

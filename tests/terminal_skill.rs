@@ -1,29 +1,37 @@
-//! Per-command terminal policy, Settings tri-state behavior and the portable
+//! Terminal policy, shared permission presets and the portable
 //! agent skill. Every profile and workspace lives under
-//! `.tmp/akerflux-acp/12-agent-terminal-skill/tests`.
+//! `.tmp`.
 
-use akerflux::api::{ApiServer, Client, Profile, read_owner_token};
+use akerflux::api::{ApiServer, Profile};
 use akerflux::app::Controller;
-use akerflux::ui::{AgentConfig, AppBridge, AppWindow, TerminalGroupRow};
+use akerflux::ui::{AgentConfig, AppBridge, AppWindow, ChatPermissionsModel, NativePicker};
 use serde_json::Value;
-use slint::{Model, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::rc::Rc;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_akerflux");
 
+fn fixture_command() -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .env_remove("AKERFLUX_CALLER")
+        .env_remove("AKERFLUX_GRANT")
+        .env_remove("AKERFLUX_ENDPOINT")
+        .env_remove("AKERFLUX_PROFILE");
+    command
+}
+
 fn scratch() -> tempfile::TempDir {
-    let root =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp/akerflux-acp/12-agent-terminal-skill");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
     fs::create_dir_all(&root).expect("create terminal skill test root");
     tempfile::Builder::new()
-        .prefix("t-")
+        .prefix("terminal-")
         .tempdir_in(root)
         .expect("temporary terminal skill profile")
 }
@@ -41,7 +49,7 @@ struct Host {
 
 impl Host {
     fn start(profile: &Path) -> Self {
-        let child = Command::new(BIN)
+        let child = fixture_command()
             .arg("--json")
             .arg("--profile")
             .arg(profile)
@@ -92,7 +100,7 @@ struct Watch {
 
 impl Watch {
     fn start(profile: &Path, args: &[&str]) -> Self {
-        let mut child = Command::new(BIN)
+        let mut child = fixture_command()
             .arg("--json")
             .arg("--profile")
             .arg(profile)
@@ -124,10 +132,10 @@ impl Drop for Watch {
 }
 
 fn cli_raw(profile: &Path, grant: Option<&str>, args: &[&str]) -> Output {
-    let mut command = Command::new(BIN);
+    let mut command = fixture_command();
     command.arg("--json").arg("--profile").arg(profile);
     if let Some(grant) = grant {
-        command.arg("--grant").arg(grant);
+        command.env("AKERFLUX_GRANT", grant);
     } else {
         command.arg("--owner");
     }
@@ -194,7 +202,8 @@ fn host_cli_terminal_policy_controls_live_agents_and_persists() {
     let first_workspace = workspace(scratch.path(), "workspace");
     let host = Host::start(&profile);
     let version = cli_json(&profile, None, &["version"]);
-    assert_eq!(version["capabilities"]["terminal_policy_ui"], true);
+    assert_eq!(version["capabilities"]["terminal_policy_ui"], false);
+    assert_eq!(version["capabilities"]["chat_permission_presets"], true);
     let catalog = cli_json(&profile, None, &["catalog"]);
     assert!(
         catalog["operations"]
@@ -215,19 +224,69 @@ fn host_cli_terminal_policy_controls_live_agents_and_persists() {
         ],
     );
     let thread = thread_id(&created);
+    let owner_listed = cli_json(&profile, None, &["threads", "list"]);
+    assert!(
+        owner_listed["threads"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"].as_u64() == Some(thread))),
+        "the owner sees the created chat: {owner_listed}"
+    );
     let token = issue_token(&profile, "skill-agent", &["*"]);
 
-    // The unrestricted legacy policy still lets the scoped grant work.
+    // An unbound credential lists successfully with an empty authorized set.
     let listed = cli_json(&profile, Some(&token), &["threads", "list"]);
-    assert!(
-        listed["threads"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
+    assert_eq!(
+        listed["threads"].as_array().map(Vec::len),
+        Some(0),
+        "the wildcard unbound listing is empty: {listed}"
     );
-    cli_json(
+    assert!(
+        listed["selection"].is_null(),
+        "the unbound listing has no selection: {listed}"
+    );
+
+    // Wave 6.2 requires exact queue.list approval before any queue output.
+    let queue_pending = cli_failure(
         &profile,
         Some(&token),
         &["queue", "list", &thread.to_string()],
+    );
+    assert_eq!(queue_pending.0, 4);
+    assert_eq!(
+        queue_pending.1["error"]["code"],
+        "permission_request_pending"
+    );
+    assert!(
+        queue_pending
+            .2
+            .to_lowercase()
+            .contains("approval is pending")
+    );
+    assert!(
+        queue_pending.1.get("queue").is_none(),
+        "a pending queue call must not return a queue payload: {}",
+        queue_pending.1
+    );
+    let request_id = queue_pending.1["error"]["request_id"]
+        .as_str()
+        .expect("queue.list request id");
+    let pending = cli_json(&profile, None, &["permissions", "pending"]);
+    let request = pending["requests"]
+        .as_array()
+        .expect("pending requests")
+        .iter()
+        .find(|request| request["id"] == request_id)
+        .unwrap_or_else(|| panic!("queue.list request is pending: {pending}"));
+    assert_eq!(request["capability"], "queue.list");
+    assert_eq!(request["target"], thread.to_string());
+    assert_eq!(request["scope"], "thread");
+    assert_eq!(request["status"], "pending");
+    assert!(request["owning_thread"].is_null());
+    assert!(
+        request["requester"]
+            .as_str()
+            .is_some_and(|requester| requester.starts_with("terminal:")),
+        "queue.list is requested by the terminal credential: {request}"
     );
     assert!(
         cli_json(&profile, Some(&token), &["agents", "list"])["agents"]
@@ -269,12 +328,17 @@ fn host_cli_terminal_policy_controls_live_agents_and_persists() {
             .is_some_and(|allow| allow.iter().any(|id| id == "threads.list"))
     );
 
-    // The same already-authenticated grant now loses every other group action.
+    // The same already-authenticated grant loses every other group action and
+    // still gets a successful empty list with standing threads.list.
     let read_only = cli_json(&profile, Some(&token), &["threads", "list"]);
+    assert_eq!(
+        read_only["threads"].as_array().map(Vec::len),
+        Some(0),
+        "the explicitly allowed unbound listing is empty: {read_only}"
+    );
     assert!(
-        read_only["threads"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
+        read_only["selection"].is_null(),
+        "the explicitly allowed listing has no selection: {read_only}"
     );
     let denied = cli_failure(
         &profile,
@@ -340,10 +404,14 @@ fn host_cli_terminal_policy_controls_live_agents_and_persists() {
     let persisted = cli_json(&profile, None, &["terminal", "policy"]);
     assert_eq!(persisted, mixed);
     let still_limited = cli_json(&profile, Some(&token), &["threads", "list"]);
+    assert_eq!(
+        still_limited["threads"].as_array().map(Vec::len),
+        Some(0),
+        "the persisted unbound listing is empty: {still_limited}"
+    );
     assert!(
-        still_limited["threads"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
+        still_limited["selection"].is_null(),
+        "the persisted listing has no selection: {still_limited}"
     );
     let still_denied = cli_failure(
         &profile,
@@ -375,20 +443,18 @@ fn terminal_policy_changes_publish_to_the_terminal_scope() {
     );
 }
 
-fn group(model: &ModelRc<TerminalGroupRow>, id: &str) -> TerminalGroupRow {
-    model
-        .iter()
-        .find(|row| row.id == id)
-        .unwrap_or_else(|| panic!("missing terminal group {id}"))
-}
-
 #[test]
-fn settings_terminal_permissions_are_collapsed_tri_state_and_persisted() {
+fn shared_permission_presets_apply_to_one_chat_and_round_trip_as_a_file() {
     i_slint_backend_testing::init_no_event_loop();
     let scratch = scratch();
     let profile = Profile::new(scratch.path().join("profile"));
     let server = ApiServer::start(&profile).expect("start local host");
-    let controller = Controller::production(None);
+    let mut controller = Controller::load(None, std::sync::Arc::new(|_| {
+        Err(akerflux::agents::LaunchError::MissingCommand)
+    }));
+    let first = controller.create_thread(akerflux::agents::AgentId::OpenCode, scratch.path());
+    let second = controller.create_thread(akerflux::agents::AgentId::OpenCode, scratch.path());
+    controller.select(first);
     let ui = AppWindow::new().expect("headless Slint window");
     let configs = Rc::new(VecModel::from(vec![AgentConfig {
         id: "opencode".into(),
@@ -397,122 +463,73 @@ fn settings_terminal_permissions_are_collapsed_tri_state_and_persisted() {
         ..Default::default()
     }]));
     ui.set_agent_configs(ModelRc::from(configs.clone()));
-    let _bridge = AppBridge::attach_with_api(
+    let bridge = AppBridge::attach_with_api(
         &ui,
         Rc::new(RefCell::new(controller)),
         configs,
         Some(server),
     );
+    let model = ui.global::<ChatPermissionsModel>();
+    assert!(model.get_available());
+    model.invoke_open_dialog();
+    assert_eq!(model.get_chat_id(), first.to_string());
+    let new = model.get_preset_options().row_count() as i32 - 1;
+    model.invoke_select_preset(new);
+    assert!(model.get_editing_preset());
+    assert!(model.get_groups().iter().all(|group| group.expanded));
+    model.set_preset_name("Scoped review".into());
+    model.invoke_set_rule("threads.list".into(), 2);
+    model.invoke_set_rule("diff.get".into(), 1);
+    model.invoke_set_rule("subagents.create".into(), 2);
+    model.invoke_preset_action("save".into());
+    assert!(model.get_error().is_empty(), "{}", model.get_error());
+    assert!(!model.get_editing_preset());
 
-    let initial = ui.get_terminal_groups();
-    assert!(
-        initial.row_count() >= 8,
-        "catalog groups must populate the section"
-    );
-    assert!(
-        initial.iter().all(|group| group.checked && !group.mixed),
-        "the unrestricted default shows all groups enabled"
-    );
-    assert!(
-        initial
-            .iter()
-            .any(|group| group.id == "threads" && group.actions.row_count() > 1)
-    );
+    let rules = |action: &str| {
+        model.get_groups().iter().flat_map(|group| group.actions.iter().collect::<Vec<_>>())
+            .find(|row| row.id == action).expect("permission rule").rule
+    };
+    assert_eq!(rules("diff.get"), 0);
+    model.invoke_preset_action("apply".into());
+    assert_eq!(rules("threads.list"), 2);
+    assert_eq!(rules("diff.get"), 1);
+    assert_eq!(rules("subagents.create"), 2);
 
-    ui.invoke_terminal_group_expanded("threads".into(), true);
-    assert!(group(&ui.get_terminal_groups(), "threads").expanded);
-
-    ui.invoke_terminal_group_toggled("threads".into(), false);
-    let threads = group(&ui.get_terminal_groups(), "threads");
-    assert!(!threads.checked);
-    assert!(!threads.mixed);
-    assert_eq!(threads.allowed, 0);
-    assert!(
-        threads.expanded,
-        "policy edits keep the expanded group open"
-    );
-    let preferences = group(&ui.get_terminal_groups(), "preferences");
-    assert!(preferences.checked, "unrelated groups are preserved");
-
-    let stored: Value =
-        serde_json::from_slice(&fs::read(profile.grants_path()).expect("persisted grants policy"))
-            .expect("policy JSON");
-    let allow = stored["policy"]["allow"].as_array().expect("policy allow");
-    assert!(
-        allow
-            .iter()
-            .all(|id| !id.as_str().unwrap_or("").starts_with("threads.")),
-        "group off expands to explicit removals: {allow:?}"
-    );
-    assert!(allow.iter().any(|id| id == "preferences.get"));
-
-    ui.invoke_terminal_action_toggled("threads.list".into(), true);
-    let mixed = group(&ui.get_terminal_groups(), "threads");
-    assert!(!mixed.checked);
-    assert!(mixed.mixed);
-    assert_eq!(mixed.allowed, 1);
-    assert!(mixed.expanded);
-    let action = mixed
-        .actions
-        .iter()
-        .find(|action| action.id == "threads.list")
-        .expect("threads.list action");
-    assert!(action.checked);
-
-    ui.invoke_terminal_group_toggled("threads".into(), true);
-    let restored = group(&ui.get_terminal_groups(), "threads");
-    assert!(restored.checked);
-    assert!(!restored.mixed);
-    assert_eq!(restored.allowed, restored.total);
-    assert!(restored.expanded);
-    ui.invoke_terminal_group_expanded("threads".into(), false);
-    assert!(!group(&ui.get_terminal_groups(), "threads").expanded);
-    let stored: Value =
-        serde_json::from_slice(&fs::read(profile.grants_path()).expect("persisted grants policy"))
-            .expect("policy JSON");
-    let allow = stored["policy"]["allow"].as_array().expect("policy allow");
-    assert!(
-        allow.iter().any(|id| id == "threads.rename"),
-        "group on restores every explicit action: {allow:?}"
-    );
-
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let (event_tx, event_rx) = mpsc::channel();
-    let client_profile = profile.clone();
-    let client_thread = std::thread::spawn(move || {
-        let mut client = Client::connect(&client_profile).expect("connect owner client");
-        let token = read_owner_token(&client_profile).expect("owner token");
-        client.authenticate(&token).expect("authenticate");
-        client
-            .subscribe(&["terminal".to_owned()], None, None)
-            .expect("subscribe terminal scope");
-        ready_tx.send(()).expect("signal subscription");
-        let _ = event_tx.send(client.next_event());
+    let exported = scratch.path().join("exported.json");
+    let path = exported.display().to_string();
+    ui.global::<NativePicker>().on_export_permission_presets({
+        let path = path.clone();
+        move |_| path.clone().into()
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        _bridge.pump(&ui);
-        if ready_rx.try_recv().is_ok() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "timed out subscribing to events");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    model.invoke_preset_action("export".into());
+    assert!(exported.is_file());
+    let library = profile.configuration_dir().join("permission-presets.json");
+    assert_eq!(fs::read(&exported).unwrap(), fs::read(&library).unwrap());
 
-    ui.invoke_terminal_action_toggled("preferences.get".into(), false);
-    let event = event_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("terminal event")
-        .expect("terminal event payload");
-    assert_eq!(event["kind"], "changed");
-    assert_eq!(event["policy"], "terminal");
-    assert!(
-        event["scopes"]
-            .as_array()
-            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "terminal")),
-        "Settings policy edits must publish the terminal scope: {event}"
-    );
-    client_thread.join().expect("event client thread");
+    bridge.controller.borrow_mut().select(second);
+    bridge.refresh(&ui);
+    model.invoke_open_dialog();
+    assert_eq!(model.get_chat_id(), second.to_string());
+    assert_eq!(rules("diff.get"), 0);
+    let index = model.get_preset_options().iter().position(|name| name == "Scoped review").unwrap() as i32;
+    model.invoke_select_preset(index);
+    model.invoke_preset_action("edit".into());
+    model.invoke_set_rule("diff.get".into(), 2);
+    model.invoke_preset_action("save".into());
+    assert_eq!(rules("diff.get"), 0);
+    model.invoke_preset_action("confirm-delete".into());
+    model.invoke_preset_action("delete".into());
+    ui.global::<NativePicker>().on_import_permission_presets(move |_| path.clone().into());
+    model.invoke_preset_action("import".into());
+    assert!(model.get_message().contains("Imported 1"));
+    assert!(model.get_error().is_empty(), "{}", model.get_error());
+
+    bridge.controller.borrow_mut().select(first);
+    bridge.refresh(&ui);
+    model.invoke_open_dialog();
+    assert_eq!(rules("diff.get"), 1, "library edits do not change applied rules");
+    let stored: Value = serde_json::from_slice(&fs::read(profile.grants_path()).unwrap()).unwrap();
+    assert_eq!(stored["policy"]["chat_asks"][first.get().to_string()][0], "diff.get");
 }
 
 #[test]
@@ -521,7 +538,7 @@ fn skill_install_writes_the_portable_project_skill() {
     let project = workspace(scratch.path(), "skill-project");
     let target = project.join(".agents/skills/akerflux/SKILL.md");
 
-    let output = Command::new(BIN)
+    let output = fixture_command()
         .arg("--json")
         .args(["skill", "install"])
         .arg(&project)
@@ -548,7 +565,7 @@ fn skill_install_writes_the_portable_project_skill() {
     assert!(content.contains("`--profile <dir>` or `AKERFLUX_PROFILE`"));
     assert!(!content.contains("resolves the host from `AKERFLUX_ENDPOINT`"));
 
-    let duplicate = Command::new(BIN)
+    let duplicate = fixture_command()
         .args(["skill", "install"])
         .arg(&project)
         .output()
@@ -561,7 +578,7 @@ fn skill_install_writes_the_portable_project_skill() {
     );
 
     fs::write(&target, b"outdated").expect("replace installed skill");
-    let forced = Command::new(BIN)
+    let forced = fixture_command()
         .arg("--json")
         .args(["skill", "install", "--force"])
         .arg(&project)
@@ -573,7 +590,7 @@ fn skill_install_writes_the_portable_project_skill() {
         content
     );
 
-    let shown = Command::new(BIN)
+    let shown = fixture_command()
         .arg("--json")
         .args(["skill", "show"])
         .output()

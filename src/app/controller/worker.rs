@@ -8,6 +8,11 @@ enum PendingConfigRequest {
     Model { seq: u64, option_id: String },
 }
 
+struct PendingSteer {
+    ticket: TurnTicket,
+    entry: QueueEntryId,
+}
+
 struct Worker {
     worker: u64,
     segment: SegmentId,
@@ -16,12 +21,15 @@ struct Worker {
     connection: Connection,
     prompt_capabilities: acp::wire::PromptCapabilities,
     session_capabilities: acp::wire::SessionCapabilities,
+    supports_steering: bool,
     pending_title: Option<RequestId>,
     current: Option<(TurnTicket, RequestId)>,
+    pending_steers: HashMap<RequestId, PendingSteer>,
     permissions: HashMap<u64, ClientRequest>,
     pending_configs: HashMap<RequestId, PendingConfigRequest>,
     next_permission: u64,
     mention_subagents: bool,
+    mention_file_links: bool,
     events: Sender<WorkerEvent>,
 }
 
@@ -43,6 +51,7 @@ impl Worker {
             screenshots,
             attachments,
             handoff,
+            skills_hint,
         } = prompt;
         if self.current.is_some() {
             self.send(WorkerEventKind::PromptFinished {
@@ -61,24 +70,14 @@ impl Worker {
             return;
         }
         let slash_command = text.trim_start().starts_with('/');
-        let body = (!attachments.is_empty()).then(|| attachment_blocks(&text, &attachments));
-        let mut blocks = match &handoff {
-            Some(handoff) => {
-                handoff::prompt_blocks(&text, handoff, self.prompt_capabilities.embedded_context)
-            }
-            None if body.is_some() || (text.trim().is_empty() && !screenshots.is_empty()) => {
-                Vec::new()
-            }
-            None => vec![ContentBlock::from(text)],
-        };
-        if let Some(body) = body {
-            if handoff.is_some() {
-                blocks.splice(1..2, body);
-            } else {
-                blocks = body;
-            }
+        let mut blocks = self.prompt_blocks(&text, &screenshots, &attachments, handoff.as_ref());
+        if let Some(hint) = skills_hint && !slash_command {
+            blocks.push(ContentBlock::from(hint));
         }
-        blocks.extend(screenshots.iter().map(image_block));
+        if self.mention_file_links && !slash_command {
+            blocks.push(ContentBlock::from("When referring to code in this workspace, use a Markdown link like [src/main.rs:42](/absolute/workspace/path/src/main.rs:42). Clicking it opens File Diff at that line. Use the actual absolute file path and one-based line number. Wrap destinations that contain spaces in angle brackets.".to_owned()));
+            self.mention_file_links = false;
+        }
         // Agents only recognize a slash command when it is the whole prompt, so
         // the one-time hint waits for the next regular message.
         if self.mention_subagents && !slash_command {
@@ -96,6 +95,95 @@ impl Worker {
                     result: Err(error.to_string()),
                 });
             }
+        }
+    }
+
+    fn prompt_blocks(
+        &self,
+        text: &str,
+        screenshots: &[Screenshot],
+        attachments: &[Attachment],
+        handoff: Option<&HandoffPrompt>,
+    ) -> Vec<ContentBlock> {
+        let body = (!attachments.is_empty()).then(|| attachment_blocks(text, attachments));
+        let mut blocks = match handoff {
+            Some(handoff) => {
+                handoff::prompt_blocks(text, handoff, self.prompt_capabilities.embedded_context)
+            }
+            None if body.is_some() || (text.trim().is_empty() && !screenshots.is_empty()) => {
+                Vec::new()
+            }
+            None => vec![ContentBlock::from(text.to_owned())],
+        };
+        if let Some(body) = body {
+            if handoff.is_some() {
+                blocks.splice(1..2, body);
+            } else {
+                blocks = body;
+            }
+        }
+        blocks.extend(screenshots.iter().map(image_block));
+        blocks
+    }
+
+    fn steer(&mut self, steer: WorkerSteer) {
+        let WorkerSteer {
+            ticket,
+            entry,
+            text,
+            screenshots,
+            attachments,
+        } = steer;
+        let current_matches = self
+            .current
+            .as_ref()
+            .is_some_and(|(current, _)| *current == ticket);
+        if !self.supports_steering || !current_matches {
+            let _ = self.send(WorkerEventKind::SteerFinished {
+                ticket,
+                entry,
+                session: self.session.clone(),
+                result: SteerResult::NotSent,
+            });
+            return;
+        }
+        let has_images =
+            !screenshots.is_empty() || attachments.iter().any(|item| item.image().is_some());
+        if has_images && !self.prompt_capabilities.image {
+            let _ = self.send(WorkerEventKind::SteerFinished {
+                ticket,
+                entry,
+                session: self.session.clone(),
+                result: SteerResult::NotSent,
+            });
+            return;
+        }
+        let blocks = self.prompt_blocks(&text, &screenshots, &attachments, None);
+        match self.connection.start_steering(&self.session, blocks) {
+            Ok(id) => {
+                self.pending_steers
+                    .insert(id, PendingSteer { ticket, entry });
+            }
+            Err(error) => {
+                let _ = self.send(WorkerEventKind::SteerFinished {
+                    ticket,
+                    entry,
+                    session: self.session.clone(),
+                    result: SteerResult::Uncertain(format!("Could not start steering: {error}")),
+                });
+            }
+        }
+    }
+
+    fn fail_pending_steers(&mut self, message: &str) {
+        let pending_steers = std::mem::take(&mut self.pending_steers);
+        for pending in pending_steers.into_values() {
+            let _ = self.send(WorkerEventKind::SteerFinished {
+                ticket: pending.ticket,
+                entry: pending.entry,
+                session: self.session.clone(),
+                result: SteerResult::Uncertain(message.to_owned()),
+            });
         }
     }
 
@@ -131,15 +219,14 @@ impl Worker {
             .title
             .clone()
             .unwrap_or_else(|| "Permission requested".into());
-        let (option_ids, labels) = permission_options(&permission.options);
+        let options = permission_choices(&permission.options);
         self.permissions.insert(local_id, request);
         self.send(WorkerEventKind::Permission {
             session: permission.session_id.clone(),
             ticket: self.current.as_ref().map(|(ticket, _)| *ticket),
             local_id,
             title,
-            option_ids,
-            labels,
+            options,
         });
     }
 
@@ -171,6 +258,29 @@ impl Worker {
         }
         if let Some(pending) = self.pending_configs.remove(&id) {
             self.send_config_result(pending, result);
+            return false;
+        }
+        if let Some(pending) = self.pending_steers.remove(&id) {
+            let result = match acp::wire::decode_steering_response(result) {
+                acp::wire::SteeringResponse::Injected => SteerResult::Injected,
+                acp::wire::SteeringResponse::PromptRequired => SteerResult::PromptRequired,
+                acp::wire::SteeringResponse::StartedNewTurn => SteerResult::Uncertain(
+                    "The adapter started a new turn instead of steering the running turn."
+                        .to_owned(),
+                ),
+                acp::wire::SteeringResponse::Failed(message) => SteerResult::Uncertain(format!(
+                    "The adapter could not apply the steer: {message}"
+                )),
+                acp::wire::SteeringResponse::Unknown(message) => {
+                    SteerResult::Uncertain(format!("Steering failed: {message}"))
+                }
+            };
+            let _ = self.send(WorkerEventKind::SteerFinished {
+                ticket: pending.ticket,
+                entry: pending.entry,
+                session: self.session.clone(),
+                result,
+            });
             return false;
         }
         let Some((ticket, current)) = self.current.take() else {
@@ -321,11 +431,29 @@ impl Worker {
     }
 }
 
-fn permission_options(options: &[PermissionOption]) -> (Vec<String>, Vec<String>) {
+fn permission_choices(options: &[PermissionOption]) -> Vec<AdapterPermissionChoice> {
     options
         .iter()
-        .map(|option| (option.option_id.to_string(), option.name.clone()))
-        .unzip()
+        .map(|option| AdapterPermissionChoice {
+            option_id: option.option_id.to_string(),
+            name: option.name.clone(),
+            kind: match option.kind {
+                crate::acp::wire::PermissionOptionKind::AllowOnce => {
+                    crate::api::approvals::AdapterPermissionKind::AllowOnce
+                }
+                crate::acp::wire::PermissionOptionKind::AllowAlways => {
+                    crate::api::approvals::AdapterPermissionKind::AllowAlways
+                }
+                crate::acp::wire::PermissionOptionKind::RejectOnce => {
+                    crate::api::approvals::AdapterPermissionKind::RejectOnce
+                }
+                crate::acp::wire::PermissionOptionKind::RejectAlways => {
+                    crate::api::approvals::AdapterPermissionKind::RejectAlways
+                }
+                _ => crate::api::approvals::AdapterPermissionKind::Unknown,
+            },
+        })
+        .collect()
 }
 
 fn select_subagent_option(
@@ -444,6 +572,7 @@ pub(super) fn worker_main(
         mut models,
         prompt_capabilities,
         session_capabilities,
+        supports_steering,
         replay,
         mut pending,
     ) = match outcome {
@@ -455,6 +584,7 @@ pub(super) fn worker_main(
             models,
             prompt_capabilities,
             session_capabilities,
+            supports_steering,
             replay,
             pending,
         } => (
@@ -465,6 +595,7 @@ pub(super) fn worker_main(
             models,
             prompt_capabilities,
             session_capabilities,
+            supports_steering,
             replay,
             pending,
         ),
@@ -529,12 +660,15 @@ pub(super) fn worker_main(
         connection,
         prompt_capabilities,
         session_capabilities,
+        supports_steering,
         pending_title: None,
         current: None,
+        pending_steers: HashMap::new(),
         permissions: HashMap::new(),
         pending_configs: HashMap::new(),
         next_permission: 1,
         mention_subagents,
+        mention_file_links: true,
         events,
     };
     let mut initial = initial;
@@ -563,6 +697,7 @@ pub(super) fn worker_main(
         models: models.map(|models| *models),
         replay,
         supports_images: worker.prompt_capabilities.image,
+        supports_steering: worker.supports_steering,
     }) {
         return;
     }
@@ -596,6 +731,7 @@ pub(super) fn worker_main(
                 }
             }
             WorkerCommand::Prompt(prompt) => deferred.push(prompt),
+            WorkerCommand::Steer(steer) => worker.steer(steer),
             WorkerCommand::Permission { local_id, decision } => {
                 worker.handle_permission_decision(local_id, decision);
             }
@@ -634,6 +770,7 @@ pub(super) fn worker_main(
         loop {
             match commands.try_recv() {
                 Ok(WorkerCommand::Prompt(prompt)) => worker.prompt(prompt),
+                Ok(WorkerCommand::Steer(steer)) => worker.steer(steer),
                 Ok(WorkerCommand::Cancel) => worker.cancel(),
                 Ok(WorkerCommand::Permission { local_id, decision }) => {
                     worker.handle_permission_decision(local_id, decision);
@@ -656,12 +793,18 @@ pub(super) fn worker_main(
                 Ok(WorkerCommand::SetTitle { title }) => worker.set_title(title),
                 Ok(WorkerCommand::ReadTitle { workspace }) => worker.read_title(&workspace),
                 Ok(WorkerCommand::Shutdown) => {
+                    worker.fail_pending_steers(
+                        "The connection closed while steering; delivery is uncertain.",
+                    );
                     worker.dismiss_permissions();
                     let _ = worker.connection.shutdown();
                     return;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    worker.fail_pending_steers(
+                        "The connection closed while steering; delivery is uncertain.",
+                    );
                     worker.dismiss_permissions();
                     let _ = worker.connection.shutdown();
                     return;
@@ -700,6 +843,9 @@ pub(super) fn worker_main(
                 });
             }
             Ok(Event::Closed(reason)) => {
+                worker.fail_pending_steers(
+                    "The connection closed while steering; delivery is uncertain.",
+                );
                 worker.dismiss_permissions();
                 worker.send(WorkerEventKind::Closed { reason });
                 let _ = worker.connection.shutdown();
@@ -707,6 +853,9 @@ pub(super) fn worker_main(
             }
             Err(acp::EventRecvError::Timeout) => {}
             Err(acp::EventRecvError::Closed) => {
+                worker.fail_pending_steers(
+                    "The connection closed while steering; delivery is uncertain.",
+                );
                 worker.dismiss_permissions();
                 worker.send(WorkerEventKind::Closed {
                     reason: CloseReason::Eof,

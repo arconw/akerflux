@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>#17 Chat content authorization · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div><div class="design-nav__group"><span class="design-nav__label">Issues</span><a href="../issues/issue-1-terminal.html">#1 Terminal surface</a><a href="../issues/issue-2-turn-steering.html">#2 Steer a running turn</a><a href="../issues/issue-3-parakeet-voice.html">#3 Parakeet voice input</a><a href="../issues/issue-4-child-stop.html">#4 Stop a child and notify the parent</a><a href="../issues/issue-5-stale-connection-notice.html">#5 Stale connection notice</a><a href="../issues/issue-6-peer-completion-updates.html">#6 Peer completion updates</a><a href="../issues/issue-7-peer-send.html">#7 Peer send by thread ID</a><a href="../issues/issue-8-discovery.html">#8 Discovery and reads</a><a href="../issues/issue-9-global-skills.html">#9 Global skills</a><a href="../issues/issue-10-batch-import.html">#10 Batch import</a><a href="../issues/issue-11-import-session-age.html">#11 Relative session age</a><a href="../issues/issue-12-git-file-diff.html">#12 Git and File Diff tabs</a><a href="../issues/issue-13-child-interaction.html">#13 Message and change a subagent</a><a href="../issues/issue-15-model-search.html">#15 Searchable model selector</a><a href="../issues/issue-16-chat-scripts.html">#16 Chat scripts</a><a href="../issues/issue-17-content-authority.html" class="is-active" aria-current="page">#17 Chat content authorization</a><a href="../issues/issue-18-stop-menu.html">#18 Stop all in a parent chat</a><a href="../issues/issue-19-approval-surface.html">#19 Approval surface</a><a href="../issues/issue-20-host-diagnostics.html">#20 Host connection diagnostics</a><a href="../issues/issue-22-stop-delete-errors.html">#22 Stop and Delete persistence errors</a><a href="../issues/issue-23-file-line-links.html">#23 File and line links in chat</a><a href="../issues/issue-24-chat-permissions.html">#24 Chat and terminal permissions</a><a href="../issues/issue-25-chat-toolbar-and-group-labels.html">#25 Chat toolbar and group headings</a><a href="../issues/issue-26-draft-attachments.html">#26 Draft attachments</a><a href="../issues/issue-27-file-diff-navigation.html">#27 File Diff toolbar and navigation</a><a href="../issues/issue-28-chat-switch-loading.html">#28 Chat switching and transcript loading</a><a href="../issues/issue-29-permission-presets.html">#29 Permission presets</a><a href="../issues/issue-30-profile-storage.html">#30 Profile storage</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>#17 Chat content authorization</h1></header>
+    <p class="lead">Queue actions, diffs and forks require authority for the action and authorization to read the target chat. The existing approval flow handles each missing permission.</p>
+
+<div class="block">
+  <h2>Send now on a queued prompt</h2>
+  <table class="table">
+    <tr><th>Authority on the target chat</th><th>Result</th></tr>
+    <tr><td>Neither permission</td><td>Request <code>queue.send_now</code>. The active turn and queue stay as they are.</td></tr>
+    <tr><td><code>queue.send_now</code> approved</td><td>On retry, request <code>threads.read</code>. The response contains no queue text and the active turn continues.</td></tr>
+    <tr><td>Both permissions granted</td><td>On retry, apply the existing Send now behavior and return the permitted queue result.</td></tr>
+  </table>
+  <p class="hint">An approval applies to the selected chat. A different chat requires its own access check.</p>
+</div>
+
+<div class="block">
+  <h2>Workspace changes and diffs</h2>
+  <p>A successful workspace change made by an agent returns the chat summary with <code>diff: null</code>. To read the diff, the agent invokes the workspace diff command and follows its approval result.</p>
+</div>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

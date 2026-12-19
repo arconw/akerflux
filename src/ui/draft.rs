@@ -14,8 +14,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const MAX_ATTACHMENTS: usize = 8;
-const MAX_IMAGES: usize = 4;
+const MAX_ATTACHMENTS: usize = 50;
 const LONG_PASTE_BYTES: usize = 4096;
 const LONG_PASTE_LINES: usize = 24;
 const PASTED_TEXT_LABEL_CHARS: usize = 24;
@@ -210,24 +209,24 @@ impl Draft {
         let keeps = |item: &Attachment| item.is_in(&text[..start]) || item.is_in(&text[end..]);
         let existing = self.attachments.iter().filter(|(item, _)| keeps(item));
         if existing.clone().count() + items.len() > MAX_ATTACHMENTS {
-            return Err("A draft can have up to eight attachments.");
+            return Err("A draft can have up to 50 attachments.");
         }
         let contents = existing
             .map(|(item, _)| &item.content)
             .chain(items.iter().map(|item| &item.content));
-        let mut image_count = 0;
+        let mut has_images = false;
         let mut image_bytes = 0;
         for content in contents {
             if let AttachmentContent::Image(image) = content {
-                image_count += 1;
+                has_images = true;
                 image_bytes += image.base64().len();
             }
         }
-        if image_count > 0 && supports_images == Some(false) {
+        if has_images && supports_images == Some(false) {
             return Err("This agent does not accept images.");
         }
-        if image_count > MAX_IMAGES || image_bytes > Screenshot::MAX_TOTAL_ENCODED_LEN {
-            return Err("A draft can have up to four screenshots within the image size limit.");
+        if image_bytes > Screenshot::MAX_TOTAL_ENCODED_LEN {
+            return Err("These screenshots are too large to send together.");
         }
 
         let mut edited = String::from(&text[..start]);
@@ -762,6 +761,27 @@ pub(super) fn bind(ui: &AppWindow, controller: &Shared<Controller>, view: &Share
             let Some(id) = current_thread(&ui, &view.borrow()) else {
                 return false;
             };
+            let is_child = controller
+                .borrow()
+                .thread(id)
+                .is_some_and(|thread| thread.subagent.is_some());
+            if is_child {
+                let has_attachments = view
+                    .borrow()
+                    .drafts
+                    .get(&id)
+                    .is_some_and(|draft| !draft.payload().is_empty());
+                if text.trim().is_empty() && !has_attachments {
+                    return false;
+                }
+                view.borrow_mut().child_confirm = Some(super::PendingChildSend {
+                    thread: id,
+                    text: text.to_string(),
+                });
+                ui.set_startup_notice("".into());
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                return false;
+            }
             let attachments = view
                 .borrow()
                 .drafts
@@ -788,6 +808,62 @@ pub(super) fn bind(ui: &AppWindow, controller: &Shared<Controller>, view: &Share
             }
             refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
             true
+        });
+    }
+
+    {
+        let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+        ui.on_child_confirm_send(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let pending = view.borrow_mut().child_confirm.take();
+            let Some(pending) = pending else {
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                return;
+            };
+            let id = pending.thread;
+            if controller.borrow().selection() != Some(id) {
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                return;
+            }
+            let attachments = view
+                .borrow()
+                .drafts
+                .get(&id)
+                .map(Draft::payload)
+                .unwrap_or_default();
+            let result = controller
+                .borrow_mut()
+                .send_child_from_user_with_attachments(id, pending.text, attachments);
+            match result {
+                Ok(true) => {
+                    ui.set_startup_notice("".into());
+                    ui.set_draft_text("".into());
+                    let mut view = view.borrow_mut();
+                    discard(&mut view, id);
+                    refresh_attachments(&ui, &view, Some(id));
+                    refresh(&ui, &controller.borrow(), &mut view);
+                }
+                Ok(false) => {
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+                Err(error) => {
+                    ui.set_startup_notice(error.to_string().into());
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
+            }
+        });
+    }
+
+    {
+        let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+        ui.on_child_confirm_cancel(move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            view.borrow_mut().child_confirm = None;
+            refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
         });
     }
 }

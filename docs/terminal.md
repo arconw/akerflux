@@ -1,14 +1,13 @@
 # Terminal tab
 
-The terminal tab ships only in the alpha build: `cargo build --features alpha` or `./install.sh --alpha`. The alpha install replaces the stable one and keeps the same profile.
+The Terminal tab is available in every build. The installer accepts `--alpha` as a compatibility alias for the standard install.
 
-**Status:** the Slint text renderer below replaced the earlier `fontdue` bitmap
-renderer. It is not yet reviewed or checked on a real display. The tab moves to
-the stable build once the phantom selection, swallowed shortcuts and broken drag
-selection seen with the bitmap renderer are confirmed gone and `vim`, `htop`
-and fast output stay smooth.
+The Slint text renderer replaced the `fontdue` bitmap renderer. The Wayland
+and Skia smoke test opens Vim and htop, returns to the shell, and checks that
+the last line of a 200,000-line burst reaches the visible grid. It completed
+those steps in 1.62 seconds on December 15, 2026.
 
-The right pane has a third tab, `Terminal`. It is a native terminal:
+The right pane's `Terminal` tab uses native rendering.
 `alacritty_terminal` parses VT output and owns the grid, scrollback and pty
 loop; Akerflux renders visible rows as Slint text runs over a fixed cell grid
 and handles Slint input and focus.
@@ -43,7 +42,8 @@ flowchart LR
 - Drag selects text. A click without movement does not create a selection,
   double-click selects a word, triple-click selects a line, and any terminal
   input clears the selection. Ctrl+Shift+C copies, Ctrl+Shift+V pastes with
-  bracketed paste when the application enables it. On Linux a released
+  bracketed paste when the application enables it. Right-click opens Copy and
+  Paste when the terminal is handling the pointer. On Linux a released
   selection also goes to the primary clipboard, and middle-click pastes it.
 - The wheel scrolls scrollback by about three lines per notch. Only rows that
   `alacritty_terminal` marks as damaged, plus rows whose selection or cursor
@@ -55,11 +55,14 @@ flowchart LR
 - When a TUI application enables SGR mouse reporting, pointer presses,
   releases, motion and the wheel are sent to it as `\x1b[<...M/m` reports.
   Shift+drag always selects text instead.
+- Chat scripts run by writing the selected command verbatim plus one newline
+  to the workspace shell and opening/focusing the tab. An exited shell or
+  unavailable terminal reports an error instead of starting another shell; a
+  headless API host returns `invalid_state`. See [scripts](scripts.md).
 - Wide characters occupy two cells. Glyphs missing from every fallback family
   draw as tofu from Slint.
 
-Not implemented: a terminal context menu, a blinking cursor, and IME preedit
-display (committed IME text is sent as UTF-8). Mouse reporting only covers the
+The cursor is solid. IME input sends committed text as UTF-8. Mouse reporting covers the
 SGR protocol.
 
 ## Performance

@@ -1,0 +1,145 @@
+<!-- @title: #27 File Diff toolbar and navigation -->
+<p class="lead">Expand or collapse the File Diff list in one click, group files by folder, and include unchanged files. Links from chat and clicks from Git open the target file in the current layout.</p>
+
+<style>
+  .diff-navigation-preview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(315px, 100%), 1fr)); max-width: 860px; }
+  .diff-navigation-preview__reply { padding: 14px 18px; }
+  .diff-navigation-preview__reply a { color: var(--c-accent); text-underline-offset: 3px; }
+  .diff-navigation-preview__pane { min-width: 0; border-left: 1px solid var(--c-border); background: var(--c-panel); }
+  .diff-navigation-preview__tabs { padding: 8px; border-bottom: 1px solid var(--c-border); }
+  .diff-navigation-preview__toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--c-border); }
+  .diff-navigation-preview__toolbar .btn { flex: none; gap: 4px; padding-inline: 5px; }
+  .diff-navigation-preview__toolbar .btn svg { width: 13px; height: 13px; }
+  .diff-navigation-preview__toolbar [aria-pressed="true"] { background: var(--c-accent-soft); color: var(--c-accent); }
+  .diff-navigation-preview__location { display: block; padding: 5px 10px; border-bottom: 1px solid var(--c-border); color: var(--c-accent); overflow-wrap: anywhere; }
+  .diff-navigation-preview__scroll { height: 230px; overflow: auto; overflow-anchor: none; }
+  .diff-navigation-preview [data-folder-button] { height: 28px; gap: 6px; padding: 0 8px; color: var(--c-muted); }
+  .diff-navigation-preview [data-folder-button] svg { width: 12px; height: 12px; }
+  .diff-navigation-preview [data-folder-button="false"] { display: none; }
+  .diff-navigation-preview [data-tree="true"] [data-folder-body] { padding-left: 12px; border-left: 1px solid var(--c-border); }
+  .diff-navigation-preview [data-all-files="true"] [data-diff-file]:not([data-unchanged]) > summary .diff-file__name,
+  .diff-navigation-preview [data-all-files="true"] [data-diff-folder]:has([data-diff-file]:not([data-unchanged]):not([hidden])) > [data-folder-button] {
+    color: var(--c-warning);
+    font-weight: 600;
+  }
+  .diff-navigation-preview [data-folder-button][aria-expanded="true"] svg,
+  .diff-navigation-preview details[open] > summary > svg:first-child { transform: rotate(90deg); }
+  .diff-navigation-preview summary { list-style: none; cursor: pointer; }
+  .diff-navigation-preview summary::-webkit-details-marker { display: none; }
+  .diff-navigation-preview summary svg { width: 12px; height: 12px; }
+  .diff-navigation-preview [aria-current="location"] {
+    box-shadow: inset 3px 0 var(--c-accent);
+    background: color-mix(in srgb, var(--c-accent) 24%, var(--c-panel));
+  }
+  .diff-navigation-preview .dl[aria-current="location"] .dl__gutter:nth-child(2) { color: var(--c-accent); font-weight: 700; }
+  .diff-navigation-preview .dl[aria-current="location"] .dl__code { color: var(--c-text); }
+</style>
+
+<section class="block">
+  <h2>Interactive preview</h2>
+  <div class="frame diff-navigation-preview" data-diff-navigation-preview>
+    <div class="msg-agent diff-navigation-preview__reply">
+      <p>The check is in <a href="/workspace/akerflux/src/app/controller/prompt.rs:435" data-jump-file="src/app/controller/prompt.rs" data-jump-line="435">prompt.rs:435</a>. See <a href="/workspace/akerflux/src/markdown.rs:269" data-jump-file="src/markdown.rs" data-jump-line="269">markdown.rs:269</a> for the link parser or open <a href="/workspace/akerflux/ui/chat.slint" data-jump-file="ui/chat.slint">chat.slint</a> at its header.</p>
+      <output class="hint" data-preview-ask-reference hidden></output>
+    </div>
+
+    <div class="diff-navigation-preview__pane">
+      <div class="diff-navigation-preview__tabs">
+        <div class="segmented" role="group" aria-label="Right panel">
+          <button type="button" data-preview-tab="git">Git</button>
+          <button class="is-active" type="button" data-preview-tab="diff" aria-current="true">File Diff</button>
+        </div>
+      </div>
+      <div data-preview-panel="git" hidden>
+        <div class="group-head"><span>Changes</span></div>
+        <button class="git-file" type="button" data-jump-file="src/app/controller/prompt.rs">{{icon:file}}<span class="git-file__name">src/app/controller/prompt.rs</span></button>
+        <button class="git-file" type="button" data-jump-file="ui/app.slint">{{icon:file}}<span class="git-file__name">ui/app.slint</span></button>
+        <button class="git-file" type="button" data-jump-file="ui/chat.slint">{{icon:file}}<span class="git-file__name">ui/chat.slint</span></button>
+      </div>
+      <div data-preview-panel="diff">
+        <div class="diff-pane-head">
+          <span class="diff-pane-head__title" data-diff-list-mode>Changes</span>
+          <span class="diff-pane-head__branch">main</span>
+          <button class="icon-btn icon-btn--sm" type="button" title="Refresh" aria-label="Refresh" data-diff-refresh>{{icon:refresh}}</button>
+        </div>
+        <div class="diff-navigation-preview__toolbar" role="group" aria-label="File Diff controls">
+          <button class="btn btn--subtle" type="button" data-diff-expand>{{icon:plus}}Expand all</button>
+          <button class="btn btn--subtle" type="button" data-diff-collapse>{{icon:minus}}Collapse all</button>
+          <button class="btn btn--subtle" type="button" aria-pressed="false" data-diff-tree>Tree</button>
+          <button class="btn btn--subtle" type="button" aria-pressed="false" data-diff-all>All files</button>
+        </div>
+        <code class="diff-navigation-preview__location" data-diff-location aria-live="polite" hidden></code>
+        <div class="diff-navigation-preview__scroll" data-diff-scroll data-tree="false" data-all-files="false">
+          <details class="diff-file is-open" data-diff-file="Cargo.toml" data-refresh-file hidden>
+            <summary class="diff-file__head">{{icon:chevron-right}}{{icon:file}}<span class="diff-file__name">Cargo.toml</span><button class="ask-btn" type="button" aria-label="Ask about Cargo.toml" data-preview-ask="Cargo.toml">{{icon:chat}}Ask</button></summary>
+            <div class="dl dl--add"><span class="dl__gutter"></span><span class="dl__gutter">6</span><span class="dl__marker">+</span><span class="dl__code">edition = "2024"</span><button class="dl__ask" type="button" aria-label="Ask about line 6" data-preview-ask="Cargo.toml:6">{{icon:chat}}</button></div>
+          </details>
+          <details class="diff-file is-open" data-diff-file="README.md" open>
+            <summary class="diff-file__head">{{icon:chevron-right}}{{icon:file}}<span class="diff-file__name">README.md</span><button class="ask-btn" type="button" aria-label="Ask about README.md" data-preview-ask="README.md">{{icon:chat}}Ask</button></summary>
+            <div class="dl dl--add"><span class="dl__gutter"></span><span class="dl__gutter">14</span><span class="dl__marker">+</span><span class="dl__code">Open File Diff from the Git tab.</span><button class="dl__ask" type="button" aria-label="Ask about line 14" data-preview-ask="README.md:14">{{icon:chat}}</button></div>
+          </details>
+          <div data-diff-folder>
+            <button class="diff-file__toggle" type="button" data-folder-button="false" aria-expanded="false">{{icon:chevron-right}}docs</button>
+            <div data-folder-body>
+              <details class="diff-file is-open" data-diff-file="docs/architecture.md" data-unchanged hidden>
+                <summary class="diff-file__head">{{icon:chevron-right}}{{icon:file}}<span class="diff-file__name">docs/architecture.md</span><span class="hint">Source</span><button class="ask-btn" type="button" aria-label="Ask about docs/architecture.md" data-preview-ask="docs/architecture.md">{{icon:chat}}Ask</button></summary>
+                <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter">1</span><span class="dl__marker"></span><span class="dl__code"># Akerflux architecture</span><button class="dl__ask" type="button" aria-label="Ask about line 1" data-preview-ask="docs/architecture.md:1">{{icon:chat}}</button></div>
+              </details>
+            </div>
+          </div>
+          <div data-diff-folder>
+            <button class="diff-file__toggle" type="button" data-folder-button="false" aria-expanded="false">{{icon:chevron-right}}src</button>
+            <div data-folder-body>
+              <div data-diff-folder>
+                <button class="diff-file__toggle" type="button" data-folder-button="false" aria-expanded="false">{{icon:chevron-right}}app</button>
+                <div data-folder-body>
+                  <div data-diff-folder>
+                    <button class="diff-file__toggle" type="button" data-folder-button="false" aria-expanded="false">{{icon:chevron-right}}controller</button>
+                    <div data-folder-body>
+                      <details class="diff-file is-open" data-diff-file="src/app/controller/prompt.rs">
+                        <summary class="diff-file__head">{{icon:chevron-right}}{{icon:file}}<span class="diff-file__name">src/app/controller/prompt.rs</span><button class="ask-btn" type="button" aria-label="Ask about src/app/controller/prompt.rs" data-preview-ask="src/app/controller/prompt.rs">{{icon:chat}}Ask</button></summary>
+                        <div class="dl"><span class="dl__gutter">434</span><span class="dl__gutter">434</span><span class="dl__marker"></span><span class="dl__code">/// The user's stop for a chat.</span><button class="dl__ask" type="button" aria-label="Ask about line 434" data-preview-ask="src/app/controller/prompt.rs:434">{{icon:chat}}</button></div>
+                        <div class="dl dl--add" data-line="435"><span class="dl__gutter"></span><span class="dl__gutter">435</span><span class="dl__marker">+</span><span class="dl__code">pub fn stop(&amp;mut self, id: ThreadId) -&gt; bool {</span><button class="dl__ask" type="button" aria-label="Ask about line 435" data-preview-ask="src/app/controller/prompt.rs:435">{{icon:chat}}</button></div>
+                        <div class="dl"><span class="dl__gutter">435</span><span class="dl__gutter">436</span><span class="dl__marker"></span><span class="dl__code">    self.stop_checked(id).unwrap_or(false)</span><button class="dl__ask" type="button" aria-label="Ask about line 436" data-preview-ask="src/app/controller/prompt.rs:436">{{icon:chat}}</button></div>
+                      </details>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <details class="diff-file is-open" data-diff-file="src/markdown.rs" data-unchanged hidden>
+                <summary class="diff-file__head">{{icon:chevron-right}}{{icon:file}}<span class="diff-file__name">src/markdown.rs</span><span class="hint">Source</span><button class="ask-btn" type="button" aria-label="Ask about src/markdown.rs" data-preview-ask="src/markdown.rs">{{icon:chat}}Ask</button></summary>
+                <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter">268</span><span class="dl__marker"></span><span class="dl__code">fn finish_link(&amp;mut self) {</span><button class="dl__ask" type="button" aria-label="Ask about line 268" data-preview-ask="src/markdown.rs:268">{{icon:chat}}</button></div>
+                <div class="dl" data-line="269"><span class="dl__gutter"></span><span class="dl__gutter">269</span><span class="dl__marker"></span><span class="dl__code">    let Some(link) = self.links.pop() else {</span><button class="dl__ask" type="button" aria-label="Ask about line 269" data-preview-ask="src/markdown.rs:269">{{icon:chat}}</button></div>
+                <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter">270</span><span class="dl__marker"></span><span class="dl__code">        return;</span><button class="dl__ask" type="button" aria-label="Ask about line 270" data-preview-ask="src/markdown.rs:270">{{icon:chat}}</button></div>
+              </details>
+            </div>
+          </div>
+          <div data-diff-folder>
+            <button class="diff-file__toggle" type="button" data-folder-button="false" aria-expanded="false">{{icon:chevron-right}}ui</button>
+            <div data-folder-body>
+              <details class="diff-file is-open" data-diff-file="ui/app.slint" open>
+                <summary class="diff-file__head">{{icon:chevron-right}}{{icon:file}}<span class="diff-file__name">ui/app.slint</span><button class="ask-btn" type="button" aria-label="Ask about ui/app.slint" data-preview-ask="ui/app.slint">{{icon:chat}}Ask</button></summary>
+                <div class="dl dl--add"><span class="dl__gutter"></span><span class="dl__gutter">614</span><span class="dl__marker">+</span><span class="dl__code">reveal-path: GitPanelModel.diff-reveal-path;</span><button class="dl__ask" type="button" aria-label="Ask about line 614" data-preview-ask="ui/app.slint:614">{{icon:chat}}</button></div>
+              </details>
+              <details class="diff-file is-open" data-diff-file="ui/chat.slint">
+                <summary class="diff-file__head">{{icon:chevron-right}}{{icon:file}}<span class="diff-file__name">ui/chat.slint</span><button class="ask-btn" type="button" aria-label="Ask about ui/chat.slint" data-preview-ask="ui/chat.slint">{{icon:chat}}Ask</button></summary>
+                <div class="dl dl--add"><span class="dl__gutter"></span><span class="dl__gutter">1395</span><span class="dl__marker">+</span><span class="dl__code">source: root.composer-action-icon;</span><button class="dl__ask" type="button" aria-label="Ask about line 1395" data-preview-ask="ui/chat.slint:1395">{{icon:chat}}</button></div>
+              </details>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="block">
+  <h2>File and folder behavior</h2>
+  <ul class="note">
+    <li><b>Expand all and Collapse all</b> apply to the files in the current view. With Tree on, they apply to folders as well. Switching between flat and tree views preserves which files are open.</li>
+    <li><b>All files</b> includes unchanged tracked files and visible untracked files from the workspace. While it is on, yellow marks changed files and folders that contain them. Changed files show their diff. Unchanged files show read-only source. When a linked line falls outside a diff, show its source context inside that file.</li>
+    <li><b>Open from Git or chat.</b> Use the full path within the current workspace or commit. Open the ancestor folders in Tree mode and expand the file. Scroll to its header or to the specified line, which gets a distinct highlight. A linked file outside the current Changes list can be shown temporarily without switching the filter.</li>
+    <li><b>Refresh.</b> Keep the latest destination pending until the correct tab, file model, and expanded rows are ready. When fresh data arrives, keep the target in view if the reveal is still pending or the target was still visible. In history mode, a click from Git uses its selected commit.</li>
+  </ul>
+  <p class="hint">Sources <code>src/ui/git_panel.rs</code> (Git click and refresh), <code>ui/diff.slint</code> (one-shot file reveal), and <code>src/ui.rs</code> (diff model updates).</p>
+</section>

@@ -89,6 +89,14 @@ impl AgentId {
         }
     }
 
+    /// OpenCode stays on ordinary queue delivery even if a version advertises
+    /// the steering extension: 1.x lacks it and 2.x has reported false
+    /// `injected` acknowledgements.
+    #[must_use]
+    pub const fn allows_steering_extension(self) -> bool {
+        !matches!(self.builtin_template(), Some(Self::OpenCode))
+    }
+
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {

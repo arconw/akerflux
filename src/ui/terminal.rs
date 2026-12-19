@@ -34,6 +34,8 @@ use super::{AppWindow, Settings, TerminalRect, TerminalRow, TerminalRun, Theme};
 const FONT_SIZE: f32 = 13.0;
 /// Logical pixels around the cell grid.
 const PADDING: f32 = 4.0;
+const DEFAULT_PANE_WIDTH: f32 = 420.0;
+const DEFAULT_PANE_HEIGHT: f32 = 600.0;
 /// A wheel step is about three cells tall.
 const WHEEL_STEP_PX: f32 = 36.0;
 /// Two presses closer than this select a word or a line.
@@ -954,6 +956,15 @@ impl TerminalSession {
         let _ = self.sender.send(Msg::Input(bytes.to_vec().into()));
     }
 
+    fn write_script(&self, command: &str) -> bool {
+        if self.thread.as_ref().is_none_or(|worker| worker.is_finished()) {
+            return false;
+        }
+        let mut bytes = command.as_bytes().to_vec();
+        bytes.push(b'\n');
+        self.sender.send(Msg::Input(bytes.into())).is_ok()
+    }
+
     pub(crate) fn resize(&mut self, cols: usize, rows: usize) {
         let size = TermSize {
             cols: cols.max(2),
@@ -1009,8 +1020,6 @@ struct PointerState {
     pressed: bool,
     reporting: bool,
     button: u8,
-    modifiers: KeyModifiers,
-    last_point: Option<Point>,
     last_reported: Option<Point>,
     click_count: u8,
     last_click: Option<(Instant, Point)>,
@@ -1141,8 +1150,6 @@ impl WorkspaceTerminal {
 pub(crate) struct TerminalUi {
     slots: HashMap<PathBuf, WorkspaceTerminal>,
     active: Option<PathBuf>,
-    pane_width: f32,
-    pane_height: f32,
     last_geometry: Option<Geometry>,
     prune_countdown: u8,
     empty_message_shown: bool,
@@ -1159,25 +1166,9 @@ impl TerminalUi {
         Self {
             slots: HashMap::new(),
             active: None,
-            pane_width: 420.0,
-            pane_height: 600.0,
             last_geometry: None,
             prune_countdown: 0,
             empty_message_shown: false,
-        }
-    }
-
-    pub(crate) fn resized(&mut self, width: f32, height: f32) {
-        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-            return;
-        }
-        if (self.pane_width - width).abs() < 0.5 && (self.pane_height - height).abs() < 0.5 {
-            return;
-        }
-        self.pane_width = width;
-        self.pane_height = height;
-        for slot in self.slots.values_mut() {
-            slot.view.needs_paint = true;
         }
     }
 
@@ -1200,7 +1191,7 @@ impl TerminalUi {
     /// Selects the terminal for the active chat's workspace and starts its
     /// shell when needed.
     pub(crate) fn sync(&mut self, ui: &AppWindow, controller: &crate::app::Controller) {
-        if !ui.get_right_visible() || ui.get_right_tab() != 2 {
+        if !ui.get_right_visible() || ui.get_right_tab() != 3 {
             self.active = None;
             self.empty_message_shown = false;
             return;
@@ -1242,6 +1233,50 @@ impl TerminalUi {
     pub(crate) fn tick(&mut self, ui: &AppWindow, controller: &crate::app::Controller) {
         self.sync(ui, controller);
         self.pump_active(ui);
+    }
+
+    /// Sends a script command verbatim plus a newline to the workspace's
+    /// terminal, starting the desktop shell when it has not been opened yet.
+    /// Reports an exited or broken shell so the user can restart it explicitly.
+    pub(crate) fn run_script_command(
+        &mut self,
+        ui: &AppWindow,
+        workspace: &Path,
+        command: &str,
+    ) -> Result<(), crate::scripts::TerminalRunError> {
+        use crate::scripts::TerminalRunError;
+        if !workspace.is_dir() {
+            return Err(TerminalRunError::Unavailable);
+        }
+        let geometry = self.geometry(ui);
+        self.last_geometry = Some(geometry);
+        let needs_spawn = {
+            let slot = self
+                .slots
+                .entry(workspace.to_path_buf())
+                .or_insert_with(WorkspaceTerminal::new);
+            if !slot.spawn_error.is_empty() {
+                return Err(TerminalRunError::Unavailable);
+            }
+            if slot.exited {
+                return Err(TerminalRunError::Exited);
+            }
+            slot.session.is_none()
+        };
+        if needs_spawn {
+            self.spawn(workspace, geometry);
+        }
+        let Some(slot) = self.slots.get_mut(workspace) else {
+            return Err(TerminalRunError::Unavailable);
+        };
+        let Some(session) = slot.session.as_ref() else {
+            return Err(TerminalRunError::Unavailable);
+        };
+        if !session.write_script(command) {
+            return Err(TerminalRunError::Exited);
+        }
+        slot.view.needs_paint = true;
+        Ok(())
     }
 
     fn pump_active(&mut self, ui: &AppWindow) {
@@ -1472,15 +1507,15 @@ impl TerminalUi {
         x: f32,
         y: f32,
         modifiers: KeyModifiers,
-    ) {
+    ) -> bool {
         let geometry = self
             .last_geometry
             .unwrap_or_else(|| self.fallback_geometry());
         let Some(slot) = self.active_slot_mut() else {
-            return;
+            return false;
         };
         let Some(session) = slot.session.as_ref() else {
-            return;
+            return false;
         };
         let (point, display_offset, mode, bracketed) = {
             let term = session.term().lock();
@@ -1496,6 +1531,15 @@ impl TerminalUi {
         let reporting = mode.contains(TermMode::SGR_MOUSE)
             && mode.intersects(TermMode::MOUSE_MODE)
             && !modifiers.shift;
+        if button == 2 && !reporting {
+            let can_copy = session
+                .term()
+                .lock()
+                .selection_to_string()
+                .is_some_and(|text| !text.is_empty());
+            ui.set_terminal_can_copy(can_copy);
+            return true;
+        }
         let now = Instant::now();
         let click_count = if button == 0 {
             next_click_count(&slot.view.pointer, point, now)
@@ -1511,8 +1555,6 @@ impl TerminalUi {
                 pressed: true,
                 reporting: true,
                 button,
-                modifiers,
-                last_point: Some(point),
                 last_reported: Some(point),
                 click_count,
                 last_click: Some((now, point)),
@@ -1526,7 +1568,7 @@ impl TerminalUi {
                 modifiers,
             ));
             slot.view.needs_paint = true;
-            return;
+            return false;
         }
         let selecting = button == 0;
         slot.view.pointer = PointerState {
@@ -1535,8 +1577,6 @@ impl TerminalUi {
             pressed: true,
             reporting: false,
             button,
-            modifiers,
-            last_point: Some(point),
             click_count,
             last_click: Some((now, point)),
             ..PointerState::default()
@@ -1559,6 +1599,7 @@ impl TerminalUi {
             session.write(&paste_bytes(&text, bracketed));
         }
         slot.view.needs_paint = true;
+        false
     }
 
     pub(crate) fn mouse_moved(&mut self, x: f32, y: f32, modifiers: KeyModifiers) {
@@ -1624,7 +1665,10 @@ impl TerminalUi {
         slot.view.needs_paint = true;
     }
 
-    pub(crate) fn mouse_released(&mut self, ui: &AppWindow) {
+    pub(crate) fn mouse_released(&mut self, ui: &AppWindow, x: f32, y: f32, modifiers: KeyModifiers) {
+        let geometry = self
+            .last_geometry
+            .unwrap_or_else(|| self.fallback_geometry());
         let Some(slot) = self.active_slot_mut() else {
             return;
         };
@@ -1636,15 +1680,14 @@ impl TerminalUi {
         let last_click = pointer.last_click;
         if pointer.reporting && pointer.pressed {
             let offset = session.term().lock().grid().display_offset();
-            if let Some(point) = pointer.last_point {
-                session.write(&sgr_mouse(
-                    button_code(pointer.button),
-                    point,
-                    offset,
-                    false,
-                    pointer.modifiers,
-                ));
-            }
+            let point = cell_point(geometry, offset, x, y);
+            session.write(&sgr_mouse(
+                button_code(pointer.button),
+                point,
+                offset,
+                false,
+                modifiers,
+            ));
         } else if !pointer.reporting {
             #[cfg(target_os = "linux")]
             {
@@ -1714,8 +1757,12 @@ impl TerminalUi {
     fn fallback_geometry(&self) -> Geometry {
         let cell_width = FONT_SIZE;
         let cell_height = (FONT_SIZE * 1.3).ceil();
-        let cols = ((self.pane_width / cell_width).floor() as usize).max(2);
-        let rows = ((self.pane_height / cell_height).floor() as usize).max(1);
+        Self::pane_geometry(DEFAULT_PANE_WIDTH, DEFAULT_PANE_HEIGHT, cell_width, cell_height)
+    }
+
+    fn pane_geometry(width: f32, height: f32, cell_width: f32, cell_height: f32) -> Geometry {
+        let cols = (((width - PADDING * 2.0) / cell_width).floor() as usize).max(2);
+        let rows = (((height - PADDING * 2.0) / cell_height).floor() as usize).max(1);
         Geometry {
             cols,
             rows,
@@ -1738,15 +1785,11 @@ impl TerminalUi {
 
     fn geometry(&self, ui: &AppWindow) -> Geometry {
         let (cell_width, cell_height) = self.cell_size(ui);
-        let padding = PADDING;
-        let cols = (((self.pane_width - padding * 2.0) / cell_width).floor() as usize).max(2);
-        let rows = (((self.pane_height - padding * 2.0) / cell_height).floor() as usize).max(1);
-        Geometry {
-            cols,
-            rows,
-            cell_width,
-            cell_height,
-            padding,
+        let (width, height) = (ui.get_terminal_pane_width(), ui.get_terminal_pane_height());
+        if width > 0.0 && height > 0.0 {
+            Self::pane_geometry(width, height, cell_width, cell_height)
+        } else {
+            Self::pane_geometry(DEFAULT_PANE_WIDTH, DEFAULT_PANE_HEIGHT, cell_width, cell_height)
         }
     }
 
@@ -1895,14 +1938,7 @@ fn copy_to_clipboard(ui: &AppWindow, text: &str) {
 
 fn set_clipboard_text(ui: &AppWindow, text: &str, kind: ClipboardKind) {
     use i_slint_core::platform::Clipboard;
-    use i_slint_core::window::WindowInner;
-    if text.is_empty() {
-        return;
-    }
-    WindowInner::from_pub(ui.window())
-        .context()
-        .platform()
-        .set_clipboard_text(text, Clipboard::from(kind));
+    super::set_text_clipboard(ui, text, Clipboard::from(kind));
 }
 
 fn clipboard_text(ui: &AppWindow, kind: ClipboardKind) -> Option<String> {

@@ -8,7 +8,9 @@
 mod connection;
 mod connectors;
 mod import;
+mod import_batch;
 mod managed_agents;
+mod notices;
 mod persistence;
 mod plugins;
 mod prompt;
@@ -18,6 +20,10 @@ mod updates;
 mod worker;
 mod workspace;
 
+#[cfg(test)]
+mod deletion_tests;
+#[cfg(test)]
+mod session_identity_tests;
 #[cfg(test)]
 mod tests;
 
@@ -39,12 +45,17 @@ use crate::acp::{
     SessionNotification, SessionUpdate, StopReason,
 };
 use crate::agents::{self, AgentId, LaunchError};
+use crate::api::approvals::{
+    AdapterPermissionBinding, AdapterPermissionChoice, AdapterPermissionDecision, ApprovalError,
+    ApprovalGrant, ApprovalRequest, NATIVE_PERMISSION_CAPABILITY,
+};
 use crate::domain::attachment::{PromptPart, expanded_text, prompt_parts};
 use crate::domain::{
     Attachment, AttachmentContent, ChatState, ContextHandoff, FinishOutcome, HistoryEntry,
-    HostPromptOutcome, IdGenerator, MessageKind, QueueEntryId, Screenshot, SegmentId,
-    SendNowOutcome, SendOutcome, StopOutcome, StoppedBy, Thread, ThreadId, ThreadStatus,
-    ToolStatus, ToolUpdate, TurnEffect, TurnOutcome, TurnTicket,
+    HostPromptOutcome, IdGenerator, Message, MessageKind, MessageOrigin, PeerDirection,
+    PeerMessage, PeerNotice, PeerStatus, QueueEntryId, Screenshot, SegmentId, SendNowOutcome,
+    SendOutcome, StopOutcome, StoppedBy, Thread, ThreadId, ThreadStatus, ToolStatus, ToolUpdate,
+    TurnEffect, TurnOutcome, TurnTicket,
 };
 use crate::extensions::{
     ContributionKind, ExtensionHost, HookOutcome, PackageInspection, PluginSummary, PluginView,
@@ -54,6 +65,7 @@ use crate::managed::{
     self, InstallError, ManagedCheckStatus, ManagedInstall, ManagedSettings, ManagedStatus, Phase,
     Plan,
 };
+use crate::skills::{Skill, SkillError, SkillsSettings};
 use crate::store::{
     AgentSetting, AgentSettings, PersistedState, PolicySettings, Store, UiSettings,
 };
@@ -104,6 +116,7 @@ pub struct PermissionView {
     pub thread: ThreadId,
     pub title: String,
     pub options: Vec<String>,
+    pub request_id: Option<String>,
 }
 
 /// Why a send was rejected. Hook denials are returned with the plugin and hook
@@ -118,6 +131,15 @@ pub enum SendRejection {
     Rejected,
     MissingConnector,
     ScreenshotUnavailable(&'static str),
+    /// A peer admission could not be committed. The state was rolled back.
+    StoreFailed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PeerSendResult {
+    pub status: &'static str,
+    pub queue_entry: Option<QueueEntryId>,
+    pub peer_message_id: String,
 }
 
 impl std::fmt::Display for SendRejection {
@@ -134,6 +156,7 @@ impl std::fmt::Display for SendRejection {
             Self::Rejected => formatter.write_str("The thread cannot accept a prompt now"),
             Self::MissingConnector => LaunchError::MissingConnector.fmt(formatter),
             Self::ScreenshotUnavailable(message) => formatter.write_str(message),
+            Self::StoreFailed(message) => formatter.write_str(message),
         }
     }
 }
@@ -192,6 +215,9 @@ pub struct ForkAnchor {
     pub id: crate::domain::TurnId,
     pub label: String,
 }
+
+pub use import_batch::{ImportBatchOutcome, ImportRowMark};
+pub(crate) use import_batch::ImportConnection;
 
 /// One session reported by an adapter for the sidebar import flow.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,9 +339,19 @@ pub enum ConfigSelection {
     Boolean(bool),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigChangeOrigin {
+    User,
+    Cli,
+}
+
+#[derive(Clone)]
 struct PendingConfigEdit {
     option_id: String,
     submitted: ConfigControl,
+    /// Confirmed value at submission, used when a notification echoes the edit.
+    previous: ConfigControl,
+    origin: ConfigChangeOrigin,
     /// Notification epoch at submission time. A later sequence-less legacy
     /// notification answers the request instead of its empty response.
     notification_epoch: u64,
@@ -396,6 +432,7 @@ struct ChatImportListing {
 pub(crate) enum ImportListingError {
     Changed,
     NotFound,
+    Invalid(String),
     Failed(String),
 }
 
@@ -466,10 +503,28 @@ struct WorkerPrompt {
     screenshots: Vec<Screenshot>,
     attachments: Vec<Attachment>,
     handoff: Option<HandoffPrompt>,
+    skills_hint: Option<String>,
+}
+
+struct WorkerSteer {
+    ticket: TurnTicket,
+    entry: QueueEntryId,
+    text: String,
+    screenshots: Vec<Screenshot>,
+    attachments: Vec<Attachment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SteerResult {
+    Injected,
+    PromptRequired,
+    NotSent,
+    Uncertain(String),
 }
 
 enum WorkerCommand {
     Prompt(WorkerPrompt),
+    Steer(WorkerSteer),
     Cancel,
     Permission {
         local_id: u64,
@@ -507,9 +562,16 @@ enum WorkerEventKind {
         models: Option<LegacySessionModelState>,
         replay: Vec<SessionNotification>,
         supports_images: bool,
+        supports_steering: bool,
     },
     PromptStarted {
         ticket: TurnTicket,
+    },
+    SteerFinished {
+        ticket: TurnTicket,
+        entry: QueueEntryId,
+        session: SessionId,
+        result: SteerResult,
     },
     Update {
         session: SessionId,
@@ -525,8 +587,7 @@ enum WorkerEventKind {
         ticket: Option<TurnTicket>,
         local_id: u64,
         title: String,
-        option_ids: Vec<String>,
-        labels: Vec<String>,
+        options: Vec<AdapterPermissionChoice>,
     },
     PromptFinished {
         ticket: TurnTicket,
@@ -598,6 +659,7 @@ struct WorkerHandle {
     // A live worker can queue commands before its session is ready.
     setting_up: bool,
     supports_images: bool,
+    supports_steering: bool,
     join: Option<JoinHandle<()>>,
 }
 
@@ -607,6 +669,7 @@ struct PendingPermission {
     ticket: TurnTicket,
     option_ids: Vec<String>,
     local_id: u64,
+    request_id: Option<String>,
     tx: Sender<WorkerCommand>,
 }
 
@@ -660,6 +723,7 @@ pub struct Controller {
     voice_key_root: Option<PathBuf>,
     agents: AgentSettings,
     policy: PolicySettings,
+    skills: SkillsSettings,
     launch: LaunchProvider,
     launch_settings: Option<Arc<Mutex<AgentSettings>>>,
     launch_env_defaults: Vec<(OsString, OsString)>,
@@ -675,6 +739,7 @@ pub struct Controller {
     import: ImportState,
     import_worker: Option<ImportHandle>,
     import_view: ImportIndexView,
+    import_batch: import_batch::ImportBatch,
     chat_imports: HashMap<ImportCallerKey, ChatImportListing>,
     observed_imports: HashMap<ImportSessionKey, ImportSession>,
     observed_import_order: VecDeque<ImportSessionKey>,
@@ -687,8 +752,11 @@ pub struct Controller {
     managed_rx: Receiver<ManagedEvent>,
     next_managed: u64,
     permissions: Vec<PendingPermission>,
+    resolved_permissions: HashSet<(ThreadId, PermissionId)>,
     pending_cli: HashMap<ThreadId, PendingCliChange>,
     cli_errors: HashMap<ThreadId, String>,
+    connection_notices: HashMap<ThreadId, notices::ConnectionNotice>,
+    notice_view: notices::NoticeView,
     workspace_problem: Option<WorkspaceProblem>,
     handoff_dir: Option<PathBuf>,
     configs: HashMap<ThreadId, SessionConfigState>,
@@ -714,6 +782,9 @@ pub struct Controller {
     dirty: bool,
     startup_error: Option<String>,
     extensions: Option<ExtensionHost>,
+    script_terminal_runner:
+        Option<Box<dyn FnMut(&Path, &str) -> Result<(), crate::scripts::TerminalRunError>>>,
+    script_revision: u64,
 }
 
 impl Controller {
@@ -754,6 +825,7 @@ impl Controller {
         let managed = state.managed.clone();
         let voice = state.voice.clone();
         let policy = state.policy.clone();
+        let skills = state.skills.clone();
         let managed_root = store
             .as_ref()
             .and_then(|store| store.path().parent())
@@ -792,6 +864,7 @@ impl Controller {
             voice_key_root,
             agents,
             policy,
+            skills,
             launch,
             launch_settings: None,
             launch_env_defaults: Vec::new(),
@@ -807,6 +880,7 @@ impl Controller {
             import: ImportState::default(),
             import_worker: None,
             import_view: ImportIndexView::default(),
+            import_batch: import_batch::ImportBatch::default(),
             chat_imports: HashMap::new(),
             observed_imports: HashMap::new(),
             observed_import_order: VecDeque::new(),
@@ -819,8 +893,11 @@ impl Controller {
             managed_rx,
             next_managed: 1,
             permissions: Vec::new(),
+            resolved_permissions: HashSet::new(),
             pending_cli: HashMap::new(),
             cli_errors: HashMap::new(),
+            connection_notices: HashMap::new(),
+            notice_view: notices::NoticeView::default(),
             workspace_problem: None,
             handoff_dir: None,
             configs: HashMap::new(),
@@ -846,6 +923,8 @@ impl Controller {
             dirty: false,
             startup_error,
             extensions: None,
+            script_terminal_runner: None,
+            script_revision: 0,
         }
     }
 
@@ -883,6 +962,46 @@ impl Controller {
             controller.extensions = Some(host);
         }
         controller
+    }
+
+    pub(crate) fn script_revision(&self) -> u64 {
+        self.script_revision
+    }
+
+    pub(crate) fn note_script_change(&mut self) {
+        self.script_revision = self.script_revision.wrapping_add(1);
+        self.touch();
+    }
+
+    /// Installs the desktop terminal sink used by script runs. A headless host
+    /// leaves this unset so API runs return `invalid_state` instead of
+    /// starting another shell.
+    pub fn set_script_terminal_runner(
+        &mut self,
+        runner: Option<Box<dyn FnMut(&Path, &str) -> Result<(), crate::scripts::TerminalRunError>>>,
+    ) {
+        self.script_terminal_runner = runner;
+    }
+
+    /// Writes one script command verbatim plus a newline to the desktop
+    /// terminal for `workspace`. Returns `Unavailable` when no desktop terminal
+    /// is installed.
+    pub fn run_script_in_terminal(
+        &mut self,
+        workspace: &Path,
+        command: &str,
+    ) -> Result<(), crate::scripts::TerminalRunError> {
+        let Some(runner) = self.script_terminal_runner.as_mut() else {
+            return Err(crate::scripts::TerminalRunError::Unavailable);
+        };
+        runner(workspace, command)
+    }
+
+    /// The profile directory that owns persisted profile files such as the
+    /// global script store, when a store is configured.
+    #[must_use]
+    pub fn profile_dir(&self) -> Option<&Path> {
+        self.store.as_ref().and_then(Store::profile_dir)
     }
 
     #[must_use]
@@ -942,6 +1061,26 @@ impl Controller {
             thread.messages = messages;
         }
         self.transcript_revisions.remove(&thread);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_mark_running(&mut self, thread: ThreadId) {
+        // Starts a domain turn without launching an adapter.
+        let chat = &mut self.chat;
+        if let Some(index) = chat.index_of(thread) {
+            chat.threads[index].send(&mut chat.ids, "test work");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_finish_running(&mut self, thread: ThreadId) {
+        let ticket = self
+            .chat
+            .thread(thread)
+            .and_then(Thread::active_ticket)
+            .unwrap();
+        self.chat
+            .finish_turn(thread, ticket, TurnOutcome::Completed);
     }
 
     #[cfg(test)]
@@ -1079,6 +1218,50 @@ impl Controller {
         Ok(())
     }
 
+    /// Profile-owned skills used by Settings, the API, CLI and agent prompts.
+    #[must_use]
+    pub fn skills(&self) -> &SkillsSettings {
+        &self.skills
+    }
+
+    pub fn skill_add(
+        &mut self,
+        name: &str,
+        description: &str,
+        body: &str,
+        enabled: bool,
+    ) -> Result<Skill, SkillError> {
+        let skill = self.skills.add(name, description, body, enabled)?;
+        self.touch();
+        Ok(skill)
+    }
+
+    pub fn skill_edit(
+        &mut self,
+        name: &str,
+        new_name: Option<&str>,
+        description: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<Skill, SkillError> {
+        let skill = self
+            .skills
+            .edit(name, new_name, description, body)?;
+        self.touch();
+        Ok(skill)
+    }
+
+    pub fn skill_set_enabled(&mut self, name: &str, enabled: bool) -> Result<Skill, SkillError> {
+        let skill = self.skills.set_enabled(name, enabled)?;
+        self.touch();
+        Ok(skill)
+    }
+
+    pub fn skill_remove(&mut self, name: &str) -> Result<Skill, SkillError> {
+        let skill = self.skills.remove(name)?;
+        self.touch();
+        Ok(skill)
+    }
+
     /// The live adapter configuration for one chat. Switching chats only
     /// switches which state is shown; the per-chat selections are retained.
     #[must_use]
@@ -1114,6 +1297,21 @@ impl Controller {
         } else {
             "Resuming session…"
         }
+    }
+
+    pub(crate) fn transcript_needs_history(&self, id: ThreadId) -> bool {
+        self.chat.thread(id).is_some_and(|thread| {
+            thread.messages.is_empty() && thread.current_segment().is_some_and(|segment| {
+                segment.session_id.is_some() && !segment.history_known
+            })
+        })
+    }
+
+    pub(crate) fn transcript_loading(&self, id: ThreadId) -> bool {
+        self.transcript_needs_history(id) && self.chat.thread(id)
+            .and_then(Thread::current_segment)
+            .and_then(|segment| self.workers.get(&segment.id))
+            .is_some_and(|worker| worker.state == RuntimeState::Alive && worker.setting_up)
     }
 
     /// Runs the explicitly advertised compact command through the ACP prompt
@@ -1283,6 +1481,15 @@ impl Controller {
         Ok(())
     }
 
+    pub(crate) fn attach_approval_store_if_missing(
+        &mut self,
+        approvals: crate::api::approvals::ApprovalStore,
+    ) {
+        if self.approval_store.is_none() {
+            self.set_approval_store(approvals);
+        }
+    }
+
     pub fn permission_for(&self, thread: ThreadId) -> Option<PermissionView> {
         self.permissions
             .iter()
@@ -1290,26 +1497,206 @@ impl Controller {
             .map(|pending| pending.view.clone())
     }
 
+    pub(crate) fn has_live_adapter_permission(&self, request_id: &str) -> bool {
+        self.permissions
+            .iter()
+            .any(|pending| pending.request_id.as_deref() == Some(request_id))
+    }
+
     /// Resolves exactly one offered option, or cancels with `None`. The choice
     /// is always an explicit user action; nothing is approved automatically.
     pub fn resolve_permission(&mut self, id: PermissionId, choice: Option<usize>) -> bool {
+        self.resolve_permission_for(id, choice, "desktop").is_ok()
+    }
+
+    /// Resolves an adapter prompt as an authenticated owner. A store-backed
+    /// native ACP prompt records the shared decision and audit before the one
+    /// adapter response; a storage failure sends nothing.
+    pub(crate) fn resolve_permission_for(
+        &mut self,
+        id: PermissionId,
+        choice: Option<usize>,
+        user: &str,
+    ) -> Result<(), ApprovalError> {
         let Some(index) = self
             .permissions
             .iter()
             .position(|pending| pending.view.id == id)
         else {
-            return false;
+            return Err(ApprovalError::NotFound);
         };
-        let decision = match choice {
-            Some(choice) => {
-                let Some(option) = self.permissions[index].option_ids.get(choice) else {
-                    return false;
-                };
-                PermissionDecision::Selected(option.clone())
+        let selected = match choice {
+            Some(choice) => Some(
+                self.permissions[index]
+                    .option_ids
+                    .get(choice)
+                    .cloned()
+                    .ok_or_else(|| {
+                        ApprovalError::Invalid("the selected choice is not offered".into())
+                    })?,
+            ),
+            None => None,
+        };
+        if let Some(request_id) = self.permissions[index].request_id.clone() {
+            let Some(approvals) = self.approval_store.clone() else {
+                return Err(ApprovalError::InvalidState(
+                    "the approval store is unavailable".into(),
+                ));
+            };
+            let decision = match selected {
+                Some(option) => AdapterPermissionDecision::Select(option),
+                None => AdapterPermissionDecision::Cancel,
+            };
+            let plan = approvals.check_adapter_permission(
+                &request_id,
+                "thread",
+                decision.clone(),
+                user,
+            )?;
+            if !self.adapter_permission_live_matches(&self.permissions[index], &plan.binding) {
+                return Err(ApprovalError::InvalidState(
+                    "the adapter permission request is no longer live".into(),
+                ));
             }
+            let (_, _, outcome) =
+                approvals.decide_adapter_permission(&request_id, "thread", decision, user)?;
+            let Some(index) = self
+                .permissions
+                .iter()
+                .position(|pending| pending.view.id == id)
+            else {
+                return Err(ApprovalError::NotFound);
+            };
+            let pending = self.permissions.remove(index);
+            self.resolved_permissions
+                .insert((pending.view.thread, pending.view.id));
+            let decision = match outcome {
+                Some(option) => PermissionDecision::Selected(option),
+                None => PermissionDecision::Cancelled,
+            };
+            self.send_permission_decision(pending, decision);
+            self.touch();
+            return Ok(());
+        }
+        let decision = match selected {
+            Some(option) => PermissionDecision::Selected(option),
             None => PermissionDecision::Cancelled,
         };
         let pending = self.permissions.remove(index);
+        self.resolved_permissions
+            .insert((pending.view.thread, pending.view.id));
+        self.send_permission_decision(pending, decision);
+        self.touch();
+        Ok(())
+    }
+
+    pub(crate) fn permission_was_resolved(&self, thread: ThreadId, id: u64) -> bool {
+        self.resolved_permissions
+            .contains(&(thread, PermissionId(id)))
+    }
+
+    /// Applies one owner CLI approve or deny decision to a live native ACP
+    /// permission after matching it to the durable adapter binding.
+    pub(crate) fn decide_adapter_permission(
+        &mut self,
+        request_id: &str,
+        scope: &str,
+        approve: bool,
+        user: &str,
+    ) -> Result<(ApprovalRequest, Option<ApprovalGrant>), ApprovalError> {
+        let Some(approvals) = self.approval_store.clone() else {
+            return Err(ApprovalError::InvalidState(
+                "the approval store is unavailable".into(),
+            ));
+        };
+        let decision = if approve {
+            AdapterPermissionDecision::Approve
+        } else {
+            AdapterPermissionDecision::Deny
+        };
+        let plan = approvals.check_adapter_permission(request_id, scope, decision.clone(), user)?;
+        let Some(index) = self
+            .permissions
+            .iter()
+            .position(|pending| pending.request_id.as_deref() == Some(request_id))
+        else {
+            return Err(ApprovalError::InvalidState(
+                "the adapter permission request is no longer live".into(),
+            ));
+        };
+        if !self.adapter_permission_live_matches(&self.permissions[index], &plan.binding) {
+            return Err(ApprovalError::InvalidState(
+                "the adapter permission request is no longer live".into(),
+            ));
+        }
+        let (request, grant, outcome) =
+            approvals.decide_adapter_permission(request_id, scope, decision, user)?;
+        let Some(index) = self
+            .permissions
+            .iter()
+            .position(|pending| pending.request_id.as_deref() == Some(request_id))
+        else {
+            return Err(ApprovalError::NotFound);
+        };
+        let pending = self.permissions.remove(index);
+        self.resolved_permissions
+            .insert((pending.view.thread, pending.view.id));
+        let decision = match outcome {
+            Some(option) => PermissionDecision::Selected(option),
+            None => PermissionDecision::Cancelled,
+        };
+        self.send_permission_decision(pending, decision);
+        self.touch();
+        Ok((request, grant))
+    }
+
+    fn adapter_permission_live_matches(
+        &self,
+        pending: &PendingPermission,
+        binding: &AdapterPermissionBinding,
+    ) -> bool {
+        let Some(thread) = self.chat.thread(pending.view.thread) else {
+            return false;
+        };
+        let Some(identity) = thread.session_identity() else {
+            return false;
+        };
+        if identity != binding.session
+            || pending.view.thread != binding.thread
+            || pending.segment != binding.session.segment
+            || pending.ticket.thread != binding.thread
+            || pending.ticket.turn != binding.turn
+            || pending.ticket.segment != binding.session.segment
+            || pending.ticket.generation != binding.generation
+            || pending.local_id != binding.local_id
+        {
+            return false;
+        }
+        if thread.status == ThreadStatus::Cancelling || !thread.is_current(pending.ticket) {
+            return false;
+        }
+        let Some(worker) = self.workers.get(&pending.segment) else {
+            return false;
+        };
+        if worker.worker != binding.worker || worker.state != RuntimeState::Alive {
+            return false;
+        }
+        if binding.options.len() != pending.option_ids.len()
+            || binding.options.len() != pending.view.options.len()
+        {
+            return false;
+        }
+        binding.options.iter().enumerate().all(|(index, choice)| {
+            choice.option_id == pending.option_ids[index]
+                && choice.name == pending.view.options[index]
+        })
+    }
+
+    fn send_permission_decision(
+        &mut self,
+        pending: PendingPermission,
+        decision: PermissionDecision,
+    ) {
         let current = self
             .chat
             .thread(pending.view.thread)
@@ -1323,8 +1710,6 @@ impl Controller {
         if self.agent_turn(pending.view.thread) == Some(pending.ticket) {
             self.touch_agent_turn(pending.view.thread, pending.ticket);
         }
-        self.touch();
-        true
     }
 
     /// Applies worker events in order, leaving large bursts for subsequent
@@ -1334,6 +1719,7 @@ impl Controller {
         if let Some(host) = &mut self.extensions {
             changed |= host.poll();
         }
+        changed |= self.expire_connection_notices(Instant::now());
         let deadline = Instant::now() + WORKER_EVENT_BUDGET;
         let mut backlog = false;
         for _ in 0..MAX_WORKER_EVENTS_PER_POLL {
@@ -1349,6 +1735,7 @@ impl Controller {
         while let Ok(event) = self.imports_rx.try_recv() {
             changed |= self.apply_import(event);
         }
+        changed |= self.poll_import_batch();
         while let Ok(event) = self.diff_rx.try_recv() {
             changed |= self.apply_diff(event);
         }
@@ -1359,6 +1746,7 @@ impl Controller {
             changed |= self.poll_agent_turns();
         }
         if changed {
+            let _ = self.settle_session_identities();
             self.touch();
         }
         changed
@@ -1412,7 +1800,10 @@ impl Controller {
 
     fn dispatch(&mut self, effect: TurnEffect) {
         match effect {
-            TurnEffect::Start { ticket, text } => self.start_prompt(ticket, text),
+            TurnEffect::Start { ticket, text } => {
+                self.commit_peer_delivery(ticket);
+                self.start_prompt(ticket, text);
+            }
             TurnEffect::Cancel { ticket } => {
                 self.permissions
                     .retain(|pending| pending.segment != ticket.segment);
@@ -1521,6 +1912,12 @@ impl Controller {
         if let Some(previous) = self.workers.remove(&segment) {
             previous.stop.store(true, Ordering::SeqCst);
             let _ = previous.tx.send(WorkerCommand::Shutdown);
+            if let Some(thread) = thread_id.and_then(|id| self.chat.thread_mut(id)) {
+                thread.fail_pending_steers(
+                    segment,
+                    "The connection was replaced while steering; delivery is uncertain.",
+                );
+            }
         }
         let worker_id = self.next_worker;
         self.next_worker = self.next_worker.wrapping_add(1);
@@ -1556,6 +1953,7 @@ impl Controller {
                         state: RuntimeState::Alive,
                         setting_up: true,
                         supports_images: false,
+                        supports_steering: false,
                         join: Some(join),
                     },
                 );
@@ -1571,6 +1969,7 @@ impl Controller {
                         state: RuntimeState::Failed,
                         setting_up: false,
                         supports_images: false,
+                        supports_steering: false,
                         join: None,
                     },
                 );

@@ -205,3 +205,354 @@ fn default_subagent_limit_is_ten() {
         "This chat already has 10 subagents (limit 10). Delete finished subagents with `subagents delete` before creating more."
     );
 }
+
+/// Scratch store whose parent directory a test can swap for a file to make the
+/// next commit fail, then restore.
+fn peer_scratch() -> (tempfile::TempDir, Store, std::path::PathBuf) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+    std::fs::create_dir_all(&root).expect("test scratch root");
+    let dir = tempfile::tempdir_in(root).expect("peer scratch");
+    let state_dir = dir.path().join("state");
+    let store = Store::new(state_dir.join("state.json"));
+    (dir, store, state_dir)
+}
+
+fn break_store(state_dir: &Path) {
+    let _ = std::fs::remove_dir_all(state_dir);
+    std::fs::write(state_dir, b"not a directory").expect("break store directory");
+}
+
+fn heal_store(state_dir: &Path) {
+    std::fs::remove_file(state_dir).expect("remove broken store marker");
+    std::fs::create_dir_all(state_dir).expect("restore store directory");
+}
+
+/// Stands in for an adapter worker: prompts and permission answers reach the
+/// returned receiver in the order the controller sent them.
+pub(super) fn attach_worker(
+    controller: &mut Controller,
+    segment: SegmentId,
+) -> Receiver<WorkerCommand> {
+    let (tx, rx) = mpsc::channel();
+    controller.workers.insert(
+        segment,
+        WorkerHandle {
+            worker: 1,
+            tx,
+            stop: Arc::new(AtomicBool::new(false)),
+            state: RuntimeState::Alive,
+            setting_up: false,
+            supports_images: false,
+            supports_steering: false,
+            join: None,
+        },
+    );
+    rx
+}
+
+fn adapter_commands(commands: &Receiver<WorkerCommand>) -> Vec<String> {
+    commands
+        .try_iter()
+        .filter_map(|command| match command {
+            WorkerCommand::Prompt(prompt) => Some(format!("prompt:{}", prompt.text)),
+            WorkerCommand::Permission { local_id, .. } => Some(format!("permission:{local_id}")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Opens the session a prompt would use, so compaction and adapter turns can start.
+pub(super) fn bound_segment(controller: &mut Controller, thread: ThreadId) -> SegmentId {
+    let ChatState { threads, ids, .. } = &mut controller.chat;
+    let thread = threads
+        .iter_mut()
+        .find(|candidate| candidate.id == thread)
+        .expect("thread");
+    let segment = thread.add_segment(ids, thread.agent);
+    thread.bind_session(segment, "session-peer");
+    segment
+}
+
+fn peer_receipts(controller: &Controller, sender: ThreadId, peer_id: &str) -> Vec<PeerStatus> {
+    controller
+        .thread(sender)
+        .expect("sender")
+        .messages
+        .iter()
+        .filter_map(|message| message.peer.as_ref())
+        .filter(|peer| peer.id == peer_id && peer.direction == PeerDirection::Outgoing)
+        .map(|peer| peer.status)
+        .collect()
+}
+
+fn recipient_has_peer_prompt(controller: &Controller, recipient: ThreadId, peer_id: &str) -> bool {
+    controller
+        .thread(recipient)
+        .expect("recipient")
+        .messages
+        .iter()
+        .any(|message| {
+            message
+                .peer
+                .as_ref()
+                .is_some_and(|peer| peer.id == peer_id && peer.direction == PeerDirection::Incoming)
+        })
+}
+
+pub(super) fn admit_peer(
+    controller: &mut Controller,
+    sender: ThreadId,
+    recipient: ThreadId,
+    peer_id: &str,
+    text: &str,
+) -> Result<PeerSendResult, SendRejection> {
+    controller.send_peer_checked(
+        sender,
+        recipient,
+        text.to_owned(),
+        peer_id.to_owned(),
+        1,
+        vec![sender, recipient],
+    )
+}
+
+/// Opens a compaction turn exactly as `compact` does. Its effect is not
+/// dispatched, so the test decides when the adapter finishes.
+fn start_compaction_for_test(controller: &mut Controller, thread: ThreadId) -> TurnTicket {
+    let ChatState { threads, ids, .. } = &mut controller.chat;
+    let effect = threads
+        .iter_mut()
+        .find(|candidate| candidate.id == thread)
+        .expect("thread")
+        .start_compaction(ids, "/compact")
+        .expect("compaction starts");
+    let ticket = effect.ticket();
+    controller.compactions.insert(
+        thread,
+        CompactRun {
+            ticket,
+            confirmed: false,
+            cancelled: false,
+            error: None,
+        },
+    );
+    ticket
+}
+
+/// Opens an adapter-initiated turn on the bound segment, as unsolicited output does.
+pub(super) fn start_agent_turn_for_test(
+    controller: &mut Controller,
+    thread: ThreadId,
+    segment: SegmentId,
+) -> TurnTicket {
+    let ChatState { threads, ids, .. } = &mut controller.chat;
+    let ticket = threads
+        .iter_mut()
+        .find(|candidate| candidate.id == thread)
+        .expect("thread")
+        .start_agent_turn(ids, segment)
+        .expect("agent turn starts");
+    controller.agent_turns.insert(
+        thread,
+        AgentTurnWatch {
+            ticket,
+            last_update: Instant::now(),
+        },
+    );
+    ticket
+}
+
+#[test]
+fn compaction_completion_commits_the_queued_peer_before_its_prompt() {
+    let (dir, store, _) = peer_scratch();
+    let mut controller = Controller::load(
+        Some(store.clone()),
+        Arc::new(|_| Err(LaunchError::MissingCommand)),
+    );
+    let sender = controller.create_thread(AgentId::Codex, dir.path());
+    let recipient = controller.create_thread(AgentId::OpenCode, dir.path());
+    let segment = bound_segment(&mut controller, recipient);
+    let commands = attach_worker(&mut controller, segment);
+    let ticket = start_compaction_for_test(&mut controller, recipient);
+    let queued = admit_peer(
+        &mut controller,
+        sender,
+        recipient,
+        "peer-compact",
+        "after compact",
+    )
+    .expect("peer queues behind the compaction");
+    assert_eq!(queued.status, "queued");
+
+    assert!(controller.finish_prompt(segment, ticket, Ok(StopReason::EndTurn)));
+
+    assert_eq!(adapter_commands(&commands), ["prompt:after compact"]);
+    assert_eq!(
+        peer_receipts(&controller, sender, "peer-compact"),
+        [PeerStatus::Delivered]
+    );
+    let saved = store.load().expect("saved state");
+    let saved_sender = saved
+        .threads
+        .iter()
+        .find(|thread| thread.id == sender)
+        .expect("saved sender");
+    assert!(
+        saved_sender
+            .messages
+            .iter()
+            .filter_map(|message| message.peer.as_ref())
+            .any(|peer| peer.id == "peer-compact" && peer.status == PeerStatus::Delivered),
+        "the delivered receipt must be durable before the prompt is sent"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn compaction_completion_holds_the_peer_when_its_commit_fails() {
+    let (dir, store, state_dir) = peer_scratch();
+    let mut controller =
+        Controller::load(Some(store), Arc::new(|_| Err(LaunchError::MissingCommand)));
+    let sender = controller.create_thread(AgentId::Codex, dir.path());
+    let recipient = controller.create_thread(AgentId::OpenCode, dir.path());
+    let segment = bound_segment(&mut controller, recipient);
+    let commands = attach_worker(&mut controller, segment);
+    let ticket = start_compaction_for_test(&mut controller, recipient);
+    admit_peer(
+        &mut controller,
+        sender,
+        recipient,
+        "peer-compact",
+        "after compact",
+    )
+    .expect("peer queues behind the compaction");
+
+    break_store(&state_dir);
+    assert!(controller.finish_prompt(segment, ticket, Ok(StopReason::EndTurn)));
+
+    assert!(
+        adapter_commands(&commands).is_empty(),
+        "a failed commit must not send the peer prompt"
+    );
+    let thread = controller.thread(recipient).expect("recipient");
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert!(
+        thread.dispatch_paused,
+        "the held queue waits for an explicit resume"
+    );
+    assert_eq!(thread.queue.len(), 1, "the peer stays queued");
+    assert!(!recipient_has_peer_prompt(
+        &controller,
+        recipient,
+        "peer-compact"
+    ));
+    assert_eq!(
+        peer_receipts(&controller, sender, "peer-compact"),
+        [PeerStatus::Queued]
+    );
+    assert!(
+        thread
+            .messages
+            .iter()
+            .any(|message| message.kind == MessageKind::Compacted),
+        "the completed compaction stays in the transcript"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn peer_admission_leaves_an_adapter_turn_and_permission_intact_until_retry_succeeds() {
+    let (dir, store, state_dir) = peer_scratch();
+    let mut controller =
+        Controller::load(Some(store), Arc::new(|_| Err(LaunchError::MissingCommand)));
+    let sender = controller.create_thread(AgentId::Codex, dir.path());
+    let recipient = controller.create_thread(AgentId::OpenCode, dir.path());
+    let segment = bound_segment(&mut controller, recipient);
+    let commands = attach_worker(&mut controller, segment);
+    let ticket = start_agent_turn_for_test(&mut controller, recipient, segment);
+    let permission_tx = controller.workers[&segment].tx.clone();
+    controller.permissions.push(PendingPermission {
+        view: PermissionView {
+            id: PermissionId(7),
+            thread: recipient,
+            title: "Write fixture file".into(),
+            options: vec!["Allow once".into(), "Reject".into()],
+            request_id: None,
+        },
+        segment,
+        ticket,
+        option_ids: vec!["allow-once".into(), "reject".into()],
+        local_id: 7,
+        request_id: None,
+        tx: permission_tx,
+    });
+    let active_turn = |controller: &Controller| {
+        controller
+            .chat
+            .thread(recipient)
+            .and_then(Thread::active_turn)
+            .map(|active| active.ticket(recipient))
+    };
+
+    break_store(&state_dir);
+    let failed = admit_peer(&mut controller, sender, recipient, "peer-hold", "later");
+    assert!(
+        matches!(failed, Err(SendRejection::StoreFailed(_))),
+        "{failed:?}"
+    );
+    assert_eq!(active_turn(&controller), Some(ticket));
+    assert!(controller.permission_for(recipient).is_some());
+    assert!(
+        controller
+            .chat
+            .thread(recipient)
+            .expect("recipient")
+            .queue
+            .is_empty()
+    );
+    assert!(peer_receipts(&controller, sender, "peer-hold").is_empty());
+
+    heal_store(&state_dir);
+    let queued = admit_peer(&mut controller, sender, recipient, "peer-hold", "later")
+        .expect("retry admits the peer");
+    assert_eq!(queued.status, "queued");
+    assert_eq!(active_turn(&controller), Some(ticket));
+    assert!(controller.permission_for(recipient).is_some());
+    assert_eq!(
+        controller
+            .chat
+            .thread(recipient)
+            .expect("recipient")
+            .queue
+            .len(),
+        1
+    );
+    assert_eq!(
+        peer_receipts(&controller, sender, "peer-hold"),
+        [PeerStatus::Queued]
+    );
+    assert!(
+        adapter_commands(&commands).is_empty(),
+        "the peer waits behind the turn"
+    );
+
+    assert!(controller.resolve_permission(PermissionId(7), Some(0)));
+    assert_eq!(adapter_commands(&commands), ["permission:7"]);
+    assert_eq!(active_turn(&controller), Some(ticket));
+
+    assert!(controller.finish_prompt(segment, ticket, Ok(StopReason::EndTurn)));
+    assert_eq!(adapter_commands(&commands), ["prompt:later"]);
+    assert_eq!(
+        peer_receipts(&controller, sender, "peer-hold"),
+        [PeerStatus::Delivered]
+    );
+    assert!(
+        controller
+            .chat
+            .thread(recipient)
+            .expect("recipient")
+            .queue
+            .is_empty()
+    );
+    controller.shutdown();
+}

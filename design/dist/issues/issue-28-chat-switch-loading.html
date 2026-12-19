@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>#28 Chat switching and transcript loading · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div><div class="design-nav__group"><span class="design-nav__label">Issues</span><a href="../issues/issue-1-terminal.html">#1 Terminal surface</a><a href="../issues/issue-2-turn-steering.html">#2 Steer a running turn</a><a href="../issues/issue-3-parakeet-voice.html">#3 Parakeet voice input</a><a href="../issues/issue-4-child-stop.html">#4 Stop a child and notify the parent</a><a href="../issues/issue-5-stale-connection-notice.html">#5 Stale connection notice</a><a href="../issues/issue-6-peer-completion-updates.html">#6 Peer completion updates</a><a href="../issues/issue-7-peer-send.html">#7 Peer send by thread ID</a><a href="../issues/issue-8-discovery.html">#8 Discovery and reads</a><a href="../issues/issue-9-global-skills.html">#9 Global skills</a><a href="../issues/issue-10-batch-import.html">#10 Batch import</a><a href="../issues/issue-11-import-session-age.html">#11 Relative session age</a><a href="../issues/issue-12-git-file-diff.html">#12 Git and File Diff tabs</a><a href="../issues/issue-13-child-interaction.html">#13 Message and change a subagent</a><a href="../issues/issue-15-model-search.html">#15 Searchable model selector</a><a href="../issues/issue-16-chat-scripts.html">#16 Chat scripts</a><a href="../issues/issue-17-content-authority.html">#17 Chat content authorization</a><a href="../issues/issue-18-stop-menu.html">#18 Stop all in a parent chat</a><a href="../issues/issue-19-approval-surface.html">#19 Approval surface</a><a href="../issues/issue-20-host-diagnostics.html">#20 Host connection diagnostics</a><a href="../issues/issue-22-stop-delete-errors.html">#22 Stop and Delete persistence errors</a><a href="../issues/issue-23-file-line-links.html">#23 File and line links in chat</a><a href="../issues/issue-24-chat-permissions.html">#24 Chat and terminal permissions</a><a href="../issues/issue-25-chat-toolbar-and-group-labels.html">#25 Chat toolbar and group headings</a><a href="../issues/issue-26-draft-attachments.html">#26 Draft attachments</a><a href="../issues/issue-27-file-diff-navigation.html">#27 File Diff toolbar and navigation</a><a href="../issues/issue-28-chat-switch-loading.html" class="is-active" aria-current="page">#28 Chat switching and transcript loading</a><a href="../issues/issue-29-permission-presets.html">#29 Permission presets</a><a href="../issues/issue-30-profile-storage.html">#30 Profile storage</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>#28 Chat switching and transcript loading</h1></header>
+    <p class="lead">Selecting a chat updates its title and composer immediately. If its messages still need to load, only the transcript shows a loading indicator.</p>
+
+<style>
+  .chat-switch-preview { display: grid; grid-template-columns: min(226px, 42%) minmax(0, 1fr); max-width: 760px; }
+  .chat-switch-preview .app__sidebar { width: auto; min-width: 0; }
+  .chat-switch-preview .sb-row { width: 100%; text-align: left; }
+  .chat-switch-preview .sb-children { padding: 0 6px 6px; }
+  .chat-switch-preview__transcript { position: relative; min-height: 164px; flex: 1; padding: 16px 18px; }
+  .chat-switch-preview__loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--c-muted); }
+  .chat-switch-preview .composer { margin: 0 12px 12px; }
+</style>
+
+<section class="block">
+  <h2>Interactive preview</h2>
+  <div class="frame chat-switch-preview" data-chat-switch-preview>
+    <aside class="app__sidebar" aria-label="Chats">
+      <div class="sb-head">Threads</div>
+      <div class="sb-children">
+        <button class="sb-row is-selected" type="button" aria-current="true" data-preview-chat="review">
+          <span class="avatar" style="--c:var(--agent-codex)">C</span>
+          <span class="sb-row__body">
+            <span class="sb-row__title">App review</span><span class="sb-row__meta">Codex</span>
+          </span>
+        </button>
+        <button class="sb-row" type="button" data-preview-chat="history">
+          <span class="avatar" style="--c:var(--agent-opencode)">O</span>
+          <span class="sb-row__body">
+            <span class="sb-row__title">Release history</span><span class="sb-row__meta">OpenCode</span>
+          </span>
+        </button>
+      </div>
+    </aside>
+    <div class="app__main">
+      <div class="chat-head"><span class="chat-head__title" data-chat-switch-title>App review</span></div>
+      <div class="chat-switch-preview__transcript" aria-label="Transcript" aria-busy="false" data-chat-switch-transcript>
+        <div class="chat-switch-preview__loading" role="status" data-chat-switch-loading hidden>
+          <span class="dot-loader" aria-hidden="true"><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i><i class="lv0"></i></span><span>Loading messages…</span>
+        </div>
+        <div class="msg-agent" data-chat-switch-message><p>I found the controls in the chat toolbar and the transcript.</p></div>
+      </div>
+      <div class="composer"><div class="composer__input" data-chat-switch-composer>Ask Codex anything…</div></div>
+    </div>
+  </div>
+</section>
+
+<section class="block">
+  <h2>Switching behavior</h2>
+  <ul class="note">
+    <li>Highlight the selected chat immediately and bind its draft and transcript to that chat. Show available messages right away, even while the connector or diff refresh is still running.</li>
+    <li>Show “Loading messages…” while the selected transcript is unavailable, or show the specific activity when importing or resuming a session. Render messages as they arrive and only for the selected chat.</li>
+  </ul>
+  <p class="hint">Sources <code>src/ui.rs</code> (selection and refresh), <code>src/ui/transcript.rs</code> (transcript model), and <code>ui/chat.slint</code> (transcript body).</p>
+</section>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

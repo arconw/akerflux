@@ -5,7 +5,11 @@ use super::transcript::{
 };
 use super::*;
 use crate::agents;
-use crate::domain::{Message, MessageId, ToolStatus};
+use crate::store::Store;
+use crate::domain::{
+    Message, MessageId, MessageOrigin, PeerDirection, PeerMessage, PeerNotice, PeerStatus,
+    QueueEntryId, QueuedPeerMetadata, ThreadId, ToolStatus,
+};
 use std::sync::Arc;
 
 #[cfg(all(target_os = "linux", feature = "wayland-file-drop"))]
@@ -153,14 +157,13 @@ fn qt_native_chat_wheel_counts_full_and_fractional_detents() {
 }
 
 #[test]
-fn terminal_tab_is_created_only_for_the_third_segment() {
+fn terminal_tab_is_created_only_for_the_fourth_segment() {
     use i_slint_backend_testing::ElementHandle;
 
     ensure_testing_backend();
     let ui = AppWindow::new().unwrap();
     ui.set_right_visible(true);
-    ui.window()
-        .set_size(slint::LogicalSize::new(1280.0, 800.0));
+    ui.window().set_size(slint::LogicalSize::new(1280.0, 800.0));
     ui.set_right_tab(0);
     ui.show().unwrap();
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
@@ -169,8 +172,14 @@ fn terminal_tab_is_created_only_for_the_third_segment() {
             .next()
             .is_some()
     };
-    assert!(!terminal(), "the agent tab must not instantiate the terminal");
+    assert!(
+        !terminal(),
+        "the agent tab must not instantiate the terminal"
+    );
     ui.set_right_tab(2);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+    assert!(!terminal(), "the File Diff tab must not instantiate the terminal");
+    ui.set_right_tab(3);
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
     assert!(terminal(), "the terminal tab must instantiate the terminal");
     ui.set_right_visible(false);
@@ -180,7 +189,7 @@ fn terminal_tab_is_created_only_for_the_third_segment() {
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
     ui.set_right_tab(1);
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
-    assert!(!terminal(), "the diff tab must not instantiate the terminal");
+    assert!(!terminal(), "the Git tab must not instantiate the terminal");
 }
 
 #[test]
@@ -219,7 +228,7 @@ fn terminal_focus_routes_keys_and_leaves_with_the_tab() {
         });
     }
     ui.set_right_visible(true);
-    ui.set_right_tab(2);
+    ui.set_right_tab(3);
     ui.window()
         .set_size(slint::LogicalSize::new(1280.0, 800.0));
     ui.show().unwrap();
@@ -227,9 +236,7 @@ fn terminal_focus_routes_keys_and_leaves_with_the_tab() {
 
     let press = |text: &str| {
         ui.window()
-            .dispatch_event(slint::platform::WindowEvent::KeyPressed {
-                text: text.into(),
-            });
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.into() });
     };
     press("x");
     assert_eq!(keys.borrow().as_slice(), ["x"]);
@@ -251,6 +258,8 @@ fn queue_snapshots_compare_stable_ids_and_text() {
         screenshots: Vec::new(),
         attachments: Vec::new(),
         host: false,
+        steer: None,
+        steer_error: None,
     };
     let other = QueueEntry {
         id: crate::domain::QueueEntryId::new(2),
@@ -258,22 +267,280 @@ fn queue_snapshots_compare_stable_ids_and_text() {
         screenshots: Vec::new(),
         attachments: Vec::new(),
         host: false,
+        steer: None,
+        steer_error: None,
     };
     let model = VecModel::default();
     assert!(queue_matches(&model, &[]));
-    model.set_vec(vec![queue_row(&queue), queue_row(&other)]);
-    assert!(queue_matches(&model, &[queue.clone(), other.clone()]));
-    assert!(!queue_matches(&model, &[other.clone(), queue.clone()]));
+    let first = queue_row(&queue, None, false);
+    let second = queue_row(&other, None, false);
+    model.set_vec(vec![first.clone(), second.clone()]);
+    assert!(queue_matches(&model, &[first.clone(), second.clone()]));
+    assert!(!queue_matches(&model, &[second.clone(), first.clone()]));
     assert!(!queue_matches(
         &model,
         &[
-            queue,
-            QueueEntry {
-                text: "edited".into(),
-                ..other
-            },
+            first,
+            queue_row(
+                &QueueEntry {
+                    text: "edited".into(),
+                    ..other
+                },
+                None,
+                false
+            ),
         ]
     ));
+}
+
+#[test]
+fn peer_origin_renders_distinct_from_user_and_keeps_plain_clipboard() {
+    use i_slint_backend_testing::ElementHandle;
+
+    let payload = "**literal** [image 1]";
+    let mut message = Message::new(MessageId::new(2), None, MessageKind::User, payload.into());
+    message.origin = Some(MessageOrigin::Agent {
+        thread: ThreadId::new(9),
+        title: "Design".into(),
+        role: Some("Design".into()),
+        agent: "claude-code".into(),
+    });
+    message.peer = Some(PeerMessage {
+        id: "peer-1".into(),
+        direction: PeerDirection::Incoming,
+        recipient_thread: ThreadId::new(14),
+        status: PeerStatus::Delivered,
+        turn: None,
+        reason: None,
+    });
+    let item = chat_item(&message);
+    assert_eq!(item.kind, ItemKind::Peer);
+    assert_eq!(item.title, "Peer message");
+    assert_eq!(item.text, payload);
+    assert_eq!(item.peer_title, "Design");
+    assert_eq!(item.peer_thread, "#9");
+    assert_eq!(item.peer_role, "", "a role equal to the title stays hidden");
+    assert_eq!(item.peer_agent, "Claude Code");
+    assert_eq!(item.blocks.row_count(), 0, "peer payload is not Markdown");
+    assert_eq!(item.user_text, slint::StyledText::default());
+
+    let mut lead = message.clone();
+    lead.origin = Some(MessageOrigin::Agent {
+        thread: ThreadId::new(3),
+        title: "Architect".into(),
+        role: Some("Reviewer".into()),
+        agent: "codex".into(),
+    });
+    let lead_item = chat_item(&lead);
+    assert_eq!(lead_item.peer_title, "Architect");
+    assert_eq!(lead_item.peer_role, "Reviewer");
+    assert_eq!(lead_item.peer_agent, "Codex");
+
+    let typed = Message::new(MessageId::new(1), None, MessageKind::User, payload.into());
+    let typed_item = chat_item(&typed);
+    assert_eq!(typed_item.kind, ItemKind::User);
+    assert_eq!(
+        typed_item.user_text,
+        slint::StyledText::from_plain_text(payload)
+    );
+    assert_eq!(typed_item.peer_title, "");
+
+    let mut receipt = Message::new(
+        MessageId::new(3),
+        None,
+        MessageKind::User,
+        "peer receipt".into(),
+    );
+    receipt.host = true;
+    receipt.origin = Some(MessageOrigin::Host);
+    receipt.peer = Some(PeerMessage {
+        id: "peer-1".into(),
+        direction: PeerDirection::Outgoing,
+        recipient_thread: ThreadId::new(14),
+        status: PeerStatus::Queued,
+        turn: None,
+        reason: None,
+    });
+    let receipt_item = chat_item(&receipt);
+    assert_eq!(receipt_item.kind, ItemKind::Notice);
+    assert_eq!(receipt_item.text, "peer receipt");
+    assert_eq!(receipt_item.peer_title, "");
+
+    let mut notice = Message::new(MessageId::new(4), None, MessageKind::Notice, String::new());
+    notice.host = true;
+    notice.origin = Some(MessageOrigin::Host);
+    notice.peer_notice = Some(PeerNotice {
+        sender_thread: ThreadId::new(9),
+        recipient_thread: ThreadId::new(14),
+        reason: "rate_limited".into(),
+        count: 1,
+        retry_after_ms: Some(42_000),
+        started_at_ms: 0,
+    });
+    let notice_item = chat_item(&notice);
+    assert_eq!(notice_item.kind, ItemKind::Notice);
+    assert_eq!(notice_item.text, "");
+
+    let queued = crate::domain::QueueEntry {
+        id: QueueEntryId::new(4),
+        text: "queued payload".into(),
+        screenshots: Vec::new(),
+        attachments: Vec::new(),
+        host: false,
+        steer: None,
+        steer_error: None,
+    };
+    let queued_peer = QueuedPeerMetadata {
+        origin: message.origin.clone(),
+        peer: Some(PeerMessage {
+            id: "peer-1".into(),
+            direction: PeerDirection::Incoming,
+            recipient_thread: ThreadId::new(14),
+            status: PeerStatus::Queued,
+            turn: None,
+            reason: None,
+        }),
+        peer_hops: Some(1),
+        peer_chain: vec![ThreadId::new(9), ThreadId::new(14)],
+    };
+    let peer_row = queue_row(&queued, Some(&queued_peer), false);
+    assert!(peer_row.peer);
+    assert!(!peer_row.host);
+    assert_eq!(peer_row.text, "queued payload");
+    assert_eq!(peer_row.peer_title, "Design");
+    assert_eq!(peer_row.peer_thread, "#9");
+    assert_eq!(peer_row.peer_role, "");
+    assert_eq!(peer_row.peer_agent, "Claude Code");
+    let user_row = queue_row(&queued, None, false);
+    assert!(!user_row.peer);
+    assert_eq!(user_row.peer_title, "");
+    assert_ne!(peer_row, user_row);
+
+    let model = VecModel::from(vec![item.clone()]);
+    let copied = super::markdown_selection::copy_selection(
+        &model,
+        &super::markdown_selection::Endpoint {
+            row: 0,
+            id: item.id.to_string(),
+            segment: 0,
+            offset: 0,
+        },
+        &super::markdown_selection::Endpoint {
+            row: 0,
+            id: item.id.to_string(),
+            segment: 0,
+            offset: i32::MAX,
+        },
+        &super::transcript::SegmentOptions::default(),
+    );
+    assert_eq!(copied, payload);
+
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.set_items(ModelRc::new(VecModel::from(vec![
+        ChatItem {
+            id: "message-1".into(),
+            kind: ItemKind::User,
+            text: "typed".into(),
+            user_text: user_styled_text("typed", &[]),
+            ..Default::default()
+        },
+        item,
+    ])));
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "thread-1".into(),
+        title: "Recipient".into(),
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
+    ui.set_right_visible(false);
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+
+    let peer = ElementHandle::find_by_element_type_name(&ui, "PeerMessage")
+        .next()
+        .expect("peer card");
+    let user = ElementHandle::find_by_element_type_name(&ui, "UserMessage")
+        .next()
+        .expect("user bubble");
+    assert!(
+        peer.absolute_position().x < user.absolute_position().x,
+        "the peer card is left-aligned while the user bubble stays right-aligned"
+    );
+    ElementHandle::find_by_element_id(&ui, "PeerMessage::peer-text")
+        .next()
+        .expect("peer payload uses the selectable plain-text row");
+
+    let selection = ui.global::<TranscriptSelection>();
+    selection.invoke_begin();
+    selection.invoke_copy_chat();
+    assert_eq!(
+        clipboard_text(&ui),
+        "**User:**\ntyped\n\n**Peer:**\n**literal** [image 1]"
+    );
+    assert!(!selection.get_active());
+    assert_eq!(selection.get_checked_count(), 0);
+}
+
+#[test]
+fn queued_peer_is_marked_and_hides_user_actions() {
+    use i_slint_backend_testing::ElementHandle;
+
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "thread-1".into(),
+        title: "Recipient".into(),
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
+    ui.set_queue(ModelRc::new(VecModel::from(vec![
+        Queued {
+            id: "queue-1".into(),
+            text: "peer payload".into(),
+            preview: "peer payload".into(),
+            peer: true,
+            peer_title: "Design".into(),
+            peer_thread: "#9".into(),
+            peer_agent: "Claude Code".into(),
+            ..Default::default()
+        },
+        Queued {
+            id: "queue-2".into(),
+            text: "typed".into(),
+            preview: "typed".into(),
+            ..Default::default()
+        },
+    ])));
+    ui.set_right_visible(false);
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+
+    assert_eq!(
+        ElementHandle::find_by_element_id(&ui, "QueueRow::queue-preview").count(),
+        2,
+        "both payloads stay visible"
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(&ui, "QueueRow::sender-badge").count(),
+        1,
+        "only the peer row carries sender provenance"
+    );
+    for id in [
+        "send-now-button",
+        "edit-queue-button",
+        "cancel-queue-button",
+    ] {
+        assert_eq!(
+            ElementHandle::find_by_element_id(&ui, &format!("QueueRow::{id}")).count(),
+            1,
+            "peer rows omit the user queue action {id}"
+        );
+    }
 }
 
 #[test]
@@ -901,14 +1168,14 @@ fn diff_references_follow_the_displayed_snapshot() {
     };
     assert_eq!(
         diff_reference(Some(&file), 0, 0),
-        "src/snapshot.rs:10-12",
+        "src/snapshot.rs:10-12 (uncommitted changes)",
         "whole-file references cover the displayed snapshot"
     );
     let start = body.find("added").expect("first added line");
     let end = body.find("added too").expect("second added line") + "added too".len();
     assert_eq!(
         diff_reference(Some(&file), start as i32, end as i32),
-        "src/snapshot.rs:11-12"
+        "src/snapshot.rs:11-12 (uncommitted changes)"
     );
     assert_eq!(diff_reference(None, 0, 0), "");
 }
@@ -949,8 +1216,7 @@ fn truncated_diffs_are_visible_with_files_and_without_them() {
 #[cfg(unix)]
 #[test]
 fn service_api_publishes_desktop_controller_changes() {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(".tmp/akerflux-acp/09-local-api-cli/unit");
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
     std::fs::create_dir_all(&root).expect("test root");
     let dir = tempfile::Builder::new()
         .prefix("service-api-")
@@ -1805,6 +2071,51 @@ fn clipboard_text(ui: &AppWindow) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the isolated akerflux-test Wayland compositor"]
+fn wayland_text_copy_replaces_an_image_offer() {
+    assert_eq!(
+        std::env::var("WAYLAND_DISPLAY").as_deref(),
+        Ok("akerflux-test")
+    );
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into())
+        .select()
+        .unwrap();
+    let ui = AppWindow::new().unwrap();
+    ui.show().unwrap();
+    let result = Rc::new(RefCell::new(None));
+    let weak = ui.as_weak();
+    let output = result.clone();
+    slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
+        *output.borrow_mut() = Some((|| {
+            let mut native = arboard::Clipboard::new()?;
+            native.set_image(arboard::ImageData {
+                width: 1,
+                height: 1,
+                bytes: vec![0, 0, 0, 255].into(),
+            })?;
+            native.get_image()?;
+            set_text_clipboard(
+                &weak.upgrade().unwrap(),
+                "copied from Akerflux",
+                i_slint_core::platform::Clipboard::DefaultClipboard,
+            );
+            Ok::<_, arboard::Error>((native.get_text()?, native.get_image().err()))
+        })());
+        slint::quit_event_loop().unwrap();
+    });
+    slint::run_event_loop().unwrap();
+    let (text, image_error) = result.borrow_mut().take().unwrap().unwrap();
+    assert_eq!(text, "copied from Akerflux");
+    assert!(matches!(
+        image_error,
+        Some(arboard::Error::ContentNotAvailable)
+    ));
+}
+
 fn select_mode_items() -> Vec<ChatItem> {
     vec![
         ChatItem {
@@ -2354,21 +2665,16 @@ fn running_rows_show_pixel_indicators_with_expected_geometry() {
     ui.show().unwrap();
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(100));
 
-    let rows = || {
-        ElementHandle::find_by_element_type_name(&ui, "ThreadRow").collect::<Vec<_>>()
-    };
+    let rows = || ElementHandle::find_by_element_type_name(&ui, "ThreadRow").collect::<Vec<_>>();
     let row = |label: &str| {
         rows()
             .into_iter()
             .find(|handle| handle.accessible_label().as_deref() == Some(label))
             .unwrap_or_else(|| panic!("row {label}"))
     };
-    let columns = || {
-        ElementHandle::find_by_element_id(&ui, "ThreadRow::activity-column").collect::<Vec<_>>()
-    };
-    let center = |handle: &ElementHandle| {
-        handle.absolute_position().y + handle.size().height / 2.0
-    };
+    let columns =
+        || ElementHandle::find_by_element_id(&ui, "ThreadRow::activity-column").collect::<Vec<_>>();
+    let center = |handle: &ElementHandle| handle.absolute_position().y + handle.size().height / 2.0;
 
     assert_eq!(
         ElementHandle::find_by_element_id(&ui, "ThreadRow::agent-spinner").count(),
@@ -2392,8 +2698,7 @@ fn running_rows_show_pixel_indicators_with_expected_geometry() {
         "the grid fits the old 8px dot box"
     );
 
-    for (label, main_height, row_center) in
-        [("Parent chat", 52.0, 26.0), ("Child one", 42.0, 21.0)]
+    for (label, main_height, row_center) in [("Parent chat", 52.0, 26.0), ("Child one", 42.0, 21.0)]
     {
         let row = row(label);
         let top = row.absolute_position().y;
@@ -2468,13 +2773,12 @@ fn motion_tick_stops_when_no_indicator_is_visible() {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(270));
     assert_eq!(phase(), 0);
 
-    view.threads
-        .push(Thread {
-            id: "running".into(),
-            running: true,
-            state: "running".into(),
-            ..Default::default()
-        });
+    view.threads.push(Thread {
+        id: "running".into(),
+        running: true,
+        state: "running".into(),
+        ..Default::default()
+    });
     sync_motion(&ui, &timer, &active, &view);
     assert!(active.get());
     assert!(
@@ -2536,4 +2840,548 @@ fn scroll_to_bottom_button_follows_the_transcript_tail() {
         button().is_none(),
         "clicking scrolls back to the tail and hides the button"
     );
+}
+
+fn model_select_option() -> ConfigOption {
+    let choice = |value: &str, label: &str, group: &str| crate::app::ConfigChoice {
+        value: value.into(),
+        label: label.into(),
+        group: group.into(),
+    };
+    config_option(&crate::app::ConfigOption {
+        id: "model".into(),
+        label: "Model".into(),
+        description: None,
+        category: "model".into(),
+        legacy_mode: false,
+        legacy_model: false,
+        control: ConfigControl::Select {
+            current: "haiku-5-5".into(),
+            choices: vec![
+                choice("opus-5-5", "Opus 5.5", "Anthropic"),
+                choice("haiku-5-5", "Haiku 5.5", "Anthropic"),
+                choice("haiku-4-5", "Haiku 4.5", "Anthropic"),
+                choice(
+                    "deepseek/v4.1-flash-1017",
+                    "DeepSeek V4.1 Flash",
+                    "DeepSeek",
+                ),
+                choice("gpt-6-2-sol", "GPT-6.2 Sol", "OpenAI"),
+            ],
+        },
+    })
+}
+
+/// Opens the composer model dropdown and returns the recorded
+/// `config-select` calls. The bridge installs the `Logic` search handlers
+/// and must stay alive.
+fn open_model_select(ui: &AppWindow) -> (Rc<RefCell<Vec<(String, String)>>>, AppBridge) {
+    use i_slint_backend_testing::ElementHandle;
+
+    let bridge = AppBridge::attach(ui, transcript_controller(), Rc::new(VecModel::default()));
+    let picked = Rc::new(RefCell::new(Vec::new()));
+    {
+        let picked = picked.clone();
+        ui.on_config_select(move |id, value| {
+            picked
+                .borrow_mut()
+                .push((id.to_string(), value.to_string()));
+        });
+    }
+    ui.set_config_options(ModelRc::new(VecModel::from(vec![model_select_option()])));
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "thread-1".into(),
+        title: "Test conversation".into(),
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
+    ui.set_right_visible(false);
+    ui.window().set_size(slint::LogicalSize::new(1280.0, 800.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+    let trigger = ElementHandle::find_by_element_type_name(ui, "Dropdown")
+        .next()
+        .expect("the composer renders the model dropdown");
+    trigger.mock_single_click(slint::platform::PointerEventButton::Left);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+    assert!(picked.borrow().is_empty(), "opening must not select");
+    (picked, bridge)
+}
+
+fn press_keys(ui: &AppWindow, keys: &[slint::SharedString]) {
+    for key in keys {
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: key.clone() });
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: key.clone() });
+    }
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(50));
+}
+
+fn typed(text: &str) -> Vec<slint::SharedString> {
+    text.chars().map(|c| c.to_string().into()).collect()
+}
+
+#[test]
+fn attachment_arrow_moves_one_visible_page() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::PointerEventButton;
+    use std::time::Duration;
+
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
+        id: "thread-1".into(),
+        title: "Test conversation".into(),
+        ..Default::default()
+    }])));
+    ui.set_current_thread(0);
+    ui.set_right_visible(false);
+    ui.set_draft_attachments(ModelRc::new(VecModel::from(
+        (0..20).map(|id| DraftAttachment {
+            marker: format!("Attachment {id}").into(),
+            ..Default::default()
+        }).collect::<Vec<_>>(),
+    )));
+    ui.window().set_size(slint::LogicalSize::new(900.0, 620.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(150));
+    let viewport = ElementHandle::find_by_element_id(&ui, "ChatPane::attachment-view")
+        .next().expect("attachment viewport");
+    let first = ElementHandle::find_by_element_id(&ui, "ChatPane::draft-attachment")
+        .next().expect("first attachment");
+    let next = ElementHandle::find_by_accessible_label(&ui, "Scroll to later attachments")
+        .next().expect("next page arrow");
+    let start = first.absolute_position().x;
+    let width = viewport.size().width;
+    next.mock_single_click(PointerEventButton::Left);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    let moving = start - first.absolute_position().x;
+    assert!(moving > 0.0 && moving < width, "The page animates through intermediate positions.");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(155));
+    let moved = start - first.absolute_position().x;
+    assert!((moved - width).abs() <= 2.0, "Scrolled {moved}px for a {width}px viewport.");
+}
+
+#[test]
+fn clicking_a_filtered_model_selects_the_original_option() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::PointerEventButton;
+
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let (picked, _bridge) = open_model_select(&ui);
+    press_keys(&ui, &typed("anthropic haiku 4"));
+    let option = ElementHandle::find_by_element_id(&ui, "Dropdown::item-ta")
+        .next()
+        .expect("one matching model");
+    option.mock_single_click(PointerEventButton::Left);
+    assert_eq!(
+        picked.borrow().as_slice(),
+        &[("model".into(), "haiku-4-5".into())],
+    );
+}
+
+#[test]
+fn model_search_selects_the_original_index_of_a_filtered_option() {
+    use slint::platform::Key;
+
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let (picked, _bridge) = open_model_select(&ui);
+    // Group and label span: "anthropic haiku 4" is only the third option.
+    press_keys(&ui, &typed("Anthropic haiku 4"));
+    press_keys(&ui, &[Key::Return.into()]);
+    assert_eq!(
+        picked.borrow().as_slice(),
+        [("model".to_owned(), "haiku-4-5".to_owned())]
+    );
+}
+
+#[test]
+fn model_search_moves_the_highlight_with_arrows() {
+    use slint::platform::Key;
+
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let (picked, _bridge) = open_model_select(&ui);
+    press_keys(&ui, &typed("haiku"));
+    // The highlight starts on the current Haiku 5.5; Down reaches Haiku 4.5
+    // and stops at the end, Up returns, Down and Enter pick Haiku 4.5.
+    press_keys(&ui, &[Key::DownArrow.into(), Key::DownArrow.into()]);
+    press_keys(
+        &ui,
+        &[
+            Key::UpArrow.into(),
+            Key::DownArrow.into(),
+            Key::Return.into(),
+        ],
+    );
+    assert_eq!(
+        picked.borrow().as_slice(),
+        [("model".to_owned(), "haiku-4-5".to_owned())]
+    );
+}
+
+#[test]
+fn model_search_without_results_ignores_enter_and_escape_keeps_the_value() {
+    use slint::platform::Key;
+
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let (picked, _bridge) = open_model_select(&ui);
+    press_keys(&ui, &typed("gemini"));
+    press_keys(&ui, &[Key::Return.into()]);
+    assert!(picked.borrow().is_empty());
+    press_keys(&ui, &[Key::Escape.into()]);
+    assert!(picked.borrow().is_empty());
+}
+#[test]
+fn import_age_uses_whole_units_and_preserves_invalid_timestamps() {
+    let updated = "2026-11-22T14:30:52+01:00";
+    let timestamp = chrono::DateTime::parse_from_rfc3339(updated).unwrap();
+    for (seconds, expected) in [
+        (59, "just now"),
+        (60, "1 minute ago"),
+        (59 * 60, "59 minutes ago"),
+        (60 * 60, "1 hour ago"),
+        (23 * 3600, "23 hours ago"),
+        (86400, "1 day ago"),
+        (23 * 86400, "23 days ago"),
+    ] {
+        let now = timestamp.to_utc() + chrono::TimeDelta::seconds(seconds);
+        assert_eq!(import_age(updated, now), (expected.into(), Some(timestamp)));
+    }
+    assert_eq!(
+        import_age("unknown timestamp", timestamp.to_utc()),
+        ("unknown timestamp".into(), None),
+    );
+}
+
+fn desktop_action_scratch(prefix: &str) -> (tempfile::TempDir, std::path::PathBuf, Store) {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp/akerflux-issue-22");
+    std::fs::create_dir_all(&root).expect("create scratch root");
+    let dir = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(&root)
+        .expect("create scratch");
+    let state_dir = dir.path().join("state");
+    let store = Store::new(state_dir.join("state.json"));
+    (dir, state_dir, store)
+}
+
+fn break_desktop_action_store(state_dir: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(state_dir);
+    std::fs::write(state_dir, b"not a directory").expect("break store directory");
+}
+
+fn heal_desktop_action_store(state_dir: &std::path::Path) {
+    std::fs::remove_file(state_dir).expect("remove broken store marker");
+    std::fs::create_dir_all(state_dir).expect("restore store directory");
+}
+
+fn desktop_action_launch() -> crate::app::LaunchProvider {
+    Arc::new(|_| Err(crate::agents::LaunchError::MissingCommand))
+}
+
+fn raw_desktop_action_store(store: &Store) -> serde_json::Value {
+    let bytes = std::fs::read(store.path()).expect("read saved state");
+    serde_json::from_slice(&bytes).expect("parse saved state")
+}
+
+fn add_running_thread_for_desktop_test(
+    state: &mut crate::store::PersistedState,
+    title: &str,
+    workspace: &std::path::Path,
+    parent: Option<ThreadId>,
+) -> (ThreadId, crate::domain::TurnTicket) {
+    let id = state.ids.thread();
+    let mut thread =
+        crate::domain::Thread::new(id, title, workspace.to_path_buf(), AgentId::OpenCode);
+    thread.agent_created = parent.is_some();
+    thread.subagent = parent.map(|parent| crate::domain::Subagent {
+        parent,
+        model: None,
+        effort: None,
+        stopped_by: None,
+    });
+    let segment = thread.add_segment(&mut state.ids, AgentId::OpenCode);
+    assert!(thread.bind_session(segment, format!("session-{}", id.get())));
+    let ticket = thread
+        .start_compaction(&mut state.ids, "/compact")
+        .expect("running test turn")
+        .ticket();
+    state.threads.push(thread);
+    (id, ticket)
+}
+
+fn add_idle_thread_for_desktop_test(
+    state: &mut crate::store::PersistedState,
+    title: &str,
+    workspace: &std::path::Path,
+    parent: Option<ThreadId>,
+) -> ThreadId {
+    let id = state.ids.thread();
+    let mut thread =
+        crate::domain::Thread::new(id, title, workspace.to_path_buf(), AgentId::OpenCode);
+    thread.agent_created = parent.is_some();
+    thread.subagent = parent.map(|parent| crate::domain::Subagent {
+        parent,
+        model: None,
+        effort: None,
+        stopped_by: None,
+    });
+    state.threads.push(thread);
+    id
+}
+
+#[test]
+fn desktop_stop_store_failure_keeps_turn_and_retry_clears_notice() {
+    ensure_testing_backend();
+    let (dir, state_dir, store) = desktop_action_scratch("stop-");
+    let mut state = crate::store::PersistedState::empty(UiSettings::default());
+    let (thread, ticket) =
+        add_running_thread_for_desktop_test(&mut state, "Review release tests", dir.path(), None);
+    let queued = state.ids.queue_entry();
+    state
+        .threads
+        .iter_mut()
+        .find(|row| row.id == thread)
+        .expect("seeded thread")
+        .queue
+        .push(crate::domain::QueueEntry {
+            id: queued,
+            text: "queued follow-up".into(),
+            screenshots: Vec::new(),
+            attachments: Vec::new(),
+            host: false,
+            steer: None,
+            steer_error: None,
+        });
+    state.selection = Some(thread);
+    store.save(&state).expect("seed state");
+    let controller = Rc::new(RefCell::new(Controller::new(
+        Some(store.clone()),
+        state,
+        None,
+        desktop_action_launch(),
+    )));
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, controller.clone(), Rc::new(VecModel::default()));
+    ui.set_startup_notice("".into());
+
+    break_desktop_action_store(&state_dir);
+    ui.invoke_stop();
+
+    let notice = ui.get_startup_notice();
+    assert!(
+        notice.starts_with("Could not stop chat. "),
+        "stop failure must use the chat error banner: {notice:?}"
+    );
+    assert!(notice.contains("could not access"), "{notice:?}");
+    {
+        let controller = controller.borrow();
+        let thread = controller
+            .thread(thread)
+            .expect("failed stop keeps the chat");
+        assert_eq!(thread.status, crate::domain::ThreadStatus::Running);
+        assert_eq!(thread.active_ticket(), Some(ticket));
+        assert_eq!(thread.queue.len(), 1);
+        assert_eq!(thread.queue[0].id, queued);
+        assert_eq!(thread.queue[0].text, "queued follow-up");
+        assert!(thread.pending_send_now.is_none());
+    }
+
+    heal_desktop_action_store(&state_dir);
+    ui.invoke_stop();
+
+    assert_eq!(ui.get_startup_notice().as_str(), "");
+    {
+        let controller = controller.borrow();
+        let thread = controller.thread(thread).expect("retry stops the chat");
+        assert_eq!(thread.status, crate::domain::ThreadStatus::Cancelling);
+        assert_eq!(thread.queue.len(), 1);
+        assert_eq!(thread.pending_send_now, Some(queued));
+    }
+    let saved = raw_desktop_action_store(&store);
+    let saved = saved["threads"]
+        .as_array()
+        .expect("saved threads")
+        .iter()
+        .find(|row| row["id"].as_u64() == Some(thread.get()))
+        .expect("saved thread");
+    assert_eq!(saved["status"], "cancelling");
+    controller.borrow_mut().shutdown();
+}
+
+#[test]
+fn desktop_stop_all_reports_failures_and_continues_through_children() {
+    ensure_testing_backend();
+    let (dir, state_dir, store) = desktop_action_scratch("stop-all-");
+    let mut state = crate::store::PersistedState::empty(UiSettings::default());
+    let (parent, parent_ticket) =
+        add_running_thread_for_desktop_test(&mut state, "Parent", dir.path(), None);
+    let (first, first_ticket) =
+        add_running_thread_for_desktop_test(&mut state, "First child", dir.path(), Some(parent));
+    let (second, second_ticket) =
+        add_running_thread_for_desktop_test(&mut state, "Second child", dir.path(), Some(parent));
+    let idle = add_idle_thread_for_desktop_test(&mut state, "Idle child", dir.path(), Some(parent));
+    state.selection = Some(parent);
+    store.save(&state).expect("seed state");
+    let controller = Rc::new(RefCell::new(Controller::new(
+        Some(store.clone()),
+        state,
+        None,
+        desktop_action_launch(),
+    )));
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, controller.clone(), Rc::new(VecModel::default()));
+    ui.set_startup_notice("".into());
+
+    break_desktop_action_store(&state_dir);
+    ui.invoke_stop_all();
+
+    let notice = ui.get_startup_notice();
+    assert!(
+        notice.starts_with("Could not stop all chats. "),
+        "Stop all failure must report through the banner: {notice:?}"
+    );
+    assert!(notice.contains("First child"), "{notice:?}");
+    assert!(notice.contains("Second child"), "{notice:?}");
+    assert!(notice.contains("could not access"), "{notice:?}");
+    {
+        let controller = controller.borrow();
+        assert_eq!(
+            controller.thread(parent).unwrap().active_ticket(),
+            Some(parent_ticket)
+        );
+        assert_eq!(
+            controller.thread(first).unwrap().status,
+            crate::domain::ThreadStatus::Running
+        );
+        assert_eq!(
+            controller.thread(first).unwrap().active_ticket(),
+            Some(first_ticket)
+        );
+        assert_eq!(
+            controller.thread(second).unwrap().status,
+            crate::domain::ThreadStatus::Running
+        );
+        assert_eq!(
+            controller.thread(second).unwrap().active_ticket(),
+            Some(second_ticket)
+        );
+        assert_eq!(
+            controller.thread(idle).unwrap().status,
+            crate::domain::ThreadStatus::Idle
+        );
+    }
+
+    heal_desktop_action_store(&state_dir);
+    ui.invoke_stop_all();
+
+    assert_eq!(ui.get_startup_notice().as_str(), "");
+    {
+        let controller = controller.borrow();
+        assert_eq!(
+            controller.thread(parent).unwrap().active_ticket(),
+            Some(parent_ticket)
+        );
+        for child in [first, second] {
+            let thread = controller.thread(child).expect("stopped child");
+            assert_eq!(thread.status, crate::domain::ThreadStatus::Cancelling);
+            assert_eq!(
+                thread
+                    .subagent
+                    .as_ref()
+                    .and_then(|subagent| subagent.stopped_by),
+                Some(crate::domain::StoppedBy::User)
+            );
+        }
+        let idle = controller.thread(idle).expect("idle child");
+        assert_eq!(idle.status, crate::domain::ThreadStatus::Idle);
+        assert!(
+            idle.subagent
+                .as_ref()
+                .is_some_and(|subagent| subagent.stopped_by.is_none())
+        );
+    }
+    let saved = raw_desktop_action_store(&store);
+    for child in [first, second] {
+        let saved = saved["threads"]
+            .as_array()
+            .expect("saved threads")
+            .iter()
+            .find(|row| row["id"].as_u64() == Some(child.get()))
+            .expect("saved child");
+        assert_eq!(saved["status"], "cancelling");
+    }
+    controller.borrow_mut().shutdown();
+}
+
+#[test]
+fn desktop_delete_store_failure_keeps_selection_and_retry_clears_notice() {
+    ensure_testing_backend();
+    let (dir, state_dir, store) = desktop_action_scratch("delete-");
+    let mut state = crate::store::PersistedState::empty(UiSettings::default());
+    let target = add_idle_thread_for_desktop_test(&mut state, "Delete me", dir.path(), None);
+    let keep = add_idle_thread_for_desktop_test(&mut state, "Keep me", dir.path(), None);
+    state.selection = Some(target);
+    store.save(&state).expect("seed state");
+    let controller = Rc::new(RefCell::new(Controller::new(
+        Some(store.clone()),
+        state,
+        None,
+        desktop_action_launch(),
+    )));
+    let ui = AppWindow::new().unwrap();
+    let _bridge = AppBridge::attach(&ui, controller.clone(), Rc::new(VecModel::default()));
+    ui.set_startup_notice("".into());
+
+    break_desktop_action_store(&state_dir);
+    ui.invoke_delete_thread(0);
+
+    let notice = ui.get_startup_notice();
+    assert!(
+        notice.starts_with("Could not delete chat. "),
+        "delete failure must use the chat error banner: {notice:?}"
+    );
+    assert!(notice.contains("could not access"), "{notice:?}");
+    {
+        let controller = controller.borrow();
+        assert!(
+            controller.thread(target).is_some(),
+            "failed delete keeps the chat"
+        );
+        assert_eq!(controller.selection(), Some(target));
+        assert_eq!(controller.threads().len(), 2);
+    }
+    assert_eq!(ui.get_threads().row_count(), 2);
+    assert_eq!(ui.get_current_thread(), 0);
+
+    heal_desktop_action_store(&state_dir);
+    ui.invoke_delete_thread(0);
+
+    assert_eq!(ui.get_startup_notice().as_str(), "");
+    {
+        let controller = controller.borrow();
+        assert!(controller.thread(target).is_none());
+        assert!(controller.thread(keep).is_some());
+        assert_eq!(controller.selection(), Some(keep));
+        assert_eq!(controller.threads().len(), 1);
+    }
+    assert_eq!(ui.get_threads().row_count(), 1);
+    assert_eq!(
+        ui.get_threads()
+            .row_data(0)
+            .expect("remaining row")
+            .id
+            .as_str(),
+        keep.to_string()
+    );
+    let saved = store.load().expect("load saved delete");
+    assert_eq!(saved.threads.len(), 1);
+    assert_eq!(saved.threads[0].id, keep);
+    assert_eq!(saved.selection, Some(keep));
+    controller.borrow_mut().shutdown();
 }

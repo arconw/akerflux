@@ -1,11 +1,13 @@
 //! Voice input: persisted providers, pinned models, microphone capture and
-//! transcription through a local whisper.cpp model or an OpenAI-compatible API.
+//! transcription through a local model or an OpenAI-compatible API.
 
 pub mod api;
 pub mod audio;
 pub mod catalog;
 pub mod key;
 pub mod local;
+#[cfg(feature = "voice-parakeet")]
+mod parakeet;
 pub mod settings;
 pub mod wav;
 
@@ -51,9 +53,10 @@ impl OwnedVoiceRoots {
 pub fn provider_ready(provider: &VoiceProvider, roots: VoiceRoots<'_>) -> bool {
     match &provider.kind {
         VoiceProviderKind::ManagedModel { model } => catalog::model(model).is_some_and(|model| {
-            roots
-                .voice
-                .is_some_and(|root| catalog::installed_path(root, model).is_file())
+            catalog::supports_build(model)
+                && roots
+                    .voice
+                    .is_some_and(|root| catalog::is_installed(root, model))
         }),
         VoiceProviderKind::OwnModel { path } => {
             !path.trim().is_empty() && Path::new(path).is_absolute() && Path::new(path).is_file()
@@ -69,12 +72,20 @@ pub fn provider_detail(provider: &VoiceProvider, roots: VoiceRoots<'_>) -> Strin
     match &provider.kind {
         VoiceProviderKind::ManagedModel { model } => match catalog::model(model) {
             Some(model) => {
+                if !catalog::supports_build(model) {
+                    return "Parakeet requires a build with the voice-parakeet feature.".into();
+                }
                 let Some(root) = roots.voice else {
                     return "Voice input needs an Akerflux profile.".into();
                 };
-                if catalog::installed_path(root, model).is_file() {
+                if catalog::is_installed(root, model) {
+                    let language = if model.format == catalog::ModelFormat::Parakeet {
+                        " Parakeet detects the language automatically."
+                    } else {
+                        ""
+                    };
                     format!(
-                        "{} {} is installed under the Akerflux profile.",
+                        "{} {} is installed under the Akerflux profile.{language}",
                         model.name,
                         catalog::display_size(model.size)
                     )
@@ -147,17 +158,28 @@ impl Transcriber for DefaultTranscriber {
             VoiceProviderKind::ManagedModel { model } => {
                 let model = catalog::model(model)
                     .ok_or_else(|| "The selected voice model is not in the catalog.".to_owned())?;
+                if !catalog::supports_build(model) {
+                    return Err("Parakeet requires a build with the voice-parakeet feature.".into());
+                }
                 let root = roots
                     .voice
                     .ok_or_else(|| "Voice input needs an Akerflux profile.".to_owned())?;
                 let path = catalog::installed_path(root, model);
-                if !path.is_file() {
+                if !catalog::is_installed(root, model) {
                     return Err(format!(
                         "{} is not downloaded. Download it in Settings → Voice input.",
                         model.name
                     ));
                 }
-                local::transcribe(&path, samples_16k, language)
+                match model.format {
+                    catalog::ModelFormat::Whisper => {
+                        local::transcribe(&path, samples_16k, language)
+                    }
+                    #[cfg(feature = "voice-parakeet")]
+                    catalog::ModelFormat::Parakeet => parakeet::transcribe(&path, samples_16k),
+                    #[cfg(not(feature = "voice-parakeet"))]
+                    catalog::ModelFormat::Parakeet => unreachable!("checked engine availability"),
+                }
             }
             VoiceProviderKind::OwnModel { path } => {
                 let path = Path::new(path);

@@ -3,30 +3,34 @@ use crate::agents::AgentId;
 use crate::api::HostStartError;
 use crate::api::{ApiServer, Profile};
 use crate::app::{
-    ConfigControl, ConfigSelection, Controller, DiffSnapshot, PermissionId, SessionConfigState,
-    WorkspaceTarget,
+    ConfigControl, ConfigSelection, Controller, DiffSnapshot, ImportRowMark, PermissionId,
+    SessionConfigState, WorkspaceTarget,
 };
-use crate::domain::{MessageKind, QueueEntry, ThreadId, TurnId};
+use crate::domain::{MessageKind, MessageOrigin, QueueEntry, QueuedPeerMetadata, ThreadId, TurnId};
 use crate::store::{
-    MAX_MAX_SUBAGENTS, MIN_MAX_SUBAGENTS, Store, ThreadGroupBy, ThreadListSettings, ThreadSortBy,
+    MAX_MAX_SUBAGENTS, MIN_MAX_SUBAGENTS, ThreadGroupBy, ThreadListSettings, ThreadSortBy,
     UiSettings,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
+    path::Path,
     rc::Rc,
     time::Duration,
 };
 
 slint::include_modules!();
 
+mod approvals;
 mod attachment_preview;
+mod chat_permissions;
 mod connectors;
 use connectors::{
     agent_defaults, choice_names, choices, enabled_agent_at, sync_configs, sync_enabled_agents,
 };
 mod draft;
+mod diff_browser;
 mod fonts;
 mod git_panel;
 mod markdown_selection;
@@ -34,7 +38,10 @@ mod message_select;
 mod plugins;
 use plugins::{PluginAction, PluginConfirm, refresh_plugins, run_pending_plugin_action};
 mod screenshots;
+mod search;
+mod scripts;
 pub(crate) mod shortcuts;
+mod skills;
 mod terminal;
 mod thread_list;
 mod transcript;
@@ -45,6 +52,8 @@ pub(crate) mod wheel;
 pub struct ViewState {
     ids: Vec<ThreadId>,
     current: Option<ThreadId>,
+    pending_connection: Option<ThreadId>,
+    child_confirm: Option<PendingChildSend>,
     permission: Option<PermissionId>,
     // Last permission model contents, so a poll that changes nothing visible
     // does not replace the option delegates under the pointer.
@@ -66,6 +75,7 @@ pub struct ViewState {
     fork_connectors: Vec<AgentId>,
     diff_key: Option<(ThreadId, u64)>,
     diff_files: Rc<VecModel<DiffFile>>,
+    diff_browser: diff_browser::DiffBrowser,
     git: git_panel::GitPanel,
     threads: Rc<VecModel<Thread>>,
     thread_list: thread_list::ThreadList,
@@ -93,19 +103,40 @@ pub struct ViewState {
     plugin_view_schema: String,
     plugin_view_error: String,
     plugin_view_event_seq: u64,
-    terminal_revision: u64,
-    terminal_synced: bool,
-    terminal_expanded: HashSet<String>,
-    terminal_error: String,
     terminal: terminal::TerminalUi,
+    approvals: approvals::ApprovalUi,
+    scripts: scripts::ScriptUi,
     voice: voice::VoiceUi,
+    skill_ui: skills::SkillsUi,
+}
+
+pub(super) struct PendingChildSend {
+    pub thread: ThreadId,
+    pub text: String,
 }
 
 impl ViewState {
+    fn connect_selected(&mut self, controller: &mut Controller) -> bool {
+        let Some(id) = self.pending_connection.take().filter(|id| controller.selection() == Some(*id)) else {
+            return false;
+        };
+        if let Err(error) = controller.connect(id) {
+            controller.report_connect_error(id, &error);
+        }
+        true
+    }
+
+    pub(super) fn sync_diff_browser(&mut self, ui: &AppWindow) {
+        let revision = self.diff_key.map_or(0, |(_, revision)| revision);
+        self.diff_browser.sync(ui, self.workspace.as_ref(), revision);
+    }
+
     fn new(controller: &Shared<Controller>) -> Self {
         Self {
             ids: Vec::new(),
             current: None,
+            pending_connection: None,
+            child_confirm: None,
             permission: None,
             shown_permission: None,
             permission_title: String::new(),
@@ -125,6 +156,7 @@ impl ViewState {
             fork_connectors: Vec::new(),
             diff_key: None,
             diff_files: Rc::new(VecModel::default()),
+            diff_browser: diff_browser::DiffBrowser::default(),
             git: git_panel::GitPanel::default(),
             threads: Rc::new(VecModel::default()),
             thread_list: thread_list::ThreadList::default(),
@@ -152,19 +184,23 @@ impl ViewState {
             plugin_view_schema: String::new(),
             plugin_view_error: String::new(),
             plugin_view_event_seq: 0,
-            terminal_revision: 0,
-            terminal_synced: false,
-            terminal_expanded: HashSet::new(),
-            terminal_error: String::new(),
             terminal: terminal::TerminalUi::new(),
+            approvals: approvals::ApprovalUi::default(),
+            scripts: scripts::ScriptUi::default(),
             voice: voice::VoiceUi::new(),
+            skill_ui: skills::SkillsUi::new(),
         }
     }
 }
 
 pub type Shared<T> = Rc<RefCell<T>>;
 
-fn thread_row(thread: &crate::domain::Thread, state: &str, agent_name: &str) -> Thread {
+fn thread_row(
+    thread: &crate::domain::Thread,
+    state: &str,
+    agent_name: &str,
+    needs_approval: bool,
+) -> Thread {
     Thread {
         id: thread.id.to_string().into(),
         title: thread.title.clone().into(),
@@ -190,6 +226,7 @@ fn thread_row(thread: &crate::domain::Thread, state: &str, agent_name: &str) -> 
             .into(),
         workspace_editable: thread.subagent.is_none() && thread.active_segment.is_none(),
         state: state.into(),
+        needs_approval,
     }
 }
 
@@ -227,6 +264,26 @@ fn workspace_file(file: &crate::git_diff::DiffFile) -> DiffFile {
     }
 }
 
+fn update_diff_files(model: &VecModel<DiffFile>, files: Vec<DiffFile>) {
+    let file_count = files.len();
+    // Resetting the model discards the sections while the scroll extent is live.
+    for (index, mut file) in files.into_iter().enumerate() {
+        if let Some(previous) = model.row_data(index) {
+            if file.path == previous.path && file.lines.iter().eq(previous.lines.iter()) {
+                file.lines = previous.lines.clone();
+            }
+            if file != previous {
+                model.set_row_data(index, file);
+            }
+        } else {
+            model.push(file);
+        }
+    }
+    while model.row_count() > file_count {
+        model.remove(model.row_count() - 1);
+    }
+}
+
 fn diff_status(snapshot: Option<&DiffSnapshot>) -> String {
     let Some(snapshot) = snapshot else {
         return "Select a thread to see changes".to_owned();
@@ -252,13 +309,52 @@ fn diff_status(snapshot: Option<&DiffSnapshot>) -> String {
     }
 }
 
-fn import_row(session: &crate::app::ImportSession, agent_name: &str) -> ImportRow {
+fn import_age(
+    timestamp: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (String, Option<chrono::DateTime<chrono::FixedOffset>>) {
+    let Ok(updated) = chrono::DateTime::parse_from_rfc3339(timestamp) else {
+        return (timestamp.to_owned(), None);
+    };
+    let elapsed = now.signed_duration_since(updated);
+    let (count, unit) = if elapsed.num_minutes() < 1 {
+        return ("just now".to_owned(), Some(updated));
+    } else if elapsed.num_hours() < 1 {
+        (elapsed.num_minutes(), "minute")
+    } else if elapsed.num_days() < 1 {
+        (elapsed.num_hours(), "hour")
+    } else {
+        (elapsed.num_days(), "day")
+    };
+    let suffix = if count == 1 { "" } else { "s" };
+    (format!("{count} {unit}{suffix} ago"), Some(updated))
+}
+
+fn import_row(
+    session: &crate::app::ImportSession,
+    agent_name: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    mark: &ImportRowMark,
+) -> ImportRow {
+    let (age, updated) = import_age(session.updated_at.as_deref().unwrap_or_default(), now);
     ImportRow {
         id: session.session_id.clone().into(),
         title: session.display_title().into(),
         workspace: session.workspace.display().to_string().into(),
-        updated: session.updated_at.clone().unwrap_or_default().into(),
+        updated: age.into(),
+        updated_local: updated
+            .map(|date| {
+                date.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S%.f %:z")
+                    .to_string()
+            })
+            .unwrap_or_default()
+            .into(),
         agent: agent_name.into(),
+        selected: mark.selected,
+        imported: mark.imported,
+        opening: mark.opening,
+        error: mark.error.clone().unwrap_or_default().into(),
     }
 }
 
@@ -269,6 +365,33 @@ fn strings(values: Vec<String>) -> ModelRc<SharedString> {
             .map(SharedString::from)
             .collect::<Vec<_>>(),
     ))
+}
+
+fn set_text_clipboard(ui: &AppWindow, text: &str, clipboard: i_slint_core::platform::Clipboard) {
+    use i_slint_core::window::WindowInner;
+    #[cfg(target_os = "linux")]
+    use slint::winit_030::WinitWindowAccessor;
+
+    if text.is_empty() {
+        return;
+    }
+    let window = WindowInner::from_pub(ui.window());
+    #[cfg(target_os = "linux")]
+    if matches!(
+        clipboard,
+        i_slint_core::platform::Clipboard::DefaultClipboard
+    ) && std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && ui.window().has_winit_window()
+        && let Ok(mut native) = arboard::Clipboard::new()
+        && native.set_text(text).is_ok()
+    {
+        // Use the same selection provider that reads file and image offers.
+        return;
+    }
+    window
+        .context()
+        .platform()
+        .set_clipboard_text(text, clipboard);
 }
 
 fn config_option(option: &crate::app::ConfigOption) -> ConfigOption {
@@ -341,25 +464,44 @@ fn usage_text(usage: Option<crate::app::ContextUsage>) -> String {
     })
 }
 
-fn queue_matches(model: &VecModel<Queued>, entries: &[QueueEntry]) -> bool {
-    model.row_count() == entries.len()
-        && entries.iter().enumerate().all(|(index, entry)| {
-            model.row_data(index).is_some_and(|current| {
-                current.id.as_str() == entry.id.to_string()
-                    && current.text.as_str() == entry.text
-                    && current.screenshot_count == entry.screenshots.len() as i32
-                    && current.host == entry.host
-            })
-        })
+fn queue_matches(model: &VecModel<Queued>, rows: &[Queued]) -> bool {
+    model.row_count() == rows.len()
+        && rows
+            .iter()
+            .enumerate()
+            .all(|(index, row)| model.row_data(index).is_some_and(|current| current == *row))
 }
 
-fn queue_row(entry: &QueueEntry) -> Queued {
+fn queue_row(entry: &QueueEntry, metadata: Option<&QueuedPeerMetadata>, can_steer: bool) -> Queued {
+    let agent_origin = metadata.and_then(|metadata| match metadata.origin.as_ref() {
+        Some(MessageOrigin::Agent {
+            thread,
+            title,
+            role,
+            agent,
+        }) => Some((
+            title.clone(),
+            format!("#{}", thread.get()),
+            transcript::sender_role(title, role.as_deref()),
+            transcript::sender_agent(agent),
+        )),
+        _ => None,
+    });
+    let (peer_title, peer_thread, peer_role, peer_agent) = agent_origin.unwrap_or_default();
     Queued {
         id: entry.id.to_string().into(),
         text: entry.text.clone().into(),
         preview: queue_preview(&entry.text, entry.screenshots.len()),
         screenshot_count: entry.screenshots.len() as i32,
         host: entry.host,
+        peer: metadata.is_some_and(|metadata| metadata.peer.is_some()),
+        peer_title: peer_title.into(),
+        peer_thread: peer_thread.into(),
+        peer_role: peer_role.into(),
+        peer_agent: peer_agent.into(),
+        can_steer,
+        steering: entry.steer.is_some(),
+        steer_error: entry.steer_error.clone().unwrap_or_default().into(),
     }
 }
 
@@ -402,63 +544,6 @@ where
     }
 }
 
-fn terminal_group_rows(server: &ApiServer, expanded: &HashSet<String>) -> Vec<TerminalGroupRow> {
-    let allow = server.terminal_policy_allow();
-    crate::api::catalog::grantable_groups()
-        .into_iter()
-        .map(|group| {
-            let operations = crate::api::catalog::grantable_group_operations(group);
-            let total = operations.len();
-            let mut allowed = 0;
-            let actions = operations
-                .into_iter()
-                .map(|operation| {
-                    let checked = allow.iter().any(|id| id == operation.id);
-                    if checked {
-                        allowed += 1;
-                    }
-                    TerminalActionRow {
-                        id: operation.id.into(),
-                        summary: operation.summary.into(),
-                        checked,
-                    }
-                })
-                .collect::<Vec<_>>();
-            TerminalGroupRow {
-                id: group.into(),
-                label: crate::api::catalog::group_label(group).into(),
-                checked: allowed == total,
-                mixed: allowed > 0 && allowed < total,
-                allowed: allowed as i32,
-                total: total as i32,
-                expanded: expanded.contains(group),
-                actions: ModelRc::new(VecModel::from(actions)),
-            }
-        })
-        .collect()
-}
-
-fn rebuild_terminal_policy(ui: &AppWindow, api: Option<&ApiServer>, view: &mut ViewState) {
-    let rows = api.map_or_else(Vec::new, |server| {
-        terminal_group_rows(server, &view.terminal_expanded)
-    });
-    ui.set_terminal_groups(ModelRc::new(VecModel::from(rows)));
-    view.terminal_revision = api.map_or(0, ApiServer::terminal_policy_revision);
-    view.terminal_synced = true;
-}
-
-fn sync_terminal_policy(ui: &AppWindow, api: Option<&ApiServer>, view: &mut ViewState) {
-    let error = view.terminal_error.clone();
-    if ui.get_terminal_policy_error().as_str() != error {
-        ui.set_terminal_policy_error(error.into());
-    }
-    let revision = api.map_or(0, ApiServer::terminal_policy_revision);
-    if view.terminal_synced && view.terminal_revision == revision {
-        return;
-    }
-    rebuild_terminal_policy(ui, api, view);
-}
-
 /// Saves only when a command changed the controller. The dirty check must drop
 /// its immutable borrow before `save` takes the mutable one.
 fn save_if_dirty(controller: &Shared<Controller>) -> Result<bool, crate::store::StoreError> {
@@ -470,8 +555,39 @@ fn save_if_dirty(controller: &Shared<Controller>) -> Result<bool, crate::store::
     }
 }
 
+fn sync_child_confirm(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
+    let valid = view.child_confirm.as_ref().is_some_and(|pending| {
+        controller.selection() == Some(pending.thread)
+            && controller
+                .thread(pending.thread)
+                .is_some_and(|thread| thread.subagent.is_some())
+    });
+    if !valid {
+        view.child_confirm = None;
+    }
+    let open = view.child_confirm.is_some();
+    if ui.get_child_confirm_open() != open {
+        ui.set_child_confirm_open(open);
+    }
+    let parent_title = view
+        .child_confirm
+        .as_ref()
+        .and_then(|pending| {
+            controller.thread(pending.thread).and_then(|thread| {
+                thread
+                    .subagent
+                    .as_ref()
+                    .and_then(|subagent| controller.thread(subagent.parent))
+                    .map(|parent| parent.title.clone())
+            })
+        })
+        .unwrap_or_default();
+    if ui.get_child_confirm_parent_title().as_str() != parent_title {
+        ui.set_child_confirm_parent_title(parent_title.into());
+    }
+}
+
 fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
-    view.git.sync(ui, controller);
     let mut child_counts = HashMap::<ThreadId, (i32, i32)>::new();
     for child in controller.threads() {
         if let Some(subagent) = child.subagent.as_ref() {
@@ -493,6 +609,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
                 .map(|child| child.parent)
         })
         .collect::<HashSet<_>>();
+    let approval_threads = view.approvals.bound_threads().clone();
     let rows: Vec<Thread> = controller
         .threads()
         .iter()
@@ -501,6 +618,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
                 thread,
                 controller.thread_state(thread.id),
                 controller.agent_settings().name(thread.agent),
+                approval_threads.contains(&thread.id),
             );
             row.has_active_subagents = running_parents.contains(&thread.id);
             row.subagents_running = running_parents.contains(&thread.id);
@@ -518,8 +636,63 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
         .collect();
     sync_rows(&view.threads, rows);
     view.thread_list.sync(ui, controller);
+    refresh_selected_chat(ui, controller, view);
+    view.git.sync(ui, controller);
+    refresh_diff_view(ui, controller, view);
+    view.sync_diff_browser(ui);
     refresh_plugins(ui, controller, view);
+    skills::refresh_skills(ui, controller, view);
+    scripts::refresh(ui, controller, &mut view.scripts);
+    refresh_import(ui, controller, view);
+    refresh_workspace_problem(ui, controller, view);
+}
+
+fn refresh_diff_view(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
+    let Some(id) = controller.selection() else { return };
+    let diff = controller.diff_snapshot(id);
+    let diff_key = (id, diff.map_or(0, |snapshot| snapshot.revision));
+    if view.diff_key != Some(diff_key) {
+        let collapsed: HashSet<_> = view.diff_files.iter().filter(|file| file.collapsed)
+            .map(|file| file.path).collect();
+        let files: Vec<DiffFile> = diff
+            .map(|snapshot| {
+                snapshot
+                    .files
+                    .iter()
+                    .map(|file| {
+                        let mut row = workspace_file(file);
+                        row.collapsed = collapsed.contains(&row.path);
+                        row
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        update_diff_files(&view.diff_files, files);
+        view.diff_key = Some(diff_key);
+    }
+    ui.set_branch(
+        diff.map(|snapshot| snapshot.branch.clone())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_diff_status(diff_status(diff).into());
+}
+
+fn refresh_selected_chat(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
+    chat_permissions::sync_selection(ui, controller);
+    approvals::sync_chat(ui, controller, &mut view.approvals);
+    sync_child_confirm(ui, controller, view);
     let selected = controller.selection();
+    ui.set_transcript_loading(selected.is_some_and(|id| {
+        controller.transcript_loading(id)
+            || (view.pending_connection == Some(id) && controller.transcript_needs_history(id))
+    }));
+    ui.set_connection_notice(
+        selected
+            .and_then(|id| controller.connection_notice(id))
+            .unwrap_or_default()
+            .into(),
+    );
     ui.set_chat_activity(
         selected
             .map_or("", |id| controller.chat_activity(id))
@@ -557,9 +730,6 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
         draft::refresh_attachments(ui, view, selected);
     }
     view.current = selected;
-    refresh_import(ui, controller, view);
-    refresh_workspace_problem(ui, controller, view);
-
     let Some(id) = view.current else {
         refresh_edit_dialog(ui, controller, view);
         view.transcript.reconcile(controller, None);
@@ -595,6 +765,7 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
             view.permission_title.clear();
             ui.set_permission_title("".into());
         }
+        view.sync_diff_browser(ui);
         return;
     };
     if let Some(index) = view.ids.iter().position(|candidate| *candidate == id) {
@@ -606,9 +777,17 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     let switched = view.shown_thread != Some(id);
     view.transcript.reconcile(controller, Some(id));
     ui.set_queue_paused(thread.dispatch_paused);
-    if switched || !queue_matches(&view.queue, &thread.queue) {
-        view.queue
-            .set_vec(thread.queue.iter().map(queue_row).collect::<Vec<_>>());
+    let queue_rows = thread
+        .queue
+        .iter()
+        .map(|entry| queue_row(
+            entry,
+            thread.queued_peer.get(&entry.id),
+            controller.can_steer(id, entry.id),
+        ))
+        .collect::<Vec<_>>();
+    if switched || !queue_matches(&view.queue, &queue_rows) {
+        view.queue.set_vec(queue_rows);
     }
     let workspace_changed = view
         .workspace
@@ -618,40 +797,12 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
         view.workspace = Some((id, thread.workspace.clone()));
         ui.set_workspace(thread.workspace.display().to_string().into());
     }
-    let diff = controller.diff_snapshot(id);
-    let diff_key = (id, diff.map_or(0, |snapshot| snapshot.revision));
-    if workspace_changed || view.diff_key != Some(diff_key) {
-        let collapsed: HashSet<_> = if workspace_changed {
-            HashSet::new()
-        } else {
-            view.diff_files
-                .iter()
-                .filter(|file| file.collapsed)
-                .map(|file| file.path)
-                .collect()
-        };
-        let files: Vec<DiffFile> = diff
-            .map(|snapshot| {
-                snapshot
-                    .files
-                    .iter()
-                    .map(|file| {
-                        let mut row = workspace_file(file);
-                        row.collapsed = collapsed.contains(&row.path);
-                        row
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        view.diff_files.set_vec(files);
-        view.diff_key = Some(diff_key);
+    if workspace_changed {
+        view.diff_key = None;
+        view.diff_files.set_vec(Vec::new());
+        ui.set_branch("".into());
+        ui.set_diff_status("Loading changes…".into());
     }
-    ui.set_branch(
-        diff.map(|snapshot| snapshot.branch.clone())
-            .unwrap_or_default()
-            .into(),
-    );
-    ui.set_diff_status(diff_status(diff).into());
     let compact_error = controller.compact_error(id);
     ui.set_can_compact(compact_error.is_none());
     ui.set_compact_disabled_reason(compact_error.unwrap_or_default().into());
@@ -719,6 +870,10 @@ fn refresh_workspace_problem(ui: &AppWindow, controller: &Controller, view: &mut
 }
 
 fn refresh_import(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
+    if controller.import_batch_complete() {
+        view.import_open = false;
+        view.import_agent = None;
+    }
     let state = controller.import_state();
     ui.set_import_open(view.import_open);
     ui.set_import_agent(
@@ -737,10 +892,25 @@ fn refresh_import(ui: &AppWindow, controller: &Controller, view: &mut ViewState)
     );
     ui.set_import_error(state.error.clone().unwrap_or_default().into());
     ui.set_import_can_more(state.can_load_more());
+    let marks = controller.import_marks();
+    ui.set_import_selected_count(marks.iter().filter(|mark| mark.selected).count() as i32);
+    ui.set_import_eligible_count(
+        marks.iter().filter(|mark| !mark.imported && !mark.opening).count() as i32,
+    );
+    ui.set_import_busy(marks.iter().any(|mark| mark.opening));
+    let now = chrono::Utc::now();
     let rows = state
         .sessions
         .iter()
-        .map(|session| import_row(session, controller.agent_settings().name(session.agent)))
+        .zip(&marks)
+        .map(|(session, mark)| {
+            import_row(
+                session,
+                controller.agent_settings().name(session.agent),
+                now,
+                mark,
+            )
+        })
         .collect::<Vec<_>>();
     sync_rows(&view.import_rows, rows);
 }
@@ -802,6 +972,35 @@ fn pick_model_file(ui: &AppWindow, initial: &str) -> SharedString {
         .into()
 }
 
+fn pick_permission_presets(ui: &AppWindow, initial: &str, export: bool) -> SharedString {
+    let mut dialog = rfd::FileDialog::new()
+        .set_parent(&ui.window().window_handle())
+        .set_title(if export { "Export permission presets" } else { "Import permission presets" })
+        .add_filter("JSON", &["json"]);
+    let directory = Path::new(initial);
+    if directory.is_dir() {
+        dialog = dialog.set_directory(directory);
+    }
+    let result = if export {
+        dialog.set_file_name(crate::store::PERMISSION_PRESETS_FILE).save_file()
+    } else {
+        dialog.pick_file()
+    };
+    result.and_then(|path| path.into_os_string().into_string().ok()).unwrap_or_default().into()
+}
+
+fn open_configuration_folder(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    let program = if cfg!(target_os = "windows") {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program).arg(path).spawn().map(|_| ())
+}
+
 fn pick_native_path(ui: &AppWindow, initial: &str, archive: bool) -> SharedString {
     let path = std::path::Path::new(initial);
     let mut dialog = rfd::FileDialog::new()
@@ -833,39 +1032,78 @@ fn pick_native_path(ui: &AppWindow, initial: &str, archive: bool) -> SharedStrin
 
 /// `path:a-b` for the lines touched by byte range `from..to` of the file body
 /// (the whole file when the range is empty). New line numbers win over old ones.
-fn diff_reference(file: Option<&DiffFile>, from: i32, to: i32) -> String {
-    let Some(f) = file else {
-        return String::new();
-    };
-    let lines: Vec<DiffLine> = f.lines.iter().collect();
+fn reference_lines(
+    path: &str,
+    body: &str,
+    line_numbers: &[Option<u32>],
+    from: i32,
+    to: i32,
+) -> String {
     let row_at = |offset: i32| {
-        let end = (offset.max(0) as usize).min(f.body.len());
-        f.body.as_bytes()[..end]
+        let end = (offset.max(0) as usize).min(body.len());
+        body.as_bytes()[..end]
             .iter()
             .filter(|b| **b == b'\n')
             .count()
     };
     let rows = if from == to {
-        0..lines.len()
+        0..line_numbers.len()
     } else {
         row_at(from)..row_at(to) + 1
     };
-    let numbers: Vec<u32> = lines[rows.start.min(lines.len())..rows.end.min(lines.len())]
+    let numbers: Vec<u32> = line_numbers[rows.start.min(line_numbers.len())
+        ..rows.end.min(line_numbers.len())]
         .iter()
-        .filter_map(|l| {
-            if l.new_no.is_empty() {
-                &l.old_no
-            } else {
-                &l.new_no
-            }
-            .parse()
-            .ok()
-        })
+        .filter_map(|number| *number)
         .collect();
     match (numbers.iter().min(), numbers.iter().max()) {
-        (Some(a), Some(b)) if a == b => format!("{}:{a}", f.path),
-        (Some(a), Some(b)) => format!("{}:{a}-{b}", f.path),
-        _ => f.path.to_string(),
+        (Some(a), Some(b)) if a == b => format!("{path}:{a}"),
+        (Some(a), Some(b)) => format!("{path}:{a}-{b}"),
+        _ => path.to_string(),
+    }
+}
+
+fn diff_reference(file: Option<&DiffFile>, from: i32, to: i32) -> String {
+    let Some(file) = file else {
+        return String::new();
+    };
+    annotate_reference(diff_reference_base(file, from, to), "uncommitted changes")
+}
+
+fn diff_reference_base(file: &DiffFile, from: i32, to: i32) -> String {
+    let numbers = file
+        .lines
+        .iter()
+        .map(|line| {
+            let text = if line.new_no.is_empty() {
+                &line.old_no
+            } else {
+                &line.new_no
+            };
+            text.parse().ok()
+        })
+        .collect::<Vec<Option<u32>>>();
+    reference_lines(&file.path, &file.body, &numbers, from, to)
+}
+
+pub(super) fn diff_reference_raw_base(
+    file: &crate::git_diff::DiffFile,
+    from: i32,
+    to: i32,
+) -> String {
+    let numbers = file
+        .lines
+        .iter()
+        .map(|line| line.new_no.or(line.old_no))
+        .collect::<Vec<_>>();
+    reference_lines(&file.path, &file.body, &numbers, from, to)
+}
+
+pub(super) fn annotate_reference(reference: String, note: &str) -> String {
+    if reference.is_empty() || note.is_empty() {
+        reference
+    } else {
+        format!("{reference} ({note})")
     }
 }
 
@@ -984,7 +1222,6 @@ fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings, max_subagents: usize
     ui.global::<Theme>().set_index(settings.theme_index());
     let ui_settings = ui.global::<Settings>();
     ui_settings.set_scale_percent(settings.scale_percent);
-    ui_settings.set_git_manager_enabled(settings.git_manager_enabled);
     ui_settings.set_thread_group_by(settings.thread_list.group_by as i32);
     ui_settings.set_thread_sort_by(settings.thread_list.sort_by as i32);
     ui_settings.set_thread_sort_ascending(settings.thread_list.ascending);
@@ -1029,8 +1266,9 @@ fn current_ui_settings(ui: &AppWindow, previous: &UiSettings) -> UiSettings {
         },
         right_visible: ui.get_right_visible(),
         right_tab: ui.get_right_tab(),
+        right_tab_version: UiSettings::CURRENT_RIGHT_TAB_VERSION,
         right_width: ui.get_right_width(),
-        git_manager_enabled: settings.get_git_manager_enabled(),
+        git_manager_enabled: previous.git_manager_enabled,
         chat_font_size: settings.get_chat_font(),
         input_font_size: settings.get_input_font(),
         agent_font_size: settings.get_agent_font(),
@@ -1085,14 +1323,32 @@ pub fn run() -> Result<(), slint::PlatformError> {
         }
     };
     #[cfg(not(unix))]
-    let api: Option<ApiServer> = None;
+    let api = match ApiServer::offline_profile(&profile) {
+        Ok(profile) => Some(profile),
+        Err(error) => {
+            eprintln!("[store] could not load permissions for the profile: {error}");
+            None
+        }
+    };
     let qt = crate::ui_scale::select_desktop_backend()?;
     let ui = AppWindow::new()?;
+    let configuration = profile.configuration_dir();
+    ui.set_configuration_folder(configuration.display().to_string().into());
+    ui.on_open_configuration_folder({
+        let weak = ui.as_weak();
+        move || {
+            if let Err(error) = open_configuration_folder(&configuration)
+                && let Some(ui) = weak.upgrade()
+            {
+                ui.set_startup_notice(format!("Could not open the configuration folder: {error}").into());
+            }
+        }
+    });
     fonts::prefer_color_emoji();
     #[cfg(target_os = "linux")]
     i_slint_core::api::set_xdg_app_id("akerflux")?;
     let controller: Shared<Controller> = Rc::new(RefCell::new(Controller::production(Some(
-        Store::new(profile.store_path()),
+        profile.store(),
     ))));
     if let Some(server) = api.as_ref() {
         server.apply_launch_environment(&mut controller.borrow_mut());
@@ -1101,14 +1357,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         .borrow_mut()
         .set_mcp_servers(crate::mcp::acp_servers(&profile));
     controller.borrow_mut().refresh_selected_diff();
-    let mut initial_ui = controller.borrow().ui_settings().clone();
+    let initial_ui = controller.borrow().ui_settings().clone();
     let max_subagents = controller.borrow().max_subagents();
-    let alpha = cfg!(feature = "alpha");
-    ui.set_channel(if alpha { "Alpha" } else { "" }.into());
-    ui.set_terminal_enabled(alpha);
-    if !alpha && initial_ui.right_tab == 2 {
-        initial_ui.right_tab = 1;
-    }
     apply_ui_settings(&ui, &initial_ui, max_subagents);
     crate::ui_scale::init(&ui, initial_ui.scale_percent, qt);
     let agent_configs = Rc::new(VecModel::from(agent_defaults(&controller.borrow())));
@@ -1140,14 +1390,15 @@ fn start_terminal_timer(
     });
 }
 
-/// Starts the shared low-rate animation tick only while a running indicator is
+/// Starts the shared low-rate animation tick only while an indicator is
 /// visible, so an idle window has no periodic animation repaints.
 fn sync_motion(ui: &AppWindow, timer: &Timer, active: &Cell<bool>, view: &ViewState) {
     let needed = view
         .threads
         .iter()
-        .any(|thread| thread.running || thread.subagents_running)
-        || view.voice.animating();
+        .any(|thread| thread.running || thread.subagents_running || thread.needs_approval)
+        || view.voice.animating()
+        || ui.get_transcript_loading();
     if active.get() == needed {
         return;
     }
@@ -1229,6 +1480,19 @@ impl AppBridge {
                 })
             });
         }
+        for export in [false, true] {
+            let weak = ui.as_weak();
+            let pick = move |initial: SharedString| {
+                weak.upgrade().map_or_else(SharedString::default, |ui| {
+                    pick_permission_presets(&ui, initial.as_str(), export)
+                })
+            };
+            if export {
+                ui.global::<NativePicker>().on_export_permission_presets(pick);
+            } else {
+                ui.global::<NativePicker>().on_import_permission_presets(pick);
+            }
+        }
         let api: Shared<Option<ApiServer>> = Rc::new(RefCell::new(api));
         let logic = ui.global::<Logic>();
         logic.on_head_lines(|text, n| {
@@ -1245,6 +1509,31 @@ impl AppBridge {
                 line.push_str(" …");
             }
             line.into()
+        });
+        logic.on_search_rows(|query, groups, labels, ids| {
+            let projection = search::project(&query, &groups, &labels, &ids);
+            SearchRows {
+                rows: ModelRc::new(VecModel::from(
+                    projection
+                        .rows
+                        .into_iter()
+                        .map(|row| SearchRow {
+                            index: row.index,
+                            group: row.group.into(),
+                        })
+                        .collect::<Vec<_>>(),
+                )),
+                items: projection.items as i32,
+                headers: projection.headers as i32,
+            }
+        });
+        logic.on_search_step(|rows, from, step| {
+            let visible: Vec<i32> = rows
+                .iter()
+                .map(|row| row.index)
+                .filter(|&index| index >= 0)
+                .collect();
+            search::step(&visible, from, step)
         });
         logic.on_line_count(|text| text.lines().count() as i32);
         logic.on_initial(|text| {
@@ -1266,15 +1555,55 @@ impl AppBridge {
                     .is_some_and(|thread| thread.subagent.is_none())
             })
         };
-        let connect_error = selected.and_then(|id| controller.borrow_mut().connect(id).err());
+        if let Some(id) = selected {
+            let connected = controller.borrow_mut().connect(id);
+            if let Err(error) = connected {
+                controller.borrow_mut().report_connect_error(id, &error);
+            }
+        }
         let view: Shared<ViewState> = Rc::new(RefCell::new(ViewState::new(&controller)));
         if let Ok(profile) = Profile::from_env() {
-            view.borrow_mut().paste_dir = Some(profile.dir().to_path_buf());
+            view.borrow_mut().paste_dir = profile.pasted_text_dir().parent().map(Path::to_path_buf);
+        }
+        {
+            let weak = ui.as_weak();
+            let view = Rc::downgrade(&view);
+            let controller_ref = Rc::downgrade(&controller);
+            controller.borrow_mut().set_script_terminal_runner(Some(Box::new(
+                move |workspace: &std::path::Path, command: &str| {
+                    let (Some(ui), Some(view)) = (weak.upgrade(), view.upgrade()) else {
+                        return Err(crate::scripts::TerminalRunError::Unavailable);
+                    };
+                    view.borrow_mut()
+                        .terminal
+                        .run_script_command(&ui, workspace, command)?;
+                    let weak = weak.clone();
+                    let controller = controller_ref.clone();
+                    let workspace = workspace.to_path_buf();
+                    slint::Timer::single_shot(Duration::ZERO, move || {
+                        let (Some(ui), Some(controller)) = (weak.upgrade(), controller.upgrade()) else {
+                            return;
+                        };
+                        let is_selected = {
+                            let controller = controller.borrow();
+                            controller.selection().and_then(|id| controller.thread(id))
+                                .is_some_and(|thread| thread.workspace == workspace)
+                        };
+                        if is_selected {
+                            scripts::focus_terminal(&ui);
+                        }
+                    });
+                    Ok(())
+                },
+            )));
         }
         message_select::attach(ui, &view.borrow().message_select);
         attachment_preview::bind(ui, &controller, &view);
         git_panel::attach(ui, &controller, &view);
+        diff_browser::bind(ui, &view);
         let check_timer = connectors::bind(ui, controller.clone(), agent_configs.clone(), &view);
+        approvals::bind(ui, controller.clone(), view.clone(), Rc::downgrade(&api));
+        chat_permissions::bind(ui, &controller, &api);
 
         {
             ui.set_threads(ModelRc::from(view.borrow().threads.clone()));
@@ -1285,31 +1614,83 @@ impl AppBridge {
             ui.set_plugins(ModelRc::from(view.borrow().plugin_rows.clone()));
             ui.set_plugin_views(ModelRc::from(view.borrow().plugin_views.clone()));
             ui.set_plugin_commands(ModelRc::from(view.borrow().plugin_commands.clone()));
+            ui.set_skills(ModelRc::from(view.borrow().skill_ui.model()));
             let diff_files = view.borrow().diff_files.clone();
             ui.set_diff_files(ModelRc::from(diff_files.clone()));
             ui.on_diff_set_collapsed({
-                let diff_files = diff_files.clone();
+                let weak = ui.as_weak();
                 move |index, collapsed| {
-                    if let Some(mut file) = diff_files.row_data(index as usize) {
+                    let Some(ui) = weak.upgrade() else { return };
+                    let git = ui.global::<GitPanelModel>();
+                    let files = if git.get_diff_source() {
+                        git.get_diff_source_files()
+                    } else if git.get_diff_history() {
+                        git.get_diff_history_files()
+                    } else {
+                        ui.get_diff_files()
+                    };
+                    if let Some(mut file) = files.row_data(index as usize) {
                         file.collapsed = collapsed;
-                        diff_files.set_row_data(index as usize, file);
+                        files.set_row_data(index as usize, file);
                     }
                 }
             });
+            let reference_view = view.clone();
+            let reference_ui = ui.as_weak();
             ui.on_diff_reference(move |file, from, to| {
-                diff_reference(diff_files.row_data(file as usize).as_ref(), from, to).into()
+                let view = reference_view.borrow();
+                let workspace = reference_ui.upgrade().and_then(|ui| {
+                    let git = ui.global::<GitPanelModel>();
+                    if git.get_diff_source() {
+                        git.get_diff_source_files().row_data(file as usize)
+                    } else {
+                        diff_files.row_data(file as usize)
+                    }
+                });
+                view.git
+                    .reference(workspace.as_ref(), file, from, to)
+                    .into()
             });
+            let annotate_view = view.clone();
+            ui.on_diff_annotate_reference(move |reference| {
+                annotate_view
+                    .borrow()
+                    .git
+                    .annotate_reference(reference.as_str())
+                    .into()
+            });
+            {
+                let mut controller_guard = controller.borrow_mut();
+                let mut api_guard = api.borrow_mut();
+                let mut view_guard = view.borrow_mut();
+                approvals::sync(
+                    ui,
+                    api_guard.as_mut(),
+                    &mut controller_guard,
+                    &mut view_guard,
+                );
+            }
             let controller = controller.borrow();
             let mut view = view.borrow_mut();
             refresh(ui, &controller, &mut view);
-            sync_terminal_policy(ui, api.borrow().as_ref(), &mut view);
             if let Some(error) = controller.startup_error() {
                 eprintln!("[store] {error}");
                 ui.set_startup_notice(error.into());
             }
         }
-        if let Some(error) = connect_error {
-            ui.set_startup_notice(error.into());
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_dismiss_connection_notice(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                {
+                    let mut controller = controller.borrow_mut();
+                    if let Some(id) = controller.selection() {
+                        controller.dismiss_connection_notice(id);
+                    }
+                }
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
         }
 
         let motion_timer = Rc::new(Timer::default());
@@ -1325,22 +1706,16 @@ impl AppBridge {
                     view.ids.get(row.max(0) as usize).copied()
                 };
                 let Some(id) = id else { return };
-                let connected = {
-                    let mut controller = controller.borrow_mut();
-                    controller.select(id);
-                    if controller
-                        .thread(id)
-                        .is_some_and(|thread| thread.subagent.is_none())
-                    {
-                        controller.connect(id)
-                    } else {
-                        Ok(())
-                    }
-                };
-                if let Err(error) = connected {
-                    ui.set_startup_notice(error.into());
-                }
-                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                let mut controller = controller.borrow_mut();
+                let mut view = view.borrow_mut();
+                controller.select(id);
+                view.pending_connection = controller.thread(id)
+                    .filter(|thread| thread.subagent.is_none())
+                    .map(|_| id);
+                refresh_selected_chat(&ui, &controller, &mut view);
+                scripts::select_chat(&ui, &controller, &mut view.scripts);
+                view.git.sync(&ui, &controller);
+                view.sync_diff_browser(&ui);
             });
         }
 
@@ -1460,6 +1835,7 @@ impl AppBridge {
 
         {
             let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            let delete_notice: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
             ui.on_delete_thread(move |row| {
                 let Some(ui) = weak.upgrade() else { return };
                 let id = {
@@ -1467,7 +1843,29 @@ impl AppBridge {
                     view.ids.get(row.max(0) as usize).copied()
                 };
                 if let Some(id) = id {
-                    controller.borrow_mut().delete(id);
+                    let result = controller.borrow_mut().delete_checked(id);
+                    match result {
+                        Ok(_) => {
+                            let previous = delete_notice.borrow_mut().take();
+                            if previous
+                                .is_some_and(|message| ui.get_startup_notice().as_str() == message)
+                            {
+                                ui.set_startup_notice("".into());
+                            }
+                        }
+                        Err(error) => {
+                            let remaining = controller.borrow().thread(id).is_some();
+                            let message = if remaining {
+                                format!("Could not delete chat. {error}")
+                            } else {
+                                format!(
+                                    "Chat was deleted, but permission cleanup is pending: {error}"
+                                )
+                            };
+                            ui.set_startup_notice(message.clone().into());
+                            *delete_notice.borrow_mut() = Some(message);
+                        }
+                    }
                     refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
                 }
             });
@@ -1563,10 +1961,10 @@ impl AppBridge {
                 let connected = {
                     let mut controller = controller.borrow_mut();
                     let id = controller.create_thread(agent, path.to_path_buf());
-                    controller.connect(id)
+                    controller.connect(id).map_err(|error| (id, error))
                 };
-                if let Err(error) = connected {
-                    ui.set_startup_notice(error.into());
+                if let Err((id, error)) = connected {
+                    controller.borrow_mut().report_connect_error(id, &error);
                 } else {
                     ui.set_startup_notice("".into());
                 }
@@ -1654,6 +2052,35 @@ impl AppBridge {
                     }
                     Err(error) => ui.set_startup_notice(error.into()),
                 }
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_import_toggle(move |row| {
+                let Some(ui) = weak.upgrade() else { return };
+                controller
+                    .borrow_mut()
+                    .toggle_import_selection(row.max(0) as usize);
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_import_toggle_all(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                controller.borrow_mut().toggle_all_import_selection();
+                refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_import_selected(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                controller.borrow_mut().import_selected();
                 refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
             });
         }
@@ -1858,11 +2285,27 @@ impl AppBridge {
 
         {
             let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            let stop_notice: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
             ui.on_stop(move || {
                 let Some(ui) = weak.upgrade() else { return };
                 let id = current_thread(&ui, &view.borrow());
                 if let Some(id) = id {
-                    controller.borrow_mut().stop(id);
+                    let result = controller.borrow_mut().stop_checked(id);
+                    match result {
+                        Ok(_) => {
+                            let previous = stop_notice.borrow_mut().take();
+                            if previous
+                                .is_some_and(|message| ui.get_startup_notice().as_str() == message)
+                            {
+                                ui.set_startup_notice("".into());
+                            }
+                        }
+                        Err(error) => {
+                            let message = format!("Could not stop chat. {error}");
+                            ui.set_startup_notice(message.clone().into());
+                            *stop_notice.borrow_mut() = Some(message);
+                        }
+                    }
                     refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
                 }
             });
@@ -1870,6 +2313,7 @@ impl AppBridge {
 
         {
             let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            let stop_all_notice: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
             ui.on_stop_all(move || {
                 let Some(ui) = weak.upgrade() else { return };
                 let Some(parent) = current_thread(&ui, &view.borrow()) else {
@@ -1896,10 +2340,40 @@ impl AppBridge {
                         .map(|thread| thread.id)
                         .collect::<Vec<_>>()
                 };
+                let mut failures = Vec::new();
                 for child in children {
-                    controller.borrow_mut().stop(child);
+                    let title = controller
+                        .borrow()
+                        .thread(child)
+                        .map_or_else(|| child.to_string(), |thread| thread.title.clone());
+                    if let Err(error) = controller.borrow_mut().stop_checked(child) {
+                        failures.push(format!("{title}: {error}"));
+                    }
+                }
+                if failures.is_empty() {
+                    let previous = stop_all_notice.borrow_mut().take();
+                    if previous.is_some_and(|message| ui.get_startup_notice().as_str() == message) {
+                        ui.set_startup_notice("".into());
+                    }
+                } else {
+                    let message = format!("Could not stop all chats. {}", failures.join("; "));
+                    ui.set_startup_notice(message.clone().into());
+                    *stop_all_notice.borrow_mut() = Some(message);
                 }
                 refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
+            ui.on_queue_steer(move |row| {
+                let Some(ui) = weak.upgrade() else { return };
+                let id = current_thread(&ui, &view.borrow());
+                let entry = id.and_then(|id| queue_entry(&controller.borrow(), id, row));
+                if let (Some(id), Some(entry)) = (id, entry) {
+                    controller.borrow_mut().steer(id, entry);
+                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                }
             });
         }
 
@@ -1948,13 +2422,10 @@ impl AppBridge {
             let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
             ui.on_permission_choice(move |index| {
                 let Some(ui) = weak.upgrade() else { return };
-                let permission = view.borrow().permission;
-                if let Some(permission) = permission {
-                    controller
-                        .borrow_mut()
-                        .resolve_permission(permission, Some(index.max(0) as usize));
-                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
-                }
+                let Ok(index) = usize::try_from(index) else { return };
+                approvals::resolve_adapter_choice(
+                    &ui, &mut controller.borrow_mut(), &mut view.borrow_mut(), Some(index),
+                );
             });
         }
 
@@ -1962,11 +2433,9 @@ impl AppBridge {
             let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
             ui.on_permission_cancel(move || {
                 let Some(ui) = weak.upgrade() else { return };
-                let permission = view.borrow().permission;
-                if let Some(permission) = permission {
-                    controller.borrow_mut().resolve_permission(permission, None);
-                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
-                }
+                approvals::resolve_adapter_choice(
+                    &ui, &mut controller.borrow_mut(), &mut view.borrow_mut(), None,
+                );
             });
         }
 
@@ -1976,7 +2445,7 @@ impl AppBridge {
                 let Some(ui) = weak.upgrade() else { return };
                 let id = current_thread(&ui, &view.borrow());
                 let Some(id) = id else { return };
-                if controller.borrow_mut().configure(
+                if controller.borrow_mut().configure_from_user(
                     id,
                     option.as_str(),
                     ConfigSelection::Value(value.to_string()),
@@ -1992,7 +2461,7 @@ impl AppBridge {
                 let Some(ui) = weak.upgrade() else { return };
                 let id = current_thread(&ui, &view.borrow());
                 let Some(id) = id else { return };
-                if controller.borrow_mut().configure(
+                if controller.borrow_mut().configure_from_user(
                     id,
                     option.as_str(),
                     ConfigSelection::Boolean(on),
@@ -2107,87 +2576,6 @@ impl AppBridge {
         }
 
         {
-            let (weak, controller, view, api) = (
-                ui.as_weak(),
-                controller.clone(),
-                view.clone(),
-                Rc::downgrade(&api),
-            );
-            ui.on_terminal_group_toggled(move |group, enabled| {
-                let Some(api) = api.upgrade() else { return };
-                let result = {
-                    let mut controller = controller.borrow_mut();
-                    let mut api = api.borrow_mut();
-                    api.as_mut().map_or_else(
-                        || Err("The local host is not running.".to_owned()),
-                        |server| {
-                            server.set_terminal_group(&mut controller, group.as_str(), enabled)
-                        },
-                    )
-                };
-                let Some(ui) = weak.upgrade() else { return };
-                let mut view = view.borrow_mut();
-                match result {
-                    Ok(()) => view.terminal_error.clear(),
-                    Err(error) => view.terminal_error = error,
-                }
-                sync_terminal_policy(&ui, api.borrow().as_ref(), &mut view);
-            });
-        }
-
-        {
-            let (weak, controller, view, api) = (
-                ui.as_weak(),
-                controller.clone(),
-                view.clone(),
-                Rc::downgrade(&api),
-            );
-            ui.on_terminal_action_toggled(move |action, enabled| {
-                let Some(api) = api.upgrade() else { return };
-                let result = {
-                    let mut controller = controller.borrow_mut();
-                    let mut api = api.borrow_mut();
-                    api.as_mut().map_or_else(
-                        || Err("The local host is not running.".to_owned()),
-                        |server| {
-                            server.set_terminal_action(&mut controller, action.as_str(), enabled)
-                        },
-                    )
-                };
-                let Some(ui) = weak.upgrade() else { return };
-                let mut view = view.borrow_mut();
-                match result {
-                    Ok(()) => view.terminal_error.clear(),
-                    Err(error) => view.terminal_error = error,
-                }
-                sync_terminal_policy(&ui, api.borrow().as_ref(), &mut view);
-            });
-        }
-
-        {
-            let (weak, view, api) = (ui.as_weak(), view.clone(), Rc::downgrade(&api));
-            ui.on_terminal_group_expanded(move |group, expanded| {
-                let Some(ui) = weak.upgrade() else { return };
-                let Some(api) = api.upgrade() else { return };
-                let mut view = view.borrow_mut();
-                if expanded {
-                    view.terminal_expanded.insert(group.to_string());
-                } else {
-                    view.terminal_expanded.remove(group.as_str());
-                }
-                rebuild_terminal_policy(&ui, api.borrow().as_ref(), &mut view);
-            });
-        }
-
-        {
-            let (weak, view) = (ui.as_weak(), view.clone());
-            ui.on_terminal_resized(move |width, height| {
-                if weak.upgrade().is_some() {
-                    view.borrow_mut().terminal.resized(width, height);
-                }
-            });
-        }
-        {
             let (weak, view) = (ui.as_weak(), view.clone());
             ui.on_terminal_key(move |text, control, shift, alt, meta| {
                 let Some(ui) = weak.upgrade() else {
@@ -2208,7 +2596,7 @@ impl AppBridge {
             let (weak, view) = (ui.as_weak(), view.clone());
             ui.on_terminal_mouse_pressed(move |button, x, y, shift, control, alt| {
                 let Some(ui) = weak.upgrade() else {
-                    return;
+                    return false;
                 };
                 let modifiers = terminal::KeyModifiers {
                     control,
@@ -2219,7 +2607,7 @@ impl AppBridge {
                 let button = u8::try_from(button).unwrap_or(0);
                 view.borrow_mut()
                     .terminal
-                    .mouse_pressed(&ui, button, x, y, modifiers);
+                    .mouse_pressed(&ui, button, x, y, modifiers)
             });
         }
         {
@@ -2238,11 +2626,17 @@ impl AppBridge {
         }
         {
             let (weak, view) = (ui.as_weak(), view.clone());
-            ui.on_terminal_mouse_released(move |_x, _y, _shift, _control, _alt| {
+            ui.on_terminal_mouse_released(move |x, y, shift, control, alt| {
                 let Some(ui) = weak.upgrade() else {
                     return;
                 };
-                view.borrow_mut().terminal.mouse_released(&ui);
+                let modifiers = terminal::KeyModifiers {
+                    control,
+                    shift,
+                    alt,
+                    meta: false,
+                };
+                view.borrow_mut().terminal.mouse_released(&ui, x, y, modifiers);
             });
         }
         {
@@ -2269,6 +2663,8 @@ impl AppBridge {
         }
 
         plugins::bind(ui, &controller, &view);
+        skills::bind(ui, &controller, &view);
+        scripts::bind(ui, &controller, &view);
         voice::bind(ui, controller.clone(), &view);
 
         let plugin_timer = Timer::default();
@@ -2296,9 +2692,19 @@ impl AppBridge {
             let terminal_timer = terminal_timer.clone();
             let terminal_active = terminal_active.clone();
             poll_timer.start(TimerMode::Repeated, Duration::from_millis(40), move || {
+                if let Some(ui) = weak.upgrade() {
+                    let focused = i_slint_core::window::WindowInner::from_pub(ui.window()).active()
+                        && ui.get_thread_notice_visible();
+                    let mut controller = controller.borrow_mut();
+                    let selected = controller.selection();
+                    controller.set_notice_view(selected, focused, std::time::Instant::now());
+                }
                 let mut changed = {
                     let mut controller = controller.borrow_mut();
-                    view.borrow_mut().git.refresh_workspace(&mut controller) | controller.poll()
+                    let mut view = view.borrow_mut();
+                    view.connect_selected(&mut controller)
+                        | view.git.refresh_workspace(&mut controller)
+                        | controller.poll()
                 };
                 changed |= run_pending_plugin_action(&controller, &view);
                 let (api_changed, stopped) = service_api(&api, &controller);
@@ -2308,6 +2714,17 @@ impl AppBridge {
                     return;
                 }
                 if let Some(ui) = weak.upgrade() {
+                    {
+                        let mut controller_guard = controller.borrow_mut();
+                        let mut api_guard = api.borrow_mut();
+                        let mut state = view.borrow_mut();
+                        approvals::sync(
+                            &ui,
+                            api_guard.as_mut(),
+                            &mut controller_guard,
+                            &mut state,
+                        );
+                    }
                     let controller_guard = controller.borrow();
                     let mut state = view.borrow_mut();
                     if changed {
@@ -2315,13 +2732,16 @@ impl AppBridge {
                         refresh(&ui, &controller_guard, &mut state);
                     } else {
                         state.git.sync(&ui, &controller_guard);
+                        state.sync_diff_browser(&ui);
                     }
-                    sync_terminal_policy(&ui, api.borrow().as_ref(), &mut state);
+                    let pending_tab = state.git.take_pending_tab();
                     drop(state);
                     voice::tick(&ui, &controller_guard, &view);
-                    let terminal_needed = ui.get_terminal_enabled()
-                        && ui.get_right_visible()
-                        && ui.get_right_tab() == 2;
+                    drop(controller_guard);
+                    if let Some(tab) = pending_tab {
+                        ui.set_right_tab(tab);
+                    }
+                    let terminal_needed = ui.get_right_visible() && ui.get_right_tab() == 3;
                     if terminal_needed != terminal_active.get() {
                         terminal_active.set(terminal_needed);
                         if terminal_needed {
@@ -2331,9 +2751,9 @@ impl AppBridge {
                         }
                     }
                     if terminal_needed {
-                        view.borrow_mut().terminal.tick(&ui, &controller_guard);
+                        view.borrow_mut().terminal.tick(&ui, &controller.borrow());
                     } else {
-                        view.borrow_mut().terminal.prune(&controller_guard);
+                        view.borrow_mut().terminal.prune(&controller.borrow());
                     }
                     sync_motion(&ui, &motion_timer, &motion_active, &view.borrow());
                 }
@@ -2369,10 +2789,9 @@ impl AppBridge {
     pub fn pump(&self, ui: &AppWindow) -> bool {
         let mut changed = {
             let mut controller = self.controller.borrow_mut();
-            self.view
-                .borrow_mut()
-                .git
-                .refresh_workspace(&mut controller)
+            let mut view = self.view.borrow_mut();
+            view.connect_selected(&mut controller)
+                | view.git.refresh_workspace(&mut controller)
                 | controller.poll()
         };
         changed |= run_pending_plugin_action(&self.controller, &self.view);
@@ -2380,6 +2799,17 @@ impl AppBridge {
         changed |= api_changed;
         if stopped {
             let _ = slint::quit_event_loop();
+        }
+        {
+            let mut controller_guard = self.controller.borrow_mut();
+            let mut api_guard = self.api.borrow_mut();
+            let mut view_guard = self.view.borrow_mut();
+            approvals::sync(
+                ui,
+                api_guard.as_mut(),
+                &mut controller_guard,
+                &mut view_guard,
+            );
         }
         let controller = self.controller.borrow();
         if changed {
@@ -2390,10 +2820,10 @@ impl AppBridge {
             refresh(ui, &controller, &mut view);
         } else {
             view.git.sync(ui, &controller);
+            view.sync_diff_browser(ui);
         }
-        sync_terminal_policy(ui, self.api.borrow().as_ref(), &mut view);
-        let terminal_needed =
-            ui.get_terminal_enabled() && ui.get_right_visible() && ui.get_right_tab() == 2;
+        let pending_tab = view.git.take_pending_tab();
+        let terminal_needed = ui.get_right_visible() && ui.get_right_tab() == 3;
         if terminal_needed {
             view.terminal.tick(ui, &controller);
         } else {
@@ -2401,6 +2831,10 @@ impl AppBridge {
         }
         drop(view);
         voice::tick(ui, &controller, &self.view);
+        drop(controller);
+        if let Some(tab) = pending_tab {
+            ui.set_right_tab(tab);
+        }
         sync_motion(
             ui,
             &self._motion_timer,
@@ -2412,12 +2846,22 @@ impl AppBridge {
 
     /// Refreshes the window models from the current controller state.
     pub fn refresh(&self, ui: &AppWindow) {
+        {
+            let mut controller_guard = self.controller.borrow_mut();
+            let mut api_guard = self.api.borrow_mut();
+            let mut view_guard = self.view.borrow_mut();
+            approvals::sync(
+                ui,
+                api_guard.as_mut(),
+                &mut controller_guard,
+                &mut view_guard,
+            );
+        }
         let controller = self.controller.borrow();
         let settings = controller.voice_settings().clone();
         let roots = controller.voice_roots().owned();
         let mut view = self.view.borrow_mut();
         refresh(ui, &controller, &mut view);
-        sync_terminal_policy(ui, self.api.borrow().as_ref(), &mut view);
         view.voice.sync(ui, &settings, roots.borrowed());
         drop(view);
         sync_motion(
@@ -2481,5 +2925,7 @@ fn service_api(api: &Shared<Option<ApiServer>>, controller: &Shared<Controller>)
     (changed, stopped)
 }
 
+#[cfg(test)]
+mod import_batch_tests;
 #[cfg(test)]
 mod tests;

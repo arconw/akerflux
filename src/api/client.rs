@@ -4,7 +4,7 @@ pub use super::error::{ClientError, RpcFailure};
 use super::profile::Profile;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -19,17 +19,8 @@ pub struct Client {
 
 impl Client {
     pub fn connect(profile: &Profile) -> Result<Self, ClientError> {
-        let socket = profile.socket_path();
-        if !socket.exists() {
-            return Err(ClientError::Unavailable {
-                endpoint: profile.endpoint(),
-                message: "the endpoint does not exist".into(),
-            });
-        }
-        let stream = UnixStream::connect(&socket).map_err(|error| ClientError::Unavailable {
-            endpoint: profile.endpoint(),
-            message: error.to_string(),
-        })?;
+        let stream = UnixStream::connect(profile.socket_path())
+            .map_err(|error| classify_connect_error(profile.endpoint(), &error))?;
         stream
             .set_read_timeout(Some(CALL_TIMEOUT))
             .map_err(|error| {
@@ -53,6 +44,10 @@ impl Client {
 
     pub fn authenticate(&mut self, token: &str) -> Result<Value, RpcFailure> {
         self.call("auth", json!({ "token": token }))
+    }
+
+    pub fn authenticate_local(&mut self) -> Result<Value, RpcFailure> {
+        self.call("auth", json!({ "local": true }))
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcFailure> {
@@ -130,10 +125,7 @@ impl Client {
 
     /// Waits up to `timeout` for one event. Returns `None` on timeout and never
     /// drops events that arrived while a call response was being awaited.
-    pub fn next_event_timeout(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<Option<Value>, ClientError> {
+    pub fn next_event_timeout(&mut self, timeout: Duration) -> Result<Option<Value>, ClientError> {
         if let Some(event) = self.pending_events.pop_front() {
             return Ok(Some(event));
         }
@@ -193,6 +185,20 @@ impl Client {
     }
 }
 
+/// Classifies the typed error of one socket connection attempt. Only a missing
+/// or refused endpoint means the host is unavailable; access denial and other
+/// failures are reported as they are.
+fn classify_connect_error(endpoint: String, error: &io::Error) -> ClientError {
+    let message = error.to_string();
+    match error.kind() {
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
+            ClientError::Unavailable { endpoint, message }
+        }
+        ErrorKind::PermissionDenied => ClientError::AccessDenied { endpoint, message },
+        _ => ClientError::ConnectionFailed { endpoint, message },
+    }
+}
+
 fn parse_failure(error: &Value) -> RpcFailure {
     RpcFailure {
         code: error.get("code").and_then(Value::as_i64).unwrap_or(-32603) as i32,
@@ -213,16 +219,66 @@ fn parse_failure(error: &Value) -> RpcFailure {
 /// by user-only permissions, is the explicit owner authorization.
 pub fn read_owner_token(profile: &Profile) -> Result<String, ClientError> {
     let path = profile.owner_token_path();
-    let token = std::fs::read_to_string(&path).map_err(|error| ClientError::Unavailable {
-        endpoint: profile.endpoint(),
-        message: format!("could not read the owner token {}: {error}", path.display()),
+    let token = std::fs::read_to_string(&path).map_err(|error| {
+        ClientError::Io(format!(
+            "could not read the owner token {}: {error}",
+            path.display()
+        ))
     })?;
     let token = token.trim().to_owned();
     if token.is_empty() {
-        return Err(ClientError::Unavailable {
-            endpoint: profile.endpoint(),
-            message: "the owner token file is empty".into(),
-        });
+        return Err(ClientError::Io("the owner token file is empty".into()));
     }
     Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn classify(raw_os_error: i32) -> ClientError {
+        classify_connect_error(
+            "unix:/profile/host.sock".into(),
+            &io::Error::from_raw_os_error(raw_os_error),
+        )
+    }
+
+    #[test]
+    fn access_denial_errnos_map_to_access_denied() {
+        for errno in [libc::EACCES, libc::EPERM] {
+            assert!(
+                matches!(classify(errno), ClientError::AccessDenied { .. }),
+                "errno {errno} must be access denial"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_and_refused_errnos_map_to_unavailable() {
+        for errno in [libc::ENOENT, libc::ECONNREFUSED] {
+            assert!(
+                matches!(classify(errno), ClientError::Unavailable { .. }),
+                "errno {errno} must be host unavailable"
+            );
+        }
+    }
+
+    #[test]
+    fn other_errnos_map_to_connection_failed() {
+        for errno in [libc::EIO, libc::ELOOP, libc::ENOTSOCK] {
+            assert!(
+                matches!(classify(errno), ClientError::ConnectionFailed { .. }),
+                "errno {errno} must be a connection failure"
+            );
+        }
+    }
+
+    #[test]
+    fn classified_errors_keep_endpoint_and_os_cause() {
+        let error = classify(libc::EACCES);
+        let text = error.to_string();
+        assert!(text.contains("unix:/profile/host.sock"), "{text}");
+        assert!(text.contains("os error 13"), "{text}");
+        assert!(!text.contains("host start"), "{text}");
+    }
 }

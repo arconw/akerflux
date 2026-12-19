@@ -258,7 +258,7 @@ impl Agent {
         std::fs::create_dir_all(&dir).expect("agent dir");
         let script = dir.join("agent.sh");
         let body = format!(
-            "#!/bin/sh\nDIR='{dir}'\nBIN='{bin}'\nmkdir -p \"$DIR/q\" \"$DIR/r\"\n(\n  while :; do\n    for f in \"$DIR\"/q/*; do\n      [ -f \"$f\" ] || continue\n      n=$(basename \"$f\")\n      mv \"$f\" \"$DIR/r/$n.cmd\" 2>/dev/null || continue\n      cmd=$(cat \"$DIR/r/$n.cmd\")\n      if [ \"$cmd\" = \"MCP\" ] || [ \"$cmd\" = \"MCP-NOCALLER\" ]; then\n        rm -f \"$DIR/mcp.in\"\n        mkfifo \"$DIR/mcp.in\"\n        if [ \"$cmd\" = \"MCP-NOCALLER\" ]; then\n          ( env -u AKERFLUX_CALLER \"$BIN\" mcp serve < \"$DIR/mcp.in\" > \"$DIR/mcp.out\" 2> \"$DIR/mcp.err\" ) &\n        else\n          ( \"$BIN\" mcp serve < \"$DIR/mcp.in\" > \"$DIR/mcp.out\" 2> \"$DIR/mcp.err\" ) &\n        fi\n        echo 0 > \"$DIR/r/$n.code\"\n        continue\n      fi\n      ( sh -c \"$BIN --json $(cat \"$DIR/r/$n.cmd\")\" > \"$DIR/r/$n.out\" 2> \"$DIR/r/$n.err\"; echo $? > \"$DIR/r/$n.code\" ) &\n    done\n    sleep 0.02\n  done\n) &\nexec '{fixture}' --mode {mode} \"$@\"\n",
+            "#!/bin/sh\nDIR='{dir}'\nBIN='{bin}'\nmkdir -p \"$DIR/q\" \"$DIR/r\"\n(\n  while :; do\n    for f in \"$DIR\"/q/*; do\n      [ -f \"$f\" ] || continue\n      n=$(basename \"$f\")\n      mv \"$f\" \"$DIR/r/$n.cmd\" 2>/dev/null || continue\n      cmd=$(cat \"$DIR/r/$n.cmd\")\n      if [ \"$cmd\" = \"CHECK-MISSING-CHAT-GRANT\" ]; then\n        env -u AKERFLUX_GRANT -u AKERFLUX_CALLER \"$BIN\" --json threads list > \"$DIR/r/$n.out\" 2> \"$DIR/r/$n.err\"\n        echo $? > \"$DIR/r/$n.code\"\n        continue\n      fi\n      if [ \"$cmd\" = \"MCP\" ] || [ \"$cmd\" = \"MCP-NOCALLER\" ]; then\n        rm -f \"$DIR/mcp.in\"\n        mkfifo \"$DIR/mcp.in\"\n        if [ \"$cmd\" = \"MCP-NOCALLER\" ]; then\n          ( env -u AKERFLUX_CALLER \"$BIN\" mcp serve < \"$DIR/mcp.in\" > \"$DIR/mcp.out\" 2> \"$DIR/mcp.err\" ) &\n        else\n          ( \"$BIN\" mcp serve < \"$DIR/mcp.in\" > \"$DIR/mcp.out\" 2> \"$DIR/mcp.err\" ) &\n        fi\n        echo 0 > \"$DIR/r/$n.code\"\n        continue\n      fi\n      ( sh -c \"$BIN --json $(cat \"$DIR/r/$n.cmd\")\" > \"$DIR/r/$n.out\" 2> \"$DIR/r/$n.err\"; echo $? > \"$DIR/r/$n.code\" ) &\n    done\n    sleep 0.02\n  done\n) &\nexec '{fixture}' --mode {mode} \"$@\"\n",
             dir = dir.display(),
             bin = BIN,
             fixture = FIXTURE,
@@ -544,6 +544,34 @@ fn cli_and_mcp_share_one_request() {
         "the same blocked attempt through CLI and MCP shares one request"
     );
     assert_eq!(host.pending().len(), 1, "no duplicate request");
+}
+
+#[test]
+fn independent_local_agent_uses_agent_actions_without_an_owner_token() {
+    let dir = scratch();
+    let layout = tree(dir.path());
+    let host = Host::start(dir);
+    let (agent, chat) = Agent::start(&host, "opencode", "scoped", &layout.repo);
+    let outside = host.create_thread("opencode", &layout.other);
+    let outside_id = outside.to_string();
+    let output = cli_raw(&host.profile, false, &["threads", "read", &outside_id]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(parse_json(&output.stdout)["thread"]["id"], outside);
+
+    let rejected = cli_raw(&host.profile, false, &["permissions", "pending"]);
+    assert_eq!(rejected.status.code(), Some(4));
+    assert!(host.pending().is_empty());
+
+    let missing = agent.call("CHECK-MISSING-CHAT-GRANT");
+    assert_eq!(missing.code, Some(4));
+    assert_eq!(missing.json["error"]["code"], "permission_denied");
+    assert!(missing.json.get("threads").is_none());
+
+    let request_id = assert_pending(&agent.read(outside), "chat caller stays scoped");
+    host.approve(&request_id, "thread");
+    assert_eq!(agent.read(outside).json["thread"]["id"], outside);
+    assert!(agent.read(chat).code.is_some_and(|code| code == 0));
+    assert!(host.pending().is_empty(), "approved or in-scope calls do not ask again");
 }
 
 #[test]

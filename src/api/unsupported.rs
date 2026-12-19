@@ -1,7 +1,12 @@
 //! Local IPC is currently implemented for Unix-domain sockets only.
 
-use super::{ClientError, Profile, RpcFailure};
+use super::{
+    ClientError, Profile, RpcFailure, approvals::ApprovalStore, catalog, error::ApiError,
+    grants::GrantStore,
+};
 use crate::app::Controller;
+use crate::domain::ThreadId;
+use crate::store::{PermissionRule, PermissionRules};
 use serde_json::{Value, json};
 use std::fmt;
 
@@ -40,9 +45,78 @@ pub enum Caller {
     },
 }
 
-pub struct ApiServer;
+pub struct ApiServer {
+    profile: Profile,
+    grants: GrantStore,
+    approvals: ApprovalStore,
+}
 
 impl ApiServer {
+    /// Loads the desktop's offline policy editor on systems without host IPC.
+    pub(crate) fn offline_profile(profile: &Profile) -> Result<Self, String> {
+        profile.ensure_dir().map_err(|error| error.to_string())?;
+        Ok(Self {
+            profile: profile.clone(),
+            grants: GrantStore::load(profile.grants_path())?,
+            approvals: ApprovalStore::load(profile.approvals_path())?,
+        })
+    }
+
+    pub(crate) fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    pub(crate) fn approvals(&self) -> &ApprovalStore {
+        &self.approvals
+    }
+
+    pub(crate) fn chat_rule(&self, thread: ThreadId, action: &str) -> PermissionRule {
+        self.grants.chat_rule(thread, action)
+    }
+
+    pub(crate) fn chat_rules(&self, thread: ThreadId) -> PermissionRules {
+        self.grants.chat_rules(thread)
+    }
+
+    pub(crate) fn chat_action_standing(&self, _thread: ThreadId, action: &str) -> bool {
+        catalog::standing_chat_action(action)
+    }
+
+    pub(crate) fn set_chat_rule(
+        &mut self,
+        controller: &mut Controller,
+        thread: ThreadId,
+        action: &str,
+        rule: PermissionRule,
+    ) -> Result<(), String> {
+        let mut rules = self.chat_rules(thread);
+        rules.insert(action.into(), rule);
+        self.apply_chat_rules(controller, thread, &rules)
+    }
+
+    pub(crate) fn apply_chat_rules(
+        &mut self,
+        controller: &mut Controller,
+        thread: ThreadId,
+        rules: &PermissionRules,
+    ) -> Result<(), String> {
+        if controller.thread(thread).is_none() {
+            return Err("The chat is unavailable.".into());
+        }
+        self.grants.replace_chat_rules(thread, rules)
+    }
+
+    pub(crate) fn desktop_approval_revoke(
+        &mut self,
+        id: &str,
+        _controller: &mut Controller,
+    ) -> Result<(), ApiError> {
+        self.approvals
+            .revoke(id, "owner")
+            .map(|_| ())
+            .map_err(|error| ApiError::store(error.to_string()))
+    }
+
     pub fn start(_profile: &Profile) -> Result<Self, HostStartError> {
         Err(HostStartError::Io(
             "the local application API requires Unix-domain sockets".into(),
@@ -61,7 +135,7 @@ impl ApiServer {
 
     #[must_use]
     pub fn shutdown_requested(&self) -> bool {
-        true
+        false
     }
 
     pub fn apply_launch_environment(&self, _controller: &mut Controller) {}
@@ -118,7 +192,7 @@ pub struct Client;
 
 impl Client {
     pub fn connect(profile: &Profile) -> Result<Self, ClientError> {
-        Err(ClientError::Unavailable {
+        Err(ClientError::ConnectionFailed {
             endpoint: profile.endpoint(),
             message: "the local application API requires Unix-domain sockets".into(),
         })
@@ -131,6 +205,10 @@ impl Client {
             machine: Some("permission_denied".into()),
             data: None,
         })
+    }
+
+    pub fn authenticate_local(&mut self) -> Result<Value, RpcFailure> {
+        self.authenticate("")
     }
 
     pub fn call(&mut self, _method: &str, _params: Value) -> Result<Value, RpcFailure> {
@@ -177,8 +255,7 @@ impl Client {
 }
 
 pub fn read_owner_token(_profile: &Profile) -> Result<String, ClientError> {
-    Err(ClientError::Unavailable {
-        endpoint: String::new(),
-        message: "the local application API requires Unix-domain sockets".into(),
-    })
+    Err(ClientError::Io(
+        "the local application API requires Unix-domain sockets".into(),
+    ))
 }

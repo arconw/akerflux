@@ -4,8 +4,8 @@ Native desktop client for coding agents (Codex, Claude Code, OpenCode, …), Zed
 
 ## Layout
 
-Threads list (left) · Agent chat (center) · Agent and File Diff tabs (right).
-Git Manager in General settings switches File Diff to the full Git panel.
+Threads list (left) · Agent chat (center) · Agent, Git, File Diff, and Terminal tabs (right).
+The Git tab keeps file lists and history; per-file diffs open in File Diff. File Diff history mode names its commit, branch and subject in Ask references, while working-tree references carry an uncommitted-changes marker.
 
 ## Features
 
@@ -13,18 +13,20 @@ Git Manager in General settings switches File Diff to the full Git panel.
 - **Thinking:** first 3 lines shown, rest collapsed; expand/collapse.
 - **Tool calls:** first 2 lines shown, rest collapsed; expand/collapse.
 - **Message select mode:** the Select button over the transcript checks whole messages to copy the chat, copy checked messages, or quote them into the composer.
-- **Queue:** input sent while the agent is running is queued (like CLIs). Each item: send now, edit, cancel. Stop interrupts the turn and sends the first queued message; a second Stop keeps the queue paused.
+- **Queue:** input sent while the agent is running is queued (like CLIs). Each item: send now, edit, cancel. A connector can opt into steering so eligible queued rows also offer Steer while the adapter advertises `_session/steering`; confirmed injection joins the active turn, while unconsumed or uncertain results keep the row safely queued. Stop interrupts the turn and sends the first queued message; a second Stop keeps the queue paused.
 - **Composer controls:** permission mode (manual, accept, plan, bypass), fast mode, reasoning, model.
-- **Voice input:** dictate into the composer with a local whisper.cpp model (tiny, base, small or large-v3-turbo, quantized and verified) or an OpenAI-compatible `/v1/audio/transcriptions` API. `Ctrl+Shift+Space` toggles recording, `Esc` cancels, and the transcript is inserted at the caret without sending the prompt. Download models and configure providers in Settings → Voice input. `install.sh` builds the `voice-capture` (ALSA headers) and `voice-local` (cmake, C++ and clang) features only when their build dependencies exist; otherwise it prints install hints and builds without them.
+- **Voice input.** Dictate into the composer with a local Whisper model, an optional Parakeet TDT v3 model, or an OpenAI-compatible `/v1/audio/transcriptions` API. `Ctrl+Shift+Space` toggles recording, `Esc` cancels, and the transcript is inserted at the caret. Download models and configure providers in Settings → Voice input. `install.sh` enables `voice-capture` and `voice-local` when their dependencies are installed. Parakeet is available in builds with `voice-parakeet`.
 - **Pasted text attachments:** pastes up to 256 KiB stay inline in the draft; larger pastes up to 100 MiB are saved as `.txt` files under `<profile>/pasted-text/` and attached as files. Inline markers read the start of the text (for example `[Lorem ipsum dolor sit…]`) and are disambiguated with a number when they collide.
 - **Attachment markers:** markers such as `[image 2]` or `[Report…]` are atomic in the composer: the caret skips them, Backspace/Delete removes the whole marker and its attachment, and selections expand to cover them. Clicking a marker in the composer or in a sent message opens an image, text, or file preview; close it with the X button, Esc, or a click outside.
 - **File drops:** native file drop works on Windows, macOS and X11. It is unavailable on Wayland for now; the file picker and clipboard paste still add attachments.
 - **Settings → Appearance:** theme, interface scale, font sizes, text spacing, and expansion defaults for thinking and tool calls.
 - **Agents (settings):** add named ACP connectors from Claude Code, Codex, OpenCode, or Custom ACP templates. Each has its own command, arguments, environment, and enable switch. **Download & Install** verifies and reuses an app-managed package for supported templates. Deleting a connector disconnects its chats and keeps their history.
+- **Skills (settings):** manage profile-owned skills with validated unique names, descriptions, Markdown bodies and an enabled switch. Enabled skills add their name and description to agent prompts; agents expand the body with `akerflux skill show NAME`. Disabled skills stay editable and deletable in Settings.
 - **Plugins (settings):** install, inspect, configure, enable, disable, update and uninstall local plugin packages, with live status, capabilities, contributed commands, panel views and external URL surfaces.
 - **Agent terminal permissions:** the collapsed “Akerflux Terminal Command Permissions” section in Settings lists catalog groups and actions with all/none/mixed checkboxes. The persisted policy is enforced server-side on every agent call and applies immediately to running callers.
+- **Chat scripts:** named multiline shell commands managed from the chat in global or exact-folder scope. Manage adds, edits and deletes with confirmation; Run filters and sends the selected script verbatim to the current workspace terminal, opening and focusing it. See [scripts](scripts.md) and `akerflux scripts list|add|edit|remove|run`.
 - **Agent Skill:** the portable `akerflux` skill teaches agents to discover the live catalog, use explicit IDs and JSON output, handle permission failures and poll async work safely.
-- **Subagents:** user-created ACP chats receive a host-scoped grant for their own children, subject to the terminal policy. Agents learn the workflow with `akerflux skill show subagents`. Child chats can use another enabled connector and model. The sidebar nests their read-only transcripts under the parent. A finished child turn wakes its parent with a host notice prompt (`subagents wait` blocks in-turn instead). Each parent has a host-enforced limit of 10 child chats by default; Settings → General → Subagents sets it (1–50). Stopping a parent cancels only its turn; children keep running and updates wait in its paused queue until a send resumes dispatch. The owner can stop one or all direct children with `subagents stop`; the user can stop an individual child in its chat. A user stop notifies the parent to wait for instructions. The parent or user can delete them.
+- **Subagents:** user-created ACP chats receive a host-scoped grant for their own children, subject to the chat’s permissions. Agents learn the workflow with `akerflux skill show subagents`. Child chats can use another enabled connector and model. The sidebar nests their read-only transcripts under the parent. A finished child turn wakes its parent with a host notice prompt (`subagents wait` blocks in-turn instead). Each parent has a host-enforced limit of 10 child chats by default; Settings → General → Subagents sets it (1–50). Stopping a parent cancels only its turn; children keep running and updates wait in its paused queue until a send resumes dispatch. The owner can stop one or all direct children with `subagents stop`; the user can stop an individual child in its chat. A user stop notifies the parent to wait for instructions. The parent or user can delete them.
 - **MCP:** `akerflux mcp serve` exposes a policy-scoped stdio MCP tool and resource set to ACP agents without inheriting terminal grants.
 - **Layout:** the threads list and right panel are resizable. The right panel can be hidden.
 - **Persistence:** the app remembers UI state between runs: panel sizes and visibility, all settings, agent configs.
@@ -89,26 +91,26 @@ The same operations are available as `akerflux agents catalog`,
 - **Claude Code:** never launched in this environment; only the ACP fixture
   contract is covered.
 
-## Agent terminal permissions and skill
+## Chat permissions, presets and the agent skill
 
-Agent terminal access is the intersection of the caller's scoped grant and the
-profile terminal policy. The policy is a ceiling edited in Settings; it never
-promotes an owner-only operation. The same operations are available to scripts
-and operators:
+Open Permissions from a chat's Actions menu. Chat rules apply to the CLI and
+MCP using the same chat identity. A matching approval is reused for its target.
+An independent local agent can call agent operations in its profile. Grant
+issuance, approval decisions and plugin lifecycle require explicit owner access.
+Existing standalone tokens issued with `grant issue` retain their configured
+operation allowlist.
 
-```sh
-akerflux --owner --json terminal policy
-akerflux --owner --json terminal set threads queue workspace
-akerflux --owner --json terminal set threads.list
-akerflux --owner --json terminal set --all
-akerflux --owner --json terminal set
-```
+The preset selector manages rules for all permission groups. Presets are shared
+by the profile's chats. Applying one copies its rules to that chat. Import adds
+new names to the shared list. Export writes the entire list as one JSON file.
 
-`terminal set` replaces the policy with the listed groups or exact actions.
-Groups expand to explicit actions, so a child can be removed or restored without
-changing unrelated groups. Owner-only grants, approvals and plugin lifecycle
-remain unavailable to agents. Changes are saved in the profile and take effect
-for already-running callers.
+New default profiles use `~/.akerflux` on Linux and macOS and
+`%USERPROFILE%\.akerflux` on Windows. The desktop and CLI honor
+`AKERFLUX_PROFILE`. Existing profiles retain their location. Settings → General
+opens the `config/` folder, where `settings.json` and
+`permission-presets.json` can be synced independently. Chat state and
+credentials stay outside that folder. Synchronized files load when the
+profile starts. Terminal host access currently uses Unix sockets.
 
 Install the skill into a project so OpenCode or Codex can discover it:
 
@@ -119,7 +121,10 @@ akerflux skill install /path/to/project
 The tested path is `/path/to/project/.agents/skills/akerflux/SKILL.md`. Both
 OpenCode and Codex scan project `.agents/skills` directories. Re-run with
 `--force` to refresh an existing copy; `akerflux skill show` prints the bundled
-content.
+content and `akerflux skill show subagents` prints the subagent workflow offline.
+`akerflux skill show NAME` expands an enabled profile skill through the host.
+Profile skills are managed with `akerflux skills list|show|add|edit|enable|disable|delete`
+or in Settings → Skills.
 
 Live smoke tests are opt-in and must select one flow, because each test asserts
 that its own agent is enabled. For example:

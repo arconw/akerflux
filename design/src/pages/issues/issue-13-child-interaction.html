@@ -5,10 +5,10 @@
   <h2>What changes</h2>
   <table class="table">
     <tr><th>Element</th><th>Now</th><th>Proposed</th><th>Source</th></tr>
-    <tr><td>Composer in a child chat</td><td>Hidden unless a permission is pending</td><td>Shown for every child. Send resumes a stopped child and queues while it runs.</td><td class="source">ui/chat.slint:852</td></tr>
+    <tr><td>Composer in a child chat</td><td>Hidden unless a permission is pending</td><td>Shown for every child. After Stop, the user’s confirmed message runs before the held queue resumes. During an ordinary running turn it joins the queue.</td><td class="source">ui/chat.slint; src/domain/thread.rs</td></tr>
     <tr><td>Send confirmation</td><td>—</td><td>Shown before every user message to a child. Cancel sends nothing.</td><td class="source">issue #13</td></tr>
     <tr><td>Session options in a child</td><td>Hidden with the composer</td><td>Model, Effort and Mode dropdowns, as in a normal chat, showing the child’s current values.</td><td class="source">ui/chat.slint:1321</td></tr>
-    <tr><td>Option change</td><td>—</td><td>One orchestrator update per change, with the old and new value. Coalesced while the orchestrator is busy.</td><td class="source">issue #13</td></tr>
+    <tr><td>Option change</td><td>—</td><td>One orchestrator update per applied user change, with the confirmed old and new value. An edit that fails does not appear in the update. Updates coalesce while the orchestrator is busy.</td><td class="source">issue #13</td></tr>
     <tr><td>Turn started by the user</td><td>—</td><td>The usual subagent update after the turn, with a clause that the user started it.</td><td class="source">src/app/controller/updates.rs:1108</td></tr>
     <tr><td>Orchestrator notice</td><td>Subagent updates appear as queued host prompts</td><td>A notice line in the orchestrator transcript for each update, drawn in the existing notice style.</td><td class="source">ui/theme.slint:3 (ItemKind.notice)</td></tr>
     <tr><td>Agent access</td><td><code>subagents.send</code>, <code>session.configure</code> exist for the orchestrator</td><td>User actions do not use the orchestrator’s grant. Agent-side access follows #19.</td><td class="source">src/api/catalog.rs</td></tr>

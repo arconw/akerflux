@@ -2,9 +2,10 @@
 
 use super::approvals::{
     ApprovalAttempt, ApprovalError, ApprovalGrantStatus, ApprovalStatus, ApprovalStore,
-    SessionApprovalBinding, SessionApprovalMetadata,
+    LiveSessionState, NATIVE_PERMISSION_CAPABILITY, SessionApprovalBinding,
+    SessionApprovalMetadata, live_session_capability,
 };
-use super::catalog::{self, OperationSpec};
+use super::catalog::{self, OperationSpec, in_scope_auto_allowed};
 use super::error::ApiError;
 use super::grants::{GrantStore, ParentGrants, random_token, set_owner_token, unix_now};
 use super::profile::Profile;
@@ -15,9 +16,12 @@ use crate::app::{
 };
 use crate::domain::{QueueEntryId, Thread, ThreadId, TurnId};
 use crate::extensions::ContributionKind;
+use crate::skills::{SkillError, normalize_skill_name};
+use crate::scripts::{ScriptError, ScriptScope, ScriptStore, ScriptUpdate, ScopedScript};
+use crate::store::{PermissionRule, PermissionRules};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -27,7 +31,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+mod local_caller;
 
 const MAX_CONNECTIONS: usize = 64;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -37,8 +43,59 @@ const MAX_EVENT_QUEUE_BYTES: usize = 512 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * crate::git_diff::MAX_DIFF_BYTES;
 const EVENT_RETENTION: usize = 256;
 const MAX_SCOPES: usize = 64;
+const PEER_SEND_LIMIT: usize = 5;
+const PEER_SEND_WINDOW: Duration = Duration::from_millis(60_000);
 
+#[derive(Default)]
+struct PeerSendAdmissions {
+    by_pair: HashMap<(ThreadId, ThreadId), VecDeque<Instant>>,
+}
+
+impl PeerSendAdmissions {
+    fn retry_after_ms(&mut self, pair: (ThreadId, ThreadId), now: Instant) -> Option<u64> {
+        self.prune(now);
+        let oldest = self
+            .by_pair
+            .get(&pair)
+            .filter(|admissions| admissions.len() >= PEER_SEND_LIMIT)?
+            .front()?;
+        let remaining = PEER_SEND_WINDOW.saturating_sub(now.saturating_duration_since(*oldest));
+        let nanos = remaining.as_nanos();
+        Some(
+            nanos
+                .saturating_add(999_999)
+                .checked_div(1_000_000)
+                .unwrap_or_default()
+                .try_into()
+                .unwrap_or(u64::MAX),
+        )
+    }
+
+    fn record(&mut self, pair: (ThreadId, ThreadId), now: Instant) {
+        self.by_pair.entry(pair).or_default().push_back(now);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.by_pair.retain(|_, admissions| {
+            while admissions
+                .front()
+                .is_some_and(|time| now.saturating_duration_since(*time) >= PEER_SEND_WINDOW)
+            {
+                admissions.pop_front();
+            }
+            !admissions.is_empty()
+        });
+    }
+}
+
+mod approvals_ui;
+mod import_batch_reply;
 mod subagents;
+mod turn_subscriptions;
+use import_batch_reply::ImportBatchReply;
+
+#[cfg(test)]
+mod import_batch_tests;
 
 #[derive(Debug)]
 pub enum HostStartError {
@@ -76,6 +133,7 @@ pub enum Caller {
         grant: String,
         agent: Option<String>,
     },
+    Local,
     Parent {
         thread: ThreadId,
         grant: String,
@@ -86,6 +144,10 @@ impl Caller {
     #[must_use]
     pub fn is_owner(&self) -> bool {
         matches!(self, Self::Owner { .. })
+    }
+
+    fn profile_access(&self) -> bool {
+        matches!(self, Self::Owner { .. } | Self::Local)
     }
 }
 
@@ -127,6 +189,7 @@ struct Peer {
     write: Vec<u8>,
     events: Vec<u8>,
     caller: Option<Caller>,
+    import_batch: Option<ImportBatchReply>,
     subscriptions: BTreeSet<String>,
     parent_scoped_events: bool,
     parent_manual_events: bool,
@@ -144,6 +207,7 @@ impl Peer {
             write: Vec::new(),
             events: Vec::new(),
             caller: None,
+            import_batch: None,
             subscriptions: BTreeSet::new(),
             parent_scoped_events: false,
             parent_manual_events: false,
@@ -225,6 +289,7 @@ struct Fingerprints {
     threads: BTreeMap<u64, ThreadFingerprint>,
     selection: Option<u64>,
     agents: String,
+    skills: String,
     preferences: String,
     import: String,
     chat_imports: BTreeMap<String, String>,
@@ -269,7 +334,7 @@ impl Fingerprints {
                             "completed_turns": thread.completed_turns,
                             "branch": thread.branch,
                             "handoff": thread.handoff,
-                            "queue": queue_json(&thread.queue),
+                            "queue": queue_json(thread),
                             "status": thread.status,
                             "active_turn": thread.active_turn(),
                             "pending_send_now": thread.pending_send_now,
@@ -331,6 +396,7 @@ impl Fingerprints {
                 serde_json::to_string(controller.agent_settings()).unwrap_or_default(),
                 serde_json::to_string(&controller.managed_statuses()).unwrap_or_default()
             ),
+            skills: serde_json::to_string(controller.skills()).unwrap_or_default(),
             preferences: serde_json::to_string(&preferences_json(controller)).unwrap_or_default(),
             import: import_json(controller.import_state()).to_string(),
             chat_imports: controller
@@ -369,6 +435,9 @@ impl Fingerprints {
         }
         if self.agents != next.agents {
             scopes.push("agents".to_owned());
+        }
+        if self.skills != next.skills {
+            scopes.push("skills".to_owned());
         }
         if self.preferences != next.preferences {
             scopes.push("preferences".to_owned());
@@ -448,6 +517,8 @@ pub struct ApiServer {
     owner_token: String,
     grants: GrantStore,
     approvals: ApprovalStore,
+    peer_send_admissions: PeerSendAdmissions,
+    turn_subscriptions: BTreeMap<(ThreadId, ThreadId), turn_subscriptions::TurnSubscription>,
     parent_grants: ParentGrants,
     peers: Vec<Peer>,
     next_peer_id: u64,
@@ -531,6 +602,8 @@ impl ApiServer {
             owner_token,
             grants,
             approvals,
+            peer_send_admissions: PeerSendAdmissions::default(),
+            turn_subscriptions: BTreeMap::new(),
             parent_grants: ParentGrants::default(),
             peers: Vec::new(),
             next_peer_id: 1,
@@ -540,6 +613,7 @@ impl ApiServer {
                 threads: BTreeMap::new(),
                 selection: None,
                 agents: String::new(),
+                skills: String::new(),
                 preferences: String::new(),
                 import: String::new(),
                 chat_imports: BTreeMap::new(),
@@ -591,6 +665,7 @@ impl ApiServer {
                     .then(|| (None, format!("terminal:{}", grant.id)))
             }
             Caller::Owner { .. } => None,
+            Caller::Local => Some((None, "terminal:local".into())),
         }
     }
 
@@ -640,6 +715,9 @@ impl ApiServer {
             scope.to_owned(),
             reason,
         )?;
+        self.approvals
+            .ensure_settled(&attempt)
+            .map_err(approval_api_error)?;
         if self.approvals.allows(&attempt) {
             return Ok(());
         }
@@ -656,8 +734,9 @@ impl ApiServer {
             (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Invalidated)) => {
                 Err(ApiError::permission_request_pending(&request.id))
             }
-            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active)) => Ok(()),
-            (ApprovalStatus::Approved, None) => Err(ApiError::permission_denied()),
+            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active) | None) => {
+                Err(ApiError::permission_denied())
+            }
         }
     }
 
@@ -666,12 +745,37 @@ impl ApiServer {
         caller: &Caller,
         spec: &OperationSpec,
         params: &Params,
+        prepared: &Prepared,
     ) -> Result<ApprovalAttempt, ApiError> {
         let capability = catalog::requestable_capability(spec.id)
             .ok_or_else(|| ApiError::permission_denied_by_rule("approval capability", spec.id))?;
+        if spec.group == "scripts" {
+            let (target, scope, reason) = self.script_approval_binding(spec, params)?;
+            return self.approval_attempt(caller, capability.to_owned(), target, scope, reason);
+        }
         let owning_thread = self
             .approval_identity(caller)
             .and_then(|(thread, _)| thread);
+
+        if spec.group == "skills" {
+            let (target, reason) = if spec.id == "skills.list" {
+                ("profile".to_owned(), "List profile skills.".to_owned())
+            } else {
+                let name = params.required_str("name")?;
+                let normalized = normalize_skill_name(name).map_err(ApiError::invalid_params)?;
+                (
+                    normalized.clone(),
+                    format!("Access {} on {} in the profile.", spec.id, normalized),
+                )
+            };
+            return self.approval_attempt(
+                caller,
+                capability.to_owned(),
+                target,
+                "profile".to_owned(),
+                reason,
+            );
+        }
 
         let (target, scope) = if capability == "sessions.resolve" {
             let agent = parse_agent(params.required_str("agent")?)?;
@@ -684,17 +788,14 @@ impl ApiServer {
                 format!("{}:{session_id}", agent.as_str()),
                 lexical_workspace_scope(&workspace)?,
             )
-        } else if matches!(capability, "threads.create" | "workspace.set") {
-            let workspace = canonical_workspace_param(params.required_str("workspace")?)?;
-            if !workspace.is_dir() {
-                return Err(ApiError::invalid_params(
-                    "workspace must be an existing directory",
-                ));
-            }
-            (
-                owning_thread.map_or_else(|| "profile".to_owned(), |id| id.get().to_string()),
-                workspace_scope(&workspace)?,
-            )
+        } else if let Some(destination) = prepared.destination() {
+            let target = if capability == "workspace.set" {
+                // The moved thread is the binding target for every caller.
+                thread_id(params)?.get().to_string()
+            } else {
+                owning_thread.map_or_else(|| "profile".to_owned(), |id| id.get().to_string())
+            };
+            (target, destination.scope.clone())
         } else if let Some(contribution) = params.get("contribution").and_then(Value::as_str) {
             (
                 format!(
@@ -718,8 +819,6 @@ impl ApiServer {
             (view.to_owned(), "view".to_owned())
         } else if let Some(source) = params.get("source").and_then(Value::as_str) {
             (source.to_owned(), "plugin".to_owned())
-        } else if let Some(request) = params.get("request_id").and_then(Value::as_str) {
-            (request.to_owned(), "profile".to_owned())
         } else {
             ("profile".to_owned(), "profile".to_owned())
         };
@@ -728,14 +827,102 @@ impl ApiServer {
         self.approval_attempt(caller, capability.to_owned(), target, scope, reason)
     }
 
+    fn script_approval_binding(
+        &self,
+        spec: &OperationSpec,
+        params: &Params,
+    ) -> Result<(String, String, String), ApiError> {
+        let store = ScriptStore::new(self.profile.dir());
+        match spec.id {
+            "scripts.list" => {
+                let folder = params
+                    .optional_str("folder")?
+                    .map(canonical_workspace_param)
+                    .transpose()?;
+                let scope = match &folder {
+                    Some(folder) => workspace_scope(folder)?,
+                    None => "profile".to_owned(),
+                };
+                Ok((
+                    "scripts".to_owned(),
+                    scope,
+                    "List scripts in the requested scope.".to_owned(),
+                ))
+            }
+            "scripts.add" => {
+                let name = script_name_param(params)?;
+                let scope = script_scope_required(params)?;
+                let target = script_target_id(&scope, &name);
+                let scope_key = script_scope_key(&scope)?;
+                Ok((target, scope_key, format!("Add script “{name}”.")))
+            }
+            "scripts.edit" => {
+                let name = script_name_param(params)?;
+                let source = resolve_script_binding(&store, params, &name, false)?;
+                let new_name = params
+                    .optional_str("new_name")?
+                    .map(script_name_param_value)
+                    .transpose()?;
+                let destination = script_edit_destination(params, &source)?;
+                let destination_name = new_name.unwrap_or_else(|| source.script.name.clone());
+                let target = match destination.as_ref() {
+                    Some(destination) => format!(
+                        "script:move:{}",
+                        json!([
+                            script_target_id(&source.scope, &source.script.name),
+                            script_target_id(destination, &destination_name)
+                        ])
+                    ),
+                    None => script_target_id(&source.scope, &source.script.name),
+                };
+                let scope = script_edit_scope_key(&source.scope, destination.as_ref())?;
+                Ok((
+                    target,
+                    scope,
+                    format!("Edit script “{}”.", source.script.name),
+                ))
+            }
+            "scripts.remove" => {
+                let name = script_name_param(params)?;
+                let target_script = resolve_script_binding(&store, params, &name, false)?;
+                Ok((
+                    script_target_id(&target_script.scope, &target_script.script.name),
+                    script_scope_key(&target_script.scope)?,
+                    format!("Remove script “{}”.", target_script.script.name),
+                ))
+            }
+            "scripts.run" => {
+                let name = script_name_param(params)?;
+                let target_script = resolve_script_binding(&store, params, &name, true)?;
+                let workspace = script_run_workspace(params, &target_script)?;
+                let target = script_target_id(&target_script.scope, &target_script.script.name);
+                let scope = workspace_scope(&workspace)?;
+                Ok((
+                    target,
+                    scope,
+                    format!(
+                        "Run script “{}” in {}.",
+                        target_script.script.name,
+                        workspace.display()
+                    ),
+                ))
+            }
+            _ => Err(ApiError::permission_denied()),
+        }
+    }
+
     fn require_operation_authority(
         &self,
         caller: &Caller,
         spec: &OperationSpec,
         params: &Params,
+        prepared: &Prepared,
         controller: &mut Controller,
     ) -> Result<(), ApiError> {
         if caller.is_owner() {
+            return Ok(());
+        }
+        if matches!(caller, Caller::Local) {
             return Ok(());
         }
         if matches!(
@@ -747,30 +934,46 @@ impl ApiServer {
         if spec.id == "events.unsubscribe" {
             return Ok(());
         }
-        let attempt = self.operation_approval_attempt(caller, spec, params)?;
-        if self.approvals.allows(&attempt) {
+        let attempt = self.operation_approval_attempt(caller, spec, params, prepared)?;
+        self.approvals
+            .ensure_settled(&attempt)
+            .map_err(approval_api_error)?;
+        let session = self.live_session_state(controller, &attempt);
+        if self.approvals.allows_with_session(&attempt, &session) {
             return if spec.owner_only {
                 Err(owner_action_required(spec.id))
             } else {
                 Ok(())
             };
         }
+        if self.inconsistent_approval(&attempt) {
+            return Err(ApiError::permission_denied());
+        }
 
-        let policy_allows = self.grants.policy_allows(spec.id);
-        let policy_explicitly_allows = self.grants.policy_explicitly_allows(spec.id);
+        // An independent create always needs its exact destination, so no
+        // standing terminal or profile allowance applies to it. An unbound
+        // terminal credential never supplies standing for a live session.
+        let live = live_session_capability(&attempt.capability);
+        let standing_allowed = attempt.capability != "threads.create"
+            && !(live && matches!(caller, Caller::Agent { .. }))
+            && (spec.group != "scripts" || script_workspace_in_scope(caller, params, &attempt, controller));
+        let ask = attempt.owning_thread.is_some_and(|thread| self.chat_requires_approval(thread, spec.id));
         let individually_allowed = match caller {
             Caller::Parent { thread, grant } => {
                 self.parent_manual_allows(*thread, grant, spec)
                     || matches!(spec.id, "threads.list" | "sessions.list" | "sessions.state")
+                    || matches!(spec.id, "system.version" | "catalog.list" | "host.status")
                     || subagents::parent_operation(spec)
             }
             Caller::Agent { grant, .. } => self.grants.get(grant).is_some_and(|grant| {
-                grant.allows(spec.id, spec.group, spec.owner_only, unix_now())
+                // Older standalone grants can also have an operator-maintained
+                // terminal allowlist. Chat and local identities use their own rules.
+                self.grants.policy_allows(spec.id)
+                    && grant.allows(spec.id, spec.group, spec.owner_only, unix_now())
             }),
-            Caller::Owner { .. } => true,
+            Caller::Owner { .. } | Caller::Local => true,
         };
-        if !spec.owner_only && (policy_explicitly_allows || (policy_allows && individually_allowed))
-        {
+        if standing_allowed && !spec.owner_only && !ask && individually_allowed {
             return Ok(());
         }
 
@@ -791,15 +994,12 @@ impl ApiServer {
                         request.grant_id.as_deref().unwrap_or(""),
                     ));
                 }
-                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Invalidated))
-                | (ApprovalStatus::Approved, None) => {}
+                // The verified exact pair was checked above, so an active
+                // record that still reaches this point is not authority.
                 (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active)) => {
-                    return if spec.owner_only {
-                        Err(owner_action_required(spec.id))
-                    } else {
-                        Ok(())
-                    };
+                    return Err(ApiError::permission_denied());
                 }
+                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Invalidated) | None) => {}
             }
         }
 
@@ -816,15 +1016,11 @@ impl ApiServer {
             (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Revoked)) => Err(
                 ApiError::grant_revoked(&request.id, request.grant_id.as_deref().unwrap_or("")),
             ),
-            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Invalidated) | None) => {
+            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Invalidated)) => {
                 Err(ApiError::permission_request_pending(&request.id))
             }
-            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active)) => {
-                if spec.owner_only {
-                    Err(owner_action_required(spec.id))
-                } else {
-                    Ok(())
-                }
+            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active) | None) => {
+                Err(ApiError::permission_denied())
             }
         }
     }
@@ -952,7 +1148,7 @@ impl ApiServer {
         target: ThreadId,
     ) -> bool {
         match caller {
-            Caller::Owner { .. } => true,
+            Caller::Owner { .. } | Caller::Local => true,
             Caller::Parent { thread, .. } => self.chat_target_in_scope(controller, *thread, target),
             // Terminal grants have no chat binding and therefore carry no
             // workspace authority for discovery.
@@ -966,7 +1162,7 @@ impl ApiServer {
         controller: &Controller,
         scopes: &[String],
     ) -> Vec<String> {
-        if caller.is_owner() {
+        if caller.profile_access() {
             return scopes
                 .iter()
                 .filter(|scope| !scope.starts_with("import:chat:"))
@@ -979,7 +1175,7 @@ impl ApiServer {
                 credential: grant.clone(),
             })),
             Caller::Agent { .. } => None,
-            Caller::Owner { .. } => unreachable!(),
+            Caller::Owner { .. } | Caller::Local => unreachable!(),
         };
         let visible_thread_scope = scopes.iter().any(|scope| {
             scope
@@ -1022,7 +1218,7 @@ impl ApiServer {
         session: &crate::app::ImportSession,
     ) -> bool {
         match caller {
-            Caller::Owner { .. } => true,
+            Caller::Owner { .. } | Caller::Local => true,
             Caller::Parent { thread, .. } => {
                 self.session_visible_to_parent(controller, *thread, session)
             }
@@ -1043,6 +1239,7 @@ impl ApiServer {
             .collect()
     }
 
+    /// `workspace` must be the canonical destination prepared for this dispatch.
     fn workspace_path_in_scope(
         &self,
         controller: &Controller,
@@ -1057,9 +1254,6 @@ impl ApiServer {
             return false;
         };
         let Some(caller_workspace) = canonical_workspace(&caller.workspace) else {
-            return false;
-        };
-        let Some(workspace) = canonical_workspace(workspace) else {
             return false;
         };
         (workspace != caller_workspace && workspace.starts_with(&caller_workspace))
@@ -1119,7 +1313,7 @@ impl ApiServer {
         workspace: &str,
         controller: &mut Controller,
     ) -> Result<Option<ImportSession>, ApiError> {
-        if caller.is_owner() {
+        if caller.profile_access() {
             return Ok(None);
         }
         let workspace = lexical_absolute_workspace(workspace)?;
@@ -1132,9 +1326,13 @@ impl ApiServer {
         );
         let attempt =
             self.approval_attempt(caller, "sessions.resolve".to_owned(), target, scope, reason)?;
+        self.approvals
+            .ensure_settled(&attempt)
+            .map_err(approval_api_error)?;
         if let Some(request) = self.approvals.request_for_binding(&attempt)
             && request.status == ApprovalStatus::Approved
             && request.grant_status == Some(ApprovalGrantStatus::Active)
+            && self.approvals.approved_record_is_consistent(&request)
         {
             match self.approvals.session_binding(&request.id) {
                 Some(SessionApprovalBinding::Unavailable) => {
@@ -1260,7 +1458,7 @@ impl ApiServer {
                     })
             }
             Caller::Agent { .. } => false,
-            Caller::Owner { .. } => true,
+            Caller::Owner { .. } | Caller::Local => true,
         };
         self.require_scoped_chat_authority(
             caller,
@@ -1273,6 +1471,76 @@ impl ApiServer {
             controller,
         )?;
         Ok(None)
+    }
+
+    /// Read-only evaluation of a chat-authority attempt: an exact active grant
+    /// or standing in-scope policy. It never creates, reuses or reopens a
+    /// request. An inconsistent record fails closed with `permission_denied`.
+    fn chat_authority_covered(
+        &self,
+        attempt: &ApprovalAttempt,
+        operation: &str,
+        in_scope: bool,
+        controller: &Controller,
+    ) -> Result<bool, ApiError> {
+        let session = self.live_session_state(controller, attempt);
+        if self.approvals.allows_with_session(attempt, &session) {
+            return Ok(true);
+        }
+        if self.inconsistent_approval(attempt) {
+            return Err(ApiError::permission_denied());
+        }
+        // Independent standing authority satisfies the gate before any recorded
+        // pending, denied or revoked outcome, and leaves that record unchanged.
+        let ask = attempt.owning_thread.is_some_and(|thread| self.chat_requires_approval(thread, operation));
+        let own_diff = operation == "diff.get" && attempt.owning_thread.is_some_and(|thread| {
+            attempt.target.parse::<u64>() == Ok(thread.get())
+        });
+        Ok(in_scope && !ask && (own_diff || in_scope_auto_allowed(operation)))
+    }
+
+    /// Running subchats a bulk Stop may touch: covered by standing workspace
+    /// policy or an exact active grant. Everything else is skipped without a
+    /// request, so a bulk call reveals nothing about uncovered chats.
+    fn bulk_stop_targets(
+        &self,
+        caller: &Caller,
+        caller_thread: ThreadId,
+        controller: &Controller,
+    ) -> Vec<ThreadId> {
+        let Some(capability) = catalog::chat_authority_capability("subagents.stop") else {
+            return Vec::new();
+        };
+        controller
+            .threads()
+            .iter()
+            .filter(|thread| {
+                thread.status == crate::domain::ThreadStatus::Running
+                    && thread.subagent.is_some()
+                    && thread.id != caller_thread
+            })
+            .filter(|thread| {
+                let Ok(attempt) = self.approval_attempt(
+                    caller,
+                    capability.to_owned(),
+                    thread.id.get().to_string(),
+                    "thread".to_owned(),
+                    format!(
+                        "Access subagents.stop on thread {} with scope thread.",
+                        thread.id.get()
+                    ),
+                ) else {
+                    return false;
+                };
+                if self.approvals.ensure_settled(&attempt).is_err() {
+                    return false;
+                }
+                let in_scope = self.caller_can_see_thread(caller, controller, thread.id);
+                self.chat_authority_covered(&attempt, "subagents.stop", in_scope, controller)
+                    .unwrap_or(false)
+            })
+            .map(|thread| thread.id)
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1294,31 +1562,13 @@ impl ApiServer {
             scope.to_owned(),
             reason.clone(),
         )?;
-        if self.approvals.allows(&attempt) {
+        self.approvals
+            .ensure_settled(&attempt)
+            .map_err(approval_api_error)?;
+        if self.chat_authority_covered(&attempt, operation, in_scope, controller)? {
             return Ok(());
         }
-        let request = self.approvals.request_for_binding(&attempt);
-        if let Some(request) = &request {
-            match (request.status, request.grant_status) {
-                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Revoked)) => {
-                    return Err(ApiError::grant_revoked(
-                        &request.id,
-                        request.grant_id.as_deref().unwrap_or(""),
-                    ));
-                }
-                (ApprovalStatus::Approved, None) => return Err(ApiError::permission_denied()),
-                _ => {}
-            }
-        }
-
-        // Check the configured profile allowlist before considering an
-        // in-scope automatic path. An exact approval above remains authoritative.
-        let policy_allows = self.grants.policy_allows(operation);
-        let auto_allowed = in_scope_auto_allowed(operation);
-        if in_scope && policy_allows && auto_allowed {
-            return Ok(());
-        }
-        if let Some(request) = request {
+        if let Some(request) = self.approvals.request_for_binding(&attempt) {
             match (request.status, request.grant_status) {
                 (ApprovalStatus::Pending, _) => {
                     if capability == "sessions.resolve" {
@@ -1335,11 +1585,10 @@ impl ApiServer {
                         request.grant_id.as_deref().unwrap_or(""),
                     ));
                 }
-                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Invalidated)) => {}
-                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active)) => return Ok(()),
-                (ApprovalStatus::Approved, None) => return Err(ApiError::permission_denied()),
+                _ => {}
             }
         }
+
         let (request, _) = self
             .approvals
             .request(attempt)
@@ -1356,9 +1605,173 @@ impl ApiServer {
             (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Invalidated)) => {
                 Err(ApiError::permission_request_pending(&request.id))
             }
-            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active)) => Ok(()),
-            (ApprovalStatus::Approved, None) => Err(ApiError::permission_denied()),
+            (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active) | None) => {
+                Err(ApiError::permission_denied())
+            }
         }
+    }
+
+    fn require_peer_send_authority(
+        &self,
+        caller: &Caller,
+        target: ThreadId,
+        operation: &str,
+        controller: &mut Controller,
+    ) -> Result<(), ApiError> {
+        let Caller::Parent { thread: sender, .. } = caller else {
+            return Err(ApiError::invalid_state(
+                "peer send requires a caller bound to a chat",
+            ));
+        };
+        let attempt = self.approval_attempt(
+            caller,
+            "threads.send".to_owned(),
+            target.get().to_string(),
+            "thread".to_owned(),
+            format!("Send a message to thread {}.", target.get()),
+        )?;
+        self.approvals
+            .ensure_settled(&attempt)
+            .map_err(approval_api_error)?;
+        if self.approvals.allows(&attempt) {
+            return Ok(());
+        }
+        // A settled exact binding is final, so it is checked before the
+        // automatic path can admit the send.
+        let request = self.approvals.request_for_binding(&attempt);
+        if let Some(request) = &request {
+            match (request.status, request.grant_status) {
+                (ApprovalStatus::Denied, _) => {
+                    return Err(ApiError::permission_request_denied(&request.id));
+                }
+                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Revoked)) => {
+                    return Err(ApiError::grant_revoked(
+                        &request.id,
+                        request.grant_id.as_deref().unwrap_or(""),
+                    ));
+                }
+                (ApprovalStatus::Approved, None) => return Err(ApiError::permission_denied()),
+                _ => {}
+            }
+        }
+
+        let in_scope = self.caller_can_see_thread(caller, controller, target);
+        let connector = controller
+            .thread(*sender)
+            .map(|thread| thread.agent)
+            .ok_or_else(|| ApiError::invalid_state("the sender chat is unavailable"))?;
+        let policy = controller
+            .agent_setting(connector)
+            .map_or(crate::store::PeerSendPolicy::Default, |setting| {
+                setting.peer_send
+            });
+        let auto_allowed = policy == crate::store::PeerSendPolicy::Default
+            && in_scope
+            && !self.chat_requires_approval(*sender, operation)
+            && in_scope_auto_allowed("threads.send");
+        if auto_allowed {
+            return Ok(());
+        }
+
+        if let Some(request) = &request {
+            match (request.status, request.grant_status) {
+                (ApprovalStatus::Pending, _) => {
+                    return Err(ApiError::permission_request_pending(&request.id));
+                }
+                // Reached only when the verified pair does not cover this
+                // binding, so an active record is not authority here.
+                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Active)) => {
+                    return Err(ApiError::permission_denied());
+                }
+                _ => {}
+            }
+        }
+
+        if policy == crate::store::PeerSendPolicy::Deny {
+            let rule = format!("peer_send:{}", connector.as_str());
+            return Err(ApiError::permission_denied_by_rule(&rule, "threads.send"));
+        }
+
+        let may_auto = policy == crate::store::PeerSendPolicy::Default && in_scope;
+        self.require_scoped_chat_authority(
+            caller,
+            operation,
+            "threads.send",
+            target.get().to_string(),
+            "thread",
+            attempt.reason,
+            may_auto,
+            controller,
+        )
+    }
+
+    fn peer_send(
+        &mut self,
+        sender: ThreadId,
+        recipient: ThreadId,
+        text: &str,
+        controller: &mut Controller,
+    ) -> Result<Value, ApiError> {
+        if text.trim().is_empty() {
+            return Err(ApiError::invalid_params("text must not be empty"));
+        }
+        let target = controller
+            .thread(recipient)
+            .ok_or_else(|| ApiError::not_found("thread does not exist"))?;
+        if target.status == crate::domain::ThreadStatus::Cancelling
+            || (target.status == crate::domain::ThreadStatus::Idle && target.dispatch_paused)
+        {
+            controller.record_peer_notice(sender, recipient, "stopped", None, true);
+            return Err(ApiError::peer_stopped());
+        }
+
+        let (previous_hops, mut chain) = controller
+            .peer_lineage(sender)
+            .unwrap_or_else(|| (0, vec![sender]));
+        let next_hops = previous_hops.saturating_add(1);
+        if sender == recipient || next_hops > 4 {
+            controller.record_peer_notice(sender, recipient, "loop", None, true);
+            return Err(ApiError::peer_loop());
+        }
+        if chain.last().copied() != Some(sender) {
+            chain.push(sender);
+        }
+        chain.push(recipient);
+
+        let now = Instant::now();
+        let pair = (sender, recipient);
+        if let Some(retry_after_ms) = self.peer_send_admissions.retry_after_ms(pair, now) {
+            controller.record_peer_notice(
+                sender,
+                recipient,
+                "rate_limited",
+                Some(retry_after_ms),
+                true,
+            );
+            return Err(ApiError::peer_rate_limited(retry_after_ms));
+        }
+
+        let peer_message_id = format!(
+            "peer_{}",
+            random_token(16, "peer message").map_err(ApiError::internal)?
+        );
+        let result = controller
+            .send_peer_checked(
+                sender,
+                recipient,
+                text.to_owned(),
+                peer_message_id,
+                next_hops,
+                chain,
+            )
+            .map_err(send_rejection_error)?;
+        self.peer_send_admissions.record(pair, now);
+        Ok(json!({
+            "status": result.status,
+            "queue_entry": result.queue_entry.map(|id| id.get()),
+            "peer_message_id": result.peer_message_id,
+            "thread": { "id": recipient.get() }
+        }))
     }
 
     fn chat_target_authorized(
@@ -1371,8 +1784,11 @@ impl ApiServer {
         if !self.caller_can_see_thread(caller, controller, target) {
             return false;
         }
-        if caller.is_owner() {
+        if caller.profile_access() {
             return true;
+        }
+        if matches!(caller, Caller::Parent { thread, .. } if self.grants.chat_blocks(*thread, capability)) {
+            return false;
         }
         let attempt = self.approval_attempt(
             caller,
@@ -1387,63 +1803,139 @@ impl ApiServer {
         if self.approvals.allows(&attempt) {
             return true;
         }
-        let policy_allows = self.grants.policy_allows("events.subscribe");
-        policy_allows && in_scope_auto_allowed("events.subscribe")
+        !matches!(caller, Caller::Parent { thread, .. } if self.chat_requires_approval(*thread, "events.subscribe"))
+            && in_scope_auto_allowed("events.subscribe")
     }
 
     fn global_event_authorized(&self, caller: &Caller, manual: bool) -> bool {
+        if caller.profile_access() {
+            return true;
+        }
+        if matches!(caller, Caller::Parent { thread, .. } if self.grants.chat_blocks(*thread, "events.subscribe")) {
+            return false;
+        }
         let Some(spec) = catalog::operation("events.subscribe") else {
             return false;
         };
-        let Ok(attempt) =
-            self.operation_approval_attempt(caller, &spec, &Params { value: json!({}) })
-        else {
+        let Ok(attempt) = self.operation_approval_attempt(
+            caller,
+            &spec,
+            &Params { value: json!({}) },
+            &Prepared::None,
+        ) else {
             return false;
         };
         if self.approvals.allows(&attempt) {
             return true;
         }
         match caller {
-            Caller::Parent { .. } => {
-                self.grants.policy_explicitly_allows("events.subscribe")
-                    || (manual && self.grants.policy_allows("events.subscribe"))
-            }
+            Caller::Parent { thread, .. } => manual && !self.chat_requires_approval(*thread, "events.subscribe"),
             Caller::Agent { grant, .. } => {
-                self.grants.policy_explicitly_allows("events.subscribe")
-                    || self.grants.get(grant).is_some_and(|grant| {
-                        grant.allows("events.subscribe", "events", false, unix_now())
-                            && self.grants.policy_allows("events.subscribe")
-                    })
+                self.grants.get(grant).is_some_and(|grant| {
+                    self.grants.policy_allows("events.subscribe")
+                        && grant.allows("events.subscribe", "events", false, unix_now())
+                })
             }
-            Caller::Owner { .. } => true,
+            Caller::Owner { .. } | Caller::Local => true,
         }
     }
 
+    /// The dependent transcript gate that runs after the action gate. An exact
+    /// `threads.read` approval passes it. A revoked exact read binding stops it
+    /// even when standing read authority would apply. Standing authority is
+    /// limited to an in-scope chat with an explicit profile read allow, or with
+    /// its manual read grant while the profile permits `threads.read`.
     fn require_transcript_access(
         &self,
         caller: &Caller,
         target: ThreadId,
-        spec: &OperationSpec,
+        in_scope: bool,
     ) -> Result<(), ApiError> {
-        let Caller::Parent { thread, grant } = caller else {
-            return Ok(());
-        };
-        let read_spec =
-            catalog::operation("threads.read").ok_or_else(ApiError::method_not_found)?;
-        if !transcript_gated_operation(spec.id) {
+        if caller.profile_access() {
             return Ok(());
         }
-        if self.parent_manual_allows(*thread, grant, &read_spec)
-            || self.grants.policy_explicitly_allows("threads.read")
+        if matches!(caller, Caller::Parent { thread, .. } if self.grants.chat_blocks(*thread, "threads.read")) {
+            return Err(ApiError::permission_denied_by_rule("chat permissions", "threads.read"));
+        }
+        let reason = format!("Read thread {}.", target.get());
+        let attempt = self.approval_attempt(
+            caller,
+            "threads.read".to_owned(),
+            target.get().to_string(),
+            "thread".to_owned(),
+            reason.clone(),
+        )?;
+        self.approvals
+            .ensure_settled(&attempt)
+            .map_err(approval_api_error)?;
+        if self.approvals.allows(&attempt) {
+            return Ok(());
+        }
+        if self.inconsistent_approval(&attempt) {
+            return Err(ApiError::permission_denied());
+        }
+        // Independent standing read authority proceeds past a revoked record,
+        // as the direct evaluator does. The record itself stays unchanged.
+        if in_scope && matches!(caller, Caller::Parent { thread, .. }
+            if !self.chat_requires_approval(*thread, "threads.read")
+                && (*thread == target || self.transcript_standing_allowed(caller)))
         {
             return Ok(());
         }
-        self.require_approval(
-            caller,
-            "threads.read",
-            target,
-            format!("Read thread {}.", target.get()),
-        )
+        if let Some(request) = self.approvals.request_for_binding(&attempt)
+            && matches!(
+                (request.status, request.grant_status),
+                (ApprovalStatus::Approved, Some(ApprovalGrantStatus::Revoked))
+            )
+        {
+            return Err(ApiError::grant_revoked(
+                &request.id,
+                request.grant_id.as_deref().unwrap_or(""),
+            ));
+        }
+        self.require_approval(caller, "threads.read", target, reason)
+    }
+
+    /// An approved record whose grant row, grant state or back-link disagrees
+    /// with it is a historical record. It stays readable and confers no
+    /// authority, so an invocation fails closed instead of requesting again.
+    fn inconsistent_approval(&self, attempt: &ApprovalAttempt) -> bool {
+        self.approvals
+            .request_for_binding(attempt)
+            .is_some_and(|request| !self.approvals.approved_record_is_consistent(&request))
+    }
+
+    /// The chat's current effective session for a live-session attempt. Other
+    /// capabilities never read it.
+    fn live_session_state(
+        &self,
+        controller: &Controller,
+        attempt: &ApprovalAttempt,
+    ) -> LiveSessionState {
+        if !live_session_capability(&attempt.capability) {
+            return LiveSessionState::Absent;
+        }
+        attempt
+            .target
+            .parse::<u64>()
+            .ok()
+            .filter(|id| *id != 0)
+            .map_or(LiveSessionState::Absent, |id| {
+                controller.live_session_state(ThreadId::new(id))
+            })
+    }
+
+    fn transcript_standing_allowed(&self, caller: &Caller) -> bool {
+        let Caller::Parent { thread, grant } = caller else {
+            return false;
+        };
+        if self.grants.policy_explicitly_allows("threads.read") {
+            return true;
+        }
+        let Some(read_spec) = catalog::operation("threads.read") else {
+            return false;
+        };
+        self.parent_manual_allows(*thread, grant, &read_spec)
     }
 
     #[must_use]
@@ -1499,11 +1991,12 @@ impl ApiServer {
         }
     }
 
-    /// The persisted terminal policy and a catalog-shaped view for the
-    /// Settings tree. The UI rebuilds only when this revision changes.
+    /// Compatibility view for explicitly issued standalone terminal grants.
     #[must_use]
     pub fn terminal_policy_json(&self) -> Value {
-        terminal_policy_json(&self.grants.policy_allow())
+        let mut policy = terminal_policy_json(&self.grants.policy_allow());
+        policy["allow_all"] = json!(false);
+        policy
     }
 
     #[must_use]
@@ -1514,6 +2007,56 @@ impl ApiServer {
     #[must_use]
     pub fn terminal_policy_allow(&self) -> Vec<String> {
         self.grants.policy_allow()
+    }
+
+    pub(crate) fn chat_rule(&self, thread: ThreadId, action: &str) -> PermissionRule {
+        self.grants.chat_rule(thread, action)
+    }
+
+    fn chat_requires_approval(&self, thread: ThreadId, operation: &str) -> bool {
+        self.chat_rule(thread, operation) == PermissionRule::Ask
+            || catalog::chat_authority_capability(operation)
+                .is_some_and(|capability| self.chat_rule(thread, capability) == PermissionRule::Ask)
+    }
+
+    pub(crate) fn chat_rules(&self, thread: ThreadId) -> PermissionRules {
+        self.grants.chat_rules(thread)
+    }
+
+    pub(crate) fn chat_action_standing(&self, thread: ThreadId, action: &str) -> bool {
+        !self.chat_requires_approval(thread, action)
+            && catalog::standing_chat_action(action)
+    }
+
+    pub(crate) fn set_chat_rule(
+        &mut self,
+        controller: &mut Controller,
+        thread: ThreadId,
+        action: &str,
+        rule: PermissionRule,
+    ) -> Result<(), String> {
+        if controller.thread(thread).is_none() {
+            return Err("The chat is unavailable.".into());
+        }
+        self.grants.set_chat_rule(thread, action, rule)?;
+        self.terminal_revision = self.terminal_revision.saturating_add(1);
+        self.publish_terminal_change(controller);
+        Ok(())
+    }
+
+    pub(crate) fn apply_chat_rules(
+        &mut self,
+        controller: &mut Controller,
+        thread: ThreadId,
+        rules: &PermissionRules,
+    ) -> Result<(), String> {
+        if controller.thread(thread).is_none() {
+            return Err("The chat is unavailable.".into());
+        }
+        self.grants.replace_chat_rules(thread, rules)?;
+        self.terminal_revision = self.terminal_revision.saturating_add(1);
+        self.publish_terminal_change(controller);
+        Ok(())
     }
 
     pub fn set_terminal_policy(
@@ -1581,10 +2124,11 @@ impl ApiServer {
                     break;
                 }
             }
+            self.finish_import_batch(index, controller);
             index += 1;
         }
         self.flush_all();
-        changed
+        changed | self.deliver_turn_subscriptions(controller)
     }
 
     /// Publishes one scoped change event when the controller revision advanced
@@ -1788,6 +2332,13 @@ impl ApiServer {
             return;
         };
         let params = value.get("params").cloned().unwrap_or(Value::Null);
+        let batch_listing = (method == "sessions.import" && params.get("indexes").is_some())
+            .then(|| params.get("listing_id").and_then(Value::as_str).map(str::to_owned))
+            .flatten();
+        if (batch_listing.is_some() || method == "auth") && self.peers[index].import_batch.is_some() {
+            self.peers[index].queue_error(id, &ApiError::conflict("A session import is in progress."));
+            return;
+        }
         if method == "auth" {
             let (result, error) = self.authenticate(index, params);
             if let Some(peer) = self.peers.get_mut(index) {
@@ -1827,6 +2378,10 @@ impl ApiServer {
                 }),
             _ => self.dispatch(&caller, &method, params, controller),
         };
+        if let Some(listing) = batch_listing && let Ok(result) = outcome {
+            self.start_import_batch_reply(index, id, caller, listing, result, controller);
+            return;
+        }
         if let Ok(result) = &outcome
             && !matches!(method.as_str(), "events.subscribe" | "events.unsubscribe")
         {
@@ -1906,20 +2461,22 @@ impl ApiServer {
     }
 
     fn authenticate(&mut self, index: usize, params: Value) -> (Option<Value>, Option<ApiError>) {
-        let Some(token) = params
-            .get("token")
-            .and_then(Value::as_str)
-            .filter(|token| !token.is_empty())
-        else {
+        let Some(peer) = self.peers.get_mut(index) else {
             return (None, Some(ApiError::permission_denied()));
         };
-        let caller = if token == self.owner_token {
+        if peer.caller.is_some() {
+            return (None, Some(ApiError::permission_denied()));
+        }
+        let token = params.get("token").and_then(Value::as_str);
+        let independent = || local_caller::verified_independent(&peer.stream);
+        let caller = if let Some((thread, grant)) = token.and_then(|token| self.parent_grants.authenticate(token)) {
+            Caller::Parent { thread, grant: grant.id }
+        } else if token == Some(&self.owner_token) && independent() {
             Caller::Owner {
                 client: "owner".into(),
             }
-        } else if let Some(grant) = self.grants.by_token(token) {
-            let now = unix_now();
-            if !grant.active(now) {
+        } else if let Some(grant) = token.and_then(|token| self.grants.by_token(token)) {
+            if !grant.active(unix_now()) || !independent() {
                 return (None, Some(ApiError::permission_denied()));
             }
             Caller::Agent {
@@ -1927,17 +2484,14 @@ impl ApiServer {
                 grant: grant.id.clone(),
                 agent: grant.agent.clone(),
             }
-        } else if let Some((thread, grant)) = self.parent_grants.authenticate(token) {
-            Caller::Parent {
-                thread,
-                grant: grant.id,
-            }
+        } else if params.get("token").is_none() && params.get("local").and_then(Value::as_bool) == Some(true)
+            && independent()
+        {
+            Caller::Local
         } else {
             return (None, Some(ApiError::permission_denied()));
         };
-        if let Some(peer) = self.peers.get_mut(index) {
-            peer.caller = Some(caller.clone());
-        }
+        peer.caller = Some(caller.clone());
         (Some(json!({ "authorized": true, "caller": caller })), None)
     }
 
@@ -1964,7 +2518,7 @@ impl ApiServer {
             .get(index)
             .and_then(|peer| peer.caller.clone())
             .ok_or_else(ApiError::permission_denied)?;
-        let parent_scope = !caller.is_owner();
+        let parent_scope = !caller.profile_access();
         let manual_events = if let Caller::Parent { thread, grant } = &caller {
             let manual = self.parent_manual_allows(*thread, grant, spec);
             let mut authorized = BTreeSet::new();
@@ -1991,6 +2545,7 @@ impl ApiServer {
                         &caller,
                         spec,
                         &Params { value: json!({}) },
+                        &Prepared::None,
                         controller,
                     ) {
                         Ok(()) => {
@@ -2031,6 +2586,7 @@ impl ApiServer {
                     &caller,
                     spec,
                     &Params { value: params },
+                    &Prepared::None,
                     controller,
                 ) {
                     Ok(()) => {
@@ -2240,9 +2796,19 @@ impl ApiServer {
 
     fn authorize(&self, caller: &Caller, operation: &str) -> Result<OperationSpec, ApiError> {
         let spec = catalog::operation(operation).ok_or_else(ApiError::method_not_found)?;
+        if matches!(caller, Caller::Local) {
+            return if spec.owner_only { Err(owner_action_required(operation)) } else { Ok(spec) };
+        }
         if let Caller::Parent { thread, grant } = caller {
             if self.parent_grants.get(*thread, grant).is_none() {
                 return Err(ApiError::no_standing_grant());
+            }
+            if self.grants.chat_blocks(*thread, spec.id)
+                    || catalog::chat_authority_capability(spec.id).is_some_and(|capability| {
+                        self.grants.chat_blocks(*thread, capability)
+                    })
+            {
+                return Err(ApiError::permission_denied_by_rule("chat permissions", spec.id));
             }
             return Ok(spec);
         }
@@ -2354,9 +2920,31 @@ impl ApiServer {
         params: Value,
         controller: &mut Controller,
     ) -> Result<Value, ApiError> {
+        controller.attach_approval_store_if_missing(self.approvals.clone());
+        // Ends live-session grants whose session changed since the last update,
+        // so audit is current even before this call. A failed write is reported
+        // to the affected grant's own call as `store_error`.
+        let _ = controller.settle_session_identities();
         let spec = self.authorize(caller, method)?;
         let params = Params::new(params)?;
         params.validate(&spec)?;
+        // A symlink destination and connector resolve once here. Authorization,
+        // the implicit request and execution all use this prepared input.
+        let prepared = Prepared::for_operation(spec.id, &params, controller)?;
+        if matches!(spec.id, "threads.subscribe" | "threads.unsubscribe") {
+            return self.change_turn_subscription(caller, spec.id, &params, controller);
+        }
+        if matches!(spec.id, "threads.send" | "subagents.send") {
+            let _ = thread_id(&params)?;
+            if params.required_str("text")?.trim().is_empty() {
+                return Err(ApiError::invalid_params("text must not be empty"));
+            }
+            if matches!(caller, Caller::Agent { .. }) {
+                return Err(ApiError::invalid_state(
+                    "peer send requires a caller bound to a chat",
+                ));
+            }
+        }
         let mut resolved_session = None;
         let parent_chat_operation = matches!(caller, Caller::Parent { .. })
             && catalog::chat_authority_capability(spec.id).is_some();
@@ -2367,7 +2955,7 @@ impl ApiServer {
         let parent_session_resolve =
             matches!(caller, Caller::Parent { .. }) && spec.id == "sessions.resolve";
         if !parent_chat_operation && !approval_lifecycle_read && !parent_session_resolve {
-            self.require_operation_authority(caller, &spec, &params, controller)?;
+            self.require_operation_authority(caller, &spec, &params, &prepared, controller)?;
         }
         if spec.id == "sessions.resolve" && !caller.is_owner() {
             let agent = parse_agent(params.required_str("agent")?)?;
@@ -2387,13 +2975,19 @@ impl ApiServer {
             }
         }
         if matches!(caller, Caller::Agent { .. })
-            && matches!(spec.id, "threads.read" | "threads.resolve")
+            && (matches!(spec.id, "threads.read" | "threads.resolve")
+                || content_gated_operation(spec.id))
         {
             let target = thread_id(&params)?;
+            // Unbound terminal credentials have no chat scope, so each content
+            // route needs its exact action binding and then its exact read.
             let in_scope = self.caller_can_see_thread(caller, controller, target);
             self.require_chat_target_authority_scoped(
                 caller, target, spec.id, "thread", in_scope, controller,
             )?;
+            if content_gated_operation(spec.id) {
+                self.require_transcript_access(caller, target, in_scope)?;
+            }
         }
         if let Caller::Parent {
             thread: caller_thread,
@@ -2409,28 +3003,21 @@ impl ApiServer {
                     params,
                     controller,
                     resolved_session,
+                    prepared,
                 );
             };
-            if spec.id == "threads.create" {
-                let workspace = canonical_workspace_param(params.required_str("workspace")?)?;
-                if !workspace.is_dir() {
-                    return Err(ApiError::invalid_params(
-                        "workspace must be an existing directory",
-                    ));
-                }
+            if let Prepared::CreateThread { destination, .. } = &prepared {
                 let in_scope = controller
                     .thread(*caller_thread)
                     .and_then(|thread| canonical_workspace(&thread.workspace))
-                    .zip(canonical_workspace(&workspace))
-                    .is_some_and(|(caller, workspace)| {
-                        workspace != caller && workspace.starts_with(&caller)
+                    .is_some_and(|caller| {
+                        destination.path != caller && destination.path.starts_with(&caller)
                     });
-                let scope = workspace_scope(&workspace)?;
                 self.require_chat_target_authority_scoped(
                     caller,
                     *caller_thread,
                     spec.id,
-                    &scope,
+                    &destination.scope,
                     in_scope,
                     controller,
                 )?;
@@ -2454,56 +3041,55 @@ impl ApiServer {
                     controller,
                 )?;
             } else if spec.id == "subagents.stop" && params.optional_bool("all")?.unwrap_or(false) {
-                let targets = controller
-                    .threads()
-                    .iter()
-                    .filter(|thread| {
-                        thread.status == crate::domain::ThreadStatus::Running
-                            && thread
-                                .subagent
-                                .as_ref()
-                                .is_some_and(|child| child.parent == *caller_thread)
-                    })
-                    .map(|thread| thread.id)
-                    .collect::<Vec<_>>();
-                for target in targets {
-                    self.require_chat_target_authority(caller, target, spec.id, controller)?;
-                }
+                // Bulk Stop never requests approval. Dispatch selects the
+                // covered running subchats and skips the rest.
             } else if spec.id == "permissions.list" && params.get("thread").is_none() {
-                // Bind an untargeted listing to this chat so it follows the
-                // same profile allowlist and approval rules as a targeted call.
+                // Untargeted listings use the requesting chat's rules.
                 self.require_chat_target_authority(caller, *caller_thread, spec.id, controller)?;
+            } else if matches!(spec.id, "threads.send" | "subagents.send") {
+                let target = thread_id(&params)?;
+                let direct_subagent = spec.id == "subagents.send"
+                    && controller
+                        .thread(target)
+                        .and_then(|thread| thread.subagent.as_ref())
+                        .is_some_and(|child| child.parent == *caller_thread);
+                if direct_subagent {
+                    // Keeps the standing subagents.send profile allow while the
+                    // approval capability stays threads.send.
+                    self.require_chat_target_authority(caller, target, spec.id, controller)?;
+                } else {
+                    self.require_peer_send_authority(caller, target, spec.id, controller)?;
+                }
             } else if let Some(target) = params
                 .get("thread")
                 .and_then(Value::as_u64)
                 .map(ThreadId::new)
             {
-                if spec.id == "workspace.set" {
-                    let workspace = canonical_workspace_param(params.required_str("workspace")?)?;
-                    if !workspace.is_dir() {
-                        return Err(ApiError::invalid_params(
-                            "workspace must be an existing directory",
-                        ));
-                    }
+                if let Prepared::MoveThread(destination) = &prepared {
                     let in_scope = self.workspace_path_in_scope(
                         controller,
                         *caller_thread,
                         target,
-                        &workspace,
+                        &destination.path,
                     );
-                    let scope = workspace_scope(&workspace)?;
                     self.require_chat_target_authority_scoped(
-                        caller, target, spec.id, &scope, in_scope, controller,
+                        caller,
+                        target,
+                        spec.id,
+                        &destination.scope,
+                        in_scope,
+                        controller,
                     )?;
                 } else {
                     self.require_chat_target_authority(caller, target, spec.id, controller)?;
                 }
                 if transcript_gated_operation(spec.id) {
-                    self.require_transcript_access(caller, target, &spec)?;
+                    let in_scope = self.caller_can_see_thread(caller, controller, target);
+                    self.require_transcript_access(caller, target, in_scope)?;
                 }
             }
         }
-        self.dispatch_authorized(caller, spec, params, controller, resolved_session)
+        self.dispatch_authorized(caller, spec, params, controller, resolved_session, prepared)
     }
 
     fn dispatch_authorized(
@@ -2513,7 +3099,56 @@ impl ApiServer {
         params: Params,
         controller: &mut Controller,
         resolved_session: Option<ImportSession>,
+        prepared: Prepared,
     ) -> Result<Value, ApiError> {
+        if spec.id == "subagents.send" {
+            let Caller::Parent { thread: sender, .. } = caller else {
+                return Err(ApiError::invalid_state(
+                    "peer send requires a caller bound to a chat",
+                ));
+            };
+            let recipient = thread_id(&params)?;
+            let text = params.required_str("text")?;
+            let target = expect_thread(controller, recipient)?;
+            let is_direct_child = target
+                .subagent
+                .as_ref()
+                .is_some_and(|child| child.parent == *sender);
+            if target.subagent.is_none() {
+                return Err(ApiError::invalid_state(
+                    "subagents.send requires a subchat target",
+                ));
+            }
+            if is_direct_child {
+                let (peer_hops, chain) =
+                    if let Some((hops, mut chain)) = controller.peer_lineage(*sender) {
+                        let next_hops = hops.saturating_add(1);
+                        if next_hops > 4 {
+                            controller.record_peer_notice(*sender, recipient, "loop", None, true);
+                            return Err(ApiError::peer_loop());
+                        }
+                        if chain.last().copied() != Some(*sender) {
+                            chain.push(*sender);
+                        }
+                        chain.push(recipient);
+                        (Some(next_hops), chain)
+                    } else {
+                        (None, Vec::new())
+                    };
+                if !controller
+                    .send_subagent_from(*sender, recipient, text.to_owned(), peer_hops, chain)
+                    .map_err(send_rejection_error)?
+                {
+                    return Err(ApiError::invalid_state(
+                        "the child chat cannot accept a prompt",
+                    ));
+                }
+                return Ok(json!({
+                    "thread": thread_summary(controller, expect_thread(controller, recipient)?)
+                }));
+            }
+            return self.peer_send(*sender, recipient, text, controller);
+        }
         if spec.group == "subagents" {
             let Caller::Parent { thread, .. } = caller else {
                 return Err(ApiError::permission_denied());
@@ -2529,11 +3164,14 @@ impl ApiServer {
                             .is_some_and(|child| child.parent == *thread)
                             && self.chat_target_in_scope(controller, *thread, target.id)
                     })
-                    .map(|target| thread_summary(controller, target))
+                    .map(|target| thread_summary_for_caller(self, caller, controller, target))
                     .collect::<Vec<_>>();
                 return Ok(json!({ "threads": threads }));
             }
-            return subagents::dispatch(controller, *thread, spec.id, &params);
+            let bulk_stop = (spec.id == "subagents.stop"
+                && params.optional_bool("all")?.unwrap_or(false))
+            .then(|| self.bulk_stop_targets(caller, *thread, controller));
+            return subagents::dispatch(controller, *thread, spec.id, &params, bulk_stop);
         }
         if let Some(id) = params
             .get("thread")
@@ -2600,7 +3238,7 @@ impl ApiServer {
                     .collect::<Vec<_>>();
                 let threads = visible
                     .iter()
-                    .map(|thread| thread_summary(controller, thread))
+                    .map(|thread| thread_summary_for_caller(self, caller, controller, thread))
                     .collect::<Vec<_>>();
                 let selection = controller
                     .selection()
@@ -2612,23 +3250,18 @@ impl ApiServer {
             }
             "threads.resolve" => {
                 let id = thread_id(&params)?;
-                Ok(json!({ "thread": thread_metadata(controller, expect_thread(controller, id)?) }))
+                Ok(json!({ "thread": thread_metadata_for_caller(
+                    self,
+                    caller,
+                    controller,
+                    expect_thread(controller, id)?
+                ) }))
             }
             "threads.create" => {
-                let agent = parse_agent(params.required_str("agent")?)?;
-                let settings = controller.agent_settings();
-                if !settings.available_for_new(agent) {
-                    return Err(ApiError::invalid_state(
-                        "ACP connector is unavailable for new threads",
-                    ));
-                }
-                let workspace = canonical_workspace_param(params.required_str("workspace")?)?;
-                if !workspace.is_dir() {
-                    return Err(ApiError::invalid_params(
-                        "workspace must be an existing directory",
-                    ));
-                }
-                let id = controller.create_thread(agent, workspace);
+                let Prepared::CreateThread { agent, destination } = prepared else {
+                    return Err(ApiError::internal("threads.create was not prepared"));
+                };
+                let id = controller.create_thread(agent, destination.path);
                 if !caller.is_owner() {
                     controller.mark_agent_created(id);
                 }
@@ -2714,7 +3347,7 @@ impl ApiServer {
             }
             "threads.delete" => {
                 let id = thread_id(&params)?;
-                if !controller.delete(id) {
+                if !controller.delete_checked(id).map_err(ApiError::store)? {
                     return Err(ApiError::not_found("thread does not exist"));
                 }
                 Ok(json!({
@@ -2725,8 +3358,8 @@ impl ApiServer {
             "threads.send" => {
                 let id = thread_id(&params)?;
                 let text = params.required_str("text")?;
-                if text.trim().is_empty() {
-                    return Err(ApiError::invalid_params("text must not be empty"));
+                if let Caller::Parent { thread: sender, .. } = caller {
+                    return self.peer_send(*sender, id, text, controller);
                 }
                 let was_idle =
                     expect_thread(controller, id)?.status == crate::domain::ThreadStatus::Idle;
@@ -2742,6 +3375,9 @@ impl ApiServer {
                     }
                     Err(error @ SendRejection::MissingConnector) => {
                         return Err(ApiError::invalid_state(error.to_string()));
+                    }
+                    Err(SendRejection::StoreFailed(message)) => {
+                        return Err(ApiError::store(message));
                     }
                     Err(SendRejection::HookDenied {
                         plugin,
@@ -2764,7 +3400,12 @@ impl ApiServer {
             "threads.stop" => {
                 let id = thread_id(&params)?;
                 let before = expect_thread(controller, id)?.status;
-                let stopped = controller.stop(id);
+                let stopped = match caller {
+                    Caller::Owner { .. } => controller.stop_checked(id),
+                    Caller::Parent { thread, .. } => controller.stop_by_agent(id, Some(*thread)),
+                    Caller::Agent { .. } | Caller::Local => controller.stop_by_agent(id, None),
+                }
+                .map_err(ApiError::store)?;
                 Ok(json!({ "status": stop_status(stopped, before) }))
             }
             "threads.compact" => {
@@ -2774,11 +3415,20 @@ impl ApiServer {
             }
             "queue.list" => {
                 let id = thread_id(&params)?;
-                Ok(json!({ "queue": queue_json(&expect_thread(controller, id)?.queue) }))
+                Ok(json!({ "queue": queue_json(expect_thread(controller, id)?) }))
             }
             "queue.edit" => {
                 let id = thread_id(&params)?;
                 let entry = QueueEntryId::new(params.required_u64("entry")?);
+                if expect_thread(controller, id)?
+                    .queued_peer
+                    .get(&entry)
+                    .is_some_and(|metadata| metadata.peer.is_some())
+                {
+                    return Err(ApiError::invalid_state(
+                        "peer queue entries cannot be edited",
+                    ));
+                }
                 let text = params.required_str("text")?;
                 if text.trim().is_empty() {
                     return Err(ApiError::invalid_params("text must not be empty"));
@@ -2786,17 +3436,26 @@ impl ApiServer {
                 if !controller.edit_queue(id, entry, text) {
                     return Err(ApiError::not_found("queue entry does not exist"));
                 }
-                Ok(json!({ "queue": queue_json(&expect_thread(controller, id)?.queue) }))
+                Ok(json!({ "queue": queue_json(expect_thread(controller, id)?) }))
             }
             "queue.remove" => {
                 let id = thread_id(&params)?;
                 let entry = QueueEntryId::new(params.required_u64("entry")?);
+                if expect_thread(controller, id)?
+                    .queued_peer
+                    .get(&entry)
+                    .is_some_and(|metadata| metadata.peer.is_some())
+                {
+                    return Err(ApiError::invalid_state(
+                        "peer queue entries cannot be removed",
+                    ));
+                }
                 if !controller.remove_queue(id, entry) {
                     return Err(ApiError::not_found("queue entry does not exist"));
                 }
                 Ok(json!({
                     "removed": true,
-                    "queue": queue_json(&expect_thread(controller, id)?.queue)
+                    "queue": queue_json(expect_thread(controller, id)?)
                 }))
             }
             "queue.send_now" => {
@@ -2809,28 +3468,43 @@ impl ApiServer {
                 if !exists {
                     return Err(ApiError::not_found("queue entry does not exist"));
                 }
+                if expect_thread(controller, id)?
+                    .queued_peer
+                    .get(&entry)
+                    .is_some_and(|metadata| metadata.peer.is_some())
+                {
+                    return Err(ApiError::invalid_state(
+                        "peer queue entries cannot be sent now",
+                    ));
+                }
                 if !controller.send_now(id, entry) {
                     return Err(ApiError::invalid_state("the queue entry was not accepted"));
                 }
                 Ok(json!({
                     "status": "accepted",
-                    "queue": queue_json(&expect_thread(controller, id)?.queue)
+                    "queue": queue_json(expect_thread(controller, id)?)
                 }))
             }
             "workspace.set" => {
                 let id = thread_id(&params)?;
-                let workspace = canonical_workspace_param(params.required_str("workspace")?)?;
-                if !workspace.is_dir() {
-                    return Err(ApiError::invalid_params(
-                        "workspace must be an existing directory",
-                    ));
-                }
+                let Prepared::MoveThread(destination) = prepared else {
+                    return Err(ApiError::internal("workspace.set was not prepared"));
+                };
                 controller
-                    .set_workspace(id, workspace)
+                    .set_workspace(id, destination.path)
                     .map_err(ApiError::from_controller)?;
+                // The diff is protected content. Non-owners fetch it through
+                // diff.get after their own gates.
+                let diff = if caller.is_owner() {
+                    controller
+                        .diff_snapshot(id)
+                        .and_then(|diff| serde_json::to_value(diff).ok())
+                } else {
+                    None
+                };
                 Ok(json!({
                     "thread": thread_summary(controller, expect_thread(controller, id)?),
-                    "diff": controller.diff_snapshot(id).and_then(|diff| serde_json::to_value(diff).ok())
+                    "diff": diff
                 }))
             }
             "diff.get" => {
@@ -2867,8 +3541,8 @@ impl ApiServer {
                             agent,
                         ),
                     Caller::Parent { .. } => false,
-                    Caller::Owner { .. } if more => controller.import_more(),
-                    Caller::Owner { .. } => controller.start_import(agent),
+                    Caller::Owner { .. } | Caller::Local if more => controller.import_more(),
+                    Caller::Owner { .. } | Caller::Local => controller.start_import(agent),
                 };
                 Ok(sessions_json_for(self, caller, controller, started))
             }
@@ -2887,15 +3561,64 @@ impl ApiServer {
                 }) else {
                     return Err(ApiError::not_found("ACP session does not exist"));
                 };
-                Ok(json!({ "session": import_session_json(&session) }))
+                let mut value = import_session_json(&session);
+                value["thread"] = linked_session_thread(self, caller, controller, &session);
+                Ok(json!({ "session": value }))
             }
             "sessions.import" => {
                 let listing_id = params.required_str("listing_id")?;
                 if listing_id.is_empty() {
                     return Err(ApiError::invalid_params("listing_id must not be empty"));
                 }
-                let index = usize::try_from(params.required_u64("index")?)
-                    .map_err(|_| ApiError::invalid_params("index is too large"))?;
+                let single = params.get("index").is_some();
+                let batch = params.get("indexes").is_some();
+                if single && batch {
+                    return Err(ApiError::invalid_params(
+                        "provide either index or indexes, not both",
+                    ));
+                }
+                if !single && !batch {
+                    return Err(ApiError::invalid_params("missing or invalid index"));
+                }
+                let indexes = if batch {
+                    let values =
+                        params
+                            .get("indexes")
+                            .and_then(Value::as_array)
+                            .ok_or_else(|| {
+                                ApiError::invalid_params("indexes must be an array of indexes")
+                            })?;
+                    if values.is_empty() {
+                        return Err(ApiError::invalid_params(
+                            "indexes must contain at least one index",
+                        ));
+                    }
+                    let mut parsed = Vec::with_capacity(values.len());
+                    for value in values {
+                        let raw = value.as_u64().ok_or_else(|| {
+                            ApiError::invalid_params("indexes must contain non-negative integers")
+                        })?;
+                        let index = usize::try_from(raw)
+                            .map_err(|_| ApiError::invalid_params("index is too large"))?;
+                        if parsed.contains(&index) {
+                            return Err(ApiError::invalid_params(format!(
+                                "duplicate index {index}"
+                            )));
+                        }
+                        parsed.push(index);
+                    }
+                    Some(parsed)
+                } else {
+                    None
+                };
+                let single_index = if indexes.is_some() {
+                    None
+                } else {
+                    Some(
+                        usize::try_from(params.required_u64("index")?)
+                            .map_err(|_| ApiError::invalid_params("index is too large"))?,
+                    )
+                };
                 let owner = import_owner(caller).ok_or_else(|| {
                     ApiError::conflict("Session listing changed or expired. List sessions again.")
                 })?;
@@ -2905,6 +3628,49 @@ impl ApiServer {
                 } else {
                     self.visible_import_sessions(caller, controller, &state.sessions)
                 };
+                if let Some(indexes) = indexes {
+                    let outcomes = controller
+                        .import_listing_batch(
+                            &owner,
+                            listing_id,
+                            &indexes,
+                            &visible,
+                            !caller.is_owner(),
+                        )
+                        .map_err(import_listing_error)?;
+                    let mut results = Vec::with_capacity(outcomes.len());
+                    let mut imported = 0usize;
+                    let mut failed = 0usize;
+                    for outcome in outcomes {
+                        match outcome.result {
+                            Ok(id) => {
+                                imported += 1;
+                                results.push(json!({
+                                    "index": outcome.index,
+                                    "ok": true,
+                                    "thread": thread_summary(
+                                        controller,
+                                        expect_thread(controller, id)?,
+                                    ),
+                                }));
+                            }
+                            Err(error) => {
+                                failed += 1;
+                                results.push(json!({
+                                    "index": outcome.index,
+                                    "ok": false,
+                                    "error": error,
+                                }));
+                            }
+                        }
+                    }
+                    return Ok(json!({
+                        "results": results,
+                        "imported": imported,
+                        "failed": failed
+                    }));
+                }
+                let index = single_index.expect("single import has an index");
                 let id = controller
                     .select_listing_import(&owner, listing_id, index, &visible, !caller.is_owner())
                     .map_err(import_listing_error)?;
@@ -2963,6 +3729,9 @@ impl ApiServer {
                     setting.enabled = enabled;
                     setting.archived = false;
                 }
+                if let Some(steering) = params.optional_bool("steering")? {
+                    setting.steering = steering;
+                }
                 if let Some(command) = params.optional_str("command")? {
                     if command.trim().is_empty() {
                         return Err(ApiError::invalid_params("command must not be empty"));
@@ -2979,6 +3748,18 @@ impl ApiServer {
                         .map_err(|error| ApiError::invalid_params(error.to_string()))?;
                     setting.env = env.to_owned();
                 }
+                if let Some(peer_send) = params.optional_str("peer_send")? {
+                    setting.peer_send = match peer_send {
+                        "default" => crate::store::PeerSendPolicy::Default,
+                        "approval" => crate::store::PeerSendPolicy::Approval,
+                        "deny" => crate::store::PeerSendPolicy::Deny,
+                        _ => {
+                            return Err(ApiError::invalid_params(
+                                "peer_send must be default, approval or deny",
+                            ));
+                        }
+                    };
+                }
                 controller.upsert_agent_setting(setting);
                 let row = agent_rows(controller)
                     .into_iter()
@@ -2987,6 +3768,69 @@ impl ApiServer {
                     })
                     .unwrap_or(Value::Null);
                 Ok(json!({ "agent": row }))
+            }
+            "skills.list" => {
+                let skills = if caller.is_owner() {
+                    controller
+                        .skills()
+                        .skills
+                        .iter()
+                        .map(crate::skills::Skill::summary_json)
+                        .collect::<Vec<_>>()
+                } else {
+                    controller.skills().enabled_summaries_json()
+                };
+                Ok(json!({ "skills": skills }))
+            }
+            "skills.show" => {
+                let name = params.required_str("name")?;
+                let name = normalize_skill_name(name).map_err(ApiError::invalid_params)?;
+                let skill = controller
+                    .skills()
+                    .skill(&name)
+                    .ok_or_else(|| ApiError::not_found("skill does not exist"))?;
+                if !caller.is_owner() && !skill.enabled {
+                    return Err(ApiError::not_found("skill does not exist"));
+                }
+                Ok(json!({ "skill": skill.json(), "content": skill.body }))
+            }
+            "skills.add" => {
+                let name = params.required_str("name")?;
+                let description = params.required_str("description")?;
+                let body = params.required_str("body")?;
+                let enabled = params.optional_bool("enabled")?.unwrap_or(true);
+                let skill = controller
+                    .skill_add(name, description, body, enabled)
+                    .map_err(skill_api_error)?;
+                Ok(json!({ "skill": skill.summary_json() }))
+            }
+            "skills.edit" => {
+                let name = params.required_str("name")?;
+                let new_name = params.optional_str("new_name")?;
+                let description = params.optional_str("description")?;
+                let body = params.optional_str("body")?;
+                if new_name.is_none() && description.is_none() && body.is_none() {
+                    return Err(ApiError::invalid_params(
+                        "skills.edit requires at least one field to update",
+                    ));
+                }
+                let skill = controller
+                    .skill_edit(name, new_name, description, body)
+                    .map_err(skill_api_error)?;
+                Ok(json!({ "skill": skill.summary_json() }))
+            }
+            "skills.enable" | "skills.disable" => {
+                let name = params.required_str("name")?;
+                let enabled = spec.id == "skills.enable";
+                let skill = controller
+                    .skill_set_enabled(name, enabled)
+                    .map_err(skill_api_error)?;
+                Ok(json!({ "skill": skill.summary_json() }))
+            }
+            "skills.delete" => {
+                let name = params.required_str("name")?;
+                let skill = controller.skill_remove(name).map_err(skill_api_error)?;
+                Ok(json!({ "deleted": true, "name": skill.name }))
             }
             "session.options" => {
                 let id = thread_id(&params)?;
@@ -3099,10 +3943,15 @@ impl ApiServer {
                     })?
                     .to_owned();
                 let pin_sessions = capability == "sessions.resolve";
+                let target = if capability.starts_with("skills.") && capability != "skills.list" {
+                    normalize_skill_name(target).map_err(ApiError::invalid_params)?
+                } else {
+                    target.to_owned()
+                };
                 let attempt = self.approval_attempt(
                     caller,
                     capability,
-                    target.to_owned(),
+                    target,
                     params.required_str("scope")?.to_owned(),
                     params.required_str("reason")?.to_owned(),
                 )?;
@@ -3147,6 +3996,25 @@ impl ApiServer {
                 let Caller::Owner { client } = caller else {
                     return Err(ApiError::permission_denied());
                 };
+                if self
+                    .approvals
+                    .request_record(request_id)
+                    .is_some_and(|request| request.capability == NATIVE_PERMISSION_CAPABILITY)
+                {
+                    let approve = spec.id == "permissions.approve";
+                    let (request, grant) = controller
+                        .decide_adapter_permission(request_id, scope, approve, client)
+                        .map_err(approval_api_error)?;
+                    controller.prune_observed_imports();
+                    return if approve {
+                        let grant = grant.ok_or_else(|| {
+                            ApiError::internal("approved request did not create its grant")
+                        })?;
+                        Ok(json!({ "request": request, "grant": grant }))
+                    } else {
+                        Ok(json!({ "request": request }))
+                    };
+                }
                 let session_binding = if spec.id == "permissions.approve" {
                     self.approvals
                         .request_record(request_id)
@@ -3155,14 +4023,42 @@ impl ApiServer {
                 } else {
                     None
                 };
+                // A live-session approval captures the chat's current session,
+                // or is refused while the target has none.
+                let live_session = if spec.id == "permissions.approve" {
+                    self.approvals
+                        .request_record(request_id)
+                        .filter(|request| live_session_capability(&request.capability))
+                        .and_then(|request| {
+                            request.target.parse::<u64>().ok().filter(|id| *id != 0)
+                        })
+                        .and_then(
+                            |id| match controller.live_session_state(ThreadId::new(id)) {
+                                LiveSessionState::Bound(identity) => Some(identity),
+                                LiveSessionState::Absent | LiveSessionState::Unbound => None,
+                            },
+                        )
+                } else {
+                    None
+                };
+                // The grant must not outlive the chat state that names its
+                // session. Refusals are checked first, then the chat commits,
+                // then the approval is stored.
+                if live_session.is_some() {
+                    self.approvals
+                        .check_decision(request_id, scope, true, client, true)
+                        .map_err(approval_api_error)?;
+                    controller.persist_now().map_err(ApiError::store)?;
+                }
                 let (request, grant) = self
                     .approvals
-                    .decide_with_session_binding(
+                    .decide_with_bindings(
                         request_id,
                         scope,
                         spec.id == "permissions.approve",
                         client,
                         session_binding,
+                        live_session,
                     )
                     .map_err(approval_api_error)?;
                 controller.prune_observed_imports();
@@ -3191,10 +4087,24 @@ impl ApiServer {
                         "an explicit choice or cancel is required",
                     ));
                 }
-                let pending = controller
-                    .permission_for(thread)
-                    .ok_or_else(|| ApiError::not_found("no approval is pending for this thread"))?;
+                let Caller::Owner { client } = caller else {
+                    return Err(ApiError::permission_denied());
+                };
+                let pending = match controller.permission_for(thread) {
+                    Some(pending) => pending,
+                    None if controller.permission_was_resolved(thread, permission_id) => {
+                        return Err(ApiError::conflict("approval request is already settled"));
+                    }
+                    None => {
+                        return Err(ApiError::not_found(
+                            "no approval is pending for this thread",
+                        ));
+                    }
+                };
                 if pending.id.get() != permission_id {
+                    if controller.permission_was_resolved(thread, permission_id) {
+                        return Err(ApiError::conflict("approval request is already settled"));
+                    }
                     return Err(ApiError::not_found("the approval is no longer pending"));
                 }
                 let choice = if cancel {
@@ -3205,9 +4115,9 @@ impl ApiServer {
                             .map_err(|_| ApiError::invalid_params("choice is too large"))?,
                     )
                 };
-                if !controller.resolve_permission(pending.id, choice) {
-                    return Err(ApiError::conflict("the approval could not be resolved"));
-                }
+                controller
+                    .resolve_permission_for(pending.id, choice, client)
+                    .map_err(approval_api_error)?;
                 Ok(json!({ "resolved": true }))
             }
             "plugins.list" => Ok(json!({
@@ -3403,6 +4313,89 @@ impl ApiServer {
                     })?;
                 Ok(self.terminal_policy_json())
             }
+            "scripts.list" => {
+                let folder = params
+                    .optional_str("folder")?
+                    .map(canonical_workspace_param)
+                    .transpose()?;
+                let store = ScriptStore::new(self.profile.dir());
+                let scripts = store.list(folder.as_deref()).map_err(script_api_error)?;
+                Ok(json!({
+                    "scripts": scripts.iter().map(script_summary_json).collect::<Vec<_>>()
+                }))
+            }
+            "scripts.add" => {
+                let name = script_name_param(&params)?;
+                let scope = script_scope_required(&params)?;
+                let command = params.required_str("command")?;
+                let description = params.optional_str("description")?.unwrap_or("");
+                let store = ScriptStore::new(self.profile.dir());
+                let entry = store
+                    .add(&scope, &name, description, command)
+                    .map_err(script_api_error)?;
+                controller.note_script_change();
+                Ok(json!({ "script": script_json(&entry) }))
+            }
+            "scripts.edit" => {
+                let name = script_name_param(&params)?;
+                let store = ScriptStore::new(self.profile.dir());
+                let target = resolve_script_for_handler(&store, &params, &name, false)?;
+                let new_name = params
+                    .optional_str("new_name")?
+                    .map(script_name_param_value)
+                    .transpose()?;
+                let new_scope = script_edit_destination(&params, &target)?;
+                let update = ScriptUpdate {
+                    new_name,
+                    description: params.optional_str("description")?.map(ToOwned::to_owned),
+                    command: params.optional_str("command")?.map(ToOwned::to_owned),
+                    new_scope,
+                };
+                let entry = store
+                    .edit(&target.scope, &target.script.name, update)
+                    .map_err(script_api_error)?;
+                controller.note_script_change();
+                Ok(json!({ "script": script_json(&entry) }))
+            }
+            "scripts.remove" => {
+                let name = script_name_param(&params)?;
+                let store = ScriptStore::new(self.profile.dir());
+                let target = resolve_script_for_handler(&store, &params, &name, false)?;
+                let removed = store
+                    .remove(&target.scope, &target.script.name)
+                    .map_err(script_api_error)?;
+                controller.note_script_change();
+                Ok(json!({
+                    "removed": true,
+                    "script": script_json(&removed)
+                }))
+            }
+            "scripts.run" => {
+                let name = script_name_param(&params)?;
+                let store = ScriptStore::new(self.profile.dir());
+                let target = resolve_script_for_handler(&store, &params, &name, true)?;
+                let workspace = script_run_workspace(&params, &target)?;
+                if !workspace.is_dir() {
+                    return Err(ApiError::invalid_params(
+                        "workspace must be an existing directory",
+                    ));
+                }
+                if let ScriptScope::Folder(folder) = &target.scope
+                    && *folder != workspace
+                {
+                    return Err(ApiError::invalid_params(
+                        "folder scripts only run in their exact folder",
+                    ));
+                }
+                controller
+                    .run_script_in_terminal(&workspace, &target.script.command)
+                    .map_err(|error| ApiError::invalid_state(error.message()))?;
+                Ok(json!({
+                    "ran": true,
+                    "script": script_json(&target),
+                    "workspace": workspace.display().to_string()
+                }))
+            }
             _ => Err(ApiError::method_not_found()),
         }
     }
@@ -3455,6 +4448,44 @@ fn write_buffer(peer: &mut Peer, events: bool) {
             peer.events.drain(..written);
         } else {
             peer.write.drain(..written);
+        }
+    }
+}
+
+#[cfg(test)]
+impl ApiServer {
+    /// Runs one call through the production dispatcher, including its settlement
+    /// and authorization gates.
+    pub(crate) fn dispatch_for_test(
+        &mut self,
+        caller: &Caller,
+        method: &str,
+        params: Value,
+        controller: &mut Controller,
+    ) -> Result<Value, ApiError> {
+        self.dispatch(caller, method, params, controller)
+    }
+
+    /// A terminal credential that may call `operations`, as an agent holds it.
+    pub(crate) fn terminal_caller_for_test(&mut self, operations: &[&str]) -> Caller {
+        let grant = self
+            .grants
+            .issue(
+                "session-approval-agent".into(),
+                Some(AgentId::Codex.as_str().into()),
+                operations
+                    .iter()
+                    .map(|operation| (*operation).to_owned())
+                    .collect(),
+                None,
+                None,
+                false,
+            )
+            .expect("terminal grant");
+        Caller::Agent {
+            id: grant.id.clone(),
+            grant: grant.id,
+            agent: None,
         }
     }
 }
@@ -3564,6 +4595,7 @@ fn validate_scope(scope: &str) -> Result<(), ApiError> {
             | "threads"
             | "selection"
             | "agents"
+            | "skills"
             | "preferences"
             | "import"
             | "permissions"
@@ -3723,6 +4755,7 @@ impl Params {
 fn approval_api_error(error: ApprovalError) -> ApiError {
     match error {
         ApprovalError::Invalid(message) => ApiError::invalid_params(message),
+        ApprovalError::InvalidState(message) => ApiError::invalid_state(message),
         ApprovalError::NotFound => ApiError::not_found("approval request or grant does not exist"),
         ApprovalError::WrongScope => {
             ApiError::invalid_params("decision scope does not match the request")
@@ -3798,6 +4831,14 @@ fn plugin_rows(controller: &Controller) -> Vec<Value> {
         .collect()
 }
 
+fn skill_api_error(error: SkillError) -> ApiError {
+    match error {
+        SkillError::Invalid(message) => ApiError::invalid_params(message),
+        SkillError::NotFound(message) => ApiError::not_found(message),
+        SkillError::Conflict(message) => ApiError::conflict(message),
+    }
+}
+
 fn parse_agent(value: &str) -> Result<AgentId, ApiError> {
     AgentId::parse(value).ok_or_else(|| ApiError::invalid_params(format!("unknown agent {value}")))
 }
@@ -3822,6 +4863,218 @@ fn check_json(agent: AgentId, command: &str, args: &str, env: &str, timeout: Dur
             "auth_methods": [],
             "error": error.to_string()
         }),
+    }
+}
+
+fn script_name_param(params: &Params) -> Result<String, ApiError> {
+    let name = params.required_str("name")?;
+    script_name_param_value(name)
+}
+
+fn script_name_param_value(name: &str) -> Result<String, ApiError> {
+    crate::scripts::validate_name(name).map_err(script_api_error)
+}
+
+fn parse_script_scope(scope: &str, folder: Option<&str>) -> Result<ScriptScope, ApiError> {
+    match scope {
+        "global" => Ok(ScriptScope::Global),
+        "folder" => {
+            let folder = folder.ok_or_else(|| {
+                ApiError::invalid_params("folder is required for folder script scope")
+            })?;
+            Ok(ScriptScope::Folder(canonical_workspace_param(folder)?))
+        }
+        other => Err(ApiError::invalid_params(format!(
+            "scope must be global or folder, got {other}"
+        ))),
+    }
+}
+
+fn script_scope_required(params: &Params) -> Result<ScriptScope, ApiError> {
+    let scope = params.required_str("scope")?;
+    parse_script_scope(scope, params.optional_str("folder")?)
+}
+
+fn script_lookup_folder(
+    params: &Params,
+    use_workspace_lookup: bool,
+) -> Result<Option<PathBuf>, ApiError> {
+    if let Some(folder) = params.optional_str("folder")? {
+        return canonical_workspace_param(folder).map(Some);
+    }
+    if use_workspace_lookup && let Some(workspace) = params.optional_str("workspace")? {
+        return canonical_workspace_param(workspace).map(Some);
+    }
+    Ok(None)
+}
+
+fn resolve_script_binding(
+    store: &ScriptStore,
+    params: &Params,
+    name: &str,
+    use_workspace_lookup: bool,
+) -> Result<ScopedScript, ApiError> {
+    let placeholder = |scope| ScopedScript {
+        script: crate::scripts::Script {
+            name: name.to_owned(),
+            description: String::new(),
+            command: String::new(),
+        },
+        scope,
+    };
+    if let Some(scope) = params.optional_str("scope")? {
+        let scope = parse_script_scope(scope, params.optional_str("folder")?)?;
+        return Ok(placeholder(scope));
+    }
+    let folder = script_lookup_folder(params, use_workspace_lookup)?;
+    Ok(store.resolve(name, folder.as_deref()).unwrap_or_else(|_| {
+        placeholder(folder.map_or(ScriptScope::Global, ScriptScope::Folder))
+    }))
+}
+
+fn resolve_script_for_handler(
+    store: &ScriptStore,
+    params: &Params,
+    name: &str,
+    use_workspace_lookup: bool,
+) -> Result<ScopedScript, ApiError> {
+    if let Some(scope) = params.optional_str("scope")? {
+        let scope = parse_script_scope(scope, params.optional_str("folder")?)?;
+        return store.get(&scope, name).map_err(script_api_error);
+    }
+    let folder = script_lookup_folder(params, use_workspace_lookup)?;
+    store
+        .resolve(name, folder.as_deref())
+        .map_err(script_api_error)
+}
+
+fn script_edit_destination(
+    params: &Params,
+    source: &ScopedScript,
+) -> Result<Option<ScriptScope>, ApiError> {
+    let new_folder = params.optional_str("new_folder")?;
+    match params.optional_str("new_scope")? {
+        Some("global") => Ok(Some(ScriptScope::Global)),
+        Some("folder") => {
+            let folder = match new_folder {
+                Some(folder) => canonical_workspace_param(folder)?,
+                None => source
+                    .scope
+                    .folder()
+                    .map(Path::to_path_buf)
+                    .ok_or_else(|| {
+                        ApiError::invalid_params(
+                            "new_folder is required when moving a script to folder scope",
+                        )
+                    })?,
+            };
+            Ok(Some(ScriptScope::Folder(folder)))
+        }
+        Some(other) => Err(ApiError::invalid_params(format!(
+            "new_scope must be global or folder, got {other}"
+        ))),
+        None => match new_folder {
+            Some(folder) => match &source.scope {
+                ScriptScope::Folder(_) => {
+                    Ok(Some(ScriptScope::Folder(canonical_workspace_param(folder)?)))
+                }
+                ScriptScope::Global => Err(ApiError::invalid_params(
+                    "new_folder requires new_scope folder",
+                )),
+            },
+            None => Ok(None),
+        },
+    }
+}
+
+fn script_run_workspace(
+    params: &Params,
+    target: &ScopedScript,
+) -> Result<PathBuf, ApiError> {
+    if let Some(workspace) = params.optional_str("workspace")? {
+        return canonical_workspace_param(workspace);
+    }
+    if let ScriptScope::Folder(folder) = &target.scope {
+        return Ok(folder.clone());
+    }
+    if let Some(folder) = params.optional_str("folder")? {
+        return canonical_workspace_param(folder);
+    }
+    Err(ApiError::invalid_params(
+        "workspace is required to run a global script",
+    ))
+}
+
+fn script_scope_key(scope: &ScriptScope) -> Result<String, ApiError> {
+    match scope {
+        ScriptScope::Global => Ok("profile".to_owned()),
+        ScriptScope::Folder(folder) => workspace_scope(folder),
+    }
+}
+
+fn script_edit_scope_key(
+    source: &ScriptScope,
+    destination: Option<&ScriptScope>,
+) -> Result<String, ApiError> {
+    match destination {
+        Some(ScriptScope::Folder(folder)) => workspace_scope(folder),
+        _ => script_scope_key(source),
+    }
+}
+
+fn script_target_id(scope: &ScriptScope, name: &str) -> String {
+    let name = name.trim().to_lowercase();
+    match scope {
+        ScriptScope::Global => format!("script:global:{name}"),
+        ScriptScope::Folder(folder) => {
+            let folder = folder.to_string_lossy();
+            format!("script:folder:{}:{folder}:{name}", folder.len())
+        }
+    }
+}
+
+fn script_workspace_in_scope(
+    caller: &Caller,
+    params: &Params,
+    attempt: &ApprovalAttempt,
+    controller: &Controller,
+) -> bool {
+    let mut paths = ["folder", "new_folder", "workspace"]
+        .into_iter()
+        .filter_map(|field| params.get(field).and_then(Value::as_str))
+        .chain(attempt.scope.strip_prefix("workspace:"))
+        .peekable();
+    if paths.peek().is_none() {
+        return true;
+    }
+    let Caller::Parent { thread, .. } = caller else { return false };
+    let Some(workspace) = controller.thread(*thread).and_then(|thread| canonical_workspace(&thread.workspace)) else {
+        return false;
+    };
+    paths.all(|path| canonical_workspace(Path::new(path)).as_ref() == Some(&workspace))
+}
+
+fn script_summary_json(entry: &ScopedScript) -> Value {
+    json!({
+        "name": entry.script.name,
+        "description": entry.script.description,
+        "scope": entry.scope.label(),
+        "folder": entry.scope.folder().map(|folder| folder.display().to_string())
+    })
+}
+
+fn script_json(entry: &ScopedScript) -> Value {
+    let mut value = script_summary_json(entry);
+    value["command"] = json!(entry.script.command);
+    value
+}
+
+fn script_api_error(error: ScriptError) -> ApiError {
+    match error {
+        ScriptError::InvalidInput(message) => ApiError::invalid_params(message),
+        ScriptError::NotFound(message) => ApiError::not_found(message),
+        ScriptError::Conflict(message) => ApiError::conflict(message),
+        other => ApiError::store(other.to_string()),
     }
 }
 
@@ -3869,9 +5122,78 @@ fn canonical_workspace_param(value: &str) -> Result<PathBuf, ApiError> {
     })
 }
 
-fn workspace_scope(workspace: &Path) -> Result<String, ApiError> {
-    let canonical = canonical_workspace(workspace)
-        .ok_or_else(|| ApiError::invalid_params("workspace must be canonical"))?;
+/// The destination of a `workspace.set` or `threads.create` dispatch, resolved
+/// once. Scope formatting, ancestry checks and the mutation all use this path.
+#[derive(Clone)]
+struct Destination {
+    path: PathBuf,
+    scope: String,
+}
+
+impl Destination {
+    fn resolve(value: &str) -> Result<Self, ApiError> {
+        let path = canonical_workspace_param(value)?;
+        if !path.is_dir() {
+            return Err(ApiError::invalid_params(
+                "workspace must be an existing directory",
+            ));
+        }
+        let scope = workspace_scope(&path)?;
+        Ok(Self { path, scope })
+    }
+}
+
+/// Input an operation resolves once per dispatch, before authorization. An
+/// implicit request and the execution that follows it reuse these values.
+#[derive(Clone)]
+enum Prepared {
+    None,
+    /// `workspace.set`: the destination for the moved thread.
+    MoveThread(Destination),
+    /// `threads.create`: a connector available for new threads and its destination.
+    CreateThread {
+        agent: AgentId,
+        destination: Destination,
+    },
+}
+
+impl Prepared {
+    fn for_operation(
+        operation: &str,
+        params: &Params,
+        controller: &Controller,
+    ) -> Result<Self, ApiError> {
+        match operation {
+            "workspace.set" => Ok(Self::MoveThread(Destination::resolve(
+                params.required_str("workspace")?,
+            )?)),
+            "threads.create" => {
+                let agent = parse_agent(params.required_str("agent")?)?;
+                let destination = Destination::resolve(params.required_str("workspace")?)?;
+                if !controller.agent_settings().available_for_new(agent) {
+                    return Err(ApiError::invalid_state(
+                        "ACP connector is unavailable for new threads",
+                    ));
+                }
+                Ok(Self::CreateThread { agent, destination })
+            }
+            _ => Ok(Self::None),
+        }
+    }
+
+    fn destination(&self) -> Option<&Destination> {
+        match self {
+            Self::None => None,
+            Self::MoveThread(destination) | Self::CreateThread { destination, .. } => {
+                Some(destination)
+            }
+        }
+    }
+}
+
+/// Formats the `workspace:` scope for a canonical directory. Callers pass the
+/// path resolved for the dispatch, so this never resolves it again.
+fn workspace_scope(canonical: &Path) -> Result<String, ApiError> {
     let path = canonical
         .to_str()
         .ok_or_else(|| ApiError::invalid_params("workspace path must be valid Unicode"))?;
@@ -3885,26 +5207,6 @@ fn lexical_workspace_scope(workspace: &Path) -> Result<String, ApiError> {
     Ok(format!("workspace:{path}"))
 }
 
-fn in_scope_auto_allowed(operation: &str) -> bool {
-    matches!(
-        operation,
-        "threads.list"
-            | "threads.resolve"
-            | "sessions.resolve"
-            | "threads.read"
-            | "threads.send"
-            | "threads.stop"
-            | "subagents.create"
-            | "subagents.list"
-            | "subagents.connectors"
-            | "subagents.read"
-            | "subagents.send"
-            | "subagents.stop"
-            | "session.options"
-            | "permissions.list"
-            | "events.subscribe"
-    )
-}
 
 fn same_directory_subchat_access(caller: &Thread, target: &Thread) -> bool {
     // Agent-created chats remain top-level workspace callers; only subchats
@@ -3913,16 +5215,21 @@ fn same_directory_subchat_access(caller: &Thread, target: &Thread) -> bool {
 }
 
 fn transcript_gated_operation(operation: &str) -> bool {
+    matches!(operation, "threads.read" | "subagents.read") || content_gated_operation(operation)
+}
+
+/// Routes that expose or change chat content. Each one needs the action gate
+/// on its exact target and then the dependent `threads.read` gate.
+fn content_gated_operation(operation: &str) -> bool {
     matches!(
         operation,
-        "threads.read"
-            | "subagents.read"
-            | "threads.fork"
-            | "queue.list"
+        "queue.list"
             | "queue.edit"
             | "queue.remove"
             | "queue.send_now"
             | "diff.get"
+            | "diff.refresh"
+            | "threads.fork"
     )
 }
 
@@ -3993,7 +5300,11 @@ fn canonical_workspace_for_authority(path: &Path) -> Option<PathBuf> {
 }
 
 fn thread_id(params: &Params) -> Result<ThreadId, ApiError> {
-    Ok(ThreadId::new(params.required_u64("thread")?))
+    let id = params.required_u64("thread")?;
+    if id == 0 {
+        return Err(ApiError::invalid_params("thread ID must be positive"));
+    }
+    Ok(ThreadId::new(id))
 }
 
 fn expect_thread(controller: &Controller, id: ThreadId) -> Result<&Thread, ApiError> {
@@ -4002,8 +5313,9 @@ fn expect_thread(controller: &Controller, id: ThreadId) -> Result<&Thread, ApiEr
         .ok_or_else(|| ApiError::not_found("thread does not exist"))
 }
 
-fn queue_json(queue: &[crate::domain::QueueEntry]) -> Vec<Value> {
-    queue
+fn queue_json(thread: &Thread) -> Vec<Value> {
+    thread
+        .queue
         .iter()
         .map(|entry| {
             let mut row = json!({ "id": entry.id, "text": entry.text });
@@ -4022,13 +5334,22 @@ fn queue_json(queue: &[crate::domain::QueueEntry]) -> Vec<Value> {
             if entry.host {
                 row["host"] = json!(true);
             }
+            if let Some(metadata) = thread.queued_peer.get(&entry.id) {
+                if let Some(origin) = &metadata.origin {
+                    row["origin"] = json!(origin);
+                }
+                if let Some(peer) = &metadata.peer {
+                    row["peer"] = json!(peer);
+                }
+            }
             row
         })
         .collect()
 }
 
-fn queue_metadata_json(queue: &[crate::domain::QueueEntry]) -> Vec<Value> {
-    queue
+fn queue_metadata_json(thread: &Thread) -> Vec<Value> {
+    thread
+        .queue
         .iter()
         .map(|entry| {
             let mut row = json!({ "id": entry.id });
@@ -4047,6 +5368,14 @@ fn queue_metadata_json(queue: &[crate::domain::QueueEntry]) -> Vec<Value> {
             if entry.host {
                 row["host"] = json!(true);
             }
+            if let Some(metadata) = thread.queued_peer.get(&entry.id) {
+                if let Some(origin) = &metadata.origin {
+                    row["origin"] = json!(origin);
+                }
+                if let Some(peer) = &metadata.peer {
+                    row["peer"] = json!(peer);
+                }
+            }
             row
         })
         .collect()
@@ -4060,15 +5389,34 @@ fn stop_status(stopped: bool, before: crate::domain::ThreadStatus) -> &'static s
     }
 }
 
+fn send_rejection_error(error: SendRejection) -> ApiError {
+    match error {
+        SendRejection::Rejected => ApiError::invalid_state("the thread cannot accept a prompt now"),
+        SendRejection::ScreenshotUnavailable(message) => ApiError::invalid_state(message),
+        error @ SendRejection::MissingConnector => ApiError::invalid_state(error.to_string()),
+        SendRejection::HookDenied {
+            plugin,
+            hook,
+            message,
+        } => ApiError::hook_denied(format!(
+            "plugin {plugin} hook {hook} denied threads.send: {message}"
+        )),
+        SendRejection::StoreFailed(message) => ApiError::store(message),
+    }
+}
+
 fn thread_summary(controller: &Controller, thread: &Thread) -> Value {
     json!({
         "id": thread.id.get(),
         "title": thread.title,
         "workspace": thread.workspace,
         "agent": thread.agent.as_str(),
+        "role": thread.subagent.as_ref().map(|_| thread.title.as_str()),
+        "parent": Value::Null,
+        "model": thread_model(controller, thread),
         "state": controller.thread_state(thread.id),
         "status": thread.status,
-        "queue": queue_metadata_json(&thread.queue),
+        "queue": queue_metadata_json(thread),
         "queued": thread.queue.len(),
         "messages": thread.messages.len(),
         "active_turn": thread.active_turn().map(|turn| turn.id.get()),
@@ -4088,6 +5436,9 @@ fn thread_metadata(controller: &Controller, thread: &Thread) -> Value {
         "title": thread.title,
         "workspace": thread.workspace,
         "agent": thread.agent.as_str(),
+        "role": thread.subagent.as_ref().map(|_| thread.title.as_str()),
+        "parent": Value::Null,
+        "model": thread_model(controller, thread),
         "state": controller.thread_state(thread.id),
         "status": thread.status,
         "updated_at": thread.updated_at,
@@ -4095,13 +5446,99 @@ fn thread_metadata(controller: &Controller, thread: &Thread) -> Value {
     })
 }
 
+fn thread_model(controller: &Controller, thread: &Thread) -> Option<String> {
+    controller
+        .session_config(thread.id)
+        .options
+        .into_iter()
+        .find(|option| option.category == "model")
+        .and_then(|option| match option.control {
+            ConfigControl::Select { current, .. } => Some(current),
+            ConfigControl::Boolean { .. } => None,
+        })
+        .or_else(|| {
+            thread
+                .subagent
+                .as_ref()
+                .and_then(|child| child.model.clone())
+        })
+}
+
+fn parent_thread_if_visible(
+    server: &ApiServer,
+    caller: &Caller,
+    controller: &Controller,
+    thread: &Thread,
+) -> Option<u64> {
+    thread.subagent.as_ref().and_then(|child| {
+        server
+            .caller_can_see_thread(caller, controller, child.parent)
+            .then_some(child.parent.get())
+    })
+}
+
+fn thread_summary_for_caller(
+    server: &ApiServer,
+    caller: &Caller,
+    controller: &Controller,
+    thread: &Thread,
+) -> Value {
+    let mut value = thread_summary(controller, thread);
+    value["parent"] = parent_thread_if_visible(server, caller, controller, thread)
+        .map_or(Value::Null, |id| json!(id));
+    value
+}
+
+fn thread_metadata_for_caller(
+    server: &ApiServer,
+    caller: &Caller,
+    controller: &Controller,
+    thread: &Thread,
+) -> Value {
+    let mut value = thread_metadata(controller, thread);
+    value["parent"] = parent_thread_if_visible(server, caller, controller, thread)
+        .map_or(Value::Null, |id| json!(id));
+    value
+}
+
+fn linked_session_thread(
+    server: &ApiServer,
+    caller: &Caller,
+    controller: &Controller,
+    session: &ImportSession,
+) -> Value {
+    let workspace = canonical_workspace(&session.workspace);
+    let matching = controller
+        .threads()
+        .iter()
+        .filter(|thread| {
+            canonical_workspace(&thread.workspace) == workspace
+                && thread.segments.iter().any(|segment| {
+                    segment.agent == session.agent
+                        && segment.session_id.as_deref() == Some(session.session_id.as_str())
+                })
+        })
+        .collect::<Vec<_>>();
+    if let [thread] = matching.as_slice()
+        && server.caller_can_see_thread(caller, controller, thread.id)
+    {
+        return thread_metadata_for_caller(server, caller, controller, thread);
+    }
+    Value::Null
+}
+
 fn thread_read(controller: &Controller, id: ThreadId) -> Result<Value, ApiError> {
     let thread = expect_thread(controller, id)?;
     let anchors = controller.fork_anchors(id);
     let can_compact = controller.can_compact(id);
     // Keep attachment payloads out of local API responses with small frame budgets.
-    let queue = queue_json(&thread.queue);
-    let thread_data = if thread
+    let queue = queue_json(thread);
+    let mut metadata = thread.clone();
+    metadata.queue.clear();
+    metadata.queued_peer.clear();
+    let mut thread_data = json!(metadata);
+    thread_data["queue"] = json!(queue);
+    if thread
         .messages
         .iter()
         .any(|message| !message.screenshots.is_empty() || !message.attachments.is_empty())
@@ -4110,15 +5547,12 @@ fn thread_read(controller: &Controller, id: ThreadId) -> Result<Value, ApiError>
             .iter()
             .any(|entry| !entry.screenshots.is_empty() || !entry.attachments.is_empty())
     {
-        let mut metadata = thread.clone();
-        metadata.queue.clear();
         for message in &mut metadata.messages {
             message.screenshots.clear();
             message.attachments.clear();
         }
-        let mut value = json!(metadata);
-        value["queue"] = json!(queue);
-        if let Some(messages) = value["messages"].as_array_mut() {
+        thread_data["messages"] = json!(metadata.messages);
+        if let Some(messages) = thread_data["messages"].as_array_mut() {
             for (row, message) in messages.iter_mut().zip(&thread.messages) {
                 let images = message.images().count();
                 if images > 0 {
@@ -4129,10 +5563,7 @@ fn thread_read(controller: &Controller, id: ThreadId) -> Result<Value, ApiError>
                 }
             }
         }
-        value
-    } else {
-        json!(thread)
-    };
+    }
     Ok(json!({
         "thread": thread_data,
         "state": controller.thread_state(id),
@@ -4159,6 +5590,7 @@ fn permission_json(permission: PermissionView) -> Value {
     json!({
         "thread": permission.thread.get(),
         "id": permission.id.get(),
+        "request_id": permission.request_id,
         "title": permission.title,
         "options": permission.options
     })
@@ -4239,13 +5671,14 @@ fn import_listing_error(error: ImportListingError) -> ApiError {
             ApiError::conflict("Session listing changed or expired. List sessions again.")
         }
         ImportListingError::NotFound => ApiError::not_found("ACP session does not exist"),
+        ImportListingError::Invalid(message) => ApiError::invalid_params(message),
         ImportListingError::Failed(message) => ApiError::from_controller(message),
     }
 }
 
 fn import_owner(caller: &Caller) -> Option<ImportOwner> {
     match caller {
-        Caller::Owner { .. } => Some(ImportOwner::Owner),
+        Caller::Owner { .. } | Caller::Local => Some(ImportOwner::Owner),
         Caller::Parent { thread, grant } => Some(ImportOwner::Chat(ImportCallerKey {
             thread: *thread,
             credential: grant.clone(),
@@ -4270,14 +5703,14 @@ fn import_json_for(server: &mut ApiServer, caller: &Caller, controller: &mut Con
         return import_json(&crate::app::ImportState::default());
     };
     let mut visible_state = import_state_for(caller, controller);
-    let visible_sessions = if caller.is_owner() {
+    let visible_sessions = if caller.profile_access() {
         visible_state.sessions.clone()
     } else {
         server.visible_import_sessions(caller, controller, &visible_state.sessions)
     };
     visible_state.listing_id = controller.issue_import_listing(&owner, &visible_sessions);
     visible_state.sessions = visible_sessions;
-    if !caller.is_owner() {
+    if !caller.profile_access() {
         visible_state.next_cursor = None;
         if visible_state.error.is_some() {
             visible_state.error = Some("adapter session listing failed".into());
@@ -4327,7 +5760,9 @@ fn agent_rows(controller: &Controller) -> Vec<Value> {
                 "command": setting.command,
                 "args": setting.args,
                 "env": setting.env,
+                "peer_send": setting.peer_send,
                 "enabled": setting.is_enabled(),
+                "steering": setting.steering,
                 "available": command_path.is_some(),
                 "status": status,
                 "detail": detail,
@@ -4422,7 +5857,10 @@ fn capabilities() -> Value {
         "mcp_bridge": true,
         "embedded_webview": false,
         "terminal_policy": true,
-        "terminal_policy_ui": true
+        "terminal_policy_ui": false,
+        "chat_permission_presets": true,
+        "independent_local_agents": true,
+        "skills": true
     })
 }
 
@@ -4445,6 +5883,327 @@ fn host_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_send_pair_window_expires_at_exactly_sixty_seconds() {
+        let sender = ThreadId::new(1);
+        let recipient = ThreadId::new(2);
+        let pair = (sender, recipient);
+        let now = Instant::now();
+        let mut admissions = PeerSendAdmissions::default();
+
+        for offset in 0..PEER_SEND_LIMIT {
+            admissions.record(pair, now + Duration::from_secs(offset as u64));
+        }
+        assert_eq!(
+            admissions.retry_after_ms(pair, now + Duration::from_millis(59_999)),
+            Some(1),
+            "the sixth admission is blocked until the oldest accepted send expires"
+        );
+        assert_eq!(
+            admissions.retry_after_ms((recipient, sender), now + Duration::from_millis(59_999)),
+            None,
+            "the reverse ordered pair has an independent limit"
+        );
+        assert_eq!(
+            admissions.retry_after_ms(pair, now + PEER_SEND_WINDOW),
+            None,
+            "an admission exactly 60 seconds old no longer consumes a slot"
+        );
+    }
+
+    #[test]
+    fn coalesced_peer_notice_advances_the_refresh_fingerprint() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        let sender = controller.create_thread(AgentId::OpenCode, directory.path());
+        let recipient = controller.create_thread(AgentId::Codex, directory.path());
+        let before = Fingerprints::read(&controller);
+
+        controller.record_peer_notice(sender, recipient, "stopped", None, false);
+        let first = Fingerprints::read(&controller);
+        assert!(
+            before
+                .changes(&first)
+                .contains(&format!("thread:{}", sender.get()))
+        );
+        controller.record_peer_notice(sender, recipient, "stopped", None, false);
+        let second = Fingerprints::read(&controller);
+
+        assert!(
+            first
+                .changes(&second)
+                .contains(&format!("thread:{}", sender.get())),
+            "a coalesced notice update must signal a refresh even when the message count stays fixed"
+        );
+        assert_eq!(
+            controller
+                .thread(sender)
+                .unwrap()
+                .messages
+                .last()
+                .unwrap()
+                .peer_notice
+                .as_ref()
+                .unwrap()
+                .count,
+            2
+        );
+        controller.shutdown();
+    }
+
+    /// Direct exact-grant consumers must fail closed while the approval
+    /// finalization of a removed target is unsettled. The request record for
+    /// the holder still reads `active`, so each path must check the gate first.
+    #[cfg(unix)]
+    #[test]
+    fn unsettled_deletion_fails_closed_on_every_direct_exact_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("unsettled-deletion-authority-")
+            .tempdir_in(root)
+            .unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let profile_dir = directory.path().join("profile");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        let server = ApiServer::start(&Profile::new(&profile_dir)).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        let sender = controller.create_thread(AgentId::OpenCode, &workspace);
+        let removed = controller.create_thread(AgentId::Codex, &workspace);
+        let other = controller.create_thread(AgentId::Codex, &workspace);
+        let token = server
+            .parent_grants
+            .token(sender, AgentId::OpenCode, None)
+            .unwrap();
+        let (thread, grant) = server.parent_grants.authenticate(&token).unwrap();
+        let caller = Caller::Parent {
+            thread,
+            grant: grant.id,
+        };
+
+        let seed = |capability: &str, target: ThreadId| {
+            let attempt = server
+                .approval_attempt(
+                    &caller,
+                    capability.into(),
+                    target.get().to_string(),
+                    "thread".into(),
+                    "Exact grant for the deletion gate.".into(),
+                )
+                .unwrap();
+            let (request, _) = server.approvals.request(attempt).unwrap();
+            let (_, grant) = server
+                .approvals
+                .decide(&request.id, "thread", true, "test-owner")
+                .unwrap();
+            assert!(grant.is_some(), "approved {capability}");
+        };
+        seed("threads.send", removed);
+        seed("threads.read", removed);
+        seed("threads.read", other);
+
+        server
+            .approvals
+            .prepare_target_deletion(&[removed])
+            .unwrap();
+        let mode = std::fs::metadata(&profile_dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        std::fs::set_permissions(&profile_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let settle = server.approvals.settle_pending_deletions(|_| false);
+        assert!(settle.is_err(), "finalization cannot write");
+
+        let reason = "Direct exact-grant check.".to_owned();
+        let read = catalog::operation("threads.read").unwrap();
+        let params = Params {
+            value: json!({"thread": removed.get()}),
+        };
+        let blocked = [
+            (
+                "direct approval",
+                server.require_approval(&caller, "threads.read", removed, reason.clone()),
+            ),
+            (
+                "scoped chat evaluator",
+                server.require_scoped_chat_authority(
+                    &caller,
+                    "threads.read",
+                    "threads.read",
+                    removed.get().to_string(),
+                    "thread",
+                    reason.clone(),
+                    true,
+                    &mut controller,
+                ),
+            ),
+            (
+                "generic operation evaluator",
+                server.require_operation_authority(
+                    &caller,
+                    &read,
+                    &params,
+                    &Prepared::None,
+                    &mut controller,
+                ),
+            ),
+            (
+                "peer send",
+                server.require_peer_send_authority(&caller, removed, "threads.send", &mut controller),
+            ),
+        ];
+        for (label, result) in blocked {
+            let error = result.expect_err(label);
+            assert_eq!(error.machine, "store_error", "{label}");
+            assert_eq!(error.code, -32008, "{label}");
+            assert!(
+                !error.message.contains(&removed.get().to_string()),
+                "{label} discloses the target"
+            );
+        }
+        assert!(
+            server
+                .require_approval(&caller, "threads.read", other, reason.clone())
+                .is_ok(),
+            "an unaffected grant keeps working while settlement is blocked"
+        );
+
+        std::fs::set_permissions(&profile_dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        server
+            .approvals
+            .settle_pending_deletions(|_| false)
+            .expect("settlement recovers");
+        let error = server
+            .require_approval(&caller, "threads.read", removed, reason.clone())
+            .expect_err("the invalidated grant needs a fresh request");
+        assert_eq!(error.machine, "permission_request_pending");
+        assert!(
+            server
+                .require_approval(&caller, "threads.read", other, reason)
+                .is_ok()
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn active_peer_approval_overrides_connector_deny_and_revocation_is_final() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("peer-send-approval-policy-")
+            .tempdir_in(root)
+            .unwrap();
+        let workspace = directory.path().join("workspace");
+        let child_workspace = workspace.join("child");
+        std::fs::create_dir_all(&child_workspace).unwrap();
+        let server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        let sender = controller.create_thread(AgentId::OpenCode, &workspace);
+        let recipient = controller.create_thread(AgentId::OpenCode, &child_workspace);
+        controller.upsert_agent_setting(crate::store::AgentSetting {
+            id: AgentId::OpenCode.as_str().into_owned(),
+            peer_send: crate::store::PeerSendPolicy::Deny,
+            ..crate::store::AgentSetting::default()
+        });
+        let token = server
+            .parent_grants
+            .token(sender, AgentId::OpenCode, None)
+            .unwrap();
+        let (thread, grant) = server.parent_grants.authenticate(&token).unwrap();
+        let caller = Caller::Parent {
+            thread,
+            grant: grant.id,
+        };
+        let attempt = server
+            .approval_attempt(
+                &caller,
+                "threads.send".into(),
+                recipient.get().to_string(),
+                "thread".into(),
+                "Test peer send approval.".into(),
+            )
+            .unwrap();
+        let (request, created) = server.approvals.request(attempt).unwrap();
+        assert!(created);
+        let (_, approval_grant) = server
+            .approvals
+            .decide(&request.id, "thread", true, "test-owner")
+            .unwrap();
+        let approval_grant = approval_grant.unwrap();
+        server
+            .require_peer_send_authority(&caller, recipient, "threads.send", &mut controller)
+            .expect("an exact active approval overrides connector deny");
+
+        server
+            .approvals
+            .revoke(&approval_grant.id, "test-owner")
+            .unwrap();
+        let error = server
+            .require_peer_send_authority(&caller, recipient, "threads.send", &mut controller)
+            .expect_err("revocation must stop the exact send");
+        assert_eq!(error.machine, "grant_revoked");
+    }
+
+    #[test]
+    fn fresh_peer_send_to_missing_target_is_authorized_before_generic_not_found() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("peer-send-missing-target-")
+            .tempdir_in(root)
+            .unwrap();
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        let sender = controller.create_thread(AgentId::OpenCode, directory.path());
+        let missing = ThreadId::new(sender.get().saturating_add(100));
+        let token = server
+            .parent_grants
+            .token(sender, AgentId::OpenCode, None)
+            .unwrap();
+        let (thread, grant) = server.parent_grants.authenticate(&token).unwrap();
+        let caller = Caller::Parent {
+            thread,
+            grant: grant.id,
+        };
+        let params = json!({ "thread": missing.get(), "text": "fresh send" });
+
+        let pending = server
+            .dispatch(&caller, "threads.send", params.clone(), &mut controller)
+            .unwrap_err();
+        assert_eq!(pending.machine, "permission_request_pending");
+        let request_id = pending.details["request_id"].as_str().unwrap();
+        server
+            .approvals
+            .decide(request_id, "thread", true, "test-owner")
+            .unwrap();
+
+        let missing_error = server
+            .dispatch(&caller, "threads.send", params, &mut controller)
+            .unwrap_err();
+        assert_eq!(missing_error.machine, "not_found");
+        assert_eq!(
+            missing_error.code,
+            ApiError::not_found("thread does not exist").code
+        );
+        assert_eq!(missing_error.message, "thread does not exist");
+        assert_eq!(missing_error.details, json!({}));
+    }
 
     #[test]
     fn approval_session_target_parses_connector_ids_with_colons() {
@@ -4544,7 +6303,7 @@ mod tests {
         }))
         .unwrap();
         let invoke_attempt = server
-            .operation_approval_attempt(&caller, &invoke, &invoke_params)
+            .operation_approval_attempt(&caller, &invoke, &invoke_params, &Prepared::None)
             .unwrap();
         assert_eq!(invoke_attempt.target, "dev.example.notes:lookup");
         assert_eq!(invoke_attempt.scope, "contribution");
@@ -4557,7 +6316,7 @@ mod tests {
         }))
         .unwrap();
         let issue_attempt = server
-            .operation_approval_attempt(&caller, &issue, &issue_params)
+            .operation_approval_attempt(&caller, &issue, &issue_params, &Prepared::None)
             .unwrap();
         assert_eq!(issue_attempt.target, "release-bot");
         assert_eq!(issue_attempt.scope, "agent");
@@ -4603,6 +6362,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(top_level_stop["status"], "idle");
+        assert_eq!(top_level_stop["thread"], top_level_target.get());
+        assert_eq!(top_level_stop["stopped"], 0);
+        assert_eq!(
+            top_level_stop["results"],
+            json!([{
+                "thread": top_level_target.get(),
+                "title": "Top-level target",
+                "status_before": "idle",
+                "status_after": "idle"
+            }])
+        );
         assert!(
             server
                 .approvals()
@@ -4653,6 +6423,140 @@ mod tests {
                 )
                 .unwrap()["status"],
             "idle"
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn bulk_stop_selects_only_covered_running_subchats_without_requests() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("bulk-stop-authority-")
+            .tempdir_in(root)
+            .unwrap();
+        let base = directory.path().join("base");
+        let nested = base.join("nested");
+        let outside = directory.path().join("outside");
+        for path in [&nested, &outside] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        server
+            .grants
+            .set_policy(vec!["subagents.stop".into()])
+            .unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let caller_thread = controller.create_thread(AgentId::OpenCode, &base);
+        let base_peer = controller.create_thread(AgentId::OpenCode, &base);
+        let nested_peer = controller.create_thread(AgentId::OpenCode, &nested);
+        let outside_peer = controller.create_thread(AgentId::OpenCode, &outside);
+        let connector = controller
+            .create_connector(crate::agents::ConnectorTemplate::Codex, "Reviewer".into())
+            .unwrap();
+        let child = |controller: &mut Controller, parent, title| {
+            controller
+                .create_subagent(parent, connector, title, None, None)
+                .unwrap()
+        };
+        let direct = child(&mut controller, caller_thread, "Direct");
+        let same_directory = child(&mut controller, base_peer, "Same directory");
+        let descendant = child(&mut controller, nested_peer, "Descendant");
+        let idle_descendant = child(&mut controller, nested_peer, "Idle descendant");
+        let unrelated = child(&mut controller, outside_peer, "Unrelated");
+        let approved = child(&mut controller, outside_peer, "Approved outside");
+
+        let caller = chat_caller(&server, caller_thread, AgentId::OpenCode);
+        let owner = Caller::Owner {
+            client: "owner".into(),
+        };
+        // Exact grant for one outside target through the named route.
+        let pending = server
+            .dispatch(
+                &caller,
+                "subagents.stop",
+                json!({"thread":approved.get()}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(pending.machine, "permission_request_pending");
+        let request_id = pending.details["request_id"].as_str().unwrap().to_owned();
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({"request_id":request_id, "scope":"thread"}),
+                &mut controller,
+            )
+            .unwrap();
+        let requests_before = server.approvals().requests().len();
+        let events_before = server.approvals().events().len();
+
+        for id in [direct, same_directory, descendant, unrelated, approved] {
+            controller.test_mark_running(id);
+        }
+        let stop_all = |server: &mut ApiServer, controller: &mut Controller| {
+            server
+                .dispatch(&caller, "subagents.stop", json!({"all":true}), controller)
+                .unwrap()
+        };
+        let first = stop_all(&mut server, &mut controller);
+        let mut stopped = first["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|result| {
+                assert_eq!(result["status_before"], "running");
+                assert_eq!(result["status_after"], "cancelling");
+                result["thread"].as_u64().unwrap()
+            })
+            .collect::<Vec<_>>();
+        stopped.sort_unstable();
+        let mut expected = [direct, same_directory, descendant, approved]
+            .map(ThreadId::get)
+            .to_vec();
+        expected.sort_unstable();
+        assert_eq!(stopped, expected);
+        assert_eq!(first["stopped"], 4);
+        assert_eq!(controller.thread_state(unrelated), "running");
+        assert_eq!(controller.thread_state(idle_descendant), "idle");
+
+        // The bulk call created no request or audit event, and repeats find
+        // only the still-running unrelated chat, which stays skipped.
+        let repeat = stop_all(&mut server, &mut controller);
+        assert_eq!(repeat["stopped"], 0);
+        assert!(repeat["results"].as_array().unwrap().is_empty());
+        assert_eq!(server.approvals().requests().len(), requests_before);
+        assert_eq!(server.approvals().events().len(), events_before);
+        assert_eq!(controller.thread_state(unrelated), "running");
+
+        // The named route for the uncovered target still requests approval.
+        let named = server
+            .dispatch(
+                &caller,
+                "subagents.stop",
+                json!({"thread":unrelated.get()}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(named.machine, "permission_request_pending");
+        assert_eq!(controller.thread_state(unrelated), "running");
+
+        // Owner callers stay outside the subagent group.
+        assert!(
+            server
+                .dispatch(
+                    &owner,
+                    "subagents.stop",
+                    json!({"all":true}),
+                    &mut controller
+                )
+                .is_err()
         );
         controller.shutdown();
     }
@@ -4780,6 +6684,93 @@ mod tests {
             Some(agent_created)
         );
         controller.shutdown();
+    }
+
+    #[test]
+    fn prepared_destination_and_connector_are_resolved_once_per_dispatch() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("prepared-destination-")
+            .tempdir_in(root)
+            .unwrap();
+        let server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        let controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        let alias = directory.path().join("alias");
+        let regular = directory.path().join("regular");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(&regular, b"").unwrap();
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let first_canonical = std::fs::canonicalize(&first).unwrap();
+        let second_canonical = std::fs::canonicalize(&second).unwrap();
+        let caller = chat_caller(&server, ThreadId::new(41), AgentId::OpenCode);
+
+        // Resolve the alias once, then retarget it. The prepared value must
+        // keep naming the first directory for scope, ancestry and mutation.
+        let move_params = Params::new(json!({
+            "thread": 41,
+            "workspace": alias.to_str().unwrap(),
+        }))
+        .unwrap();
+        let Ok(Prepared::MoveThread(destination)) =
+            Prepared::for_operation("workspace.set", &move_params, &controller)
+        else {
+            panic!("workspace.set must prepare a destination");
+        };
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&second, &alias).unwrap();
+        assert_eq!(destination.path, first_canonical);
+        assert_eq!(
+            destination.scope,
+            format!("workspace:{}", first_canonical.display())
+        );
+        assert_eq!(
+            Destination::resolve(alias.to_str().unwrap()).unwrap().path,
+            second_canonical,
+            "a fresh resolution of the retargeted alias names the second directory"
+        );
+
+        let prepared = Prepared::MoveThread(destination.clone());
+        let spec = catalog::operation("workspace.set").unwrap();
+        let attempt = server
+            .operation_approval_attempt(&caller, &spec, &move_params, &prepared)
+            .unwrap();
+        assert_eq!(attempt.target, "41");
+        assert_eq!(attempt.scope, destination.scope);
+
+        // Connector preflight runs on the same single preparation step.
+        let create = |agent: &str, workspace: &Path| {
+            Prepared::for_operation(
+                "threads.create",
+                &Params::new(json!({
+                    "agent": agent,
+                    "workspace": workspace.to_str().unwrap(),
+                }))
+                .unwrap(),
+                &controller,
+            )
+        };
+        let Ok(Prepared::CreateThread { agent, destination }) = create("opencode", &second) else {
+            panic!("an available connector and directory must prepare a create");
+        };
+        assert_eq!(agent, AgentId::OpenCode);
+        assert_eq!(destination.path, second_canonical);
+        for (agent, workspace, code, machine) in [
+            ("not-a-connector", &second, -32602, "invalid_argument"),
+            ("custom:0000000000000001", &second, -32005, "invalid_state"),
+            ("opencode", &regular, -32602, "invalid_argument"),
+        ] {
+            let error = create(agent, workspace)
+                .err()
+                .expect("invalid create input must be rejected before authorization");
+            assert_eq!((error.code, error.machine), (code, machine), "{agent}");
+        }
     }
 
     #[test]
@@ -5073,8 +7064,482 @@ mod tests {
         controller.shutdown();
     }
 
+    /// Creating a chat schedules its own diff job. Drain it so later snapshot
+    /// comparisons show only what the gated calls changed.
+    fn settle_diff(controller: &mut Controller, thread: ThreadId) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            controller.poll();
+            if controller
+                .diff_snapshot(thread)
+                .is_some_and(|diff| !diff.loading)
+            {
+                return diff_json(controller, thread);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "initial diff job did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn diff_json(controller: &Controller, thread: ThreadId) -> Value {
+        serde_json::to_value(controller.diff_snapshot(thread)).unwrap()
+    }
+
     #[test]
-    fn untargeted_permissions_list_obeys_policy_and_newly_allowed_operations_ignore_old_requests() {
+    fn diff_refresh_schedules_no_job_until_action_and_read_gates_pass() {
+        let temp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("content-refresh-chat-")
+            .tempdir_in(temp_root)
+            .unwrap();
+        let base = directory.path().join("base");
+        let nested = base.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let parent = controller.create_thread(AgentId::OpenCode, &base);
+        let target = controller.create_thread(AgentId::OpenCode, &nested);
+        let caller = chat_caller(&server, parent, AgentId::OpenCode);
+        let owner = Caller::Owner {
+            client: "owner".into(),
+        };
+        let params = json!({"thread": target.get()});
+        let settled = settle_diff(&mut controller, target);
+
+        let action = server
+            .dispatch(&caller, "diff.refresh", params.clone(), &mut controller)
+            .unwrap_err();
+        assert_eq!(action.machine, "permission_request_pending");
+        let action_id = action.details["request_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            server
+                .approvals()
+                .request_record(&action_id)
+                .unwrap()
+                .capability,
+            "diff.refresh"
+        );
+        assert_eq!(diff_json(&controller, target), settled);
+
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({"request_id": action_id, "scope": "thread"}),
+                &mut controller,
+            )
+            .unwrap();
+        let read = server
+            .dispatch(&caller, "diff.refresh", params.clone(), &mut controller)
+            .unwrap_err();
+        assert_eq!(read.machine, "permission_request_pending");
+        let read_id = read.details["request_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            server
+                .approvals()
+                .request_record(&read_id)
+                .unwrap()
+                .capability,
+            "threads.read"
+        );
+        assert_eq!(
+            diff_json(&controller, target),
+            settled,
+            "a blocked refresh must not schedule a diff job"
+        );
+
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({"request_id": read_id, "scope": "thread"}),
+                &mut controller,
+            )
+            .unwrap();
+        let refreshed = server
+            .dispatch(&caller, "diff.refresh", params, &mut controller)
+            .unwrap();
+        assert_eq!(refreshed["loading"], json!(true));
+        assert!(
+            controller
+                .diff_snapshot(target)
+                .is_some_and(|diff| diff.loading)
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn unbound_refresh_needs_exact_gates_and_non_owner_move_returns_null_diff() {
+        let temp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("content-refresh-unbound-")
+            .tempdir_in(temp_root)
+            .unwrap();
+        let base = directory.path().join("base");
+        let moved_to = directory.path().join("moved");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&moved_to).unwrap();
+        let moved_to = std::fs::canonicalize(&moved_to).unwrap();
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        // Standing profile allowances must not satisfy the content gates.
+        server
+            .grants
+            .set_policy(vec![
+                "diff.refresh".into(),
+                "threads.read".into(),
+                "workspace.set".into(),
+            ])
+            .unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let refresh_target = controller.create_thread(AgentId::OpenCode, &base);
+        let move_target = controller.create_thread(AgentId::OpenCode, &base);
+        let owner = Caller::Owner {
+            client: "owner".into(),
+        };
+        let reader = server
+            .grants
+            .issue(
+                "terminal-refresher".into(),
+                Some(AgentId::OpenCode.as_str().into()),
+                vec!["diff.refresh".into(), "threads.read".into()],
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let reader = Caller::Agent {
+            id: reader.caller,
+            grant: reader.id,
+            agent: reader.agent,
+        };
+        let mover = server
+            .grants
+            .issue(
+                "terminal-mover-content".into(),
+                Some(AgentId::OpenCode.as_str().into()),
+                vec!["workspace.set".into()],
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let mover = Caller::Agent {
+            id: mover.caller,
+            grant: mover.id,
+            agent: mover.agent,
+        };
+        let params = json!({"thread": refresh_target.get()});
+        let settled = settle_diff(&mut controller, refresh_target);
+
+        let action = server
+            .dispatch(&reader, "diff.refresh", params.clone(), &mut controller)
+            .unwrap_err();
+        assert_eq!(action.machine, "permission_request_pending");
+        let action_id = action.details["request_id"].as_str().unwrap().to_owned();
+        let request = server.approvals().request_record(&action_id).unwrap();
+        assert_eq!(request.capability, "diff.refresh");
+        assert_eq!(request.owning_thread, None);
+        assert_eq!(diff_json(&controller, refresh_target), settled);
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({"request_id": action_id, "scope": "thread"}),
+                &mut controller,
+            )
+            .unwrap();
+        let read = server
+            .dispatch(&reader, "diff.refresh", params.clone(), &mut controller)
+            .unwrap_err();
+        let read_id = read.details["request_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            server
+                .approvals()
+                .request_record(&read_id)
+                .unwrap()
+                .capability,
+            "threads.read"
+        );
+        assert_eq!(diff_json(&controller, refresh_target), settled);
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({"request_id": read_id, "scope": "thread"}),
+                &mut controller,
+            )
+            .unwrap();
+        let refreshed = server
+            .dispatch(&reader, "diff.refresh", params, &mut controller)
+            .unwrap();
+        assert_eq!(refreshed["loading"], json!(true));
+
+        // A move by a non-owner returns no diff, while the owner keeps it.
+        controller.refresh_diff(move_target);
+        let moved = server
+            .dispatch(
+                &mover,
+                "workspace.set",
+                json!({"thread": move_target.get(), "workspace": moved_to.display().to_string()}),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(moved.get("diff"), Some(&Value::Null));
+        assert_eq!(moved["thread"]["id"], json!(move_target.get()));
+        assert!(controller.diff_snapshot(move_target).is_some());
+        let owner_moved = server
+            .dispatch(
+                &owner,
+                "workspace.set",
+                json!({"thread": move_target.get(), "workspace": moved_to.display().to_string()}),
+                &mut controller,
+            )
+            .unwrap();
+        assert!(owner_moved["diff"].is_object());
+        controller.shutdown();
+    }
+
+    #[test]
+    fn owner_revocation_refuses_damaged_active_grants_and_keeps_the_genuine_pair() {
+        let temp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("grant-revoke-integrity-")
+            .tempdir_in(temp_root)
+            .unwrap();
+        let profile = Profile::new(directory.path().join("profile"));
+        let owner = Caller::Owner {
+            client: "owner".into(),
+        };
+        let attempt = |target: &str| ApprovalAttempt {
+            owning_thread: Some(ThreadId::new(10)),
+            requester: "opencode".into(),
+            capability: "threads.read".into(),
+            target: target.into(),
+            scope: "thread".into(),
+            reason: "Read the requested thread.".into(),
+        };
+
+        // Two genuine pairs. The first is damaged on disk; the second is the control.
+        let server = ApiServer::start(&profile).unwrap();
+        let mut genuine = Vec::new();
+        for target in ["20", "22"] {
+            let (request, _) = server.approvals.request(attempt(target)).unwrap();
+            let (_, grant) = server
+                .approvals
+                .decide(&request.id, "thread", true, "owner")
+                .unwrap();
+            genuine.push(grant.unwrap().id);
+        }
+        let path = server.approvals().path();
+        drop(server);
+
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let rows = value["grants"].as_array_mut().unwrap();
+        let row = |id: &str| {
+            rows.iter()
+                .find(|row| row["id"] == json!(id))
+                .unwrap()
+                .clone()
+        };
+        // The malformed row names the first request, whose back-link still names
+        // the genuine grant. The orphan row names no request at all.
+        let mut malformed = row(&genuine[0]);
+        malformed["id"] = json!("approval-grant-malformed");
+        let mut orphan = row(&genuine[1]);
+        orphan["id"] = json!("approval-grant-orphan");
+        orphan["request_id"] = json!("approval-missing");
+        rows.push(malformed);
+        rows.push(orphan);
+        std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+        let mut server = ApiServer::start(&profile).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        let intact = std::fs::read(&path).unwrap();
+        let events = server.approvals().events().len();
+
+        for (id, machine) in [
+            ("approval-grant-malformed", "invalid_state"),
+            ("approval-grant-orphan", "invalid_state"),
+            ("approval-grant-absent", "not_found"),
+        ] {
+            let error = server
+                .dispatch(
+                    &owner,
+                    "grant.revoke",
+                    json!({ "grant": id }),
+                    &mut controller,
+                )
+                .unwrap_err();
+            assert_eq!(error.machine, machine, "{id}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), intact);
+        assert_eq!(server.approvals().events().len(), events);
+        assert_eq!(
+            server
+                .approvals()
+                .grant("approval-grant-malformed")
+                .unwrap()
+                .status,
+            ApprovalGrantStatus::Active
+        );
+        assert_eq!(
+            server
+                .approvals()
+                .grant("approval-grant-orphan")
+                .unwrap()
+                .status,
+            ApprovalGrantStatus::Active
+        );
+        assert!(server.approvals().allows(&attempt("20")));
+        assert!(server.approvals().allows(&attempt("22")));
+
+        server
+            .dispatch(
+                &owner,
+                "grant.revoke",
+                json!({ "grant": genuine[0] }),
+                &mut controller,
+            )
+            .unwrap();
+        let revoked = server.approvals().grant(&genuine[0]).unwrap();
+        assert_eq!(revoked.status, ApprovalGrantStatus::Revoked);
+        assert!(!server.approvals().allows(&attempt("20")));
+        assert!(server.approvals().allows(&attempt("22")));
+        // A repeat is idempotent and writes no second revocation event.
+        server
+            .dispatch(
+                &owner,
+                "grant.revoke",
+                json!({ "grant": genuine[0] }),
+                &mut controller,
+            )
+            .unwrap();
+        let revocations = server
+            .approvals()
+            .events()
+            .iter()
+            .filter(|event| {
+                event.event == crate::api::approvals::ApprovalEventKind::Revoked
+                    && event.grant_id.as_deref() == Some(genuine[0].as_str())
+            })
+            .count();
+        assert_eq!(revocations, 1);
+        assert_eq!(
+            server
+                .approvals()
+                .grant("approval-grant-malformed")
+                .unwrap()
+                .status,
+            ApprovalGrantStatus::Active
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn revoked_exact_read_blocks_the_transcript_gate_despite_explicit_read_allow() {
+        let temp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("content-revoked-read-")
+            .tempdir_in(temp_root)
+            .unwrap();
+        let base = directory.path().join("base");
+        let nested = base.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let parent = controller.create_thread(AgentId::OpenCode, &base);
+        let target = controller.create_thread(AgentId::OpenCode, &nested);
+        let caller = chat_caller(&server, parent, AgentId::OpenCode);
+        let owner = Caller::Owner {
+            client: "owner".into(),
+        };
+        let params = json!({"thread": target.get()});
+        let approve = |server: &mut ApiServer, controller: &mut Controller, id: &str| {
+            server
+                .dispatch(
+                    &owner,
+                    "permissions.approve",
+                    json!({"request_id": id, "scope": "thread"}),
+                    controller,
+                )
+                .unwrap();
+        };
+
+        let action = server
+            .dispatch(&caller, "diff.get", params.clone(), &mut controller)
+            .unwrap_err();
+        approve(
+            &mut server,
+            &mut controller,
+            action.details["request_id"].as_str().unwrap(),
+        );
+        let read = server
+            .dispatch(&caller, "diff.get", params.clone(), &mut controller)
+            .unwrap_err();
+        let read_id = read.details["request_id"].as_str().unwrap().to_owned();
+        approve(&mut server, &mut controller, &read_id);
+        server
+            .dispatch(&caller, "diff.get", params.clone(), &mut controller)
+            .expect("the exact read approval passes the transcript gate");
+
+        let grant_id = server
+            .approvals()
+            .request_record(&read_id)
+            .unwrap()
+            .grant_id
+            .unwrap();
+        server.approvals().revoke(&grant_id, "test-owner").unwrap();
+        let revoked = server
+            .dispatch(&caller, "diff.get", params.clone(), &mut controller)
+            .unwrap_err();
+        assert_eq!(revoked.machine, "grant_revoked");
+        assert_eq!(revoked.details["request_id"], json!(read_id));
+        let history = server.approvals().request_record(&read_id).unwrap();
+        let events_before = server.approvals().events().len();
+
+        // Sufficient standing read authority proceeds past the revoked record
+        // without changing its history or opening a new request.
+        server
+            .grants
+            .set_policy(vec!["threads.read".into()])
+            .unwrap();
+        server
+            .dispatch(&caller, "diff.get", params, &mut controller)
+            .expect("standing read authority passes the transcript gate");
+        assert_eq!(
+            server.approvals().request_record(&read_id).unwrap(),
+            history
+        );
+        assert_eq!(server.approvals().events().len(), events_before);
+        assert_eq!(server.approvals().requests().len(), 2);
+        controller.shutdown();
+    }
+
+    #[test]
+    fn untargeted_permissions_list_obeys_chat_rules_and_newly_allowed_operations_ignore_old_requests() {
         let temp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
         std::fs::create_dir_all(&temp_root).unwrap();
         let directory = tempfile::Builder::new()
@@ -5085,14 +7550,6 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
 
         let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
-        server
-            .grants
-            .set_policy(vec![
-                "permissions.request".into(),
-                "permissions.requests".into(),
-                "permissions.status".into(),
-            ])
-            .unwrap();
         let mut controller = Controller::load(
             None,
             std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
@@ -5102,6 +7559,10 @@ mod tests {
         let denied_thread = controller.create_thread(AgentId::OpenCode, &workspace);
         let pending_caller = chat_caller(&server, pending_thread, AgentId::OpenCode);
         let denied_caller = chat_caller(&server, denied_thread, AgentId::OpenCode);
+
+        for thread in [pending_thread, denied_thread] {
+            server.set_chat_rule(&mut controller, thread, "permissions.list", PermissionRule::Ask).unwrap();
+        }
 
         let pending = server
             .dispatch(
@@ -5136,15 +7597,9 @@ mod tests {
             )
             .unwrap();
 
-        server
-            .grants
-            .set_policy(vec![
-                "permissions.list".into(),
-                "permissions.request".into(),
-                "permissions.requests".into(),
-                "permissions.status".into(),
-            ])
-            .unwrap();
+        for thread in [pending_thread, denied_thread] {
+            server.set_chat_rule(&mut controller, thread, "permissions.list", PermissionRule::Default).unwrap();
+        }
         for caller in [&pending_caller, &denied_caller] {
             let result = server
                 .dispatch(caller, "permissions.list", json!({}), &mut controller)
@@ -5265,6 +7720,46 @@ mod tests {
         );
         assert!(server.peers[index].subscriptions.is_empty());
         controller.shutdown();
+    }
+
+    #[test]
+    fn chat_rules_apply_across_groups_and_local_access_stays_non_owner() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new().prefix("chat-policy-").tempdir_in(root).unwrap();
+        let profile = Profile::new(directory.path().join("profile"));
+        let mut server = ApiServer::start(&profile).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        let workspace = directory.path().join("project");
+        let outside = directory.path().join("other");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let thread = controller.create_thread(AgentId::OpenCode, &workspace);
+        let target = controller.create_thread(AgentId::OpenCode, &outside);
+        let caller = chat_caller(&server, thread, AgentId::OpenCode);
+        let args = json!({ "thread": target.get() });
+
+        let error = server.dispatch(&caller, "threads.read", args.clone(), &mut controller).unwrap_err();
+        assert_eq!(error.machine, "permission_request_pending");
+        assert!(server.dispatch(&Caller::Local, "threads.read", args.clone(), &mut controller).is_ok());
+        assert!(server.dispatch(&Caller::Local, "terminal.set", json!({ "allow": [] }), &mut controller).is_err());
+
+        assert!(server.dispatch(&caller, "threads.read", json!({ "thread": thread.get() }), &mut controller).is_ok());
+        let rules = PermissionRules::from([
+            ("threads.read".into(), PermissionRule::Block),
+            ("diff.get".into(), PermissionRule::Ask),
+        ]);
+        server.apply_chat_rules(&mut controller, thread, &rules).unwrap();
+        let error = server.dispatch(&caller, "threads.read", args, &mut controller).unwrap_err();
+        assert_eq!(error.machine, "permission_denied");
+        let error = server.dispatch(&caller, "diff.get", json!({ "thread": thread.get() }), &mut controller).unwrap_err();
+        assert_eq!(error.machine, "permission_request_pending");
+
+        let persisted = GrantStore::load(profile.grants_path()).unwrap();
+        assert_eq!(persisted.chat_rules(thread), rules);
     }
 
     #[test]
@@ -5529,6 +8024,65 @@ mod tests {
             )
         );
         controller.shutdown();
+    }
+
+    #[test]
+    fn session_configure_defaults_to_canonical_workspace_authority_under_chat_rules() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("session-configure-authority-")
+            .tempdir_in(root)
+            .unwrap();
+        let base = directory.path().join("base");
+        let nested = base.join("nested");
+        let outside = directory.path().join("outside");
+        for path in [&nested, &outside] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let chat = controller.create_thread(AgentId::OpenCode, &base);
+        let child = controller.create_thread(AgentId::OpenCode, &nested);
+        let foreign = controller.create_thread(AgentId::OpenCode, &outside);
+        let caller = chat_caller(&server, chat, AgentId::OpenCode);
+        let params =
+            |thread: ThreadId| json!({"thread": thread.get(), "option": "model", "value": "none"});
+
+        server.set_chat_rule(&mut controller, chat, "session.configure", PermissionRule::Ask).unwrap();
+        let uncovered = server
+            .dispatch(&caller, "session.configure", params(chat), &mut controller)
+            .unwrap_err();
+        assert_eq!(uncovered.machine, "permission_request_pending");
+
+        // A default rule passes in-scope authority. The fake session offers
+        // no option, so validation rejects the supplied value.
+        server.set_chat_rule(&mut controller, chat, "session.configure", PermissionRule::Default).unwrap();
+        for target in [chat, child] {
+            let error = server
+                .dispatch(
+                    &caller,
+                    "session.configure",
+                    params(target),
+                    &mut controller,
+                )
+                .unwrap_err();
+            assert_eq!(error.machine, "invalid_argument");
+        }
+        // Policy never widens scope: the outside chat still pends.
+        let outside_error = server
+            .dispatch(
+                &caller,
+                "session.configure",
+                params(foreign),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(outside_error.machine, "permission_request_pending");
     }
 
     #[test]
@@ -5952,6 +8506,159 @@ mod tests {
         assert_ne!(
             move_other_destination.details["request_id"],
             move_outside.details["request_id"]
+        );
+        controller.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unbound_creates_and_moves_bind_their_exact_canonical_destination() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("unbound-destination-authority-")
+            .tempdir_in(root)
+            .unwrap();
+        let base = directory.path().join("base");
+        let destination = directory.path().join("destination");
+        let alias = directory.path().join("alias");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        let destination = std::fs::canonicalize(&destination).unwrap();
+        let destination_scope = format!("workspace:{}", destination.display());
+        std::os::unix::fs::symlink(&destination, &alias).unwrap();
+
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        // The create's own allowance is standing authority; the move has none.
+        server
+            .grants
+            .set_policy(vec!["threads.create".into()])
+            .unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        server.apply_launch_environment(&mut controller);
+        let moved = controller.create_thread(AgentId::OpenCode, &base);
+        let creator = server
+            .grants
+            .issue(
+                "terminal-creator".into(),
+                Some(AgentId::OpenCode.as_str().into()),
+                vec!["threads.create".into()],
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let mover = server
+            .grants
+            .issue(
+                "terminal-mover".into(),
+                Some(AgentId::OpenCode.as_str().into()),
+                vec!["workspace.set".into()],
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let creator = Caller::Agent {
+            id: creator.caller,
+            grant: creator.id,
+            agent: creator.agent,
+        };
+        let mover = Caller::Agent {
+            id: mover.caller,
+            grant: mover.id,
+            agent: mover.agent,
+        };
+        let owner = Caller::Owner {
+            client: "owner".into(),
+        };
+
+        let create = server
+            .dispatch(
+                &creator,
+                "threads.create",
+                json!({"agent":"opencode", "workspace": alias.to_string_lossy()}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(create.machine, "permission_request_pending");
+        let create_request = server
+            .approvals()
+            .request_record(create.details["request_id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(create_request.target, "profile");
+        assert_eq!(create_request.scope, destination_scope);
+        assert!(create_request.owning_thread.is_none());
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({"request_id": create_request.id, "scope": destination_scope}),
+                &mut controller,
+            )
+            .unwrap();
+        let created = server
+            .dispatch(
+                &creator,
+                "threads.create",
+                json!({"agent":"opencode", "workspace": alias.to_string_lossy()}),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(
+            PathBuf::from(created["thread"]["workspace"].as_str().unwrap()),
+            destination
+        );
+
+        let moving = server
+            .dispatch(
+                &mover,
+                "workspace.set",
+                json!({"thread": moved.get(), "workspace": alias.to_string_lossy()}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(moving.machine, "permission_request_pending");
+        let move_request = server
+            .approvals()
+            .request_record(moving.details["request_id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(move_request.target, moved.get().to_string());
+        assert_eq!(move_request.scope, destination_scope);
+        let direct = server
+            .dispatch(
+                &mover,
+                "workspace.set",
+                json!({"thread": moved.get(), "workspace": destination.to_string_lossy()}),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(
+            direct.details["request_id"], move_request.id,
+            "the alias and its canonical path share one binding"
+        );
+        server
+            .dispatch(
+                &owner,
+                "permissions.approve",
+                json!({"request_id": move_request.id, "scope": destination_scope}),
+                &mut controller,
+            )
+            .unwrap();
+        server
+            .dispatch(
+                &mover,
+                "workspace.set",
+                json!({"thread": moved.get(), "workspace": alias.to_string_lossy()}),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(
+            controller.thread(moved).unwrap().workspace.clone(),
+            destination
         );
         controller.shutdown();
     }
@@ -6494,5 +9201,231 @@ mod tests {
         peer.queue_result(json!(1), json!({ "diff": "x".repeat(MAX_WRITE_BYTES) }));
         assert!(!peer.closed);
         assert!(peer.write.len() > MAX_WRITE_BYTES);
+    }
+
+    struct ReadFixture {
+        server: ApiServer,
+        controller: Controller,
+        caller: Caller,
+        target: ThreadId,
+        profile_dir: PathBuf,
+        _directory: tempfile::TempDir,
+    }
+
+    /// A chat or terminal caller that targets a descendant chat, so a bound
+    /// caller is in scope. Standing read authority is granted only when asked.
+    fn read_fixture(parent: bool, standing: bool) -> ReadFixture {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("threads-read-gate-")
+            .tempdir_in(root)
+            .unwrap();
+        let workspace = directory.path().join("workspace");
+        let child = workspace.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let profile_dir = directory.path().join("profile");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        let mut server = ApiServer::start(&Profile::new(&profile_dir)).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        let sender = controller.create_thread(AgentId::OpenCode, &workspace);
+        let target = controller.create_thread(AgentId::Codex, &child);
+
+        let mut policy = vec!["queue.list".to_owned()];
+        if standing {
+            policy.push("threads.read".to_owned());
+        }
+        server.grants.set_policy(policy.clone()).unwrap();
+        let caller = if parent {
+            let token = server
+                .parent_grants
+                .token(sender, AgentId::OpenCode, None)
+                .unwrap();
+            let (thread, grant) = server.parent_grants.authenticate(&token).unwrap();
+            Caller::Parent {
+                thread,
+                grant: grant.id,
+            }
+        } else {
+            let grant = server
+                .grants
+                .issue(
+                    "threads-read-unbound".into(),
+                    None,
+                    policy,
+                    None,
+                    None,
+                    false,
+                )
+                .unwrap();
+            Caller::Agent {
+                id: "threads-read-unbound".into(),
+                grant: grant.id,
+                agent: None,
+            }
+        };
+        ReadFixture {
+            server,
+            controller,
+            caller,
+            target,
+            profile_dir,
+            _directory: directory,
+        }
+    }
+
+    /// Writes one approved `threads.read` record with no grant state, the
+    /// shape recorded before grant state existed, and reloads the store.
+    fn seed_legacy_read_without_grant(
+        server: &mut ApiServer,
+        profile_dir: &Path,
+        attempt: &ApprovalAttempt,
+    ) -> String {
+        let id = "approval-legacy-unit-read".to_owned();
+        let file = json!({
+            "version": 1,
+            "requests": [{
+                "id": id,
+                "owning_thread": attempt.owning_thread.map(|thread| thread.get()),
+                "requester": attempt.requester,
+                "capability": "threads.read",
+                "target": attempt.target,
+                "scope": attempt.scope,
+                "reason": "legacy approved read without grant state",
+                "status": "approved",
+                "created_at": 1_700_000_000_u64,
+                "decided_at": 1_700_000_001_u64,
+                "grant_id": null,
+                "grant_status": null
+            }],
+            "grants": [],
+            "events": [],
+            "session_bindings": {}
+        });
+        let path = profile_dir.join("approvals.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        server.approvals = ApprovalStore::load(&path).unwrap();
+        id
+    }
+
+    /// Dispatch-level parity for an approved `threads.read` record without
+    /// grant state. Both routes must fail closed for a bound or unbound caller,
+    /// with or without standing read authority, and must neither create a
+    /// request nor change the historical record.
+    #[test]
+    fn legacy_approved_read_without_grant_state_fails_closed_on_both_routes() {
+        for parent in [true, false] {
+            for standing in [true, false] {
+                for queue_route in [false, true] {
+                    let context =
+                        format!("parent={parent} standing={standing} queue_route={queue_route}");
+                    let mut fixture = read_fixture(parent, standing);
+                    let target = fixture.target;
+                    let attempt = fixture
+                        .server
+                        .approval_attempt(
+                            &fixture.caller,
+                            "threads.read".into(),
+                            target.get().to_string(),
+                            "thread".into(),
+                            "Read the legacy target.".into(),
+                        )
+                        .unwrap();
+                    let legacy_id = seed_legacy_read_without_grant(
+                        &mut fixture.server,
+                        &fixture.profile_dir,
+                        &attempt,
+                    );
+                    let method = if queue_route {
+                        let action = fixture
+                            .server
+                            .approval_attempt(
+                                &fixture.caller,
+                                "queue.list".into(),
+                                target.get().to_string(),
+                                "thread".into(),
+                                "Queue the legacy target.".into(),
+                            )
+                            .unwrap();
+                        let (request, _) = fixture.server.approvals.request(action).unwrap();
+                        let (_, grant) = fixture
+                            .server
+                            .approvals
+                            .decide(&request.id, "thread", true, "test-owner")
+                            .unwrap();
+                        assert!(grant.is_some(), "{context}: queue action approved");
+                        "queue.list"
+                    } else {
+                        "threads.read"
+                    };
+
+                    let requests_before = fixture.server.approvals.requests();
+                    let grants_before = fixture.server.approvals.grants();
+                    let error = fixture
+                        .server
+                        .dispatch(
+                            &fixture.caller,
+                            method,
+                            json!({ "thread": target.get() }),
+                            &mut fixture.controller,
+                        )
+                        .expect_err(&context);
+                    assert_eq!(error.machine, "permission_denied", "{context}: {error:?}");
+                    assert_eq!(
+                        fixture.server.approvals.requests(),
+                        requests_before,
+                        "{context}: no request is created or reopened"
+                    );
+                    assert_eq!(
+                        fixture.server.approvals.grants(),
+                        grants_before,
+                        "{context}: no grant changes"
+                    );
+                    let historical = fixture.server.approvals.request_record(&legacy_id).unwrap();
+                    assert_eq!(historical.status, ApprovalStatus::Approved, "{context}");
+                    assert_eq!(historical.grant_status, None, "{context}");
+                    fixture.controller.shutdown();
+                }
+            }
+        }
+    }
+
+    /// The fail-closed rule covers only approved records without grant state.
+    /// A pending exact read on the direct route still reuses its request.
+    #[test]
+    fn pending_exact_read_request_is_reused_by_direct_read() {
+        let mut fixture = read_fixture(false, false);
+        let params = json!({ "thread": fixture.target.get() });
+        let first = fixture
+            .server
+            .dispatch(
+                &fixture.caller,
+                "threads.read",
+                params.clone(),
+                &mut fixture.controller,
+            )
+            .expect_err("the first direct read is pending");
+        assert_eq!(fixture.server.approvals.requests().len(), 1);
+        assert_eq!(fixture.server.approvals.pending().len(), 1);
+
+        let second = fixture
+            .server
+            .dispatch(
+                &fixture.caller,
+                "threads.read",
+                params,
+                &mut fixture.controller,
+            )
+            .expect_err("the retry is still pending");
+        assert_eq!(
+            format!("{second:?}"),
+            format!("{first:?}"),
+            "the retry names the same pending request"
+        );
+        assert_eq!(fixture.server.approvals.requests().len(), 1);
+        fixture.controller.shutdown();
     }
 }

@@ -1,9 +1,10 @@
 //! The ordered thread collection and selection, addressed by stable IDs.
 
 use super::ids::{IdGenerator, QueueEntryId, ThreadId};
+use super::message::{MessageOrigin, PeerMessage};
 use super::thread::{
-    FinishOutcome, QueueEntry, SendNowOutcome, SendOutcome, StopOutcome, Thread, TurnOutcome,
-    TurnTicket,
+    FinishOutcome, QueueEntry, SendNowOutcome, SendOutcome, StopOutcome, Thread, TurnEffect,
+    TurnOutcome, TurnTicket,
 };
 use super::{Attachment, Screenshot};
 use crate::agents::AgentId;
@@ -110,22 +111,45 @@ impl ChatState {
         Some(self.threads[index].send(&mut self.ids, text))
     }
 
-    pub(crate) fn send_prompt(
+    pub(crate) fn send_prompt_with_provenance(
         &mut self,
         id: ThreadId,
         text: String,
         screenshots: Vec<Screenshot>,
         attachments: Vec<Attachment>,
+        origin: Option<MessageOrigin>,
+        peer: Option<PeerMessage>,
+        peer_hops: Option<u8>,
+        peer_chain: Vec<ThreadId>,
         resume_paused_idle_queue: bool,
     ) -> Option<SendOutcome> {
         let index = self.index_of(id)?;
-        Some(self.threads[index].send_prompt(
+        Some(self.threads[index].send_prompt_with_provenance(
             &mut self.ids,
             text,
             screenshots,
             attachments,
             resume_paused_idle_queue,
+            origin,
+            peer,
+            peer_hops,
+            peer_chain,
         ))
+    }
+
+    pub(crate) fn add_peer_receipt(
+        &mut self,
+        id: ThreadId,
+        text: String,
+        peer: PeerMessage,
+    ) -> Option<super::ids::MessageId> {
+        let index = self.index_of(id)?;
+        Some(self.threads[index].add_peer_receipt(&mut self.ids, text, peer))
+    }
+
+    pub(crate) fn drop_peer_queue(&mut self, id: ThreadId) -> Vec<(QueueEntry, PeerMessage)> {
+        self.thread_mut(id)
+            .map_or_else(Vec::new, Thread::drop_peer_queue)
     }
 
     pub fn stop(&mut self, id: ThreadId) -> Option<StopOutcome> {
@@ -152,6 +176,21 @@ impl ChatState {
             .and_then(|thread| thread.remove_queue(entry))
     }
 
+    pub fn begin_steer(
+        &mut self,
+        id: ThreadId,
+        entry: QueueEntryId,
+        session: String,
+    ) -> Option<super::SteerRequest> {
+        self.thread_mut(id)
+            .and_then(|thread| thread.begin_steer(entry, session))
+    }
+
+    pub fn dispatch_next(&mut self, id: ThreadId) -> Option<TurnEffect> {
+        let index = self.index_of(id)?;
+        self.threads[index].dispatch_next(&mut self.ids)
+    }
+
     pub fn finish_turn(
         &mut self,
         id: ThreadId,
@@ -160,6 +199,16 @@ impl ChatState {
     ) -> Option<FinishOutcome> {
         let index = self.index_of(id)?;
         Some(self.threads[index].finish_turn(&mut self.ids, ticket, outcome))
+    }
+
+    pub(crate) fn finish_turn_held(
+        &mut self,
+        id: ThreadId,
+        ticket: TurnTicket,
+        outcome: TurnOutcome,
+    ) -> Option<FinishOutcome> {
+        let index = self.index_of(id)?;
+        Some(self.threads[index].finish_turn_held(&mut self.ids, ticket, outcome))
     }
 
     pub fn disconnect(&mut self, id: ThreadId, ticket: TurnTicket) -> Option<FinishOutcome> {

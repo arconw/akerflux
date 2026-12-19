@@ -92,6 +92,7 @@ impl Controller {
                 true
             } else if request.status == crate::api::approvals::ApprovalStatus::Approved
                 && request.grant_status == Some(crate::api::approvals::ApprovalGrantStatus::Active)
+                && approvals.approved_record_is_consistent(&request)
             {
                 match approvals.session_binding(&request.id) {
                     Some(crate::api::approvals::SessionApprovalBinding::Unavailable) => true,
@@ -198,6 +199,7 @@ impl Controller {
         self.stop_import_worker();
         self.import = ImportState::default();
         self.import_view = ImportIndexView::default();
+        self.import_batch = Default::default();
         if !self.agents.available_for_new(agent) {
             self.import = ImportState {
                 agent: Some(agent),
@@ -457,7 +459,7 @@ impl Controller {
             .ok_or(ImportListingError::NotFound)
     }
 
-    fn import_view_mut(
+    pub(super) fn import_view_mut(
         &mut self,
         owner: &ImportOwner,
     ) -> Option<(&mut ImportState, &mut ImportIndexView)> {
@@ -541,7 +543,7 @@ impl Controller {
         Ok(id)
     }
 
-    fn materialize_import(
+    pub(super) fn materialize_import(
         &mut self,
         mut session: ImportSession,
         agent_created: bool,
@@ -628,6 +630,7 @@ impl Controller {
         self.stop_import_worker();
         self.import = ImportState::default();
         self.import_view = ImportIndexView::default();
+        self.import_batch = Default::default();
     }
 
     pub(crate) fn close_chat_import(&mut self, key: &ImportCallerKey) {
@@ -1056,7 +1059,7 @@ fn import_session_from(
     })
 }
 
-fn canonical_workspace(path: &Path) -> Option<PathBuf> {
+pub(super) fn canonical_workspace(path: &Path) -> Option<PathBuf> {
     let canonical = path.canonicalize().ok()?;
     canonical.is_absolute().then_some(canonical)
 }

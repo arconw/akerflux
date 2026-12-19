@@ -1446,6 +1446,22 @@ impl Connection {
         )
     }
 
+    /// Starts a host-owned steering request for an active turn. The request
+    /// opts into `promptRequired` when no turn can accept the input so the
+    /// queued message stays with Akerflux for normal prompt delivery.
+    pub fn start_steering(
+        &self,
+        session_id: &crate::acp::wire::SessionId,
+        prompt: Vec<crate::acp::wire::ContentBlock>,
+    ) -> Result<RequestId> {
+        let params = json!({
+            "sessionId": session_id,
+            "prompt": prompt,
+            "_meta": { "steering": { "idleBehavior": "promptRequired" } }
+        });
+        self.start_request(crate::acp::wire::SESSION_STEERING_METHOD, &params)
+    }
+
     /// Starts a plain text prompt.
     pub fn start_prompt_text(
         &self,

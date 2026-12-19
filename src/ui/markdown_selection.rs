@@ -341,12 +341,7 @@ impl Selection {
         };
         let model = ui.get_items();
         let copied = copy_selection(&model, anchor, focus, &segment_options(ui));
-        if !copied.is_empty() {
-            WindowInner::from_pub(ui.window())
-                .context()
-                .platform()
-                .set_clipboard_text(&copied, clipboard);
-        }
+        super::set_text_clipboard(ui, &copied, clipboard);
     }
 
     fn clear(&mut self) -> bool {

@@ -337,7 +337,7 @@ pub fn operations() -> Vec<OperationSpec> {
         spec(
             "threads.send",
             "threads",
-            "Start a prompt or append it to the thread queue.",
+            "Send a prompt to a thread or append it to the thread queue. A chat caller gets a peer receipt with status, queue_entry, peer_message_id and thread.id; the receipt grants no transcript access.",
             params(
                 json!({ "thread": int(), "text": string() }),
                 &["thread", "text"],
@@ -346,11 +346,30 @@ pub fn operations() -> Vec<OperationSpec> {
                 json!({
                     "status": string(),
                     "queue_entry": json!({ "type": ["integer", "null"] }),
+                    "peer_message_id": json!({ "type": ["string", "null"] }),
                     "thread": object()
                 }),
                 &["status", "thread"],
             ),
             true,
+            false,
+        ),
+        spec(
+            "threads.subscribe",
+            "threads",
+            "Receive metadata-only completion updates from an authorized peer chat.",
+            params(json!({ "thread": int() }), &["thread"]),
+            result(json!({ "subscribed": boolean() }), &["subscribed"]),
+            false,
+            false,
+        ),
+        spec(
+            "threads.unsubscribe",
+            "threads",
+            "Stop receiving completion updates from an addressed peer chat.",
+            params(json!({ "thread": int() }), &["thread"]),
+            result(json!({ "subscribed": boolean() }), &["subscribed"]),
+            false,
             false,
         ),
         spec(
@@ -527,7 +546,7 @@ pub fn operations() -> Vec<OperationSpec> {
         spec(
             "subagents.stop",
             "subagents",
-            "Stop one child turn or all running direct child turns. Children stay alive and can be resumed with a later prompt.",
+            "Stop one child turn, or with all, every running subchat your workspace policy or an exact approval already covers. Bulk Stop skips other chats without a request. Children stay alive and can be resumed with a later prompt.",
             params(json!({ "thread": int(), "all": boolean() }), &[]),
             result(
                 json!({
@@ -632,17 +651,29 @@ pub fn operations() -> Vec<OperationSpec> {
         spec(
             "sessions.import",
             "sessions",
-            "Materialize one adapter row by its index and the listing ID that issued it. CLI: sessions import INDEX --listing-id ID. An expired, replaced, closed or foreign listing ID returns conflict (-32003, exit 5) with 'Session listing changed or expired. List sessions again.' and changes nothing. A well-formed index absent from the current listing returns not_found (-32002, exit 5); malformed arguments return invalid_argument (-32602, exit 2).",
+            "Materialize one adapter row by index, or several rows by indexes, using the listing ID that issued them. CLI: sessions import INDEX... --listing-id ID. An expired, replaced, closed or foreign listing ID returns conflict (-32003, exit 5) with 'Session listing changed or expired. List sessions again.' and changes nothing. A well-formed index absent from the current listing returns not_found (-32002, exit 5); malformed, repeated or empty indexes return invalid_argument (-32602, exit 2). A batch validates once, imports in request order and reports per-row results; exit 5 when any row failed.",
             params(
                 json!({
                     "index": json!({ "type": "integer", "minimum": 0 }),
+                    "indexes": json!({
+                        "type": "array",
+                        "minItems": 1,
+                        "uniqueItems": true,
+                        "items": { "type": "integer", "minimum": 0 }
+                    }),
                     "listing_id": string()
                 }),
-                &["listing_id", "index"],
+                &["listing_id"],
             ),
             result(
-                json!({ "thread": object(), "import": object() }),
-                &["thread"],
+                json!({
+                    "thread": object(),
+                    "import": object(),
+                    "results": json!({ "type": "array" }),
+                    "imported": json!({ "type": "integer" }),
+                    "failed": json!({ "type": "integer" })
+                }),
+                &[],
             ),
             false,
             false,
@@ -664,25 +695,52 @@ pub fn operations() -> Vec<OperationSpec> {
             "agents",
             "List configured adapters, availability and launch fields.",
             empty_params(),
-            result(json!({ "agents": json!({ "type": "array" }) }), &["agents"]),
+            result(
+                json!({
+                    "agents": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": string(),
+                                "peer_send": {"type":"string", "enum":["default", "approval", "deny"]}
+                            }
+                        }
+                    }
+                }),
+                &["agents"],
+            ),
             false,
             false,
         ),
         spec(
             "agents.config",
             "agents",
-            "Update one adapter's enabled state and launch fields.",
+            "Update one adapter's enabled state, steering opt-in and launch fields.",
             params(
                 json!({
                     "agent": string(),
                     "enabled": boolean(),
+                    "steering": boolean(),
                     "command": string(),
                     "args": string(),
-                    "env": string()
+                    "env": string(),
+                    "peer_send": json!({"type":"string", "enum":["default", "approval", "deny"]})
                 }),
                 &["agent"],
             ),
-            result(json!({ "agent": object() }), &["agent"]),
+            result(
+                json!({
+                    "agent": {
+                        "type": "object",
+                        "properties": {
+                            "id": string(),
+                            "peer_send": {"type":"string", "enum":["default", "approval", "deny"]}
+                        }
+                    }
+                }),
+                &["agent"],
+            ),
             false,
             true,
         ),
@@ -748,6 +806,94 @@ pub fn operations() -> Vec<OperationSpec> {
             "Cancel a running managed installation without changing the selected launch.",
             params(json!({ "agent": string() }), &["agent"]),
             result(json!({ "install": object() }), &["install"]),
+            false,
+            false,
+        ),
+        spec(
+            "skills.list",
+            "skills",
+            "List profile skills as metadata; non-owner callers see enabled skills only and bodies are omitted.",
+            empty_params(),
+            result(json!({ "skills": json!({ "type": "array" }) }), &["skills"]),
+            false,
+            false,
+        ),
+        spec(
+            "skills.show",
+            "skills",
+            "Expand one skill by exact normalized name and return its Markdown body; disabled skills stay hidden from non-owners.",
+            params(json!({ "name": string() }), &["name"]),
+            result(
+                json!({
+                    "skill": object(),
+                    "content": string()
+                }),
+                &["skill", "content"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "skills.add",
+            "skills",
+            "Add a validated unique profile skill enabled by default.",
+            params(
+                json!({
+                    "name": string(),
+                    "description": string(),
+                    "body": string(),
+                    "enabled": boolean()
+                }),
+                &["name", "description", "body"],
+            ),
+            result(json!({ "skill": object() }), &["skill"]),
+            false,
+            false,
+        ),
+        spec(
+            "skills.edit",
+            "skills",
+            "Update one skill's optional new name, description or Markdown body.",
+            params(
+                json!({
+                    "name": string(),
+                    "new_name": string(),
+                    "description": string(),
+                    "body": string()
+                }),
+                &["name"],
+            ),
+            result(json!({ "skill": object() }), &["skill"]),
+            false,
+            false,
+        ),
+        spec(
+            "skills.enable",
+            "skills",
+            "Enable one profile skill for agents.",
+            params(json!({ "name": string() }), &["name"]),
+            result(json!({ "skill": object() }), &["skill"]),
+            false,
+            false,
+        ),
+        spec(
+            "skills.disable",
+            "skills",
+            "Disable one profile skill without deleting it.",
+            params(json!({ "name": string() }), &["name"]),
+            result(json!({ "skill": object() }), &["skill"]),
+            false,
+            false,
+        ),
+        spec(
+            "skills.delete",
+            "skills",
+            "Delete one profile skill.",
+            params(json!({ "name": string() }), &["name"]),
+            result(
+                json!({ "deleted": boolean(), "name": string() }),
+                &["deleted", "name"],
+            ),
             false,
             false,
         ),
@@ -1160,6 +1306,7 @@ pub fn operations() -> Vec<OperationSpec> {
             empty_params(),
             result(
                 json!({
+                    "allow_all": boolean(),
                     "allow": json!({ "type": "array", "items": string() }),
                     "groups": json!({ "type": "array" }),
                     "entries": json!({ "type": "array" }),
@@ -1182,6 +1329,7 @@ pub fn operations() -> Vec<OperationSpec> {
             ),
             result(
                 json!({
+                    "allow_all": boolean(),
                     "allow": json!({ "type": "array", "items": string() }),
                     "groups": json!({ "type": "array" })
                 }),
@@ -1189,6 +1337,100 @@ pub fn operations() -> Vec<OperationSpec> {
             ),
             false,
             true,
+        ),
+        spec(
+            "scripts.list",
+            "scripts",
+            "List global scripts and, when given a canonical folder, scripts stored for that exact folder.",
+            params(json!({ "folder": string() }), &[]),
+            result(
+                json!({ "scripts": json!({ "type": "array" }) }),
+                &["scripts"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "scripts.add",
+            "scripts",
+            "Add a named human-managed shell script to the global profile or one exact canonical folder.",
+            params(
+                json!({
+                    "name": string(),
+                    "description": string(),
+                    "command": string(),
+                    "scope": string(),
+                    "folder": string()
+                }),
+                &["name", "command", "scope"],
+            ),
+            result(json!({ "script": object() }), &["script"]),
+            false,
+            false,
+        ),
+        spec(
+            "scripts.edit",
+            "scripts",
+            "Edit a script by exact name and scope, optionally renaming it or moving it to another scope.",
+            params(
+                json!({
+                    "name": string(),
+                    "scope": string(),
+                    "folder": string(),
+                    "new_name": string(),
+                    "description": string(),
+                    "command": string(),
+                    "new_scope": string(),
+                    "new_folder": string()
+                }),
+                &["name"],
+            ),
+            result(json!({ "script": object() }), &["script"]),
+            false,
+            false,
+        ),
+        spec(
+            "scripts.remove",
+            "scripts",
+            "Remove a script from its global or exact folder scope.",
+            params(
+                json!({
+                    "name": string(),
+                    "scope": string(),
+                    "folder": string()
+                }),
+                &["name"],
+            ),
+            result(
+                json!({ "removed": boolean(), "script": object() }),
+                &["removed", "script"],
+            ),
+            false,
+            false,
+        ),
+        spec(
+            "scripts.run",
+            "scripts",
+            "Send the selected script command verbatim plus a newline to the desktop terminal for the canonical workspace. A host without a writable desktop terminal returns invalid_state.",
+            params(
+                json!({
+                    "name": string(),
+                    "scope": string(),
+                    "folder": string(),
+                    "workspace": string()
+                }),
+                &["name"],
+            ),
+            result(
+                json!({
+                    "ran": boolean(),
+                    "script": object(),
+                    "workspace": string()
+                }),
+                &["ran", "script", "workspace"],
+            ),
+            false,
+            false,
         ),
     ]
 }
@@ -1211,7 +1453,7 @@ pub fn chat_authority_capability(id: &str) -> Option<&'static str> {
         | "threads.delete" | "threads.send" | "threads.stop" | "threads.compact" | "queue.list"
         | "queue.edit" | "queue.remove" | "queue.send_now" | "workspace.set" | "diff.get"
         | "diff.refresh" | "session.options" | "session.configure" | "sessions.reconnect"
-        | "permissions.list" => id,
+        | "permissions.list" | "threads.subscribe" => id,
         "subagents.create" => id,
         "subagents.read" => "threads.read",
         "subagents.send" => "threads.send",
@@ -1238,10 +1480,128 @@ pub fn requestable_capability(id: &str) -> Option<&'static str> {
             | "permissions.approve"
             | "permissions.deny"
             | "permissions.resolve"
+            | "threads.unsubscribe"
     ) {
         return None;
     }
     chat_authority_capability(id).or_else(|| operation(id).map(|spec| spec.id))
+}
+
+/// The target and scope shape an approval binding may take. Explicit requests,
+/// implicit requests, pending decisions and grant matching all check against
+/// the shapes their canonical capability declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingShape {
+    /// A canonical positive thread ID with scope `thread`.
+    Thread,
+    /// The `profile` target with scope `profile`.
+    Profile,
+    /// An exact normalized skill name with scope `profile`.
+    Skill,
+    /// A named script or script listing with scope `profile`.
+    ProfileScript,
+    /// A named script or script listing with an exact workspace scope.
+    WorkspaceScript,
+    /// A connector or caller key with scope `agent`.
+    Agent,
+    /// A plugin ID or source with scope `plugin`.
+    Plugin,
+    /// A `plugin:contribution` key with scope `contribution`.
+    Contribution,
+    /// A view key with scope `view`.
+    View,
+    /// An ACP `connector:session_id` key with a lexical workspace scope.
+    Session,
+    /// A canonical thread ID moved to a canonical workspace scope.
+    MoveThread,
+    /// `profile` for an unbound credential, or the caller's own thread ID
+    /// when chat-bound, with a canonical workspace scope.
+    CreateInWorkspace,
+}
+
+impl BindingShape {
+    /// The scope name this shape uses. Every workspace destination shares
+    /// `workspace`, so callers distinguish them by capability.
+    #[must_use]
+    pub const fn scope_kind(self) -> &'static str {
+        match self {
+            Self::Thread => "thread",
+            Self::Profile | Self::Skill | Self::ProfileScript => "profile",
+            Self::Agent => "agent",
+            Self::Plugin => "plugin",
+            Self::Contribution => "contribution",
+            Self::View => "view",
+            Self::Session | Self::MoveThread | Self::CreateInWorkspace | Self::WorkspaceScript => "workspace",
+        }
+    }
+}
+
+/// The shapes a requestable canonical capability accepts. An empty list means
+/// the capability cannot be requested. Aliases such as `subagents.read` are
+/// resolved by [`requestable_capability`] before lookup.
+#[must_use]
+pub fn binding_shapes(capability: &str) -> &'static [BindingShape] {
+    use BindingShape::{
+        Agent, Contribution, CreateInWorkspace, MoveThread, Plugin, Profile, ProfileScript,
+        Session, Skill, Thread, View, WorkspaceScript,
+    };
+    match capability {
+        "threads.create" => &[CreateInWorkspace],
+        "workspace.set" => &[MoveThread],
+        "sessions.resolve" => &[Session],
+        "skills.list" => &[Profile],
+        "skills.show" | "skills.add" | "skills.edit" | "skills.enable" | "skills.disable"
+        | "skills.delete" => &[Skill],
+        "scripts.list" | "scripts.add" | "scripts.edit" | "scripts.remove" => {
+            &[ProfileScript, WorkspaceScript]
+        }
+        "scripts.run" => &[WorkspaceScript],
+        "events.subscribe" | "permissions.list" => &[Thread, Profile],
+        "subagents.create" => &[Thread, Agent],
+        "threads.resolve" | "threads.select" | "threads.read" | "threads.rename"
+        | "threads.edit" | "threads.switch" | "threads.fork" | "threads.delete"
+        | "threads.send" | "threads.stop" | "threads.compact" | "queue.list" | "queue.edit"
+        | "queue.remove" | "queue.send_now" | "diff.get" | "diff.refresh" | "session.options"
+        | "session.configure" | "sessions.reconnect" | "threads.subscribe" | "acp.permission" => {
+            &[Thread]
+        }
+        "sessions.list"
+        | "agents.config"
+        | "agents.check"
+        | "agents.install"
+        | "agents.install.status"
+        | "agents.install.cancel"
+        | "grant.issue" => &[Agent],
+        "plugins.inspect" | "plugins.install" | "plugins.configure" | "plugins.enable"
+        | "plugins.disable" | "plugins.update" | "plugins.uninstall" | "plugins.health" => {
+            &[Plugin]
+        }
+        "plugins.invoke" => &[Contribution, Plugin],
+        "plugins.view.open" | "plugins.view.message" => &[View],
+        "system.version"
+        | "catalog.list"
+        | "host.status"
+        | "host.stop"
+        | "threads.list"
+        | "subagents.connectors"
+        | "subagents.list"
+        | "sessions.state"
+        | "sessions.import"
+        | "agents.list"
+        | "agents.catalog"
+        | "preferences.get"
+        | "preferences.set"
+        | "events.unsubscribe"
+        | "permissions.pending"
+        | "permissions.audit"
+        | "plugins.list"
+        | "plugins.views"
+        | "grant.list"
+        | "grant.revoke"
+        | "terminal.policy"
+        | "terminal.set" => &[Profile],
+        _ => &[],
+    }
 }
 
 /// Stable group names in catalog order.
@@ -1295,6 +1655,34 @@ pub fn grantable_operation(id: &str) -> Option<OperationSpec> {
         .find(|operation| operation.id == id)
 }
 
+pub(crate) fn in_scope_auto_allowed(operation: &str) -> bool {
+    matches!(
+        operation,
+        "threads.list"
+            | "threads.resolve"
+            | "sessions.resolve"
+            | "threads.read"
+            | "threads.send"
+            | "threads.subscribe"
+            | "threads.stop"
+            | "subagents.create"
+            | "subagents.list"
+            | "subagents.connectors"
+            | "subagents.read"
+            | "subagents.send"
+            | "subagents.stop"
+            | "session.options"
+            | "session.configure"
+            | "permissions.list"
+            | "events.subscribe"
+    )
+}
+
+pub(crate) fn standing_chat_action(action: &str) -> bool {
+    action != "threads.read"
+        && (in_scope_auto_allowed(action) || matches!(action, "sessions.list" | "sessions.state" | "diff.get"))
+}
+
 /// Human-facing labels for the Settings policy tree.
 #[must_use]
 pub fn group_label(group: &str) -> &'static str {
@@ -1305,11 +1693,13 @@ pub fn group_label(group: &str) -> &'static str {
         "workspace" => "Workspace and diff",
         "sessions" => "Session import",
         "agents" => "Agents",
+        "skills" => "Skills",
         "session" => "Live session options",
         "preferences" => "App preferences",
         "events" => "Events",
         "permissions" => "Approvals",
         "plugins" => "Plugins",
+        "scripts" => "Scripts",
         _ => "Other",
     }
 }
@@ -1343,7 +1733,7 @@ pub fn catalog_json(group: Option<&str>) -> Value {
         "events": {
             "method": "event",
             "framing": "jsonrpc-notification",
-            "scopes": ["app", "threads", "selection", "session", "agents", "preferences", "import", "permissions", "diff", "plugins", "terminal", "thread:<id>"],
+            "scopes": ["app", "threads", "selection", "session", "agents", "skills", "preferences", "import", "permissions", "diff", "plugins", "terminal", "thread:<id>"],
             "kinds": ["changed", "resync_required", "grant_revoked"],
             "non_replayable_kinds": ["grant_revoked"],
             "replay": true,
@@ -1365,8 +1755,11 @@ pub fn catalog_json(group: Option<&str>) -> Value {
             "mcp_bridge": true,
             "embedded_webview": false,
             "terminal_policy": true,
-            "terminal_policy_ui": true,
-            "managed_agents": true
+            "terminal_policy_ui": false,
+            "chat_permission_presets": true,
+            "independent_local_agents": cfg!(any(target_os = "linux", target_os = "macos")),
+            "managed_agents": true,
+            "skills": true
         }
     })
 }
@@ -1394,4 +1787,71 @@ pub fn error_codes() -> Vec<Value> {
         json!({ "code": codes::PERMISSION_REQUEST_DENIED, "machine": "permission_request_denied", "summary": "The user denied this exact requester and scope binding." }),
         json!({ "code": codes::GRANT_REVOKED, "machine": "grant_revoked", "summary": "The exact-scope approval grant was revoked." }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_requestable_operation_declares_a_binding_shape() {
+        for operation in operations() {
+            match requestable_capability(operation.id) {
+                Some(capability) => assert!(
+                    !binding_shapes(capability).is_empty(),
+                    "{} requests {capability} without a declared binding shape",
+                    operation.id
+                ),
+                None => assert!(
+                    matches!(
+                        operation.id,
+                        "permissions.request"
+                            | "permissions.requests"
+                            | "permissions.status"
+                            | "permissions.approve"
+                            | "permissions.deny"
+                            | "permissions.resolve"
+                            | "threads.unsubscribe"
+                    ),
+                    "{} is not requestable",
+                    operation.id
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn aliases_share_their_canonical_binding_shape() {
+        for (alias, canonical) in [
+            ("subagents.read", "threads.read"),
+            ("subagents.send", "threads.send"),
+            ("subagents.stop", "threads.stop"),
+            ("subagents.delete", "threads.delete"),
+        ] {
+            assert_eq!(requestable_capability(alias), Some(canonical));
+            assert_eq!(binding_shapes(canonical), &[BindingShape::Thread]);
+        }
+    }
+
+    #[test]
+    fn destination_and_profile_routes_keep_their_exact_shapes() {
+        assert_eq!(binding_shapes("workspace.set"), &[BindingShape::MoveThread]);
+        assert_eq!(
+            binding_shapes("threads.create"),
+            &[BindingShape::CreateInWorkspace]
+        );
+        assert_eq!(binding_shapes("terminal.set"), &[BindingShape::Profile]);
+        assert_eq!(binding_shapes("agents.config"), &[BindingShape::Agent]);
+        assert_eq!(
+            binding_shapes("plugins.invoke"),
+            &[BindingShape::Contribution, BindingShape::Plugin]
+        );
+        assert_eq!(
+            binding_shapes("events.subscribe"),
+            &[BindingShape::Thread, BindingShape::Profile],
+            "per-thread and profile event subscriptions are both legitimate"
+        );
+        assert!(binding_shapes("permissions.approve").is_empty());
+        assert!(binding_shapes("not.an.operation").is_empty());
+    }
 }

@@ -7,7 +7,8 @@
 
 use super::ids::{IdGenerator, MessageId, QueueEntryId, SegmentId, ThreadId, TurnId};
 use super::message::{
-    HistoryEntry, Message, MessageKind, Screenshot, ToolState, ToolStatus, ToolUpdate,
+    HistoryEntry, Message, MessageKind, MessageOrigin, PeerMessage, PeerStatus, Screenshot,
+    ToolState, ToolStatus, ToolUpdate,
 };
 use super::{Attachment, attachment::expanded_text};
 use crate::agents::AgentId;
@@ -49,6 +50,26 @@ pub struct Segment {
     #[serde(default)]
     pub imported: bool,
     pub generation: u64,
+    /// Advances whenever a different or freshly created session is bound, so
+    /// a replacement that reuses the adapter's session ID is a new identity.
+    /// Reopening the bound session leaves it unchanged.
+    #[serde(default)]
+    pub binding: u64,
+    /// A new session was requested in place of the bound one. The bound session
+    /// stays effective until the replacement is ready. Never persisted.
+    #[serde(skip)]
+    replacing: bool,
+}
+
+/// The effective ACP session of a chat: its active segment and bound session.
+/// Live-session approvals are bound to this value and no longer match once it
+/// changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionIdentity {
+    pub segment: SegmentId,
+    pub binding: u64,
+    pub agent: AgentId,
+    pub session_id: String,
 }
 
 impl Segment {
@@ -61,20 +82,33 @@ impl Segment {
             history_known: false,
             imported: false,
             generation: 1,
+            binding: 0,
+            replacing: false,
         }
     }
 
     /// Binds a session whose transcript has been created or reconciled locally.
     pub fn bind_session(&mut self, session_id: impl Into<String>) {
-        self.session_id = Some(session_id.into());
+        self.replace_session(session_id.into());
         self.history_known = true;
     }
 
     /// Binds a session listed by an adapter whose history is still only remote.
     pub fn bind_imported_session(&mut self, session_id: impl Into<String>) {
-        self.session_id = Some(session_id.into());
+        self.replace_session(session_id.into());
         self.history_known = false;
         self.imported = true;
+    }
+
+    fn replace_session(&mut self, session_id: String) {
+        if self.replacing || self.session_id.as_deref() != Some(session_id.as_str()) {
+            self.binding = self.binding.saturating_add(1);
+        }
+        if self.replacing {
+            self.imported = false;
+        }
+        self.replacing = false;
+        self.session_id = Some(session_id);
     }
 
     /// Invalidates work started against the previous session binding. Callers
@@ -126,6 +160,27 @@ impl ContextHandoff {
     }
 }
 
+/// The exact turn, session and queue entry targeted by one in-flight steering
+/// request. A late or cross-turn response never matches another turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteerAttempt {
+    pub turn: TurnId,
+    pub segment: SegmentId,
+    pub generation: u64,
+    pub session: String,
+}
+
+/// Content handed to the worker for one confirmed host-owned steer attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SteerRequest {
+    pub ticket: TurnTicket,
+    pub entry: QueueEntryId,
+    pub session: String,
+    pub text: String,
+    pub screenshots: Vec<Screenshot>,
+    pub attachments: Vec<Attachment>,
+}
+
 /// A queued prompt. Queue order is dispatch order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueEntry {
@@ -137,6 +192,27 @@ pub struct QueueEntry {
     pub attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host: bool,
+    /// Present only while a confirmed injection result is still outstanding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer: Option<SteerAttempt>,
+    /// Set when delivery became uncertain. Automatic dispatch pauses until the
+    /// user explicitly acts on the queued row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_error: Option<String>,
+}
+
+/// Provenance kept with a queued entry while preserving the legacy queue row
+/// shape used by desktop clients.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPeerMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<MessageOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_hops: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_chain: Vec<ThreadId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +303,7 @@ pub enum SendNowOutcome {
     Cancelling(TurnEffect),
     Deferred,
     NotFound,
+    NotAllowed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,6 +343,10 @@ pub struct Thread {
     pub messages: Vec<Message>,
     #[serde(default)]
     pub completed_turns: Vec<CompletedTurn>,
+    /// The failed turn whose connector has since reopened its session. It no
+    /// longer marks the chat as failed; its outcome and transcript stay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_turn: Option<TurnId>,
     #[serde(default)]
     pub branch: Branch,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,6 +357,8 @@ pub struct Thread {
     pub handoff: Option<ContextHandoff>,
     #[serde(default)]
     pub queue: Vec<QueueEntry>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub queued_peer: HashMap<QueueEntryId, QueuedPeerMetadata>,
     pub status: ThreadStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_turn: Option<ActiveTurn>,
@@ -307,11 +390,13 @@ impl Thread {
             active_segment: None,
             messages: Vec::new(),
             completed_turns: Vec::new(),
+            recovered_turn: None,
             branch: Branch::default(),
             subagent: None,
             agent_created: false,
             handoff: None,
             queue: Vec::new(),
+            queued_peer: HashMap::new(),
             status: ThreadStatus::Idle,
             active_turn: None,
             pending_send_now: None,
@@ -633,6 +718,29 @@ impl Thread {
         })
     }
 
+    /// The effective session: the active segment's bound session, if any.
+    #[must_use]
+    pub fn session_identity(&self) -> Option<SessionIdentity> {
+        let segment = self.segment(self.active_segment?)?;
+        Some(SessionIdentity {
+            segment: segment.id,
+            binding: segment.binding,
+            agent: segment.agent,
+            session_id: segment.session_id.clone()?,
+        })
+    }
+
+    /// Marks whether the next ready session replaces the bound one. The bound
+    /// session stays effective until then, so a failed or deferred setup keeps
+    /// its identity, while a replacement that repeats the adapter's session ID
+    /// is still a new identity.
+    pub fn set_session_replacement(&mut self, segment: SegmentId, replacing: bool) -> bool {
+        self.segment_mut(segment).is_some_and(|segment| {
+            segment.replacing = replacing && segment.session_id.is_some();
+            true
+        })
+    }
+
     /// Forgets a session binding that the adapter can no longer reopen. The
     /// local transcript stays available; the next setup creates a new session.
     pub fn unbind_session(&mut self, segment: SegmentId) -> bool {
@@ -663,6 +771,10 @@ impl Thread {
             .as_ref()
             .is_some_and(|active| active.segment == segment);
         self.segment_mut(segment)?.advance_generation();
+        self.fail_pending_steers(
+            segment,
+            "The session changed while steering; delivery is uncertain.",
+        );
         if !is_active {
             return None;
         }
@@ -690,6 +802,10 @@ impl Thread {
     /// an earlier connection or retry no longer match the generation.
     pub fn reconnect_active_turn(&mut self, segment: SegmentId) -> Option<TurnTicket> {
         let generation = self.segment_mut(segment)?.advance_generation();
+        self.fail_pending_steers(
+            segment,
+            "The session reconnected while steering; delivery is uncertain.",
+        );
         let active = self
             .active_turn
             .as_mut()
@@ -763,15 +879,53 @@ impl Thread {
         attachments: Vec<Attachment>,
         resume_paused_idle_queue: bool,
     ) -> SendOutcome {
+        self.send_prompt_with_provenance(
+            ids,
+            text,
+            screenshots,
+            attachments,
+            resume_paused_idle_queue,
+            Some(MessageOrigin::User),
+            None,
+            None,
+            Vec::new(),
+        )
+    }
+
+    pub(crate) fn send_prompt_with_provenance(
+        &mut self,
+        ids: &mut IdGenerator,
+        text: String,
+        screenshots: Vec<Screenshot>,
+        attachments: Vec<Attachment>,
+        resume_paused_idle_queue: bool,
+        origin: Option<MessageOrigin>,
+        peer: Option<PeerMessage>,
+        peer_hops: Option<u8>,
+        peer_chain: Vec<ThreadId>,
+    ) -> SendOutcome {
         self.updated_at = Some(chrono::Utc::now());
-        if self.status == ThreadStatus::Idle && self.queue.is_empty() {
+        // A confirmed user send resumes a stopped child with the new message.
+        // Preserve the held prompts in their existing order behind it.
+        let resumes_child = self.subagent.is_some()
+            && self.dispatch_paused
+            && matches!(origin, Some(MessageOrigin::User))
+            && self
+                .queue
+                .iter()
+                .all(|queued| queued.steer.is_none() && queued.steer_error.is_none());
+        if self.status == ThreadStatus::Idle && (self.queue.is_empty() || resumes_child) {
             self.dispatch_paused = false;
-            return SendOutcome::Started(self.begin_turn(
+            return SendOutcome::Started(self.begin_turn_with_provenance(
                 ids,
                 text,
                 screenshots,
                 attachments,
                 false,
+                origin,
+                peer,
+                peer_hops,
+                peer_chain,
             ));
         }
         let id = ids.queue_entry();
@@ -781,9 +935,31 @@ impl Thread {
             screenshots,
             attachments,
             host: false,
+            steer: None,
+            steer_error: None,
         });
-        // Only a send to an idle paused thread resumes dispatch. A send while
-        // running remains queued and cannot wake work that Stop paused.
+        let stores_provenance = peer.is_some()
+            || peer_hops.is_some()
+            || matches!(origin.as_ref(), Some(MessageOrigin::Agent { .. }));
+        if stores_provenance {
+            self.queued_peer.insert(
+                id,
+                QueuedPeerMetadata {
+                    origin,
+                    peer,
+                    peer_hops,
+                    peer_chain,
+                },
+            );
+        }
+        if self.status == ThreadStatus::Cancelling
+            && resumes_child
+            && self.pending_send_now.is_none()
+        {
+            self.pending_send_now = Some(id);
+            self.dispatch_paused = false;
+        }
+        // A regular send only resumes a paused queue once the thread is idle.
         if self.status == ThreadStatus::Idle && (!self.dispatch_paused || resume_paused_idle_queue)
         {
             self.dispatch_paused = false;
@@ -803,18 +979,17 @@ impl Thread {
         ids: &mut IdGenerator,
         text: String,
         line: &str,
+        footer: &str,
         start_now: bool,
     ) -> HostPromptOutcome {
         self.updated_at = Some(chrono::Utc::now());
-        if let Some(queued) = self.queue.iter_mut().find(|queued| queued.host) {
-            const FOOTER: &str =
-                "\nRead results with `\"$AKERFLUX_CLI\" --json subagents read THREAD_ID`";
-            if let Some(index) = queued.text.find(FOOTER) {
-                queued.text.insert_str(index, &format!("\n{line}"));
-            } else {
-                queued.text.push('\n');
-                queued.text.push_str(line);
-            }
+        if let Some(queued) = self
+            .queue
+            .iter_mut()
+            .find(|queued| queued.host && !footer.is_empty() && queued.text.ends_with(footer))
+        {
+            let index = queued.text.len() - footer.len();
+            queued.text.insert_str(index, &format!("{line}\n"));
             return HostPromptOutcome::Appended(queued.id);
         }
         if start_now && self.status == ThreadStatus::Idle {
@@ -833,6 +1008,8 @@ impl Thread {
             screenshots: Vec::new(),
             attachments: Vec::new(),
             host: true,
+            steer: None,
+            steer_error: None,
         });
         HostPromptOutcome::Queued(id)
     }
@@ -846,12 +1023,17 @@ impl Thread {
         }
         let index = self.queue.iter().position(|queued| queued.host)?;
         let queued = self.queue.remove(index);
-        Some(self.begin_turn(
+        let metadata = self.queued_peer.remove(&queued.id).unwrap_or_default();
+        Some(self.begin_turn_with_provenance(
             ids,
             queued.text,
             queued.screenshots,
             queued.attachments,
             true,
+            metadata.origin,
+            metadata.peer,
+            metadata.peer_hops,
+            metadata.peer_chain,
         ))
     }
 
@@ -987,11 +1169,23 @@ impl Thread {
         // Only the user's own typed messages are delivered. Host notifications
         // would restart a turn the user just stopped, and a child's queue holds
         // parent prompts that must wait for the user's decision.
-        let deliver = (self.status == ThreadStatus::Running && self.subagent.is_none())
+        let has_uncertain_steer = self.queue.iter().any(|queued| queued.steer_error.is_some());
+        let deliver = (self.status == ThreadStatus::Running
+            && self.subagent.is_none()
+            && !has_uncertain_steer)
             .then(|| {
                 self.queue
                     .iter()
-                    .find(|queued| !queued.host)
+                    .find(|queued| {
+                        !queued.host
+                            && self.queued_peer.get(&queued.id).is_none_or(|metadata| {
+                                metadata.peer.is_none()
+                                    && matches!(
+                                        metadata.origin.as_ref(),
+                                        None | Some(MessageOrigin::User)
+                                    )
+                            })
+                    })
                     .map(|queued| queued.id)
             })
             .flatten();
@@ -1014,6 +1208,14 @@ impl Thread {
         let Some(index) = self.queue.iter().position(|queued| queued.id == entry) else {
             return SendNowOutcome::NotFound;
         };
+        if self
+            .queued_peer
+            .get(&entry)
+            .is_some_and(|metadata| metadata.peer.is_some())
+        {
+            return SendNowOutcome::NotAllowed;
+        }
+        self.queue[index].steer_error = None;
         if index > 0 {
             let queued = self.queue.remove(index);
             self.queue.insert(0, queued);
@@ -1022,12 +1224,17 @@ impl Thread {
         match self.status {
             ThreadStatus::Idle => {
                 let queued = self.queue.remove(0);
-                SendNowOutcome::Started(self.begin_turn(
+                let metadata = self.queued_peer.remove(&queued.id).unwrap_or_default();
+                SendNowOutcome::Started(self.begin_turn_with_provenance(
                     ids,
                     queued.text,
                     queued.screenshots,
                     queued.attachments,
                     queued.host,
+                    metadata.origin,
+                    metadata.peer,
+                    metadata.peer_hops,
+                    metadata.peer_chain,
                 ))
             }
             ThreadStatus::Running => {
@@ -1051,10 +1258,18 @@ impl Thread {
 
     /// Replaces queued text in place. Returns `false` for an unknown entry.
     pub fn edit_queue(&mut self, entry: QueueEntryId, text: impl Into<String>) -> bool {
+        if self
+            .queued_peer
+            .get(&entry)
+            .is_some_and(|metadata| metadata.peer.is_some())
+        {
+            return false;
+        }
         let Some(queued) = self.queue.iter_mut().find(|queued| queued.id == entry) else {
             return false;
         };
         queued.text = text.into();
+        queued.steer_error = None;
         queued.attachments.retain(|item| item.is_in(&queued.text));
         queued
             .attachments
@@ -1063,12 +1278,231 @@ impl Thread {
     }
 
     pub fn remove_queue(&mut self, entry: QueueEntryId) -> Option<QueueEntry> {
+        if self
+            .queued_peer
+            .get(&entry)
+            .is_some_and(|metadata| metadata.peer.is_some())
+        {
+            return None;
+        }
         let index = self.queue.iter().position(|queued| queued.id == entry)?;
         let queued = self.queue.remove(index);
+        self.queued_peer.remove(&entry);
         if self.pending_send_now == Some(entry) {
             self.pending_send_now = None;
         }
         Some(queued)
+    }
+
+    /// Removes only undelivered peer work. Stop and delete use this before
+    /// applying their existing handling to user and host entries.
+    pub(crate) fn drop_peer_queue(&mut self) -> Vec<(QueueEntry, PeerMessage)> {
+        let peer_rows = self
+            .queued_peer
+            .iter()
+            .filter_map(|(id, metadata)| metadata.peer.clone().map(|peer| (*id, peer)))
+            .collect::<Vec<_>>();
+        let peer_ids = peer_rows.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
+        let mut dropped = Vec::new();
+        self.queue.retain(|entry| {
+            if peer_ids.contains(&entry.id) {
+                if let Some((_, peer)) = peer_rows.iter().find(|(id, _)| *id == entry.id) {
+                    dropped.push((entry.clone(), peer.clone()));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for id in &peer_ids {
+            self.queued_peer.remove(id);
+        }
+        if self
+            .pending_send_now
+            .is_some_and(|id| dropped.iter().any(|(entry, _)| entry.id == id))
+        {
+            self.pending_send_now = None;
+        }
+        dropped
+    }
+
+    pub(crate) fn add_peer_receipt(
+        &mut self,
+        ids: &mut IdGenerator,
+        text: String,
+        peer: PeerMessage,
+    ) -> MessageId {
+        let id = ids.message();
+        let mut message = Message::new(id, None, MessageKind::User, text);
+        message.host = true;
+        message.origin = Some(MessageOrigin::Host);
+        message.peer = Some(peer);
+        self.messages.push(message);
+        id
+    }
+
+    /// Marks one queued user prompt as steering the active host-owned turn.
+    /// The entry stays queued until the adapter confirms `injected`.
+    pub fn begin_steer(&mut self, entry: QueueEntryId, session: String) -> Option<SteerRequest> {
+        if self.status != ThreadStatus::Running
+            || self.subagent.is_some()
+            || self
+                .queued_peer
+                .get(&entry)
+                .is_some_and(|metadata| metadata.peer.is_some())
+        {
+            return None;
+        }
+        let active = self.active_turn.as_ref()?;
+        if active.agent_initiated {
+            return None;
+        }
+        let ticket = active.ticket(self.id);
+        let queued = self.queue.iter_mut().find(|queued| queued.id == entry)?;
+        if queued.host || queued.steer.is_some() || queued.steer_error.is_some() {
+            return None;
+        }
+        queued.steer = Some(SteerAttempt {
+            turn: ticket.turn,
+            segment: ticket.segment,
+            generation: ticket.generation,
+            session: session.clone(),
+        });
+        Some(SteerRequest {
+            ticket,
+            entry,
+            session,
+            text: queued.text.clone(),
+            screenshots: queued.screenshots.clone(),
+            attachments: queued.attachments.clone(),
+        })
+    }
+
+    fn matching_steer(&self, entry: QueueEntryId, ticket: TurnTicket, session: &str) -> bool {
+        self.queue
+            .iter()
+            .find(|queued| queued.id == entry)
+            .and_then(|queued| queued.steer.as_ref())
+            .is_some_and(|attempt| {
+                attempt.turn == ticket.turn
+                    && attempt.segment == ticket.segment
+                    && attempt.generation == ticket.generation
+                    && attempt.session == session
+            })
+    }
+
+    /// Confirms a steering injection and moves the queued message into its
+    /// exact target turn, even if that turn already settled while the response
+    /// was in flight.
+    pub fn confirm_steer(
+        &mut self,
+        ids: &mut IdGenerator,
+        entry: QueueEntryId,
+        ticket: TurnTicket,
+        session: &str,
+    ) -> Option<MessageId> {
+        if !self.matching_steer(entry, ticket, session) {
+            return None;
+        }
+        let active_matches = self.active_turn.as_ref().is_some_and(|active| {
+            active.id == ticket.turn
+                && active.segment == ticket.segment
+                && active.generation == ticket.generation
+        });
+        let completed_matches = self.completed_turns.iter().any(|turn| {
+            turn.id == ticket.turn
+                && turn.segment == ticket.segment
+                && turn.generation == ticket.generation
+        });
+        if !active_matches && !completed_matches {
+            return None;
+        }
+        let index = self
+            .queue
+            .iter()
+            .position(|queued| queued.id == entry)
+            .expect("the matched steer entry is queued");
+        let queued = self.queue.remove(index);
+        if self.pending_send_now == Some(entry) {
+            self.pending_send_now = None;
+        }
+        let id = ids.message();
+        let mut message = Message::user(id, ticket.turn, queued.text);
+        message.screenshots = queued.screenshots;
+        message.attachments = queued.attachments;
+        self.messages.push(message);
+        Some(id)
+    }
+
+    /// Confirms that the adapter did not consume a steer, so the same queue
+    /// row remains available for ordinary prompt delivery.
+    pub fn clear_steer_unconsumed(
+        &mut self,
+        entry: QueueEntryId,
+        ticket: TurnTicket,
+        session: &str,
+    ) -> bool {
+        if !self.matching_steer(entry, ticket, session) {
+            return false;
+        }
+        if let Some(queued) = self.queue.iter_mut().find(|queued| queued.id == entry) {
+            queued.steer = None;
+            return true;
+        }
+        false
+    }
+
+    /// Records an uncertain steering outcome and pauses automatic delivery so
+    /// the user decides whether the queued message should be sent or removed.
+    pub fn fail_steer(
+        &mut self,
+        entry: QueueEntryId,
+        ticket: TurnTicket,
+        session: &str,
+        message: impl Into<String>,
+    ) -> bool {
+        if !self.matching_steer(entry, ticket, session) {
+            return false;
+        }
+        if let Some(queued) = self.queue.iter_mut().find(|queued| queued.id == entry) {
+            queued.steer = None;
+            queued.steer_error = Some(message.into());
+            self.dispatch_paused = true;
+            self.pending_send_now = None;
+            return true;
+        }
+        false
+    }
+
+    /// Marks every in-flight steer owned by a gone or replaced segment as
+    /// uncertain, preserving its queued row and pausing dispatch.
+    pub fn fail_pending_steers(&mut self, segment: SegmentId, message: &str) -> bool {
+        let mut changed = false;
+        for queued in &mut self.queue {
+            if queued
+                .steer
+                .as_ref()
+                .is_some_and(|attempt| attempt.segment == segment)
+            {
+                queued.steer = None;
+                queued.steer_error = Some(message.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            self.dispatch_paused = true;
+            self.pending_send_now = None;
+        }
+        changed
+    }
+
+    /// Drains the next queued prompt once an asynchronous steer result has
+    /// been reconciled. Pending steers and uncertain rows keep dispatch held.
+    pub fn dispatch_next(&mut self, ids: &mut IdGenerator) -> Option<TurnEffect> {
+        if self.status != ThreadStatus::Idle || self.active_turn.is_some() {
+            return None;
+        }
+        self.take_next_entry(ids)
     }
 
     /// Drops the reserved empty notice when adapter content exists, so a
@@ -1108,6 +1542,27 @@ impl Thread {
         ticket: TurnTicket,
         outcome: TurnOutcome,
     ) -> FinishOutcome {
+        self.finish_turn_with_dispatch(ids, ticket, outcome, true)
+    }
+
+    /// Finishes a turn but holds the queue for explicit resume. Used when the
+    /// next queued prompt cannot be committed, so it and its receipt stay queued.
+    pub(crate) fn finish_turn_held(
+        &mut self,
+        ids: &mut IdGenerator,
+        ticket: TurnTicket,
+        outcome: TurnOutcome,
+    ) -> FinishOutcome {
+        self.finish_turn_with_dispatch(ids, ticket, outcome, false)
+    }
+
+    fn finish_turn_with_dispatch(
+        &mut self,
+        ids: &mut IdGenerator,
+        ticket: TurnTicket,
+        outcome: TurnOutcome,
+        dispatch_next: bool,
+    ) -> FinishOutcome {
         if !self.is_current(ticket) {
             return FinishOutcome::Stale;
         }
@@ -1125,10 +1580,10 @@ impl Thread {
         };
         self.completed_turns.push(completed.clone());
         self.status = ThreadStatus::Idle;
-        if matches!(outcome, TurnOutcome::Failed | TurnOutcome::Interrupted) {
+        if matches!(outcome, TurnOutcome::Failed | TurnOutcome::Interrupted) || !dispatch_next {
             self.dispatch_paused = true;
         }
-        let next = self.take_next_entry(ids);
+        let next = dispatch_next.then(|| self.take_next_entry(ids)).flatten();
         FinishOutcome::Applied(FinishedTurn {
             turn: completed,
             next,
@@ -1359,6 +1814,16 @@ impl Thread {
     /// Converts in-flight work into an interrupted anchor, pauses dispatch and
     /// clears transient send-now intent. Pending queue entries stay untouched.
     pub fn restore_interrupted(&mut self) {
+        let mut uncertain_steer = false;
+        for queued in &mut self.queue {
+            if queued.steer.take().is_some() {
+                queued.steer_error = Some(
+                    "The steering outcome is unknown after restart; review or retry this queued message."
+                        .to_owned(),
+                );
+                uncertain_steer = true;
+            }
+        }
         let interrupted = if let Some(active) = self.active_turn.take() {
             let active = self.adopt_agent_prompt_from_content(active);
             self.completed_turns.push(CompletedTurn {
@@ -1373,7 +1838,7 @@ impl Thread {
             false
         };
         self.status = ThreadStatus::Idle;
-        if interrupted || !self.queue.is_empty() {
+        if interrupted || uncertain_steer || !self.queue.is_empty() {
             self.dispatch_paused = true;
         }
         self.pending_send_now = None;
@@ -1398,6 +1863,11 @@ impl Thread {
         let prompt = ids.message();
         let mut message = Message::user(prompt, id, text.clone());
         message.host = host;
+        message.origin = Some(if host {
+            MessageOrigin::Host
+        } else {
+            MessageOrigin::User
+        });
         message.screenshots = screenshots;
         message.attachments = attachments;
         self.messages.push(message);
@@ -1415,7 +1885,46 @@ impl Thread {
         TurnEffect::Start { ticket, text }
     }
 
+    fn begin_turn_with_provenance(
+        &mut self,
+        ids: &mut IdGenerator,
+        text: String,
+        screenshots: Vec<Screenshot>,
+        attachments: Vec<Attachment>,
+        host: bool,
+        origin: Option<MessageOrigin>,
+        mut peer: Option<PeerMessage>,
+        peer_hops: Option<u8>,
+        peer_chain: Vec<ThreadId>,
+    ) -> TurnEffect {
+        let effect = self.begin_turn(ids, text, screenshots, attachments, host);
+        if let Some(active) = &self.active_turn
+            && let Some(message) = self
+                .messages
+                .iter_mut()
+                .find(|message| message.id == active.prompt)
+        {
+            if origin.is_some() {
+                message.origin = origin;
+            }
+            if let Some(peer) = peer.as_mut() {
+                peer.status = PeerStatus::Delivered;
+                peer.turn = Some(active.id);
+                peer.reason = None;
+            }
+            message.peer = peer;
+            message.peer_hops = peer_hops;
+            message.peer_chain = peer_chain;
+        }
+        effect
+    }
+
     fn take_next_entry(&mut self, ids: &mut IdGenerator) -> Option<TurnEffect> {
+        // An in-flight steer owns its queue row until the adapter confirms the
+        // result. Never start a regular prompt while that outcome is unknown.
+        if self.queue.iter().any(|queued| queued.steer.is_some()) {
+            return None;
+        }
         let pending = self.pending_send_now.take().and_then(|id| {
             self.queue
                 .iter()
@@ -1423,19 +1932,29 @@ impl Thread {
                 .map(|index| self.queue.remove(index))
         });
         let next = pending.or_else(|| {
-            if !self.dispatch_paused && !self.queue.is_empty() {
+            if !self.dispatch_paused
+                && self
+                    .queue
+                    .first()
+                    .is_some_and(|queued| queued.steer_error.is_none())
+            {
                 Some(self.queue.remove(0))
             } else {
                 None
             }
         });
         next.map(|queued| {
-            self.begin_turn(
+            let metadata = self.queued_peer.remove(&queued.id).unwrap_or_default();
+            self.begin_turn_with_provenance(
                 ids,
                 queued.text,
                 queued.screenshots,
                 queued.attachments,
                 queued.host,
+                metadata.origin,
+                metadata.peer,
+                metadata.peer_hops,
+                metadata.peer_chain,
             )
         })
     }
@@ -1523,6 +2042,18 @@ impl Thread {
                     self.id, queued.id
                 ));
             }
+            if queued.steer.is_some() && queued.steer_error.is_some() {
+                return Err(format!(
+                    "thread {} queue entry {} is both steering and failed",
+                    self.id, queued.id
+                ));
+            }
+            if queued.host && queued.steer.is_some() {
+                return Err(format!(
+                    "thread {} host queue entry {} cannot steer",
+                    self.id, queued.id
+                ));
+            }
         }
         if let Some(pending) = self.pending_send_now
             && !queue.contains(&pending)
@@ -1532,7 +2063,11 @@ impl Thread {
                 self.id, pending
             ));
         }
-        if self.pending_send_now.is_some() && self.status != ThreadStatus::Cancelling {
+        let steer_pending = self.queue.iter().any(|queued| queued.steer.is_some());
+        if self.pending_send_now.is_some()
+            && self.status != ThreadStatus::Cancelling
+            && !steer_pending
+        {
             return Err(format!(
                 "thread {} has a pending send-now entry without a cancellation",
                 self.id
@@ -1540,7 +2075,7 @@ impl Thread {
         }
         match (self.status, &self.active_turn) {
             (ThreadStatus::Idle, None) => {
-                if self.pending_send_now.is_some() {
+                if self.pending_send_now.is_some() && !steer_pending {
                     return Err(format!(
                         "thread {} is idle with a pending send-now entry",
                         self.id
@@ -1803,5 +2338,158 @@ fn history_message(ids: &mut IdGenerator, entry: HistoryEntry) -> Message {
             });
             message
         }
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn direct_send_to_stopped_child_runs_before_the_held_parent_queue() {
+        for while_cancelling in [false, true] {
+            let mut ids = IdGenerator::new();
+            let parent = ids.thread();
+            let mut child = Thread::new(ids.thread(), "Child", "/workspace", AgentId::Codex);
+            child.subagent = Some(Subagent {
+                parent,
+                model: None,
+                effort: None,
+                stopped_by: None,
+            });
+            let SendOutcome::Started(first) = child.send(&mut ids, "Running turn") else {
+                panic!("initial turn must start");
+            };
+            assert!(matches!(
+                child.send_prompt_with_provenance(
+                    &mut ids,
+                    "Parent follow-up".into(),
+                    Vec::new(),
+                    Vec::new(),
+                    true,
+                    Some(MessageOrigin::Agent {
+                        thread: parent,
+                        title: "Parent".into(),
+                        role: None,
+                        agent: "codex".into(),
+                    }),
+                    None,
+                    None,
+                    Vec::new(),
+                ),
+                SendOutcome::Queued(_)
+            ));
+            assert!(matches!(child.stop(), StopOutcome::Cancel(_)));
+            assert!(child.dispatch_paused);
+
+            let direct = if while_cancelling {
+                assert!(matches!(
+                    child.send(&mut ids, "Direct user message"),
+                    SendOutcome::Queued(_)
+                ));
+                let FinishOutcome::Applied(FinishedTurn {
+                    next: Some(next), ..
+                }) = child.finish_turn(&mut ids, first.ticket(), TurnOutcome::Cancelled)
+                else {
+                    panic!("the direct send must follow the cancelled turn");
+                };
+                next
+            } else {
+                assert!(matches!(
+                    child.finish_turn(&mut ids, first.ticket(), TurnOutcome::Cancelled),
+                    FinishOutcome::Applied(FinishedTurn { next: None, .. })
+                ));
+                let SendOutcome::Started(next) = child.send(&mut ids, "Direct user message") else {
+                    panic!("a direct send must resume the child");
+                };
+                next
+            };
+            assert!(
+                matches!(&direct, TurnEffect::Start { text, .. } if text == "Direct user message")
+            );
+            assert_eq!(child.queue.len(), 1);
+            assert!(matches!(
+                child.finish_turn(&mut ids, direct.ticket(), TurnOutcome::Completed),
+                FinishOutcome::Applied(FinishedTurn { next: Some(TurnEffect::Start { text, .. }), .. })
+                    if text == "Parent follow-up"
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod session_identity_tests {
+    use super::*;
+
+    fn chat_thread() -> (Thread, IdGenerator) {
+        let thread = Thread::new(ThreadId::new(1), "Chat", "workspace", AgentId::Codex);
+        (thread, IdGenerator::new())
+    }
+
+    #[test]
+    fn reopening_the_bound_session_keeps_its_identity() {
+        let (mut thread, mut ids) = chat_thread();
+        let segment = thread.add_segment(&mut ids, AgentId::Codex);
+        thread.bind_session(segment, "session-a");
+        let first = thread.session_identity().expect("bound identity");
+
+        // A worker restart or reload reports the same session again.
+        thread.bind_session(segment, "session-a");
+        thread.bind_imported_session(segment, "session-a");
+        assert_eq!(thread.session_identity(), Some(first));
+    }
+
+    #[test]
+    fn replacement_with_the_same_wire_id_is_a_new_identity_and_an_unbound_chat_has_none() {
+        let (mut thread, mut ids) = chat_thread();
+        let segment = thread.add_segment(&mut ids, AgentId::Codex);
+        thread.bind_session(segment, "session-a");
+        let first = thread.session_identity().unwrap();
+
+        assert!(thread.unbind_session(segment));
+        assert_eq!(thread.session_identity(), None);
+        thread.bind_session(segment, "session-a");
+        let replacement = thread.session_identity().unwrap();
+        assert_eq!(replacement.session_id, first.session_id);
+        assert_ne!(
+            replacement, first,
+            "the reused wire ID never reuses an identity"
+        );
+    }
+
+    #[test]
+    fn a_different_session_or_an_activated_segment_changes_the_identity() {
+        let (mut thread, mut ids) = chat_thread();
+        let first_segment = thread.add_segment(&mut ids, AgentId::Codex);
+        thread.bind_session(first_segment, "session-a");
+        let first = thread.session_identity().unwrap();
+
+        let prepared = thread.prepare_segment(&mut ids, AgentId::Codex);
+        thread.bind_session(prepared, "session-b");
+        assert_eq!(
+            thread.session_identity(),
+            Some(first.clone()),
+            "a prepared segment is not effective until it is activated"
+        );
+
+        thread.bind_session(first_segment, "session-c");
+        let rebound = thread.session_identity().unwrap();
+        assert_ne!(rebound, first);
+        assert_eq!(rebound.session_id, "session-c");
+
+        assert!(thread.activate_segment(prepared));
+        let switched = thread.session_identity().unwrap();
+        assert_eq!(switched.segment, prepared);
+        assert_eq!(switched.session_id, "session-b");
+    }
+
+    #[test]
+    fn legacy_segments_load_with_binding_zero() {
+        let mut ids = IdGenerator::new();
+        let segment = Segment::new(ids.segment(), AgentId::Codex);
+        let mut value = serde_json::to_value(&segment).unwrap();
+        value.as_object_mut().unwrap().remove("binding");
+        let loaded: Segment = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.binding, 0);
     }
 }

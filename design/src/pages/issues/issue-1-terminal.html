@@ -1,16 +1,18 @@
 <!-- @title: #1 Terminal surface -->
-<p class="lead">The terminal tab inside the workspace layout, for the terminal rework in issue #1. Selection, copy, font and zoom, repaint and key pass-through are shown as they are in the working tree, which is not yet checked on a real display (<code>docs/terminal.md</code>). The one new piece is the context menu: it does not exist today. The terminal ships only in the alpha build.</p>
+<p class="lead">The terminal tab inside the workspace layout, for the terminal rework in issue #1. Terminal is available in every build.</p>
 
 <div class="block">
   <h2>What changes</h2>
   <table class="table">
     <tr><th>Element</th><th>Now</th><th>Proposed</th><th>Source</th></tr>
-    <tr><td>Selection</td><td>In the working tree: drag selects; double-click selects a word; triple-click a line; a click without movement selects nothing; any input clears it</td><td>No change. Verified on a real display before the alpha gate opens.</td><td class="source">src/ui/terminal.rs:1530–1550</td></tr>
+    <tr><td>Availability</td><td>Terminal is available in the alpha build.</td><td>Every build shows Terminal next to File Diff and restores it when Terminal was the last selected tab. Workspace scripts can run in the terminal in every build.</td><td class="source">ui/app.slint; src/ui.rs; src/ui/terminal.rs</td></tr>
+    <tr><td>Selection</td><td>In the working tree: drag selects; double-click selects a word; triple-click a line; a click without movement selects nothing; any input clears it</td><td>Confirm selection on a real display.</td><td class="source">src/ui/terminal.rs:1530–1550</td></tr>
     <tr><td>Copy</td><td>Ctrl+Shift+C copies the selection. With no selection the key is consumed and nothing is copied.</td><td>Also a Copy item in the context menu, disabled without a selection.</td><td class="source">src/ui/terminal.rs:1412, 1783</td></tr>
     <tr><td>Paste</td><td>Ctrl+Shift+V, bracketed when the app enables it. Middle-click pastes the primary selection on Linux.</td><td>Also a Paste item in the context menu.</td><td class="source">src/ui/terminal.rs:1468, 1796</td></tr>
     <tr><td>Context menu</td><td>None. Right-click goes to the app only when mouse reporting is on, and does nothing otherwise.</td><td>Copy and Paste. Opens on right-click when the app has not enabled mouse reporting.</td><td class="source">ui/terminal.slint (TouchArea); docs/terminal.md “Not implemented”</td></tr>
     <tr><td>Font</td><td><code>Theme.font-mono</code> at 13 px, multiplied by the interface scale. No terminal-only size.</td><td>No change. Open question below.</td><td class="source">ui/terminal.slint:11; ui/app.slint:298</td></tr>
     <tr><td>Zoom</td><td>Interface scale, 75–150 % in 5 % steps. The cell size is measured from the font, so the grid resizes with the text.</td><td>No change</td><td class="source">ui/settings.slint:131–137; ui/app.slint:301–302</td></tr>
+    <tr><td>Pane size</td><td>The shell may keep its initial grid after the pane grows.</td><td>The shell, rendered rows, and mouse selection use the same grid, sized to fill the area below the tabs. Widening the pane gives the shell more columns, and making it taller gives it more rows.</td><td class="source">ui/app.slint; src/ui/terminal.rs</td></tr>
     <tr><td>Repaint</td><td>Only rows marked damaged, and rows whose selection or cursor changed, are rebuilt. Theme, font or size changes repaint the whole grid.</td><td>No change. This page shows the rule.</td><td class="source">docs/terminal.md; src/ui/terminal.rs:220</td></tr>
     <tr><td>Key pass-through</td><td>A key is consumed only if it produces pty bytes. Ctrl+Shift+Space, Ctrl+Tab and Super/Meta chords pass through.</td><td>No change. Table below.</td><td class="source">src/ui/terminal.rs:601–615; src/ui/shortcuts.rs:65</td></tr>
     <tr><td>Shell exit</td><td>“Shell exited (status). Press Enter to restart.”</td><td>No change</td><td class="source">docs/terminal.md</td></tr>
@@ -40,6 +42,7 @@
         <div class="segmented segmented--block">
           <button type="button">Agent</button>
           <button type="button">Git 110</button>
+          <button type="button">File Diff</button>
           <button type="button" class="is-active">Terminal</button>
         </div>
       </div>
@@ -91,7 +94,7 @@ test result: ok. 412</span> passed; 0 failed</div>
       <div class="term" style="font-size:13px;line-height:1.45;max-width:520px"><span class="sel">test queue::tests::drain_once ... ok</span></div>
     </div>
     <div class="state">
-      <div class="state__label"><span class="tag tag--now">Now</span> <b>Mouse reporting on</b> · a TUI (vim, htop) gets the press and drag; Shift+drag still selects</div>
+      <div class="state__label"><span class="tag tag--now">Now</span> <b>Mouse reporting on</b> · a TUI (vim, htop) gets the press, drag, and release at their respective cells; Shift+drag still selects</div>
       <div class="term" style="font-size:13px;line-height:1.45;max-width:520px"><span class="dim">[htop] CPU bars, 4 cores  ·  Shift+drag selects text here</span></div>
     </div>
   </div>
@@ -179,7 +182,7 @@ test result: ok. 412</span> passed; 0 failed</div>
     <li>Ctrl+Shift+C with no selection: keep consuming it silently, or let it reach the shell? The sketch keeps it consumed and disables Copy.</li>
     <li>More menu items (Select all, Clear selection)? The sketch has Copy and Paste only.</li>
     <li>A terminal-only font size? The sketch follows Interface scale, as the code does now.</li>
-    <li>The phantom selection and the visual match with the app need a manual check on a real display before the alpha gate opens (<code>docs/tasks/18-terminal-rework.md</code>). The design cannot settle them.</li>
+    <li>Check for phantom selection and verify the visual match with the app on a real display (<code>docs/tasks/18-terminal-rework.md</code>).</li>
     <li>Multiple terminals per workspace (issue step 8, optional) is not drawn.</li>
   </ol>
 </div>

@@ -1,0 +1,18 @@
+<!-- @title: #17 Chat content authorization -->
+<p class="lead">Queue actions, diffs and forks require authority for the action and authorization to read the target chat. The existing approval flow handles each missing permission.</p>
+
+<div class="block">
+  <h2>Send now on a queued prompt</h2>
+  <table class="table">
+    <tr><th>Authority on the target chat</th><th>Result</th></tr>
+    <tr><td>Neither permission</td><td>Request <code>queue.send_now</code>. The active turn and queue stay as they are.</td></tr>
+    <tr><td><code>queue.send_now</code> approved</td><td>On retry, request <code>threads.read</code>. The response contains no queue text and the active turn continues.</td></tr>
+    <tr><td>Both permissions granted</td><td>On retry, apply the existing Send now behavior and return the permitted queue result.</td></tr>
+  </table>
+  <p class="hint">An approval applies to the selected chat. A different chat requires its own access check.</p>
+</div>
+
+<div class="block">
+  <h2>Workspace changes and diffs</h2>
+  <p>A successful workspace change made by an agent returns the chat summary with <code>diff: null</code>. To read the diff, the agent invokes the workspace diff command and follows its approval result.</p>
+</div>

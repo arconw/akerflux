@@ -23,5 +23,5 @@ pub use wire::{
     RequestId, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     ResumeSessionRequest, ResumeSessionResponse, SelectedPermissionOutcome, SessionCapabilities,
     SessionId, SessionInfo, SessionListCapabilities, SessionNotification, SessionSetup,
-    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallUpdate,
+    SessionUpdate, SteeringResponse, StopReason, TextContent, ToolCall, ToolCallUpdate,
 };

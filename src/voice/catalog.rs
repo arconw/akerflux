@@ -1,11 +1,20 @@
-//! Pinned whisper.cpp GGML models and the language choices offered by voice
-//! input. Digests come from the official `ggerganov/whisper.cpp` Hugging Face
-//! repository and are verified after every download.
+//! Pinned speech recognition models and the language choices for voice input.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use crate::managed::download::{self, Digest, Source};
 
 pub const MODEL_REPOSITORY: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
+const PARAKEET_REPOSITORY: &str =
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models";
 pub const MAX_MODEL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ModelFormat {
+    Whisper,
+    Parakeet,
+}
 
 pub struct Model {
     pub key: &'static str,
@@ -14,7 +23,25 @@ pub struct Model {
     pub size: u64,
     pub sha256: &'static str,
     pub languages: &'static str,
+    pub format: ModelFormat,
 }
+
+pub const PARAKEET: Model = Model {
+    key: "parakeet-tdt-v3-int8",
+    name: "Parakeet TDT v3",
+    file: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
+    size: 488_251_891,
+    sha256: "a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1",
+    languages: "25 European languages",
+    format: ModelFormat::Parakeet,
+};
+
+pub const PARAKEET_FILES: [(&str, u64); 4] = [
+    ("encoder.int8.onnx", 653_312_901),
+    ("decoder.int8.onnx", 11_845_274),
+    ("joiner.int8.onnx", 6_355_277),
+    ("tokens.txt", 93_939),
+];
 
 pub const MODELS: &[Model] = &[
     Model {
@@ -24,6 +51,7 @@ pub const MODELS: &[Model] = &[
         size: 32_152_673,
         sha256: "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7",
         languages: "Multilingual, 99 languages",
+        format: ModelFormat::Whisper,
     },
     Model {
         key: "base-q5_1",
@@ -32,6 +60,7 @@ pub const MODELS: &[Model] = &[
         size: 59_707_625,
         sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
         languages: "Multilingual, 99 languages",
+        format: ModelFormat::Whisper,
     },
     Model {
         key: "small-q5_1",
@@ -40,6 +69,7 @@ pub const MODELS: &[Model] = &[
         size: 190_085_487,
         sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
         languages: "Multilingual, 99 languages",
+        format: ModelFormat::Whisper,
     },
     Model {
         key: "large-v3-turbo-q5_0",
@@ -48,7 +78,10 @@ pub const MODELS: &[Model] = &[
         size: 574_041_195,
         sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
         languages: "Multilingual, 99 languages",
+        format: ModelFormat::Whisper,
     },
+    #[cfg(feature = "voice-parakeet")]
+    PARAKEET,
 ];
 
 /// Auto-detection first, then fixed languages. Russian and English are the
@@ -70,7 +103,11 @@ pub const LANGUAGES: &[(&str, &str)] = &[
 
 #[must_use]
 pub fn model(key: &str) -> Option<&'static Model> {
-    MODELS.iter().find(|model| model.key == key)
+    if key == PARAKEET.key {
+        Some(&PARAKEET)
+    } else {
+        MODELS.iter().find(|model| model.key == key)
+    }
 }
 
 #[must_use]
@@ -78,12 +115,19 @@ pub fn model_index(key: &str) -> i32 {
     MODELS
         .iter()
         .position(|model| model.key == key)
-        .map_or(0, |index| index as i32)
+        .map_or_else(
+            || if key == PARAKEET.key { -1 } else { 0 },
+            |index| index as i32,
+        )
 }
 
 #[must_use]
 pub fn url(model: &Model) -> String {
-    format!("{MODEL_REPOSITORY}/{}", model.file)
+    let repository = match model.format {
+        ModelFormat::Whisper => MODEL_REPOSITORY,
+        ModelFormat::Parakeet => PARAKEET_REPOSITORY,
+    };
+    format!("{repository}/{}", model.file)
 }
 
 #[must_use]
@@ -93,7 +137,60 @@ pub fn installed_dir(root: &Path, model: &Model) -> PathBuf {
 
 #[must_use]
 pub fn installed_path(root: &Path, model: &Model) -> PathBuf {
-    installed_dir(root, model).join("model.bin")
+    let path = installed_dir(root, model);
+    match model.format {
+        ModelFormat::Whisper => path.join("model.bin"),
+        ModelFormat::Parakeet => path,
+    }
+}
+
+#[must_use]
+pub fn is_installed(root: &Path, model: &Model) -> bool {
+    let path = installed_path(root, model);
+    match model.format {
+        ModelFormat::Whisper => path.is_file(),
+        ModelFormat::Parakeet => PARAKEET_FILES.iter().all(|(name, bytes)| {
+            path.join(name)
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == *bytes)
+        }),
+    }
+}
+
+#[must_use]
+pub fn supports_build(model: &Model) -> bool {
+    model.format != ModelFormat::Parakeet || cfg!(feature = "voice-parakeet")
+}
+
+pub fn fetch_model(
+    root: &Path,
+    model: &Model,
+    cancel: &AtomicBool,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    if !supports_build(model) {
+        return Err("Parakeet requires a build with the voice-parakeet feature.".into());
+    }
+    let source = Source::Remote(url(model));
+    let digest = Digest::parse(&format!("sha256:{}", model.sha256))?;
+    let destination = installed_path(root, model);
+    match model.format {
+        ModelFormat::Whisper => {
+            download::fetch(
+                &source,
+                &destination,
+                &digest,
+                MAX_MODEL_BYTES,
+                cancel,
+                progress,
+            )?;
+        }
+        ModelFormat::Parakeet => {
+            #[cfg(feature = "voice-parakeet")]
+            super::parakeet::install(root, &destination, &source, &digest, cancel, progress)?;
+        }
+    }
+    Ok(())
 }
 
 #[must_use]
@@ -120,8 +217,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_offers_the_four_multilingual_quantized_models() {
-        let keys = MODELS.iter().map(|model| model.key).collect::<Vec<_>>();
+    fn catalog_offers_quantized_models_for_the_enabled_engines() {
+        let keys = MODELS
+            .iter()
+            .take(4)
+            .map(|model| model.key)
+            .collect::<Vec<_>>();
         assert_eq!(
             keys,
             [
@@ -140,6 +241,18 @@ mod tests {
         }
         assert_eq!(model_index("small-q5_1"), 2);
         assert_eq!(model_index("missing"), 0);
+        assert_eq!(
+            supports_build(model(PARAKEET.key).unwrap()),
+            cfg!(feature = "voice-parakeet")
+        );
+        assert_eq!(
+            model_index(PARAKEET.key),
+            if cfg!(feature = "voice-parakeet") {
+                4
+            } else {
+                -1
+            }
+        );
         assert_eq!(
             installed_path(Path::new("/profile/managed/voice"), &MODELS[0]),
             Path::new("/profile/managed/voice/tiny-q5_1/model.bin")

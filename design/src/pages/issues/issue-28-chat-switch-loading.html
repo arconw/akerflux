@@ -1,0 +1,54 @@
+<!-- @title: #28 Chat switching and transcript loading -->
+<p class="lead">Selecting a chat updates its title and composer immediately. If its messages still need to load, only the transcript shows a loading indicator.</p>
+
+<style>
+  .chat-switch-preview { display: grid; grid-template-columns: min(226px, 42%) minmax(0, 1fr); max-width: 760px; }
+  .chat-switch-preview .app__sidebar { width: auto; min-width: 0; }
+  .chat-switch-preview .sb-row { width: 100%; text-align: left; }
+  .chat-switch-preview .sb-children { padding: 0 6px 6px; }
+  .chat-switch-preview__transcript { position: relative; min-height: 164px; flex: 1; padding: 16px 18px; }
+  .chat-switch-preview__loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--c-muted); }
+  .chat-switch-preview .composer { margin: 0 12px 12px; }
+</style>
+
+<section class="block">
+  <h2>Interactive preview</h2>
+  <div class="frame chat-switch-preview" data-chat-switch-preview>
+    <aside class="app__sidebar" aria-label="Chats">
+      <div class="sb-head">Threads</div>
+      <div class="sb-children">
+        <button class="sb-row is-selected" type="button" aria-current="true" data-preview-chat="review">
+          <span class="avatar" style="--c:var(--agent-codex)">C</span>
+          <span class="sb-row__body">
+            <span class="sb-row__title">App review</span><span class="sb-row__meta">Codex</span>
+          </span>
+        </button>
+        <button class="sb-row" type="button" data-preview-chat="history">
+          <span class="avatar" style="--c:var(--agent-opencode)">O</span>
+          <span class="sb-row__body">
+            <span class="sb-row__title">Release history</span><span class="sb-row__meta">OpenCode</span>
+          </span>
+        </button>
+      </div>
+    </aside>
+    <div class="app__main">
+      <div class="chat-head"><span class="chat-head__title" data-chat-switch-title>App review</span></div>
+      <div class="chat-switch-preview__transcript" aria-label="Transcript" aria-busy="false" data-chat-switch-transcript>
+        <div class="chat-switch-preview__loading" role="status" data-chat-switch-loading hidden>
+          <span class="dot-loader" aria-hidden="true">{{cells:4}}</span><span>Loading messages…</span>
+        </div>
+        <div class="msg-agent" data-chat-switch-message><p>I found the controls in the chat toolbar and the transcript.</p></div>
+      </div>
+      <div class="composer"><div class="composer__input" data-chat-switch-composer>Ask Codex anything…</div></div>
+    </div>
+  </div>
+</section>
+
+<section class="block">
+  <h2>Switching behavior</h2>
+  <ul class="note">
+    <li>Highlight the selected chat immediately and bind its draft and transcript to that chat. Show available messages right away, even while the connector or diff refresh is still running.</li>
+    <li>Show “Loading messages…” while the selected transcript is unavailable, or show the specific activity when importing or resuming a session. Render messages as they arrive and only for the selected chat.</li>
+  </ul>
+  <p class="hint">Sources <code>src/ui.rs</code> (selection and refresh), <code>src/ui/transcript.rs</code> (transcript model), and <code>ui/chat.slint</code> (transcript body).</p>
+</section>

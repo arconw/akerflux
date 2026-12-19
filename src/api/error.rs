@@ -22,6 +22,7 @@ pub mod codes {
     pub const PERMISSION_REQUEST_PENDING: i32 = -32011;
     pub const PERMISSION_REQUEST_DENIED: i32 = -32012;
     pub const GRANT_REVOKED: i32 = -32013;
+    pub const RATE_LIMITED: i32 = -32014;
 }
 
 /// One application failure. `machine` is the stable code for scripts; the
@@ -130,6 +131,34 @@ impl ApiError {
             "permission_denied",
             format!("permission denied: {operation} is blocked by the {rule} rule"),
         )
+        .with_details(json!({ "rule": rule }))
+    }
+
+    #[must_use]
+    pub fn peer_stopped() -> Self {
+        Self::invalid_state("the recipient is stopping or stopped; resume it before sending")
+            .with_details(json!({ "reason": "stopped" }))
+    }
+
+    #[must_use]
+    pub fn peer_loop() -> Self {
+        Self::invalid_state("peer send rejected by the loop guard")
+            .with_details(json!({ "reason": "loop" }))
+    }
+
+    #[must_use]
+    pub fn peer_rate_limited(retry_after_ms: u64) -> Self {
+        Self::new(
+            codes::RATE_LIMITED,
+            "rate_limited",
+            "peer send rate limit reached",
+        )
+        .with_details(json!({
+            "reason": "rate_limited",
+            "retry_after_ms": retry_after_ms,
+            "limit": 5,
+            "window_ms": 60000
+        }))
     }
 
     #[must_use]
@@ -235,7 +264,21 @@ impl Serialize for ApiError {
 
 #[derive(Debug)]
 pub enum ClientError {
-    Unavailable { endpoint: String, message: String },
+    /// The socket is missing or refused the connection. Guidance is added by the caller.
+    Unavailable {
+        endpoint: String,
+        message: String,
+    },
+    /// The operating system denied access to the socket.
+    AccessDenied {
+        endpoint: String,
+        message: String,
+    },
+    /// Any other failure of the single socket connection attempt.
+    ConnectionFailed {
+        endpoint: String,
+        message: String,
+    },
     Io(String),
     Protocol(String),
     TimedOut,
@@ -244,9 +287,19 @@ pub enum ClientError {
 impl fmt::Display for ClientError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable { endpoint, message } => write!(
+            Self::Unavailable { endpoint, message } => {
+                write!(
+                    formatter,
+                    "Akerflux host is not reachable at {endpoint}: {message}."
+                )
+            }
+            Self::AccessDenied { endpoint, message } => write!(
                 formatter,
-                "Akerflux host is not available at {endpoint}: {message}. Start it with `akerflux host start`."
+                "Access to the Akerflux socket at {endpoint} was denied: {message}."
+            ),
+            Self::ConnectionFailed { endpoint, message } => write!(
+                formatter,
+                "Could not connect to the Akerflux socket at {endpoint}: {message}."
             ),
             Self::Io(message) | Self::Protocol(message) => formatter.write_str(message),
             Self::TimedOut => formatter.write_str("timed out waiting for the host"),

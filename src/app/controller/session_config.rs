@@ -5,6 +5,27 @@ impl Controller {
     /// selection is updated immediately and reconciled with the adapter's
     /// authoritative `configOptions` or a failure notice.
     pub fn configure(&mut self, id: ThreadId, option_id: &str, selection: ConfigSelection) -> bool {
+        self.configure_with_origin(id, option_id, selection, ConfigChangeOrigin::Cli)
+    }
+
+    /// Applies a configuration change chosen by the user in the desktop UI.
+    /// Successful changes to a child chat are reported to its orchestrator.
+    pub fn configure_from_user(
+        &mut self,
+        id: ThreadId,
+        option_id: &str,
+        selection: ConfigSelection,
+    ) -> bool {
+        self.configure_with_origin(id, option_id, selection, ConfigChangeOrigin::User)
+    }
+
+    fn configure_with_origin(
+        &mut self,
+        id: ThreadId,
+        option_id: &str,
+        selection: ConfigSelection,
+        origin: ConfigChangeOrigin,
+    ) -> bool {
         let Some(thread) = self.chat.thread(id) else {
             return false;
         };
@@ -43,6 +64,12 @@ impl Controller {
             }
             _ => return false,
         };
+        let previous = option.control.clone();
+        if origin == ConfigChangeOrigin::User
+            && config_control_key(&previous) == config_control_key(&submitted)
+        {
+            return true;
+        }
         let Some(worker) = self.workers.get(&segment) else {
             return false;
         };
@@ -91,11 +118,14 @@ impl Controller {
         if entry.authoritative.is_none() {
             entry.authoritative = Some(option.control.clone());
         }
+        let previous = entry.authoritative.clone().unwrap_or(previous);
         self.pending_config.insert(
             (id, seq),
             PendingConfigEdit {
                 option_id: option.id.clone(),
                 submitted: submitted.clone(),
+                previous,
+                origin,
                 notification_epoch: entry.notification_epoch,
             },
         );
@@ -282,6 +312,7 @@ impl Controller {
             *thread == thread_id && *other > seq && edit.option_id == pending.option_id
         });
         let mut authoritative = None;
+        let mut reported_previous = None;
         {
             let tracking = self.config_tracking.entry(thread_id).or_default();
             let entry = tracking
@@ -290,9 +321,16 @@ impl Controller {
                     latest_requested: seq,
                     latest_applied: 0,
                     notification_epoch: 0,
-                    authoritative: Some(pending.submitted.clone()),
+                    authoritative: Some(pending.previous.clone()),
                 });
             let notification_newer = pending.notification_epoch < entry.notification_epoch;
+            let confirmed = entry.authoritative.as_ref().is_some_and(|control| {
+                config_control_key(control) == config_control_key(&pending.submitted)
+            });
+            if seq > entry.latest_applied && (!notification_newer || confirmed) {
+                reported_previous =
+                    Some(previous_confirmed(&pending, entry.authoritative.as_ref()));
+            }
             if !notification_newer && seq > entry.latest_applied {
                 entry.authoritative = Some(pending.submitted.clone());
             }
@@ -306,8 +344,12 @@ impl Controller {
         self.pending_config.retain(|(thread, other), edit| {
             !(*thread == thread_id && *other < seq && edit.option_id == pending.option_id)
         });
-        authoritative
-            .is_some_and(|control| self.set_config_control(thread_id, &pending.option_id, control))
+        let changed = authoritative
+            .is_some_and(|control| self.set_config_control(thread_id, &pending.option_id, control));
+        let reported = reported_previous.is_some_and(|previous| {
+            self.report_user_config_applied(thread_id, &pending, &previous)
+        });
+        changed || reported
     }
 
     fn apply_config_failure(&mut self, thread_id: ThreadId, seq: u64, message: String) -> bool {
@@ -366,6 +408,12 @@ impl Controller {
         let usage = previous.usage;
         let mut state = config_state_from(options, None, None);
         merge_legacy_options(&mut state, &previous.options);
+        let answered = self
+            .pending_config
+            .get(&(thread_id, seq))
+            .filter(|edit| edit.option_id == target_id)
+            .cloned();
+        let mut reported_previous = None;
         self.pending_config.retain(|(thread, pending_seq), edit| {
             !(*thread == thread_id && *pending_seq <= seq && edit.option_id == target_id)
         });
@@ -398,6 +446,14 @@ impl Controller {
                 let apply_value =
                     !stale && (is_target || (!has_pending && seq >= entry.latest_requested));
                 if apply_value {
+                    if is_target
+                        && let Some(edit) = &answered
+                        && config_control_key(&option.control)
+                            == config_control_key(&edit.submitted)
+                    {
+                        reported_previous =
+                            Some(previous_confirmed(edit, entry.authoritative.as_ref()));
+                    }
                     entry.authoritative = Some(option.control.clone());
                     entry.latest_applied = seq;
                 }
@@ -425,7 +481,48 @@ impl Controller {
         state.usage = usage;
         let changed = self.configs.get(&thread_id) != Some(&state);
         self.configs.insert(thread_id, state);
-        changed
+        let reported = answered
+            .zip(reported_previous)
+            .is_some_and(|(edit, previous)| {
+                self.report_user_config_applied(thread_id, &edit, &previous)
+            });
+        changed || reported
+    }
+
+    fn report_user_config_applied(
+        &mut self,
+        thread_id: ThreadId,
+        pending: &PendingConfigEdit,
+        previous: &ConfigControl,
+    ) -> bool {
+        if pending.origin != ConfigChangeOrigin::User
+            || self
+                .chat
+                .thread(thread_id)
+                .is_none_or(|thread| thread.subagent.is_none())
+        {
+            return false;
+        }
+        let Some(option) = self.configs.get(&thread_id).and_then(|state| {
+            state
+                .options
+                .iter()
+                .find(|option| option.id == pending.option_id)
+        }) else {
+            return false;
+        };
+        if config_control_key(&pending.submitted) == config_control_key(previous) {
+            return false;
+        }
+        let old_label = config_control_display(previous);
+        let new_label = config_control_display(&pending.submitted);
+        let label = option.label.trim().to_ascii_lowercase();
+        let label = if label.is_empty() {
+            pending.option_id.clone()
+        } else {
+            label
+        };
+        self.notify_parent_option_change(thread_id, &label, &old_label, &new_label)
     }
 
     fn set_config_control(
@@ -460,6 +557,37 @@ impl Controller {
         };
         self.set_config_control(thread_id, option_id, control)
     }
+}
+
+fn previous_confirmed(edit: &PendingConfigEdit, current: Option<&ConfigControl>) -> ConfigControl {
+    current
+        .filter(|value| config_control_key(value) != config_control_key(&edit.submitted))
+        .unwrap_or(&edit.previous)
+        .clone()
+}
+
+fn config_control_key(control: &ConfigControl) -> (bool, String) {
+    match control {
+        ConfigControl::Select { current, .. } => (false, current.clone()),
+        ConfigControl::Boolean { current } => (true, current.to_string()),
+    }
+}
+
+fn config_control_display(control: &ConfigControl) -> String {
+    let value = match control {
+        ConfigControl::Select { current, choices } => choices
+            .iter()
+            .find(|choice| choice.value == *current)
+            .map_or_else(|| current.clone(), |choice| choice.label.clone()),
+        ConfigControl::Boolean { current } => {
+            if *current {
+                "on".to_owned()
+            } else {
+                "off".to_owned()
+            }
+        }
+    };
+    value.to_lowercase()
 }
 
 pub(super) fn config_state_from(
@@ -615,5 +743,92 @@ fn legacy_model_from(models: &LegacySessionModelState) -> ConfigOption {
                 })
                 .collect(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn select(value: &str) -> ConfigControl {
+        ConfigControl::Select {
+            current: value.to_owned(),
+            choices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn child_option_notice_reports_the_confirmed_edit_when_another_edit_fails() {
+        for (succeeded, accepted) in [(1, "b"), (2, "c")] {
+            let mut controller =
+                Controller::load(None, Arc::new(|_| Err(LaunchError::MissingCommand)));
+            let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let parent = controller
+                .chat
+                .create_thread("Parent", &workspace, AgentId::OpenCode);
+            let child = controller
+                .chat
+                .create_thread("Child", &workspace, AgentId::Codex);
+            controller.chat.thread_mut(parent).unwrap().dispatch_paused = true;
+            controller.chat.thread_mut(child).unwrap().subagent = Some(crate::domain::Subagent {
+                parent,
+                model: None,
+                effort: None,
+                stopped_by: None,
+            });
+            controller.configs.insert(
+                child,
+                SessionConfigState {
+                    options: vec![ConfigOption {
+                        id: "model".into(),
+                        label: "Model".into(),
+                        description: None,
+                        category: "model".into(),
+                        legacy_mode: false,
+                        legacy_model: false,
+                        control: select("c"),
+                    }],
+                    usage: None,
+                },
+            );
+            controller.config_tracking.entry(child).or_default().insert(
+                "model".into(),
+                ConfigOptionTracking {
+                    latest_requested: 2,
+                    authoritative: Some(select("a")),
+                    ..ConfigOptionTracking::default()
+                },
+            );
+            for (seq, value) in [(1, "b"), (2, "c")] {
+                controller.pending_config.insert(
+                    (child, seq),
+                    PendingConfigEdit {
+                        option_id: "model".into(),
+                        submitted: select(value),
+                        previous: select("a"),
+                        origin: ConfigChangeOrigin::User,
+                        notification_epoch: 0,
+                    },
+                );
+            }
+            for seq in 1..=2 {
+                if seq == succeeded {
+                    controller.apply_config_ack(child, seq);
+                } else {
+                    controller.apply_config_failure(child, seq, "rejected".into());
+                }
+            }
+            let queue = &controller.thread(parent).unwrap().queue;
+            assert_eq!(queue.len(), 1);
+            assert!(
+                queue[0]
+                    .text
+                    .contains(&format!("options: model a → {accepted}."))
+            );
+            assert_eq!(
+                controller.session_config(child).options[0].control,
+                select(accepted)
+            );
+        }
     }
 }

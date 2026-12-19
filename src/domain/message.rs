@@ -2,7 +2,7 @@
 
 use super::{
     Attachment,
-    ids::{MessageId, TurnId},
+    ids::{MessageId, ThreadId, TurnId},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,62 @@ pub struct ToolState {
     pub raw_output: Option<String>,
 }
 
+/// Host-authenticated provenance for a prompt or transcript record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MessageOrigin {
+    User,
+    Host,
+    Agent {
+        thread: ThreadId,
+        title: String,
+        role: Option<String>,
+        agent: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerDirection {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerStatus {
+    Queued,
+    Delivered,
+    Dropped,
+}
+
+/// Stable receipt shared by the sender and recipient records for a peer send.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerMessage {
+    pub id: String,
+    pub direction: PeerDirection,
+    pub recipient_thread: ThreadId,
+    pub status: PeerStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// A durable, non-scheduling notice about a peer delivery outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerNotice {
+    pub sender_thread: ThreadId,
+    pub recipient_thread: ThreadId,
+    pub reason: String,
+    pub count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    /// Host wall-clock time is persisted so coalescing survives reconnects.
+    #[serde(default)]
+    pub started_at_ms: u64,
+}
+
 /// Fields supplied by a tool create/update notification. Absent fields leave
 /// the existing tool state untouched.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -107,6 +163,16 @@ pub struct Message {
     pub stream_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<MessageOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_notice: Option<PeerNotice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_hops: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_chain: Vec<ThreadId>,
 }
 
 /// One reconciled entry from an adapter's replayed session history. The
@@ -179,6 +245,11 @@ impl Message {
             tool: None,
             stream_id: None,
             host: false,
+            origin: None,
+            peer: None,
+            peer_notice: None,
+            peer_hops: None,
+            peer_chain: Vec::new(),
         }
     }
 

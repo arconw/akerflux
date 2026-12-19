@@ -1,8 +1,8 @@
 //! Native Git operations for the desktop panel. Paths and refs are passed as
 //! arguments, and the bounded reads run on the panel's background worker.
 
-use crate::git_diff::{self, DiffFile, StatusEntry};
-use std::collections::{HashMap, HashSet};
+use crate::git_diff::{self, DiffFile, DiffLine, LineKind, StatusEntry};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -81,6 +81,8 @@ pub enum Action {
     StageAll,
     UnstageAll,
     Discard(Change),
+    DiscardSelected(Vec<Change>),
+    DiscardAll(Vec<Change>),
     Checkout(String),
     NewBranch {
         name: String,
@@ -131,6 +133,72 @@ impl Repository {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Returns tracked and non-ignored untracked paths, with their working-tree
+    /// change state. For a commit, the list comes from that commit's tree and
+    /// its change state comes from the already loaded commit diff.
+    pub(crate) fn file_catalog(&self, commit: Option<&str>) -> Result<BTreeMap<String, bool>, String> {
+        const PATH_LIMIT: usize = 16 * 1024 * 1024;
+        let paths = |args: &[&str]| {
+            let (bytes, clipped) = read_git_bounded(&self.root, args, PATH_LIMIT)?;
+            if clipped {
+                return Err("The repository file list exceeds the preview limit.".to_owned());
+            }
+            Ok(bytes.split(|byte| *byte == 0).filter(|path| !path.is_empty())
+                .map(|path| String::from_utf8_lossy(path).into_owned()).collect::<Vec<_>>())
+        };
+        if let Some(commit) = commit {
+            check_oid(commit)?;
+            return Ok(paths(&["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit])?
+                .into_iter().map(|path| (path, false)).collect());
+        }
+        let mut files: BTreeMap<_, _> = paths(&["ls-files", "-z", "--cached"])?
+            .into_iter().map(|path| (path, false)).collect();
+        for path in paths(&["ls-files", "-z", "--others", "--exclude-standard"])?
+            .into_iter()
+            .chain(paths(&["ls-files", "-z", "--modified", "--deleted"])?)
+            .chain(paths(&["diff", "--cached", "--no-renames", "--name-only", "-z"])?)
+        {
+            files.insert(path, true);
+        }
+        Ok(files)
+    }
+
+    pub(crate) fn file_source(&self, path: &str, commit: Option<&str>) -> Result<DiffFile, String> {
+        let limit = git_diff::MAX_FILE_BYTES;
+        let (mut bytes, clipped) = if let Some(commit) = commit {
+            check_oid(commit)?;
+            read_git_bounded(&self.root, &["cat-file", "blob", &format!("{commit}:{path}")], limit as usize)?
+        } else {
+            let root = self.root.canonicalize().map_err(|error| error.to_string())?;
+            let file = root.join(path).canonicalize().map_err(|error| error.to_string())?;
+            if !file.starts_with(&root) || !file.is_file() {
+                return Err("The file is unavailable in this repository.".into());
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(file).and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+                .map_err(|error| error.to_string())?;
+            let clipped = bytes.len() as u64 > limit;
+            (bytes, clipped)
+        };
+        bytes.truncate(limit as usize);
+        if clipped {
+            bytes.truncate(bytes.iter().rposition(|byte| *byte == b'\n').map_or(0, |last| last + 1));
+        }
+        if bytes.contains(&0) {
+            return Err("This file cannot be previewed as text.".into());
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| "This file cannot be previewed as text.")?;
+        let lines = text.lines().take(git_diff::MAX_LINES).enumerate().map(|(index, text)| DiffLine {
+            kind: LineKind::Context,
+            old_no: None,
+            new_no: Some(index as u32 + 1),
+            text: text.into(),
+        }).collect::<Vec<_>>();
+        let truncated = clipped || text.lines().count() > lines.len();
+        let body = lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+        Ok(DiffFile { path: path.into(), added: 0, removed: 0, lines, body, binary: false, truncated })
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, String> {
@@ -346,6 +414,14 @@ impl Repository {
             Discard(change) => {
                 self.discard(&change)?;
                 "Changes discarded."
+            }
+            DiscardSelected(changes) => {
+                self.discard_batch(&changes)?;
+                "Selected changes discarded."
+            }
+            DiscardAll(changes) => {
+                self.discard_batch(&changes)?;
+                "All changes discarded."
             }
             Checkout(name) => {
                 self.local_ref(&name)?;
@@ -676,6 +752,34 @@ impl Repository {
         if !entries.iter().any(|entry| entry == &change.entry) {
             return Err("The file status changed. Refresh and review it again.".into());
         }
+        self.discard_checked(change)
+    }
+
+    fn discard_batch(&self, changes: &[Change]) -> Result<(), String> {
+        if changes.is_empty() {
+            return Err("No changed files selected.".into());
+        }
+        let (entries, _) = git_diff::status(&self.root)?;
+        if changes
+            .iter()
+            .any(|change| !entries.iter().any(|entry| entry == &change.entry))
+        {
+            return Err("A file status changed. Refresh and review it again.".into());
+        }
+        let mut ordered = changes.iter().collect::<Vec<_>>();
+        // Restore worktree rows first: discarding a staged row also rewrites the
+        // worktree, so doing both sides in this order leaves the file at HEAD.
+        ordered.sort_by_key(|change| match change.side {
+            Side::Worktree => 0,
+            Side::Staged => 1,
+        });
+        for change in ordered {
+            self.discard_checked(change)?;
+        }
+        Ok(())
+    }
+
+    fn discard_checked(&self, change: &Change) -> Result<(), String> {
         let mut args = match (change.side, change.entry.untracked) {
             (_, true) => os(&["clean", "-f", "--"]),
             (Side::Worktree, false) => os(&["restore", "--worktree", "--"]),

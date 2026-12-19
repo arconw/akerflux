@@ -277,7 +277,7 @@ impl Agent {
         std::fs::create_dir_all(&dir).expect("agent dir");
         let script = dir.join("agent.sh");
         let body = format!(
-            "#!/bin/sh\nDIR='{dir}'\nBIN='{bin}'\nmkdir -p \"$DIR/q\" \"$DIR/r\"\nif [ -n \"$AKERFLUX_CALLER\" ]; then\n(\n  while :; do\n    for f in \"$DIR\"/q/*; do\n      [ -f \"$f\" ] || continue\n      n=$(basename \"$f\")\n      mv \"$f\" \"$DIR/r/$n.cmd\" 2>/dev/null || continue\n      ( sh -c \"$BIN --json $(cat \"$DIR/r/$n.cmd\")\" > \"$DIR/r/$n.out\" 2> \"$DIR/r/$n.err\"; echo $? > \"$DIR/r/$n.code\" ) &\n    done\n    sleep 0.02\n  done\n) &\nLOOP=$!\nfi\n{command} \"$@\"; code=$?\nif [ -n \"$LOOP\" ]; then kill $LOOP; fi\nexit $code\n",
+            "#!/bin/sh\nDIR='{dir}'\nBIN='{bin}'\nmkdir -p \"$DIR/q\" \"$DIR/r\"\nif [ -n \"$AKERFLUX_CALLER\" ] && {{ [ ! -f \"$DIR/caller-cwd\" ] || [ \"$(pwd -P)\" = \"$(cat \"$DIR/caller-cwd\")\" ]; }}; then\n(\n  while :; do\n    for f in \"$DIR\"/q/*; do\n      [ -f \"$f\" ] || continue\n      n=$(basename \"$f\")\n      mv \"$f\" \"$DIR/r/$n.cmd\" 2>/dev/null || continue\n      ( sh -c \"$BIN --json $(cat \"$DIR/r/$n.cmd\")\" > \"$DIR/r/$n.out\" 2> \"$DIR/r/$n.err\"; echo $? > \"$DIR/r/$n.code\" ) &\n    done\n    sleep 0.02\n  done\n) &\nLOOP=$!\nfi\n{command} \"$@\"; code=$?\nif [ -n \"$LOOP\" ]; then kill $LOOP; fi\nexit $code\n",
             dir = dir.display(),
             bin = BIN,
             command = command,
@@ -315,16 +315,18 @@ impl Agent {
         std::fs::create_dir_all(self.dir.join("q")).expect("queue dir");
         std::fs::create_dir_all(self.dir.join("r")).expect("result dir");
         let id = self.seq.fetch_add(1, Ordering::SeqCst).to_string();
-        std::fs::write(self.dir.join("q").join(&id), args).expect("write agent command");
+        let staging = self.dir.join(format!("command-{id}"));
+        std::fs::write(&staging, args).expect("write agent command");
+        std::fs::rename(staging, self.dir.join("q").join(&id)).expect("publish agent command");
         id
     }
 
-    fn finish_call(&self, id: &str) -> AgentCall {
+    fn finish_call(&self, id: &str, args: &str) -> AgentCall {
         let result = self.dir.join("r");
-        let code = wait_until("agent call", TIMEOUT, || {
-            std::fs::read_to_string(result.join(format!("{id}.code")))
-                .ok()
-                .and_then(|text| text.trim().parse::<i32>().ok())
+        let description = format!("{} command {id} ({args})", self.dir.display());
+        let code = wait_until(&description, TIMEOUT, || {
+            let code = std::fs::read_to_string(result.join(format!("{id}.code"))).ok()?;
+            code.trim().parse::<i32>().ok()
         });
         let out = std::fs::read_to_string(result.join(format!("{id}.out"))).unwrap_or_default();
         let stderr = std::fs::read_to_string(result.join(format!("{id}.err"))).unwrap_or_default();
@@ -337,7 +339,7 @@ impl Agent {
 
     fn call(&self, args: &str) -> AgentCall {
         let id = self.start_call(args);
-        self.finish_call(&id)
+        self.finish_call(&id, args)
     }
 
     fn read(&self, thread: u64) -> AgentCall {
@@ -2425,7 +2427,9 @@ fn listing_ids_are_fenced_across_callers_and_replays() {
         ],
     );
     let link = layout.repo.parent().expect("root").join("fence-link");
-    std::os::unix::fs::symlink(&layout.repo, &link).expect("link");
+    let imported_workspace = layout.repo.join("imported");
+    std::fs::create_dir(&imported_workspace).expect("import workspace");
+    std::os::unix::fs::symlink(&imported_workspace, &link).expect("link");
     let a = Agent::install_with_args(
         &host,
         "opencode",
@@ -2436,6 +2440,18 @@ fn listing_ids_are_fenced_across_callers_and_replays() {
             link.display()
         ),
     );
+    // Import starts another process for the same connector. Keep the queue
+    // attached to chat A so that the replay uses the original caller identity.
+    std::fs::write(
+        a.dir.join("caller-cwd"),
+        layout
+            .repo
+            .canonicalize()
+            .expect("chat A workspace")
+            .as_os_str()
+            .as_encoded_bytes(),
+    )
+    .expect("bind the test command queue to chat A");
     let chat_a = host.create_thread("opencode", &layout.repo);
     host.send(chat_a, "list the sessions");
     a.wait_ready();
@@ -2475,6 +2491,7 @@ fn listing_ids_are_fenced_across_callers_and_replays() {
         "call sessions.import '{{\"listing_id\":\"{own_id}\",\"index\":0}}'"
     ));
     assert_eq!(first.code, Some(0), "first import succeeds: {}", first.json);
+    assert_ne!(first.json["thread"]["id"], chat_a, "imports another chat");
     let replay = a.call(&format!(
         "call sessions.import '{{\"listing_id\":\"{own_id}\",\"index\":0}}'"
     ));

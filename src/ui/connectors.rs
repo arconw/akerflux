@@ -46,6 +46,7 @@ fn config_for(controller: &Controller, id: AgentId) -> Option<AgentConfig> {
         args: setting.args.into(),
         env: setting.env.into(),
         enabled,
+        steering: setting.steering,
         ..Default::default()
     };
     detect_agent(&mut config);
@@ -144,6 +145,7 @@ pub(super) fn sync_configs(ui: &AppWindow, cfgs: &VecModel<AgentConfig>, control
                 row.name = controller.agent_settings().name(agent).into();
                 row.name_entry = setting.name.as_str().into();
                 row.enabled = setting.is_enabled();
+                row.steering = setting.steering;
             } else if controller.agent_settings().is_missing(agent) {
                 return None;
             }
@@ -338,17 +340,23 @@ pub(super) fn bind(
                 "command" => setting.command = value.to_string(),
                 "args" => setting.args = value.to_string(),
                 "env" => setting.env = value.to_string(),
+                "steering" => {
+                    setting.steering = value == "1";
+                    a.steering = setting.steering;
+                }
                 _ => return,
             }
-            if field != "name" {
+            if !matches!(field.as_str(), "name" | "steering") {
                 *checks.borrow_mut().entry(agent).or_insert(0) += 1;
                 detect_agent(&mut a);
+                cfgs.set_row_data(i, a);
+            } else if field == "steering" {
                 cfgs.set_row_data(i, a);
             }
             controller.upsert_agent_setting(setting);
             if let Some(ui) = weak.upgrade() {
                 sync_configs(&ui, &cfgs, &controller);
-                if field == "name" {
+                if matches!(field.as_str(), "name" | "steering") {
                     refresh(&ui, &controller, &mut view.borrow_mut());
                 }
             }

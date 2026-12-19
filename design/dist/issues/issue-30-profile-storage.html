@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>#30 Profile storage · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div><div class="design-nav__group"><span class="design-nav__label">Issues</span><a href="../issues/issue-1-terminal.html">#1 Terminal surface</a><a href="../issues/issue-2-turn-steering.html">#2 Steer a running turn</a><a href="../issues/issue-3-parakeet-voice.html">#3 Parakeet voice input</a><a href="../issues/issue-4-child-stop.html">#4 Stop a child and notify the parent</a><a href="../issues/issue-5-stale-connection-notice.html">#5 Stale connection notice</a><a href="../issues/issue-6-peer-completion-updates.html">#6 Peer completion updates</a><a href="../issues/issue-7-peer-send.html">#7 Peer send by thread ID</a><a href="../issues/issue-8-discovery.html">#8 Discovery and reads</a><a href="../issues/issue-9-global-skills.html">#9 Global skills</a><a href="../issues/issue-10-batch-import.html">#10 Batch import</a><a href="../issues/issue-11-import-session-age.html">#11 Relative session age</a><a href="../issues/issue-12-git-file-diff.html">#12 Git and File Diff tabs</a><a href="../issues/issue-13-child-interaction.html">#13 Message and change a subagent</a><a href="../issues/issue-15-model-search.html">#15 Searchable model selector</a><a href="../issues/issue-16-chat-scripts.html">#16 Chat scripts</a><a href="../issues/issue-17-content-authority.html">#17 Chat content authorization</a><a href="../issues/issue-18-stop-menu.html">#18 Stop all in a parent chat</a><a href="../issues/issue-19-approval-surface.html">#19 Approval surface</a><a href="../issues/issue-20-host-diagnostics.html">#20 Host connection diagnostics</a><a href="../issues/issue-22-stop-delete-errors.html">#22 Stop and Delete persistence errors</a><a href="../issues/issue-23-file-line-links.html">#23 File and line links in chat</a><a href="../issues/issue-24-chat-permissions.html">#24 Chat and terminal permissions</a><a href="../issues/issue-25-chat-toolbar-and-group-labels.html">#25 Chat toolbar and group headings</a><a href="../issues/issue-26-draft-attachments.html">#26 Draft attachments</a><a href="../issues/issue-27-file-diff-navigation.html">#27 File Diff toolbar and navigation</a><a href="../issues/issue-28-chat-switch-loading.html">#28 Chat switching and transcript loading</a><a href="../issues/issue-29-permission-presets.html">#29 Permission presets</a><a href="../issues/issue-30-profile-storage.html" class="is-active" aria-current="page">#30 Profile storage</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>#30 Profile storage</h1></header>
+    <p class="lead">Keep settings and presets in a user-owned profile directory. Sync individual files with your preferred tool.</p>
+
+<section class="block">
+  <div class="frame" style="max-width:660px;padding:12px 16px">
+    <div class="section-label">Settings › General › Profile storage</div>
+    <div class="s-row">
+      <span><span class="s-row__label">Configuration folder</span><br><span class="s-row__hint"><code>~/.akerflux/config</code></span></span>
+      <span class="s-row__control"><button type="button" class="btn">Open folder</button></span>
+    </div>
+  </div>
+</section>
+
+<section class="block">
+  <h2>Files in the profile</h2>
+  <p>New installations use <code>~/.akerflux</code> on Linux and macOS and <code>%USERPROFILE%\.akerflux</code> on Windows. The desktop and CLI use the same profile resolver. <code>AKERFLUX_PROFILE</code> can point to another directory.</p>
+  <div class="row-list" style="max-width:660px">
+    <div class="row-list__row"><div class="row-list__main"><span><code>config/settings.json</code></span><small>Portable preferences such as appearance and chat defaults</small></div></div>
+    <div class="row-list__row"><div class="row-list__main"><span><code>config/permission-presets.json</code></span><small>The shared preset list in the same format as Export presets</small></div></div>
+    <div class="row-list__row"><div class="row-list__main"><span><code>local/</code></span><small>Chat state, active grants, credentials, machine-specific paths, caches and host files</small></div></div>
+  </div>
+  <ul class="note">
+    <li>Pick any file under <code>config/</code> for manual sync. Akerflux saves each file independently and loads synced changes when starting the profile.</li>
+    <li>On upgrade, an existing default profile is detected at its previous platform location. Migration keeps the original files available for recovery and preserves explicitly selected profile locations.</li>
+    <li>Windows can use the same on-disk files and JSON import format. The existing terminal host uses Unix sockets and needs a Windows transport for terminal access.</li>
+  </ul>
+  <p class="hint">Sources <code>src/api/profile.rs</code> (profile resolution and host paths), <code>src/store/mod.rs</code> (current platform defaults and state), and <code>src/api/mod.rs</code> (host transport).</p>
+</section>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

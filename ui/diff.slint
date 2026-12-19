@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, DiffFile, DiffLine } from "theme.slint";
+import { Theme, DiffFile, DiffLine, DiffBrowserRow } from "theme.slint";
 import { Icon, IconButton, Button, Divider, VerticalScrollbar } from "widgets.slint";
 
 // Gutter + colored text for one line; the text itself is drawn here,
@@ -8,7 +8,16 @@ component DiffRow inherits Rectangle {
     in property <DiffLine> line;
     in property <length> text-x;
     in property <length> gutter-width;
-    background: line.kind == 1 ? Theme.add-bg : line.kind == 2 ? Theme.del-bg : line.kind == 3 ? Theme.hunk-bg : transparent;
+    in property <bool> highlighted;
+    background: root.highlighted ? Theme.accent.with-alpha(24%)
+        : line.kind == 1 ? Theme.add-bg : line.kind == 2 ? Theme.del-bg : line.kind == 3 ? Theme.hunk-bg : transparent;
+
+    if root.highlighted: Rectangle {
+        x: 0px;
+        width: 3px;
+        height: parent.height;
+        background: Theme.accent;
+    }
 
     HorizontalLayout {
         padding-left: root.gutter-width;
@@ -26,7 +35,8 @@ component DiffRow inherits Rectangle {
             text: root.line.new-no;
             font-family: Theme.font-mono;
             font-size: Theme.font-size-sm;
-            color: Theme.faint;
+            color: root.highlighted ? Theme.accent : Theme.faint;
+            font-weight: root.highlighted ? 700 : 400;
             horizontal-alignment: right;
             vertical-alignment: center;
         }
@@ -48,7 +58,8 @@ component DiffRow inherits Rectangle {
         text: root.line.text;
         font-family: Theme.font-mono;
         font-size: Theme.font-size-md;
-        color: root.line.kind == 3 ? Theme.info : root.line.kind == 1 ? Theme.add-fg : root.line.kind == 2 ? Theme.del-fg : Theme.text;
+        color: root.highlighted ? Theme.text
+            : root.line.kind == 3 ? Theme.info : root.line.kind == 1 ? Theme.add-fg : root.line.kind == 2 ? Theme.del-fg : Theme.text;
         vertical-alignment: top;
     }
 }
@@ -58,6 +69,7 @@ component DiffBody inherits Rectangle {
     in property <bool> shown: true;
     in property <length> visible-start;
     in property <length> visible-end: self.height;
+    in property <int> highlight-row: -1;
     callback ask-reference(string);
     out property <length> code-width: root.text-x + text-input.preferred-width;
     out property <bool> has-selection: text-input.has-selection;
@@ -65,7 +77,7 @@ component DiffBody inherits Rectangle {
     out property <int> selection-end: max(text-input.anchor-position-byte-offset, text-input.cursor-position-byte-offset);
     property <length> gutter-width: 20px;
     property <length> text-x: 86px + gutter-width;
-    property <length> row-height: root.height / max(1, root.file.lines.length);
+    out property <length> row-height: root.height / max(1, root.file.lines.length);
     property <int> first-row: clamp(floor(root.visible-start / max(1px, root.row-height)), 0, root.file.lines.length);
     property <int> row-count: root.shown ? max(0,
         min(root.file.lines.length, ceil(root.visible-end / max(1px, root.row-height))) - root.first-row) : 0;
@@ -85,6 +97,7 @@ component DiffBody inherits Rectangle {
             width: parent.width;
             height: root.row-height;
             line: root.file.lines[root.first-row + i];
+            highlighted: root.first-row + i == root.highlight-row;
             text-x: root.text-x;
             gutter-width: root.gutter-width;
         }
@@ -116,130 +129,53 @@ component DiffBody inherits Rectangle {
     }
 }
 
-export component GitDiffCard inherits Rectangle {
-    in property <DiffFile> file;
-    in property <string> label;
-    callback ask(int, int);
-    callback ask-reference(string);
-    callback close;
-
-    height: 36px + min(300px, max(32px, body.height + 14px));
-    background: Theme.bg;
-    border-width: 1px;
-    border-color: Theme.border;
-    border-radius: 6px;
-    clip: true;
-
-    VerticalLayout {
-        Rectangle {
-            height: 35px;
-            background: Theme.surface;
-            HorizontalLayout {
-                x: 0;
-                width: parent.width;
-                padding-left: 9px;
-                padding-right: 4px;
-                spacing: 5px;
-                Icon { source: @image-url("icons/file.svg"); size: 14px; y: (parent.height - self.height) / 2; }
-                Text {
-                    text: root.file.path;
-                    font-size: Theme.font-size-md;
-                    font-weight: 600;
-                    color: Theme.text;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    horizontal-stretch: 1;
-                }
-                if root.width >= 300px: Text {
-                    text: root.label;
-                    font-size: Theme.font-size-xs;
-                    color: Theme.muted;
-                    vertical-alignment: center;
-                }
-                if root.width >= 350px: Text {
-                    text: "+" + root.file.added;
-                    font-size: Theme.font-size-xs;
-                    color: Theme.add-fg;
-                    vertical-alignment: center;
-                }
-                if root.width >= 350px: Text {
-                    text: "−" + root.file.removed;
-                    font-size: Theme.font-size-xs;
-                    color: Theme.del-fg;
-                    vertical-alignment: center;
-                }
-                Button {
-                    y: (parent.height - self.height) / 2;
-                    height: 24px;
-                    subtle: true;
-                    has-icon: true;
-                    icon: @image-url("icons/sparkle.svg");
-                    text: body.has-selection && root.width >= 345px ? "Ask selection" : "Ask";
-                    font-size: Theme.font-size-sm;
-                    clicked => {
-                        if body.has-selection {
-                            root.ask(body.selection-start, body.selection-end);
-                        } else {
-                            root.ask-reference(root.file.path);
-                        }
-                    }
-                }
-                IconButton {
-                    size: 24px;
-                    icon-size: 13px;
-                    y: (parent.height - self.height) / 2;
-                    icon: @image-url("icons/close.svg");
-                    accessible-role: button;
-                    accessible-label: "Close diff";
-                    clicked => { root.close(); }
-                }
-            }
-        }
-        Divider { }
-        Rectangle {
-            min-height: 0px;
-            min-width: 0px;
-            vertical-stretch: 1;
-            scroll := ScrollView {
-                x: 0;
-                y: 0;
-                width: max(0px, parent.width - diff-scrollbar.width);
-                height: parent.height;
-                vertical-scrollbar-policy: always-off;
-                mouse-drag-pan-enabled: false;
-                content-width: max(self.visible-width, body.code-width + 8px);
-                content-height: body.height + 4px;
-                body := DiffBody {
-                    x: 0;
-                    y: 0;
-                    width: scroll.content-width;
-                    file: root.file;
-                    visible-start: -scroll.content-y - 60px;
-                    visible-end: -scroll.content-y + scroll.visible-height + 60px;
-                    ask-reference(reference) => { root.ask-reference(reference); }
-                }
-            }
-            diff-scrollbar := VerticalScrollbar {
-                x: parent.width - self.width;
-                height: scroll.visible-height;
-                content-height: scroll.content-height;
-                offset <=> scroll.content-y;
-            }
-        }
-    }
-}
-
 component FileSection inherits Rectangle {
     in property <DiffFile> file;
+    in property <string> display-name: root.file.path;
+    in property <length> section-y: self.y;
     in property <length> view-top;
+    in property <bool> changed-file;
+    in property <bool> show-source;
+    in property <string> notice;
+    callback request-source;
     in property <length> view-bottom;
+    in property <string> reveal-path;
+    in property <int> reveal-token;
+    in property <int> reveal-row: -1;
     // UTF-8 byte offsets within the displayed file body.
     callback ask(int, int);
     callback ask-reference(string);
     callback set-collapsed(bool);
+    callback revealed(length, int);
     property <bool> expanded: !root.file.collapsed;
-    height: header.height + (root.expanded ? body.height + 6px : 0px) + 1px;
+    property <int> reveal-request: root.reveal-token;
+    property <string> file-path: root.file.path;
+    property <int> target-row: root.file-path == root.reveal-path ? root.reveal-row : -1;
+    property <length> target-y: root.target-row < 0 ? root.section-y
+        : root.section-y + header.height + root.target-row * body.row-height;
+    height: header.height + (root.expanded ? body-height + 6px : 0px) + 1px;
     clip: true;
+    property <length> body-height: body.height + (root.notice == "" ? 0px : 24px);
+    property <bool> source-visible: root.expanded && root.notice == "Loading file…"
+        && root.section-y <= root.view-bottom && root.section-y + root.height >= root.view-top;
+    changed source-visible => { if root.source-visible { root.request-source(); } }
+
+    function maybe-reveal() {
+        if (root.reveal-request != 0
+            && root.reveal-path != "" && root.file-path == root.reveal-path
+            && root.height > 0px && (root.target-row < 0 || (root.expanded && body.row-height > 0px))) {
+            root.revealed(root.target-y, root.reveal-request);
+        }
+    }
+    init => {
+        root.maybe-reveal();
+        if root.source-visible { root.request-source(); }
+    }
+    changed reveal-request => { root.maybe-reveal(); }
+    changed file-path => { root.maybe-reveal(); }
+    changed section-y => { root.maybe-reveal(); }
+    changed height => { root.maybe-reveal(); }
+    changed target-y => { root.maybe-reveal(); }
 
     // Wrapping TouchArea only tracks hover; children still get the events.
     hover := TouchArea {
@@ -247,25 +183,39 @@ component FileSection inherits Rectangle {
                 y: header.height;
                 width: parent.width;
                 visible: root.expanded;
-                height: root.expanded ? body.height + 6px : 0px;
+                height: root.expanded ? body-height + 6px : 0px;
                 clip: true;
                 body := DiffBody {
                     width: parent.width;
                     file: root.file;
                     shown: root.expanded;
-                    visible-start: root.view-top - root.y - header.height - 60px;
-                    visible-end: root.view-bottom - root.y - header.height + 60px;
+                    highlight-row: root.target-row;
+                    visible-start: root.view-top - root.section-y - header.height - 60px;
+                    visible-end: root.view-bottom - root.section-y - header.height + 60px;
                     ask-reference(reference) => { root.ask-reference(reference); }
+                }
+                if root.notice != "": Text {
+                    x: 10px;
+                    y: body.height;
+                    width: parent.width - 20px;
+                    height: 24px;
+                    text: root.notice;
+                    font-size: Theme.font-size-sm;
+                    color: Theme.faint;
+                    overflow: elide;
+                    vertical-alignment: center;
                 }
             }
             header := Rectangle {
                 x: 0;
-                y: clamp(root.view-top - root.y, 0px, root.height - self.height - 1px);
+                y: clamp(root.view-top - root.section-y, 0px, root.height - self.height - 1px);
                 width: parent.width;
                 height: 34px;
                 background: header-ta.has-hover ? Theme.hover : Theme.panel;
                 header-ta := TouchArea {
                     mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Toggle " + root.file.path;
                     clicked => { root.set-collapsed(root.expanded); }
                 }
                 HorizontalLayout {
@@ -286,14 +236,20 @@ component FileSection inherits Rectangle {
                         size: 14px;
                     }
                     Text {
-                        text: root.file.path;
+                        text: root.display-name;
                         min-width: 0px;
                         font-size: Theme.font-size-md;
                         font-weight: 500;
-                        color: Theme.text;
+                        color: root.changed-file ? Theme.warning : Theme.text;
                         vertical-alignment: center;
                         overflow: elide;
                         horizontal-stretch: 1;
+                    }
+                    if root.show-source: Text {
+                        text: "Source";
+                        font-size: Theme.font-size-sm;
+                        color: Theme.faint;
+                        vertical-alignment: center;
                     }
                     if hover.has-hover || header.y > 0px: ask-button := Button {
                         y: (parent.height - self.height) / 2;
@@ -310,14 +266,14 @@ component FileSection inherits Rectangle {
                             }
                         }
                     }
-                    if root.width >= 275px: Text {
+                    if root.width >= 275px && !root.show-source: Text {
                         text: "+" + root.file.added;
                         font-family: Theme.font-mono;
                         font-size: Theme.font-size-sm;
                         color: Theme.add-fg;
                         vertical-alignment: center;
                     }
-                    if root.width >= 275px: Text {
+                    if root.width >= 275px && !root.show-source: Text {
                         text: "−" + root.file.removed;
                         font-family: Theme.font-mono;
                         font-size: Theme.font-size-sm;
@@ -335,15 +291,87 @@ export component DiffPane inherits Rectangle {
     in property <[DiffFile]> files;
     in property <string> branch;
     in property <string> status;
+    in property <bool> history-active;
+    in property <string> history-short;
+    in property <string> history-title;
+    in property <string> history-date;
+    in property <string> reveal-path;
+    in property <int> reveal-token;
+    in property <int> reveal-row: -1;
+    in property <string> link-location;
+    in property <bool> source-preview;
+    in property <bool> tree;
+    in property <bool> all-files;
+    in property <[DiffBrowserRow]> browser-rows;
+    in property <int> browser-count;
+    in property <string> browser-status;
+    property <bool> browsing: root.tree || root.all-files;
+    property <int> file-count: root.browsing ? root.browser-count : root.files.length;
+    property <string> pane-status: root.browser-status != "" ? root.browser-status
+        : root.file-count > 0 && root.all-files && root.status == "Working tree clean" ? "" : root.status;
+    callback browser-action(string, string);
+    callback ask-browser(int, int, int);
     callback refresh;
     // file index, selection start/end byte offsets in its body
     callback ask(int, int, int);
     callback ask-reference(string);
     callback set-collapsed(int, bool);
+    callback close-history;
+    // A refresh can recreate every FileSection while the request is still set.
+    property <int> handled-reveal-token: 0;
 
     background: Theme.panel;
 
     VerticalLayout {
+        if root.history-active: Rectangle {
+            height: 32px;
+            background: Theme.accent.with-alpha(8%);
+            HorizontalLayout {
+                x: 0;
+                width: parent.width;
+                padding-left: 10px;
+                padding-right: 6px;
+                spacing: 5px;
+                Text {
+                    text: "Diff from history:";
+                    font-size: Theme.font-size-md;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.history-short;
+                    font-family: Theme.font-mono;
+                    font-size: Theme.font-size-md;
+                    color: Theme.accent;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.history-title;
+                    min-width: 0px;
+                    font-size: Theme.font-size-md;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if root.history-date != "": Text {
+                    text: "(" + root.history-date + ")";
+                    font-size: Theme.font-size-sm;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+                history-close := IconButton {
+                    y: (parent.height - self.height) / 2;
+                    icon: @image-url("icons/close.svg");
+                    icon-size: 13px;
+                    accessible-role: button;
+                    accessible-label: "Close history";
+                    clicked => { root.close-history(); }
+                }
+            }
+            Divider { y: parent.height - 1px; width: parent.width; }
+        }
         Rectangle {
             height: 44px;
             HorizontalLayout {
@@ -353,14 +381,14 @@ export component DiffPane inherits Rectangle {
                 padding-right: 8px;
                 spacing: 8px;
                 Text {
-                    text: "Changes";
+                    text: root.all-files ? "All files" : root.source-preview && !root.browsing ? "File preview" : "Changes";
                     font-size: Theme.font-size-lg;
                     font-weight: 700;
                     color: Theme.text;
                     vertical-alignment: center;
                 }
-                if root.width >= 220px: Text {
-                    text: root.files.length + (root.files.length == 1 ? " file" : " files");
+                if root.width >= 220px && (!root.source-preview || root.browsing): Text {
+                    text: root.file-count + (root.file-count == 1 ? " file" : " files");
                     font-size: Theme.font-size-sm;
                     color: Theme.faint;
                     vertical-alignment: center;
@@ -380,28 +408,111 @@ export component DiffPane inherits Rectangle {
                     y: (parent.height - self.height) / 2;
                     icon: @image-url("icons/refresh.svg");
                     icon-size: 14px;
-                    clicked => { root.refresh(); }
+                    clicked => {
+                        root.refresh();
+                        root.browser-action("refresh", "");
+                    }
                 }
             }
             Divider { y: parent.height - 1px; width: parent.width; }
         }
+        file-toolbar := Rectangle {
+            height: controls.preferred-height + 1px;
+            controls := FlexboxLayout {
+                width: parent.width;
+                alignment: start;
+                padding: 6px;
+                spacing-horizontal: 3px;
+                spacing-vertical: 3px;
+                Button {
+                    text: "Expand all"; subtle: true; has-icon: true;
+                    icon: @image-url("icons/plus.svg");
+                    enabled: root.file-count > 0;
+                    accessible-role: button;
+                    accessible-label: "Expand all";
+                    clicked => { root.browser-action("expand-all", ""); }
+                }
+                Button {
+                    text: "Collapse all"; subtle: true; has-icon: true;
+                    icon: @image-url("icons/minus.svg");
+                    enabled: root.file-count > 0;
+                    accessible-role: button;
+                    accessible-label: "Collapse all";
+                    clicked => { root.browser-action("collapse-all", ""); }
+                }
+                Button {
+                    text: "Tree"; subtle: !root.tree;
+                    accessible-role: checkbox;
+                    accessible-checked: root.tree;
+                    accessible-label: "Tree";
+                    clicked => { root.browser-action("tree", ""); }
+                }
+                all-files-control := Button {
+                    text: "All files"; subtle: !root.all-files;
+                    accessible-role: checkbox;
+                    accessible-checked: root.all-files;
+                    accessible-label: "All files";
+                    clicked => { root.browser-action("all", ""); }
+                }
+            }
+            Divider { y: parent.height - self.height; width: parent.width; }
+        }
+        if root.link-location != "": Text {
+            height: 24px;
+            text: root.link-location;
+            font-family: Theme.font-mono;
+            font-size: Theme.font-size-sm;
+            color: Theme.accent;
+            vertical-alignment: center;
+            overflow: elide;
+        }
 
-        if root.status != "" || root.files.length == 0: Text {
-            text: root.status == "" ? "Working tree clean" : root.status;
-            font-size: root.files.length > 0 ? Theme.font-size-sm : Theme.font-size-md;
+        if root.history-active && root.file-count == 0 && root.pane-status == "": Text {
+            text: "No file changes in this commit";
+            font-size: Theme.font-size-md;
             color: Theme.faint;
-            height: root.files.length > 0 ? 24px : 80px;
+            height: 80px;
             vertical-alignment: center;
             horizontal-alignment: center;
             overflow: elide;
         }
-        if root.files.length > 0: Rectangle {
+        if root.pane-status != "" || (!root.history-active && root.file-count == 0): Text {
+            text: root.pane-status == "" ? "Working tree clean" : root.pane-status;
+            font-size: root.file-count > 0 ? Theme.font-size-sm : Theme.font-size-md;
+            color: Theme.faint;
+            height: root.file-count > 0 ? 24px : 80px;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        if root.file-count > 0: file-view := Rectangle {
             min-width: 0px;
             min-height: 0px;
             vertical-stretch: 1;
             property <length> min-offset: file-scrollbar.minimum-offset;
+            property <length> anchor-y;
+            property <length> anchor-offset;
+            function apply-anchor() {
+                let inset = root.reveal-row >= 0 ? file-list.height / 3 : 0px;
+                let offset = clamp(inset - self.anchor-y, self.min-offset, 0px);
+                self.anchor-offset = offset;
+                file-list.content-y = offset;
+            }
             changed min-offset => {
-                file-list.content-y = clamp(file-list.content-y, self.min-offset, 0px);
+                if root.handled-reveal-token == root.reveal-token && root.reveal-path != ""
+                    && abs(file-list.content-y - self.anchor-offset) <= 1px {
+                    self.apply-anchor();
+                } else {
+                    file-list.content-y = clamp(file-list.content-y, self.min-offset, 0px);
+                }
+            }
+            function reveal-section(y: length, token: int) {
+                if token == root.reveal-token && (token != root.handled-reveal-token
+                    || abs(file-list.content-y - self.anchor-offset) <= 1px) {
+                    root.handled-reveal-token = token;
+                    self.anchor-y = y;
+                    self.apply-anchor();
+                }
             }
 
             file-list := Flickable {
@@ -412,18 +523,76 @@ export component DiffPane inherits Rectangle {
                 content-height: sections.height;
                 mouse-drag-pan-enabled: false;
 
+                property <int> reveal-request: root.reveal-token;
+                changed reveal-request => {
+                    if root.reveal-path == "" { self.content-y = 0px; }
+                }
+
                 sections := VerticalLayout {
                     x: 0;
                     y: 0;
                     width: file-list.width;
                     height: self.preferred-height;
-                    for f[i] in root.files: FileSection {
-                        file: f;
-                        view-top: -file-list.content-y;
-                        view-bottom: self.view-top + file-list.height;
-                        ask(from, to) => { root.ask(i, from, to); }
-                        ask-reference(reference) => { root.ask-reference(reference); }
-                        set-collapsed(collapsed) => { root.set-collapsed(i, collapsed); }
+                    for i in (root.browsing ? root.browser-rows.length : root.files.length): row := VerticalLayout {
+                        property <DiffBrowserRow> entry: root.browsing ? root.browser-rows[i] : {};
+                        property <DiffFile> file: root.browsing ? self.entry.file : root.files[i];
+                        padding-left: root.tree ? min(self.entry.level * 12px, self.width / 3) : 0px;
+
+                        if row.entry.directory: folder-header := Rectangle {
+                            height: 28px;
+                            background: folder-touch.has-hover ? Theme.hover : Theme.panel;
+                            accessible-role: button;
+                            accessible-label: "Toggle folder " + row.entry.path;
+                            accessible-expanded: row.entry.expanded;
+                            accessible-action-default => { root.browser-action("folder", row.entry.path); }
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                spacing: 6px;
+                                Icon {
+                                    y: (parent.height - self.height) / 2;
+                                    size: 12px;
+                                    source: row.entry.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                                    colorize: root.all-files && row.entry.changed ? Theme.warning : Theme.faint;
+                                }
+                                Text {
+                                    text: row.entry.name;
+                                    color: root.all-files && row.entry.changed ? Theme.warning : Theme.muted;
+                                    font-size: Theme.font-size-md;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            folder-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.browser-action("folder", row.entry.path); }
+                            }
+                        }
+                        if !row.entry.directory: FileSection {
+                            file: row.file;
+                            section-y: row.y;
+                            display-name: root.browsing ? row.entry.name : row.file.path;
+                            changed-file: root.all-files && row.entry.changed;
+                            show-source: root.browsing && row.entry.source;
+                            notice: row.entry.notice;
+                            view-top: -file-list.content-y;
+                            view-bottom: self.view-top + file-list.height;
+                            reveal-path: root.reveal-path;
+                            reveal-token: root.reveal-token;
+                            reveal-row: root.reveal-row;
+                            ask(from, to) => {
+                                if root.browsing { root.ask-browser(i, from, to); }
+                                else { root.ask(i, from, to); }
+                            }
+                            ask-reference(reference) => { root.ask-reference(reference); }
+                            set-collapsed(collapsed) => {
+                                if root.browsing { root.browser-action("file", row.entry.path); }
+                                else { root.set-collapsed(i, collapsed); }
+                            }
+                            request-source => { root.browser-action("source", row.entry.path); }
+                            revealed(y, token) => { file-view.reveal-section(y, token); }
+                        }
                     }
                 }
             }

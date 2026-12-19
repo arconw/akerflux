@@ -1,7 +1,10 @@
 import "fonts/AdwaitaSans-Regular.ttf";
 import "fonts/AdwaitaMono-Regular.ttf";
 import { Palette } from "std-widgets.slint";
-import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, ThreadGroup, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow, TerminalColors, TerminalRow, VoiceProviderRow, VoiceModelRow } from "theme.slint";
+import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, ThreadGroup, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, SkillRow, ApprovalRequestRow, ApprovalGrantRow, ApprovalAuditRow, TerminalColors, TerminalRow, ScriptRow, VoiceProviderRow, VoiceModelRow } from "theme.slint";
+import { ChatPermissionsDialog, ChatPermissionsModel } from "approvals.slint";
+export { DiffBrowserRow } from "theme.slint";
+export { ChatPermissionsModel, ChatCapabilityAction, ChatCapabilityGroup, ChatCapabilityGrant } from "approvals.slint";
 import { DraftAttachment, DraftSelection, ThreadChildren } from "theme.slint";
 import { AgentPane } from "agent.slint";
 import { Sidebar } from "sidebar.slint";
@@ -15,10 +18,11 @@ import { PluginViewDialog } from "plugin_view.slint";
 import { AttachmentPreviewDialog } from "attachment_preview.slint";
 import { WorkspaceRelocateDialog } from "workspace_relocate.slint";
 import { TerminalPane } from "terminal.slint";
+import { ScriptsManageDialog, ScriptEditorDialog } from "scripts.slint";
 import { Divider, NativePicker, Segmented } from "widgets.slint";
 
-export { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, TerminalGroupRow, TerminalColors }
-export { VoiceProviderRow, VoiceModelRow }
+export { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, ApprovalRequestRow, ApprovalGrantRow, ApprovalAuditRow, TerminalColors }
+export { ScriptRow, SkillRow, VoiceProviderRow, VoiceModelRow }
 export { MarkdownSelection, SelectionSpan, TranscriptSelection }
 export { NativePicker }
 export { GitPanelModel, GitFileRow, GitCommitRow }
@@ -44,11 +48,7 @@ component Splitter inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    // Release channel label, e.g. "Alpha"; empty for the stable build.
-    in property <string> channel;
-    // The terminal tab ships only in the alpha build.
-    in property <bool> terminal-enabled: true;
-    title: root.channel == "" ? "Akerflux" : "Akerflux " + root.channel;
+    title: "Akerflux";
     icon: @image-url("icons/akerflux.svg");
     preferred-width: 1480px;
     preferred-height: 900px;
@@ -91,9 +91,31 @@ export component AppWindow inherits Window {
     property <bool> thread-dialog-open: root.settings-open || root.import-open || root.new-thread-open
         || root.edit-open || root.fork-open || root.plugin-view-open
         || root.attachment-preview-open || root.workspace-relocate-open
-        || (Settings.git-manager-enabled && GitPanelModel.dialog-title != "");
+        || root.scripts-manage-open || root.scripts-run-open
+        || root.child-confirm-open
+        || GitPanelModel.dialog-title != "";
     out property <string> file-drop-target: root.thread-dialog-open || root.active-thread.subagent ? "" : root.active-thread.id;
     in property <string> compact-disabled-reason;
+    // Chat scripts for the active workspace.
+    in property <[ScriptRow]> manage-scripts;
+    in property <[ScriptRow]> run-scripts;
+    in property <bool> scripts-available;
+    in property <string> scripts-error;
+    in-out property <string> scripts-filter;
+    in-out property <bool> scripts-run-open;
+    in-out property <bool> scripts-manage-open;
+    in-out property <bool> scripts-editor-open;
+    in property <string> scripts-editor-title;
+    in-out property <string> scripts-editor-name;
+    in-out property <string> scripts-editor-description;
+    in-out property <string> scripts-editor-command;
+    in-out property <int> scripts-editor-scope: 0;
+    in-out property <string> scripts-editor-folder;
+    in property <string> scripts-editor-current-folder;
+    in property <string> scripts-editor-error;
+    in property <bool> scripts-confirm-open;
+    in property <string> scripts-confirm-message;
+    in property <int> scripts-selected-count;
     // Names of enabled agents.
     in property <[string]> agents;
     in property <[AgentConfig]> agent-configs;
@@ -106,8 +128,21 @@ export component AppWindow inherits Window {
     in property <bool> plugin-confirm-open;
     in property <string> plugin-confirm-title;
     in property <string> plugin-confirm-detail;
-    in property <[TerminalGroupRow]> terminal-groups;
-    in property <string> terminal-policy-error;
+    in property <[SkillRow]> skills;
+    in property <string> skill-notice;
+    in property <string> skill-error;
+    in property <bool> skill-confirm-open;
+    in property <string> skill-confirm-title;
+    in property <string> skill-confirm-detail;
+    in property <string> configuration-folder;
+    callback open-configuration-folder;
+    in property <[ApprovalRequestRow]> active-approvals;
+    in property <[ApprovalRequestRow]> approval-pending;
+    in property <[ApprovalGrantRow]> approval-grants;
+    in property <[ApprovalAuditRow]> approval-audit;
+    in property <string> approval-error;
+    in property <string> approval-settings-error;
+    in property <int> approval-unbound-count;
     in-out property <bool> plugin-view-open;
     in property <string> plugin-view-title;
     in property <string> plugin-view-kind;
@@ -137,12 +172,19 @@ export component AppWindow inherits Window {
     in property <[ConfigOption]> config-options;
     in property <string> context-usage;
     in property <string> chat-activity;
+    in property <bool> transcript-loading;
     in property <string> workspace;
     in property <string> workspace-error;
     in property <bool> permission-open;
     in property <string> permission-title;
     in property <[string]> permission-options;
     in property <string> startup-notice;
+    in property <string> connection-notice;
+    out property <bool> thread-notice-visible: !root.thread-dialog-open;
+    callback dismiss-connection-notice;
+    // Confirmation before the user sends a prompt directly to a child chat.
+    in property <bool> child-confirm-open;
+    in property <string> child-confirm-parent-title;
     // Stable QueueEntryId being edited, or "".
     in-out property <string> editing-queue;
     in-out property <bool> import-open;
@@ -155,6 +197,9 @@ export component AppWindow inherits Window {
     in property <string> import-error;
     in property <bool> import-can-more;
     in property <[ImportRow]> import-sessions;
+    in property <int> import-selected-count;
+    in property <int> import-eligible-count;
+    in property <bool> import-busy;
 
     in property <bool> workspace-relocate-open;
     in property <string> workspace-relocate-message;
@@ -194,9 +239,14 @@ export component AppWindow inherits Window {
     callback import-close;
     callback import-more;
     callback import-select(int);
+    callback import-toggle(int);
+    callback import-toggle-all;
+    callback import-selected;
     callback import-retry;
     callback import-scope-changed;
     callback send(string) -> bool;
+    callback child-confirm-send;
+    callback child-confirm-cancel;
     callback paste-attachment(int, int) -> int;
     callback attach-files(int, int) -> int;
     pure callback has-dropped-files(data-transfer) -> bool;
@@ -214,6 +264,7 @@ export component AppWindow inherits Window {
     callback fork-close;
     callback fork-submit;
     callback compact;
+    callback queue-steer(int);
     callback queue-send-now(int);
     callback queue-cancel(int);
     callback queue-edit(int, string);
@@ -222,11 +273,21 @@ export component AppWindow inherits Window {
     callback workspace-updated(string);
     callback permission-choice(int);
     callback permission-cancel;
+    callback approval-approve(string, string);
+    callback approval-deny(string, string);
+    callback approval-dismiss-error;
+    callback approval-settings-approve(string, string);
+    callback approval-settings-deny(string, string);
+    callback approval-revoke(string);
+    callback approval-dismiss-settings-error;
     callback transcript-toggle-expanded(int, string, bool);
     callback refresh-diff;
     callback diff-set-collapsed(int, bool);
-    // "path:from-to" for file index + selection byte range (whole file when empty).
+    // "path:from-to (provenance)" for file index + selection byte range.
     pure callback diff-reference(int, int, int) -> string;
+    pure callback diff-browser-reference(int, int, int) -> string;
+    // Adds working-tree or history provenance to a path or path:line reference.
+    pure callback diff-annotate-reference(string) -> string;
     callback agent-edited(int, string, string);
     callback connector-added(string, string) -> bool;
     callback connector-removed(int);
@@ -234,9 +295,21 @@ export component AppWindow inherits Window {
     callback agent-install(int);
     callback agents-rescan;
     callback agent-command-focused(int);
-    callback terminal-group-toggled(string, bool);
-    callback terminal-action-toggled(string, bool);
-    callback terminal-group-expanded(string, bool);
+    callback scripts-manage-clicked;
+    callback scripts-manage-closed;
+    callback scripts-add-clicked;
+    callback scripts-row-toggled(string);
+    callback scripts-row-edit(string);
+    callback scripts-row-delete(string);
+    callback scripts-delete-selected;
+    callback scripts-confirm-delete;
+    callback scripts-confirm-cancel;
+    callback scripts-editor-closed;
+    callback scripts-editor-save;
+    callback scripts-run-toggle;
+    callback scripts-run-closed;
+    callback scripts-filter-changed(string);
+    callback scripts-run-script(string, string, string);
     callback plugin-install(string);
     callback plugin-inspect-source(string);
     callback plugin-refresh;
@@ -249,6 +322,12 @@ export component AppWindow inherits Window {
     callback plugin-cancel-confirm;
     callback plugin-open-view(string);
     callback plugin-run-command(string, string);
+    callback skill-add(string, string, string);
+    callback skill-edit(string, string, string, string);
+    callback skill-toggle(string, bool);
+    callback skill-request-delete(string);
+    callback skill-confirm;
+    callback skill-cancel-confirm;
     callback plugin-view-close;
     callback plugin-view-send(string);
     callback plugin-view-browse;
@@ -268,10 +347,10 @@ export component AppWindow inherits Window {
     callback layout-changed;
 
     in-out property <bool> right-visible: true;
+    // 0 Agent, 1 Git, 2 File Diff, 3 Terminal.
     in-out property <int> right-tab: 1;
-    pure function diff-tab-label() -> string {
-        return !Settings.git-manager-enabled ? "File Diff"
-            : GitPanelModel.change-count > 0 ? "Git  " + GitPanelModel.change-count : "Git";
+    pure function git-tab-label() -> string {
+        return GitPanelModel.change-count > 0 ? "Git  " + GitPanelModel.change-count : "Git";
     }
     in-out property <length> right-width: 420px;
     in-out property <length> sidebar-width: 272px;
@@ -280,7 +359,7 @@ export component AppWindow inherits Window {
         root.layout-changed();
         // Leaving the terminal must not leave an invisible FocusScope holding
         // typed keys; the composer gets focus back.
-        if root.right-tab != 2 { chat.focus-composer(); }
+        if root.right-tab != 3 { chat.focus-composer(); }
     }
     changed right-width => { root.layout-changed(); }
     changed sidebar-width => { root.layout-changed(); }
@@ -288,6 +367,7 @@ export component AppWindow inherits Window {
     // and replaces only rows that alacritty_terminal marks as damaged.
     in property <[TerminalRow]> terminal-rows;
     in property <string> terminal-message;
+    in-out property <int> terminal-focus-request: 0;
     // Real monospace cell measured by Slint; Rust uses it for the pty grid.
     terminal-measure := Text {
         x: 0;
@@ -300,9 +380,11 @@ export component AppWindow inherits Window {
     }
     out property <length> terminal-cell-width: terminal-measure.preferred-width / 100;
     out property <length> terminal-cell-height: terminal-measure.preferred-height;
-    callback terminal-resized(length, length);
+    out property <length> terminal-pane-width: root.right-actual;
+    out property <length> terminal-pane-height: root.right-body-height;
     callback terminal-key(string, bool, bool, bool, bool) -> bool;
-    callback terminal-mouse-pressed(int, length, length, bool, bool, bool);
+    in property <bool> terminal-can-copy;
+    callback terminal-mouse-pressed(int, length, length, bool, bool, bool) -> bool;
     callback terminal-mouse-moved(length, length, bool, bool, bool);
     callback terminal-mouse-released(length, length, bool, bool, bool);
     callback terminal-mouse-cancelled;
@@ -318,6 +400,9 @@ export component AppWindow inherits Window {
     property <length> sidebar-actual: clamp(sidebar-width, sidebar-min,
         max(sidebar-min, side-space - (root.right-visible ? right-min : 0px)));
     property <length> right-actual: clamp(right-width, right-min, max(right-min, side-space - sidebar-actual));
+    property <length> right-tabs-height: 44px;
+    property <length> right-divider-height: 1px;
+    property <length> right-body-height: max(0px, content.height - right-tabs-height - right-divider-height);
     property <bool> settings-open;
 
     public function receive-file-drop(data: data-transfer) -> bool {
@@ -376,6 +461,7 @@ export component AppWindow inherits Window {
                 query <=> root.thread-query;
                 current <=> root.current-thread;
                 import-sources: root.agents;
+                unbound-approval-count: root.approval-unbound-count;
                 select(i) => { root.select-thread(i); }
                 edit(i) => { root.edit-thread(i); }
                 remove(i) => { root.delete-thread(i); }
@@ -400,6 +486,7 @@ export component AppWindow inherits Window {
                 config-options: root.config-options;
                 context-usage: root.context-usage;
                 activity: root.chat-activity;
+                transcript-loading: root.transcript-loading;
                 voice-available: root.voice-available;
                 voice-state: root.voice-state;
                 voice-seconds: root.voice-seconds;
@@ -409,15 +496,28 @@ export component AppWindow inherits Window {
                 permission-open: root.permission-open;
                 permission-title: root.permission-title;
                 permission-options: root.permission-options;
+                approvals: root.active-approvals;
+                approval-error: root.approval-error;
                 startup-notice: root.startup-notice;
+                connection-notice: root.connection-notice;
+                dismiss-connection-notice => { root.dismiss-connection-notice(); }
+                child-confirm-open: root.child-confirm-open;
+                child-confirm-parent-title: root.child-confirm-parent-title;
                 can-compact: root.can-compact;
                 queue-paused: root.queue-paused;
                 draft-attachments: root.draft-attachments;
                 draft-text <=> root.draft-text;
                 file-hover: root.file-drop-target != "" && (file-drop.has-drag || root.native-file-hover);
                 compact-disabled-reason: root.compact-disabled-reason;
+                run-scripts: root.run-scripts;
+                scripts-available: root.scripts-available;
+                scripts-error: root.scripts-error;
+                scripts-run-open: root.scripts-run-open;
+                scripts-filter <=> root.scripts-filter;
                 editing-queue <=> root.editing-queue;
                 send(t) => { return root.send(t); }
+                child-confirm-send => { root.child-confirm-send(); }
+                child-confirm-cancel => { root.child-confirm-cancel(); }
                 paste-attachment(anchor, cursor) => { return root.paste-attachment(anchor, cursor); }
                 attach-files(anchor, cursor) => { return root.attach-files(anchor, cursor); }
                 drop-files(data, selection) => { return root.drop-files(data, selection); }
@@ -440,6 +540,7 @@ export component AppWindow inherits Window {
                 fork => { root.fork(); }
                 compact => { root.compact(); }
                 toggle-right-panel => { root.right-visible = !root.right-visible; }
+                queue-steer(i) => { root.queue-steer(i); }
                 queue-send-now(i) => { root.queue-send-now(i); }
                 queue-cancel(i) => { root.queue-cancel(i); }
                 queue-edit(i, t) => { root.queue-edit(i, t); }
@@ -448,8 +549,18 @@ export component AppWindow inherits Window {
                 workspace-updated(path) => { root.workspace-updated(path); }
                 permission-choice(i) => { root.permission-choice(i); }
                 permission-cancel => { root.permission-cancel(); }
+                approval-approve(id, scope) => { root.approval-approve(id, scope); }
+                approval-deny(id, scope) => { root.approval-deny(id, scope); }
+                approval-dismiss-error => { root.approval-dismiss-error(); }
                 toggle-expanded(row, kind, expanded) => {
                     root.transcript-toggle-expanded(row, kind, expanded);
+                }
+                scripts-manage-clicked => { root.scripts-manage-clicked(); }
+                scripts-run-toggle => { root.scripts-run-toggle(); }
+                scripts-run-closed => { root.scripts-run-closed(); }
+                scripts-filter-changed(text) => { root.scripts-filter-changed(text); }
+                scripts-run-script(scope, folder, name) => {
+                    root.scripts-run-script(scope, folder, name);
                 }
             }
             if root.right-visible: Splitter {
@@ -461,20 +572,20 @@ export component AppWindow inherits Window {
 
                 VerticalLayout {
                     HorizontalLayout {
-                        height: 44px;
+                        height: root.right-tabs-height;
                         padding-left: 10px;
                         padding-right: 10px;
                         right-tabs := Segmented {
                             y: (parent.height - self.height) / 2;
-                            options: root.terminal-enabled
-                                ? ["Agent", root.diff-tab-label(), "Terminal"]
-                                : ["Agent", root.diff-tab-label()];
+                            fit-width: true;
+                            horizontal-stretch: 1;
+                            options: ["Agent", root.git-tab-label(), "File Diff", "Terminal"];
                             index <=> root.right-tab;
                         }
                     }
-                    Divider { }
+                    Divider { height: root.right-divider-height; }
                     Rectangle {
-                        vertical-stretch: 1;
+                        height: root.right-body-height;
                         AgentPane {
                             visible: root.right-tab == 0;
                             width: parent.width;
@@ -484,42 +595,67 @@ export component AppWindow inherits Window {
                             configs: root.agent-configs;
                             config: root.config-options;
                         }
-                        if Settings.git-manager-enabled: GitPane {
+                        GitPane {
                             visible: root.right-tab == 1;
                             width: parent.width;
                             height: parent.height;
-                            ask(reference) => {
-                                if reference != "" { chat.append-draft(reference); }
-                            }
                         }
-                        if !Settings.git-manager-enabled: DiffPane {
-                            visible: root.right-tab == 1;
+                        DiffPane {
+                            visible: root.right-tab == 2;
                             width: parent.width;
                             height: parent.height;
-                            files: root.diff-files;
-                            branch: root.branch;
-                            status: root.diff-status;
+                            files: GitPanelModel.diff-history
+                                ? GitPanelModel.diff-history-files
+                                : GitPanelModel.diff-source ? GitPanelModel.diff-source-files : root.diff-files;
+                            branch: GitPanelModel.diff-history
+                                ? GitPanelModel.diff-history-branch : root.branch;
+                            status: GitPanelModel.diff-history ? ""
+                                : GitPanelModel.diff-source ? GitPanelModel.diff-source-status : root.diff-status;
+                            history-active: GitPanelModel.diff-history;
+                            history-short: GitPanelModel.diff-history-short;
+                            history-title: GitPanelModel.diff-history-title;
+                            history-date: GitPanelModel.diff-history-date;
+                            reveal-path: GitPanelModel.diff-reveal-path;
+                            reveal-token: GitPanelModel.diff-reveal-token;
+                            reveal-row: GitPanelModel.diff-reveal-row;
+                            link-location: GitPanelModel.diff-link-location;
+                            source-preview: GitPanelModel.diff-source;
+                            tree: GitPanelModel.diff-tree;
+                            all-files: GitPanelModel.diff-all-files;
+                            browser-rows: GitPanelModel.diff-browser-rows;
+                            browser-count: GitPanelModel.diff-browser-count;
+                            browser-status: GitPanelModel.diff-browser-status;
                             refresh => { root.refresh-diff(); }
+                            browser-action(action, path) => { GitPanelModel.diff-browser-action(action, path); }
                             set-collapsed(file, collapsed) => { root.diff-set-collapsed(file, collapsed); }
+                            close-history => { GitPanelModel.action("close-history-diff", ""); }
                             ask(file, from, to) => {
                                 let reference = root.diff-reference(file, from, to);
                                 if reference != "" { chat.append-draft(reference); }
                             }
-                            ask-reference(reference) => { chat.append-draft(reference); }
+                            ask-browser(file, from, to) => {
+                                let reference = root.diff-browser-reference(file, from, to);
+                                if reference != "" { chat.append-draft(reference); }
+                            }
+                            ask-reference(reference) => {
+                                let annotated = root.diff-annotate-reference(reference);
+                                if annotated != "" { chat.append-draft(annotated); }
+                            }
                         }
-                        if root.terminal-enabled && root.right-tab == 2: TerminalPane {
+                        if root.right-tab == 3: TerminalPane {
                             width: parent.width;
                             height: parent.height;
                             rows: root.terminal-rows;
                             cell-width: root.terminal-cell-width;
                             cell-height: root.terminal-cell-height;
                             message: root.terminal-message;
-                            resized(w, h) => { root.terminal-resized(w, h); }
+                            can-copy: root.terminal-can-copy;
+                            focus-request: root.terminal-focus-request;
                             key-pressed(text, control, shift, alt, meta) => {
                                 return root.terminal-key(text, control, shift, alt, meta);
                             }
                             mouse-pressed(button, x, y, shift, control, alt) => {
-                                root.terminal-mouse-pressed(button, x, y, shift, control, alt);
+                                return root.terminal-mouse-pressed(button, x, y, shift, control, alt);
                             }
                             mouse-moved(x, y, shift, control, alt) => {
                                 root.terminal-mouse-moved(x, y, shift, control, alt);
@@ -543,12 +679,52 @@ export component AppWindow inherits Window {
             dropped(event) => { return root.receive-file-drop(event.data) ? DragAction.copy : DragAction.none; }
         }
 
-        if Settings.git-manager-enabled && GitPanelModel.dialog-title != "": GitConfirmation {
+        if GitPanelModel.dialog-title != "": GitConfirmation {
+            width: 100%;
+            height: 100%;
+        }
+
+        if root.scripts-manage-open: ScriptsManageDialog {
+            width: 100%;
+            height: 100%;
+            scripts: root.manage-scripts;
+            selected-count: root.scripts-selected-count;
+            error: root.scripts-error;
+            confirm-open: root.scripts-confirm-open;
+            confirm-message: root.scripts-confirm-message;
+            close => { root.scripts-manage-closed(); }
+            add => { root.scripts-add-clicked(); }
+            toggle(key) => { root.scripts-row-toggled(key); }
+            edit(key) => { root.scripts-row-edit(key); }
+            delete(key) => { root.scripts-row-delete(key); }
+            delete-selected => { root.scripts-delete-selected(); }
+            confirm-delete => { root.scripts-confirm-delete(); }
+            confirm-cancel => { root.scripts-confirm-cancel(); }
+        }
+
+        if root.scripts-editor-open: ScriptEditorDialog {
+            width: 100%;
+            height: 100%;
+            script-name <=> root.scripts-editor-name;
+            description <=> root.scripts-editor-description;
+            command <=> root.scripts-editor-command;
+            scope-index <=> root.scripts-editor-scope;
+            folder <=> root.scripts-editor-folder;
+            current-folder: root.scripts-editor-current-folder;
+            title: root.scripts-editor-title;
+            error: root.scripts-editor-error;
+            close => { root.scripts-editor-closed(); }
+            save => { root.scripts-editor-save(); }
+        }
+
+        if ChatPermissionsModel.open: ChatPermissionsDialog {
             width: 100%;
             height: 100%;
         }
 
         if root.settings-open: SettingsDialog {
+            configuration-folder: root.configuration-folder;
+            open-configuration-folder => { root.open-configuration-folder(); }
             width: 100%;
             height: 100%;
             agents: root.agent-configs;
@@ -561,8 +737,16 @@ export component AppWindow inherits Window {
             plugin-confirm-open: root.plugin-confirm-open;
             plugin-confirm-title: root.plugin-confirm-title;
             plugin-confirm-detail: root.plugin-confirm-detail;
-            terminal-groups: root.terminal-groups;
-            terminal-error: root.terminal-policy-error;
+            skills: root.skills;
+            skill-notice: root.skill-notice;
+            skill-error: root.skill-error;
+            skill-confirm-open: root.skill-confirm-open;
+            skill-confirm-title: root.skill-confirm-title;
+            skill-confirm-detail: root.skill-confirm-detail;
+            approval-pending: root.approval-pending;
+            approval-grants: root.approval-grants;
+            approval-audit: root.approval-audit;
+            approval-settings-error: root.approval-settings-error;
             voice-providers: root.voice-providers;
             voice-models: root.voice-models;
             voice-model-names: root.voice-model-names;
@@ -578,9 +762,10 @@ export component AppWindow inherits Window {
             agent-install(i) => { root.agent-install(i); }
             agents-rescan => { root.agents-rescan(); }
             agent-command-focused(i) => { root.agent-command-focused(i); }
-            terminal-group-toggled(id, on) => { root.terminal-group-toggled(id, on); }
-            terminal-action-toggled(id, on) => { root.terminal-action-toggled(id, on); }
-            terminal-group-expanded(id, open) => { root.terminal-group-expanded(id, open); }
+            approval-settings-approve(id, scope) => { root.approval-settings-approve(id, scope); }
+            approval-settings-deny(id, scope) => { root.approval-settings-deny(id, scope); }
+            approval-revoke(id) => { root.approval-revoke(id); }
+            approval-dismiss-settings-error => { root.approval-dismiss-settings-error(); }
             plugin-install(source) => { root.plugin-install(source); }
             plugin-inspect-source(source) => { root.plugin-inspect-source(source); }
             plugin-refresh => { root.plugin-refresh(); }
@@ -593,6 +778,12 @@ export component AppWindow inherits Window {
             plugin-cancel-confirm => { root.plugin-cancel-confirm(); }
             plugin-open-view(id) => { root.plugin-open-view(id); }
             plugin-run-command(plugin, id) => { root.plugin-run-command(plugin, id); }
+            skill-add(name, description, body) => { root.skill-add(name, description, body); }
+            skill-edit(original, name, description, body) => { root.skill-edit(original, name, description, body); }
+            skill-toggle(name, enabled) => { root.skill-toggle(name, enabled); }
+            skill-request-delete(name) => { root.skill-request-delete(name); }
+            skill-confirm => { root.skill-confirm(); }
+            skill-cancel-confirm => { root.skill-cancel-confirm(); }
             voice-add(kind, name) => { root.voice-add(kind, name); }
             voice-remove(id) => { root.voice-remove(id); }
             voice-default(id) => { root.voice-default(id); }
@@ -632,9 +823,15 @@ export component AppWindow inherits Window {
             error: root.import-error;
             can-more: root.import-can-more;
             sessions: root.import-sessions;
+            selected-count: root.import-selected-count;
+            eligible-count: root.import-eligible-count;
+            busy: root.import-busy;
             close => { root.import-close(); }
             more => { root.import-more(); }
             select(i) => { root.import-select(i); }
+            toggle(i) => { root.import-toggle(i); }
+            toggle-all => { root.import-toggle-all(); }
+            import-selected => { root.import-selected(); }
             retry => { root.import-retry(); }
             scope-changed => { root.import-scope-changed(); }
         }

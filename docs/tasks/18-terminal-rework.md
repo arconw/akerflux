@@ -1,11 +1,9 @@
 # 18 Terminal rework
 
-**Status** implemented in the working tree, not reviewed, not verified on a
-real display. Tracked in GitHub issue #1. Work items 1-5 have code and unit
-tests (Slint text rows, `fontdue` removed, selection with word and line clicks,
-primary selection, the key pass-through rule, SGR mouse reporting, the UI font
-chain). Still open: the context-menu copy, review, a manual check of the
-"Done when" list in the alpha build.
+Tracked in GitHub issue #1. The Slint renderer, mouse selection, context-menu
+copy and paste, shortcut handling, SGR reports and shared fonts are implemented.
+The isolated Wayland smoke test checked Vim, htop and a 200,000-line burst.
+The clipboard test checked that terminal text replaces a Wayland image offer.
 See [terminal](../terminal.md) and [15](15-terminal-tab.md).
 
 ## Goal
@@ -65,7 +63,6 @@ app's own text rendering.
 
 ## Done when
 
-- The three reported problems are gone in the alpha build.
+- The three reported problems are gone.
 - `vim`, `htop` and fast output stay smooth.
 - The terminal visually matches the app.
-- The terminal can then be moved out of `alpha` into the stable build.

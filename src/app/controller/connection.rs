@@ -70,6 +70,7 @@ pub(super) enum SetupOutcome {
         models: Option<Box<LegacySessionModelState>>,
         prompt_capabilities: acp::wire::PromptCapabilities,
         session_capabilities: acp::wire::SessionCapabilities,
+        supports_steering: bool,
         replay: Vec<SessionNotification>,
         pending: Vec<WorkerCommand>,
     },
@@ -99,7 +100,11 @@ pub(super) fn setup_connection(
     }
     let mut launch = launch(agent).map_err(|error| error.to_string())?;
     launch.env.retain(|(key, _)| key != "AKERFLUX_GRANT");
-    let launch = launch.envs(extra_env.iter().cloned());
+    let mut launch = launch.envs(extra_env.iter().cloned());
+    let mut mcp_servers = mcp_servers.to_vec();
+    if agent.template_key() == "codex" {
+        crate::mcp::configure_codex_launch(&mut launch, &mut mcp_servers)?;
+    }
     let launch_command = launch.command.clone();
     let connection =
         Connection::spawn(launch.current_dir(workspace)).map_err(|error| error.to_string())?;
@@ -119,6 +124,7 @@ pub(super) fn setup_connection(
         let _ = connection.shutdown();
         return Ok(SetupOutcome::Stopped { pending });
     }
+    let supports_steering = acp::wire::initialize_supports_steering(&initialized);
     let prompt_capabilities = initialized.agent_capabilities.prompt_capabilities;
     let session_capabilities = initialized.agent_capabilities.session_capabilities;
     if let Some(existing) = existing {
@@ -135,7 +141,8 @@ pub(super) fn setup_connection(
                 &initialized.auth_methods,
                 prompt_capabilities,
                 session_capabilities,
-                mcp_servers,
+                supports_steering,
+                &mcp_servers,
                 stop,
                 commands,
                 pending,
@@ -149,7 +156,8 @@ pub(super) fn setup_connection(
                 workspace,
                 prompt_capabilities,
                 session_capabilities,
-                mcp_servers,
+                supports_steering,
+                &mcp_servers,
                 stop,
                 commands,
                 pending,
@@ -165,7 +173,8 @@ pub(super) fn setup_connection(
                 &initialized.auth_methods,
                 prompt_capabilities,
                 session_capabilities,
-                mcp_servers,
+                supports_steering,
+                &mcp_servers,
                 stop,
                 commands,
                 pending,
@@ -179,7 +188,7 @@ pub(super) fn setup_connection(
             agent.display_name()
         )));
     }
-    let response = match connection.new_session_with(workspace, mcp_servers.to_vec(), SETUP_TIMEOUT)
+    let response = match connection.new_session_with(workspace, mcp_servers, SETUP_TIMEOUT)
     {
         Ok(response) => response,
         Err(error) => {
@@ -204,6 +213,7 @@ pub(super) fn setup_connection(
         models: response.models.map(Box::new),
         prompt_capabilities,
         session_capabilities,
+        supports_steering,
         replay: Vec::new(),
         pending,
     })
@@ -219,6 +229,7 @@ fn resume_existing(
     auth_methods: &[acp::AuthMethod],
     prompt_capabilities: acp::wire::PromptCapabilities,
     session_capabilities: acp::wire::SessionCapabilities,
+    supports_steering: bool,
     mcp_servers: &[crate::acp::wire::McpServer],
     stop: &AtomicBool,
     commands: &Receiver<WorkerCommand>,
@@ -253,6 +264,7 @@ fn resume_existing(
         models: None,
         prompt_capabilities,
         session_capabilities,
+        supports_steering,
         replay: Vec::new(),
         pending,
     })
@@ -266,6 +278,7 @@ fn load_existing(
     workspace: &Path,
     prompt_capabilities: acp::wire::PromptCapabilities,
     session_capabilities: acp::wire::SessionCapabilities,
+    supports_steering: bool,
     mcp_servers: &[crate::acp::wire::McpServer],
     stop: &AtomicBool,
     commands: &Receiver<WorkerCommand>,
@@ -323,6 +336,7 @@ fn load_existing(
                             models: None,
                             prompt_capabilities,
                             session_capabilities,
+                            supports_steering,
                             replay,
                             pending,
                         });

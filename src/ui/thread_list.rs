@@ -163,6 +163,9 @@ impl ThreadList {
                         (format!("harness:{harness}"), harness.into(), String::new())
                     }
                 };
+                let title = title.chars().next().map_or_else(String::new, |initial| {
+                    initial.to_uppercase().chain(title.chars().skip(1)).collect()
+                });
                 ThreadGroup {
                     collapsed: collapsed.contains(&key),
                     key: key.into(),

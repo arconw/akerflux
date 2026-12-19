@@ -81,6 +81,7 @@ fn window_with_configs(
     (ui, bridge)
 }
 
+#[track_caller]
 fn pump_until(bridge: &AppBridge, ui: &AppWindow, mut condition: impl FnMut(&Controller) -> bool) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -177,7 +178,8 @@ fn slint_callbacks_cover_persistence_queue_edit_handoff_fork_and_diff() {
 
     working_badge_overlays_transcript();
     multiline_tool_preview_respects_settings();
-    subagent_chat_is_nested_and_read_only();
+    subagent_chat_is_nested_with_composer();
+    subagent_send_confirmation_keeps_draft_on_cancel_and_sends_on_confirm();
     subagent_stop_controls_follow_the_running_child();
     stop_all_menu_stops_only_running_direct_children();
     stop_all_menu_stays_visible_when_children_are_idle();
@@ -194,10 +196,9 @@ fn slint_callbacks_cover_persistence_queue_edit_handoff_fork_and_diff() {
     sidebar_groups_and_sorts_threads();
     persistence_and_rename();
     queue_edit_send_now_cancel_and_stop();
+    queue_steer_button_respects_opt_in_and_capability();
     context_handoff_through_the_edit_dialog();
     historical_fork_through_the_fork_dialog();
-    selected_workspace_git_diff();
-    file_diff_scrollbar_tracks_the_pointer();
     empty_transcript_keeps_the_placeholder_visible();
     session_import_and_resume_show_progress();
     compaction_shows_progress();
@@ -208,6 +209,473 @@ fn slint_callbacks_cover_persistence_queue_edit_handoff_fork_and_diff() {
     streaming_transcript_reserves_tail_height();
     transcript_anchor_survives_history_insertions();
     large_transcript_keeps_delegates_bounded();
+}
+
+#[test]
+fn git_and_file_diff_panels() {
+    i_slint_backend_testing::init_no_event_loop();
+    selected_workspace_git_diff();
+    file_link_reveals_a_line_in_unchanged_source();
+    file_diff_browser_lists_and_reveals_nested_files();
+    issue_12_git_rows_selection_discard_and_scroll();
+    issue_12_file_diff_history_provenance();
+    issue_12_not_a_repository_state();
+    file_diff_scrollbar_tracks_the_pointer();
+}
+
+fn file_diff_browser_lists_and_reveals_nested_files() {
+    use akerflux::ui::MarkdownSelection;
+
+    let dir = scratch();
+    let workspace = dir.path();
+    std::fs::create_dir_all(workspace.join("src/nested")).unwrap();
+    std::fs::create_dir_all(workspace.join("docs")).unwrap();
+    std::fs::write(workspace.join("src/nested/main.txt"), "before\n").unwrap();
+    std::fs::write(workspace.join("docs/guide.txt"), "first\nsecond\n").unwrap();
+    std::fs::write(workspace.join(".gitignore"), "private.tmp\n").unwrap();
+    git(workspace, &["init", "-q"]);
+    git(workspace, &["add", "."]);
+    git(workspace, &["commit", "-qm", "Initial"]);
+    std::fs::write(workspace.join("src/nested/main.txt"), "committed change\n").unwrap();
+    git(workspace, &["commit", "-qam", "Update the source"]);
+    std::fs::write(workspace.join("src/nested/main.txt"), "after\n").unwrap();
+    std::fs::write(workspace.join("private.tmp"), "ignored\n").unwrap();
+
+    let mut controller = Controller::load(None, fixture());
+    let thread = controller.create_thread(AgentId::OpenCode, workspace);
+    controller.refresh_diff(thread);
+    let (ui, bridge) = window(controller);
+    ui.window().set_size(LogicalSize::new(1360.0, 900.0));
+    ui.show().unwrap();
+    ui.set_right_tab(2);
+    let panel = ui.global::<GitPanelModel>();
+    pump_until(&bridge, &ui, |_| ui.get_diff_files().row_count() == 1
+        && panel.get_unstaged().iter().any(|row| row.path == "src/nested/main.txt"));
+    let press = |label| {
+        ElementHandle::find_by_accessible_label(&ui, label)
+            .next().unwrap_or_else(|| panic!("Missing control {label}"))
+            .mock_single_click(PointerEventButton::Left);
+    };
+    let toggle_all = || {
+        ElementHandle::find_by_element_id(&ui, "DiffPane::all-files-control")
+            .next().expect("All files control").mock_single_click(PointerEventButton::Left);
+    };
+    toggle_all();
+    pump_until(&bridge, &ui, |_| panel.get_diff_browser_count() == 3);
+    assert!(panel.get_diff_browser_rows().iter().all(|row| row.path != "private.tmp"));
+
+    press("Tree");
+    press("Collapse all");
+    let lookup = |path| panel.get_diff_browser_rows().iter().find(|row| row.path == path);
+    assert!(lookup("src").is_some_and(|row| row.changed && !row.expanded));
+    assert!(lookup("docs").is_some_and(|row| !row.changed && !row.expanded));
+    press("Expand all");
+    assert!(lookup("src/nested/main.txt").is_some_and(|row| row.changed && row.expanded));
+    let guide = ElementHandle::find_by_accessible_label(&ui, "Toggle docs/guide.txt").next()
+        .expect("expanded file header");
+    let _ = guide.absolute_position();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    pump_until(&bridge, &ui, |_| lookup("docs/guide.txt")
+        .is_some_and(|row| row.source && row.file.body.contains("second")));
+
+    press("Collapse all");
+    let key = panel.get_unstaged().iter()
+        .find(|row| row.path == "src/nested/main.txt").unwrap().key;
+    ui.set_right_tab(1);
+    panel.invoke_action("file".into(), key);
+    assert_eq!(ui.get_right_tab(), 2);
+    assert!(lookup("src/nested").is_some_and(|row| row.expanded));
+    assert!(lookup("src/nested/main.txt").is_some_and(|row| row.expanded));
+    assert!(lookup("docs").is_some_and(|row| !row.expanded));
+
+    let link = format!("{}/docs/guide.txt:2", workspace.display());
+    assert!(ui.global::<MarkdownSelection>().invoke_open_file_link(link.into()));
+    pump_until(&bridge, &ui, |_| panel.get_diff_link_location() == "docs/guide.txt:2");
+    assert!(lookup("docs").is_some_and(|row| row.expanded));
+    assert!(lookup("docs/guide.txt").is_some_and(|row| row.source && row.expanded));
+    assert_eq!(panel.get_diff_reveal_row(), 1);
+    toggle_all();
+    assert!(!panel.get_diff_all_files());
+    assert!(lookup("docs/guide.txt").is_some_and(|row| row.expanded));
+    assert_eq!(panel.get_diff_browser_count(), 2);
+
+    toggle_all();
+    let commit = panel.get_commits().iter()
+        .find(|row| row.title == "Update the source").unwrap().id;
+    panel.invoke_action("commit-diff".into(), commit);
+    pump_until(&bridge, &ui, |_| panel.get_diff_history() && panel.get_diff_browser_count() == 3);
+    press("Expand all");
+    pump_until(&bridge, &ui, |_| lookup("docs/guide.txt")
+        .is_some_and(|row| row.source && row.file.body.contains("second")));
+    assert!(lookup("src/nested/main.txt")
+        .is_some_and(|row| row.changed && row.file.body.contains("committed change")));
+}
+
+#[test]
+fn chat_selection_shows_only_the_selected_transcript_while_loading() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = scratch();
+    let store = Store::new(dir.path().join("chat-switch.json"));
+    let provider: LaunchProvider = Arc::new(|_| {
+        Ok(Launch::new(env!("CARGO_BIN_EXE_acp-fixture")).args(["--mode", "load-slow"]))
+    });
+    let mut controller = Controller::load(None, provider.clone());
+    let loaded = controller.create_thread(AgentId::OpenCode, dir.path());
+    let pending = controller.create_thread(AgentId::OpenCode, dir.path());
+    controller.rename(loaded, "Local transcript");
+    controller.rename(pending, "Remote transcript");
+    controller.select(loaded);
+    let mut state = controller.persisted();
+    let chat = state.threads.iter_mut().find(|chat| chat.id == loaded).unwrap();
+    chat.push_notice(&mut state.ids, MessageKind::Notice, "Local message");
+    let chat = state.threads.iter_mut().find(|chat| chat.id == pending).unwrap();
+    let segment = chat.add_segment(&mut state.ids, AgentId::OpenCode);
+    assert!(chat.bind_session(segment, "fixture-session"));
+    let segment = chat.segment_mut(segment).unwrap();
+    segment.history_known = false;
+    segment.imported = true;
+    store.save(&state).unwrap();
+
+    let (ui, bridge) = window(Controller::load(Some(store), provider));
+    let index = |id: ThreadId| ui.get_threads().iter().position(|row| row.id == id.to_string()).unwrap() as i32;
+    assert_eq!(ui.get_items().row_count(), 1);
+    ui.set_draft_text("Local draft".into());
+    ui.invoke_select_thread(index(pending));
+    assert_eq!(ui.get_current_thread(), index(pending));
+    assert!(ui.get_transcript_loading());
+    assert_eq!(ui.get_items().row_count(), 0);
+    assert!(ui.get_draft_text().is_empty());
+    bridge.pump(&ui);
+    ui.invoke_select_thread(index(loaded));
+    assert_eq!(ui.get_current_thread(), index(loaded));
+    assert!(!ui.get_transcript_loading());
+    assert_eq!(ui.get_items().row_data(0).unwrap().text, "Local message");
+    assert_eq!(ui.get_draft_text(), "Local draft");
+    pump_until(&bridge, &ui, |controller| !controller.thread(pending).unwrap().messages.is_empty());
+    assert_eq!(ui.get_current_thread(), index(loaded));
+    assert_eq!(ui.get_items().row_data(0).unwrap().text, "Local message");
+    ui.invoke_select_thread(index(pending));
+    assert!(!ui.get_transcript_loading());
+    assert!(ui.get_items().row_count() > 0);
+}
+
+fn file_link_reveals_a_line_in_unchanged_source() {
+    use akerflux::ui::MarkdownSelection;
+
+    let dir = scratch();
+    let file = dir.path().join("release notes.txt");
+    let body = (1..=100)
+        .map(|line| format!("Line {line}\n"))
+        .collect::<String>();
+    std::fs::write(&file, body).unwrap();
+    let mut controller = Controller::load(None, fixture());
+    controller.create_thread(AgentId::OpenCode, dir.path());
+    let (ui, bridge) = window(controller);
+    let path = file.canonicalize().unwrap().to_string_lossy().replace(' ', "%20");
+    assert!(ui.global::<MarkdownSelection>().invoke_open_file_link(format!("{path}:72").into()));
+    assert_eq!(ui.get_right_tab(), 2);
+    let git = ui.global::<GitPanelModel>();
+    pump_until(&bridge, &ui, |_| git.get_diff_source_files().row_count() == 1);
+    assert_eq!(git.get_diff_link_location(), "release notes.txt:72");
+    let row = git.get_diff_reveal_row() as usize;
+    let file = git.get_diff_source_files().row_data(0).unwrap();
+    assert_eq!(file.lines.row_data(row).unwrap().new_no, "72");
+
+    let hover = |position| {
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    };
+    let header = ElementHandle::find_by_accessible_label(&ui, "Toggle release notes.txt")
+        .next()
+        .expect("file header");
+    let header_pos = header.absolute_position();
+    hover(LogicalPosition::new(header_pos.x + 8.0, header_pos.y + 16.0));
+    ElementHandle::find_by_element_id(&ui, "FileSection::ask-button")
+        .next()
+        .expect("Ask appears over the file header")
+        .mock_single_click(PointerEventButton::Left);
+    assert!(ui.get_draft_text().contains("release notes.txt"));
+
+    let body = ElementHandle::find_by_element_id(&ui, "DiffBody::row-hover")
+        .next()
+        .expect("source body");
+    let body_pos = body.absolute_position();
+    let row_height = body.size().height / file.lines.row_count() as f32;
+    hover(LogicalPosition::new(
+        body_pos.x + body.size().width * 0.6,
+        body_pos.y + (row as f32 + 0.5) * row_height,
+    ));
+    ElementHandle::find_by_accessible_label(&ui, "Ask about line 72")
+        .next()
+        .expect("Ask appears over the source line")
+        .mock_single_click(PointerEventButton::Left);
+    assert!(ui.get_draft_text().contains("release notes.txt:72"));
+}
+
+#[cfg(unix)]
+#[test]
+fn child_approvals_follow_rapid_sidebar_selection() {
+    use akerflux::agents::ConnectorTemplate;
+    use akerflux::api::approvals::{ApprovalAttempt, ApprovalStatus};
+    use akerflux::api::{ApiServer, Profile};
+
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = scratch();
+    let profile = Profile::new(dir.path());
+    let server = ApiServer::start(&profile).expect("start fixture host");
+    let approvals = server.approvals().clone();
+    let provider: LaunchProvider = Arc::new(|_| {
+        Ok(Launch::new(env!("CARGO_BIN_EXE_acp-fixture")).args(["--mode", "permission"]))
+    });
+    let mut controller = Controller::load(None, provider);
+    server.apply_launch_environment(&mut controller);
+    let parent = controller.create_thread(AgentId::OpenCode, dir.path());
+    assert!(controller.rename(parent, "Parent Chat"));
+    let agent = controller
+        .create_connector(ConnectorTemplate::Codex, "Review Connector".into())
+        .expect("enabled child connector");
+    let child = controller
+        .create_subagent(parent, agent, "Review Child", None, None)
+        .expect("create child");
+    assert!(controller.send_subagent(child, "Review this change".into()).unwrap());
+    let (request, _) = approvals.request(ApprovalAttempt {
+        owning_thread: Some(child),
+        requester: "opencode".into(),
+        capability: "threads.read".into(),
+        target: parent.get().to_string(),
+        scope: "thread".into(),
+        reason: "Read the parent chat".into(),
+    }).expect("shared approval owned by the child");
+
+    let ui = AppWindow::new().expect("headless window");
+    let bridge = AppBridge::attach_with_api(
+        &ui,
+        Rc::new(RefCell::new(controller)),
+        agent_configs(),
+        Some(server),
+    );
+    ui.window().set_size(LogicalSize::new(1280.0, 900.0));
+    ui.show().expect("show window");
+    pump_until(&bridge, &ui, |controller| controller.permission_for(child).is_some());
+    assert_eq!(bridge.controller.borrow().selection(), Some(parent));
+    assert!(!ui.get_permission_open());
+    assert_eq!(ui.get_active_approvals().row_count(), 0);
+    let thread_rows = ui.get_threads();
+    let parent_row = thread_rows.iter().position(|row| row.id == parent.to_string()).unwrap();
+    let child_row = thread_rows.iter().position(|row| row.id == child.to_string()).unwrap();
+    assert!(!thread_rows.row_data(parent_row).unwrap().needs_approval);
+    assert!(thread_rows.row_data(child_row).unwrap().needs_approval);
+
+    let mut alerts = ElementHandle::find_by_accessible_label(&ui, "Action required");
+    let alert = alerts.next().expect("child approval indicator");
+    assert!(alerts.next().is_none());
+    alert.mock_single_click(PointerEventButton::Left);
+    assert_eq!(bridge.controller.borrow().selection(), Some(child));
+    assert!(ui.get_permission_open());
+    assert_eq!(ui.get_active_approvals().row_data(0).unwrap().id, request.id);
+
+    // Both models must follow selection immediately, before the next host poll.
+    ui.invoke_select_thread(parent_row as i32);
+    assert!(!ui.get_permission_open());
+    assert_eq!(ui.get_active_approvals().row_count(), 0);
+    ui.invoke_approval_approve(request.id.clone().into(), "thread".into());
+    assert_eq!(approvals.request_record(&request.id).unwrap().status, ApprovalStatus::Pending);
+    ui.invoke_select_thread(child_row as i32);
+    assert!(ui.get_permission_open());
+    assert_eq!(ui.get_active_approvals().row_data(0).unwrap().id, request.id);
+    ui.invoke_approval_deny(request.id.clone().into(), "thread".into());
+    ui.invoke_permission_cancel();
+    pump_until(&bridge, &ui, |controller| controller.permission_for(child).is_none());
+    assert!(ElementHandle::find_by_accessible_label(&ui, "Action required").next().is_none());
+    bridge.controller.borrow_mut().shutdown();
+}
+
+#[test]
+fn issue_16_manage_script_row_controls_accept_pointer_clicks() {
+    use akerflux::scripts::{ScriptScope, ScriptStore};
+
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = scratch();
+    let scripts = ScriptStore::new(dir.path());
+    scripts
+        .add(&ScriptScope::Global, "build", "Compile the workspace", "echo build")
+        .expect("seed script");
+    let mut controller = Controller::load(Some(Store::new(dir.path().join("state.json"))), fixture());
+    controller.create_thread(AgentId::OpenCode, dir.path());
+    let (ui, bridge) = window(controller);
+    ui.window().set_size(LogicalSize::new(1360.0, 900.0));
+    ui.show().expect("show scripts window");
+
+    let click_id = |id: &str| {
+        ElementHandle::find_by_element_id(&ui, id)
+            .next()
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .mock_single_click(PointerEventButton::Left);
+    };
+    let click_label = |label: &str| {
+        ElementHandle::find_by_accessible_label(&ui, label)
+            .next()
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .mock_single_click(PointerEventButton::Left);
+    };
+
+    click_id("ChatPane::scripts-manage-button");
+    assert!(ui.get_scripts_manage_open());
+    click_id("ScriptManageRow::check");
+    assert_eq!(ui.get_scripts_selected_count(), 1, "the checkbox receives the click");
+    click_id("ScriptManageRow::check");
+    assert_eq!(ui.get_scripts_selected_count(), 0);
+
+    click_label("Edit build");
+    assert!(ui.get_scripts_editor_open());
+    assert_eq!(ui.get_scripts_editor_name(), "build");
+    ui.set_scripts_editor_description("Compile and check".into());
+    click_id("ScriptEditorDialog::save-button");
+    assert!(!ui.get_scripts_editor_open());
+    let saved = scripts.get(&ScriptScope::Global, "build").expect("saved script");
+    assert_eq!(saved.script.description, "Compile and check");
+
+    click_label("Delete build");
+    assert!(ui.get_scripts_confirm_open());
+    assert!(scripts.get(&ScriptScope::Global, "build").is_ok());
+    click_id("ScriptsManageDialog::confirm-delete-button");
+    assert_eq!(ui.get_manage_scripts().row_count(), 0);
+    assert!(scripts.get(&ScriptScope::Global, "build").is_err());
+    bridge.controller.borrow_mut().shutdown();
+}
+
+#[test]
+fn issue_16_run_popup_closes_and_clears_filter_on_chat_or_workspace_change() {
+    use akerflux::scripts::{ScriptScope, ScriptStore};
+
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = scratch();
+    let workspace_a = dir.path().join("alpha");
+    let workspace_b = dir.path().join("beta");
+    std::fs::create_dir_all(&workspace_a).expect("alpha workspace");
+    std::fs::create_dir_all(&workspace_b).expect("beta workspace");
+    let workspace_a = std::fs::canonicalize(&workspace_a).expect("canonical alpha workspace");
+    let workspace_b = std::fs::canonicalize(&workspace_b).expect("canonical beta workspace");
+
+    let scripts = ScriptStore::new(dir.path());
+    let scope_a = ScriptScope::Folder(workspace_a.clone());
+    scripts
+        .add(&scope_a, "build", "Compile the workspace", "echo build")
+        .expect("seed build script");
+    scripts
+        .add(&scope_a, "dev-db", "Start the local database", "echo db")
+        .expect("seed database script");
+
+    let store = Store::new(dir.path().join("state.json"));
+    let mut controller = Controller::load(Some(store), fixture());
+    let alpha_one = controller.create_thread(AgentId::OpenCode, workspace_a.clone());
+    assert!(controller.rename(alpha_one, "Alpha One"));
+    let alpha_two = controller.create_thread(AgentId::OpenCode, workspace_a.clone());
+    assert!(controller.rename(alpha_two, "Alpha Two"));
+    let beta = controller.create_thread(AgentId::OpenCode, workspace_b);
+    assert!(controller.rename(beta, "Beta Workspace"));
+    let (ui, bridge) = window(controller);
+    ui.window().set_size(LogicalSize::new(1360.0, 900.0));
+    ui.show().expect("show scripts window");
+
+    let click_thread = |title: &str| {
+        ElementHandle::find_by_accessible_label(&ui, title)
+            .next()
+            .expect("sidebar row")
+            .mock_single_click(PointerEventButton::Left);
+    };
+
+    // Beta has no applicable script, so Run is neither rendered nor populated.
+    assert_eq!(bridge.controller.borrow().selection(), Some(beta));
+    assert!(!ui.get_scripts_available());
+    assert_eq!(ui.get_run_scripts().row_count(), 0);
+    assert!(!ui.get_scripts_run_open());
+    assert!(
+        ElementHandle::find_by_element_id(&ui, "ChatPane::scripts-run-button")
+            .next()
+            .is_none(),
+        "the Run button is hidden when no script applies to the workspace"
+    );
+
+    click_thread("Alpha One");
+    assert_eq!(bridge.controller.borrow().selection(), Some(alpha_one));
+    assert!(ui.get_scripts_available());
+    assert_eq!(ui.get_run_scripts().row_count(), 2);
+    let run_button = ElementHandle::find_by_element_id(&ui, "ChatPane::scripts-run-button")
+        .next()
+        .expect("Run button for the workspace with scripts");
+    run_button.mock_single_click(PointerEventButton::Left);
+    assert!(ui.get_scripts_run_open());
+    assert_eq!(ui.get_scripts_filter().as_str(), "");
+    assert_eq!(ui.get_run_scripts().row_count(), 2);
+
+    let filter = ElementHandle::find_by_element_id(&ui, "ScriptRunPopup::run-filter-input")
+        .next()
+        .expect("Run popup filter input");
+    filter.mock_single_click(PointerEventButton::Left);
+    type_text(&ui, "DATABASE");
+    assert_eq!(ui.get_scripts_filter().as_str(), "DATABASE");
+    let rows = ui.get_run_scripts();
+    assert_eq!(rows.row_count(), 1);
+    assert_eq!(rows.row_data(0).expect("filtered script").name, "dev-db");
+
+    shortcut(&ui, 'a', false);
+    key_event(&ui, Key::Backspace.into(), true);
+    key_event(&ui, Key::Backspace.into(), false);
+    type_text(&ui, "BUILD");
+    assert_eq!(ui.get_scripts_filter().as_str(), "BUILD");
+    let rows = ui.get_run_scripts();
+    assert_eq!(rows.row_count(), 1);
+    assert_eq!(rows.row_data(0).expect("filtered script").name, "build");
+
+    // Selecting another chat in the same workspace closes the popup and
+    // clears the filter immediately, without waiting for the next poll.
+    click_thread("Alpha Two");
+    assert_eq!(bridge.controller.borrow().selection(), Some(alpha_two));
+    assert!(
+        !ui.get_scripts_run_open(),
+        "switching chats closes the Run popup immediately"
+    );
+    assert_eq!(
+        ui.get_scripts_filter().as_str(),
+        "",
+        "switching chats clears the Run filter immediately"
+    );
+    assert_eq!(ui.get_run_scripts().row_count(), 2);
+    assert!(
+        ElementHandle::find_by_element_id(&ui, "ScriptRunPopup::run-filter-input")
+            .next()
+            .is_none(),
+        "the Run popup is removed when another chat is selected"
+    );
+
+    // Reopen and filter again, then switch to a chat in another workspace.
+    ElementHandle::find_by_element_id(&ui, "ChatPane::scripts-run-button")
+        .next()
+        .expect("Run button on the second chat")
+        .mock_single_click(PointerEventButton::Left);
+    assert!(ui.get_scripts_run_open());
+    ElementHandle::find_by_element_id(&ui, "ScriptRunPopup::run-filter-input")
+        .next()
+        .expect("Run popup filter input")
+        .mock_single_click(PointerEventButton::Left);
+    type_text(&ui, "DATABASE");
+    assert_eq!(ui.get_scripts_filter().as_str(), "DATABASE");
+
+    click_thread("Beta Workspace");
+    assert_eq!(bridge.controller.borrow().selection(), Some(beta));
+    assert!(!ui.get_scripts_run_open());
+    assert_eq!(ui.get_scripts_filter().as_str(), "");
+    assert_eq!(ui.get_run_scripts().row_count(), 0);
+    assert!(!ui.get_scripts_available());
+    assert!(
+        ElementHandle::find_by_element_id(&ui, "ChatPane::scripts-run-button")
+            .next()
+            .is_none(),
+        "the Run button hides again after switching workspaces"
+    );
+
+    bridge.controller.borrow_mut().shutdown();
 }
 
 fn named_connectors_in_the_chat_picker() {
@@ -605,7 +1073,7 @@ fn sidebar_groups_and_sorts_threads() {
     assert_eq!(groups()[0], ("Codex".into(), "apple, Legacy".into()));
     choose("Folder");
     choose("Chat Name");
-    assert_eq!(groups()[0], ("alpha".into(), "Zebra, apple".into()));
+    assert_eq!(groups()[0], ("Alpha".into(), "Zebra, apple".into()));
     ElementHandle::find_by_element_id(&ui, "Sidebar::sort-direction")
         .next()
         .expect("sort direction")
@@ -614,8 +1082,8 @@ fn sidebar_groups_and_sorts_threads() {
         .find_all()[0]
         .mock_single_click(PointerEventButton::Left);
     settle_transcript(&ui, &bridge);
-    assert_eq!(groups()[0], ("alpha".into(), "apple, Zebra".into()));
-    assert_eq!(groups()[1], ("beta".into(), "Legacy, Middle".into()));
+    assert_eq!(groups()[0], ("Alpha".into(), "apple, Zebra".into()));
+    assert_eq!(groups()[1], ("Beta".into(), "Legacy, Middle".into()));
 
     ui.window().dispatch_event(WindowEvent::PointerPressed {
         position: LogicalPosition::new(500.0, 70.0),
@@ -633,7 +1101,7 @@ fn sidebar_groups_and_sorts_threads() {
     assert_eq!(ui.get_workspace().as_str(), alpha.to_str().unwrap());
     ui.set_thread_query("midd".into());
     settle_transcript(&ui, &bridge);
-    assert_eq!(groups(), [("beta".into(), "Middle".into())]);
+    assert_eq!(groups(), [("Beta".into(), "Middle".into())]);
     let header = ElementHandle::find_by_element_id(&ui, "Sidebar::group-header")
         .next()
         .expect("folder header");
@@ -1107,7 +1575,7 @@ fn multiline_tool_preview_respects_settings() {
     assert!((preview.size().height - details.size().height).abs() <= 1.0);
 }
 
-fn subagent_chat_is_nested_and_read_only() {
+fn subagent_chat_is_nested_with_composer() {
     use akerflux::domain::{ChatState, Subagent};
 
     let dir = scratch();
@@ -1142,9 +1610,16 @@ fn subagent_chat_is_nested_and_read_only() {
     assert!(
         ElementHandle::find_by_element_id(&ui, "ChatPane::input")
             .next()
-            .is_none()
+            .is_some(),
+        "the child composer stays visible"
     );
     assert!(!ui.invoke_send("must not reach the subagent".into()));
+    assert!(ui.get_child_confirm_open());
+    ElementHandle::find_by_element_id(&ui, "ChatPane::child-confirm-cancel")
+        .next()
+        .expect("confirmation cancel")
+        .mock_single_click(PointerEventButton::Left);
+    assert!(!ui.get_child_confirm_open());
     assert!(
         bridge
             .controller
@@ -1158,6 +1633,128 @@ fn subagent_chat_is_nested_and_read_only() {
     ui.invoke_delete_thread(ui.get_current_thread());
     assert!(bridge.controller.borrow().thread(child).is_none());
     assert_eq!(bridge.controller.borrow().selection(), Some(parent));
+    bridge.controller.borrow_mut().shutdown();
+}
+
+fn subagent_send_confirmation_keeps_draft_on_cancel_and_sends_on_confirm() {
+    use akerflux::agents::ConnectorTemplate;
+
+    let dir = scratch();
+    let provider: LaunchProvider = Arc::new(|agent| {
+        let mode = if agent.template_key() == "codex" {
+            "subagent-child"
+        } else {
+            "basic"
+        };
+        Ok(Launch::new(env!("CARGO_BIN_EXE_acp-fixture")).args(["--mode", mode]))
+    });
+    let mut controller = Controller::load(None, provider);
+    let parent = controller.create_thread(AgentId::OpenCode, dir.path());
+    assert!(controller.rename(parent, "Parent Lead"));
+    let agent = controller
+        .create_connector(ConnectorTemplate::Codex, "Reviewer".into())
+        .expect("connector");
+    let child = controller
+        .create_subagent(parent, agent, "Dev B1 (Luna)", None, None)
+        .expect("child");
+    controller.select(child);
+    let (ui, bridge) = window(controller);
+    ui.window().set_size(LogicalSize::new(1360.0, 900.0));
+    pump_until(&bridge, &ui, |controller| {
+        controller.session_config(child).options.len() >= 3
+    });
+    assert!(
+        ElementHandle::find_by_element_type_name(&ui, "Dropdown").count() >= 3,
+        "the child shows model, effort and mode selectors"
+    );
+    let input = ElementHandle::find_by_element_id(&ui, "ChatPane::input")
+        .next()
+        .expect("child composer input");
+    input.mock_single_click(PointerEventButton::Left);
+    type_text(&ui, "Hello child");
+    assert_eq!(input.accessible_value().as_deref(), Some("Hello child"));
+
+    ElementHandle::find_by_element_id(&ui, "ChatPane::send-action")
+        .next()
+        .expect("send action")
+        .mock_single_click(PointerEventButton::Left);
+    assert!(ui.get_child_confirm_open());
+    let body = "Are you sure? This message will be delivered to the subagent directly, bypassing the orchestrator «Parent Lead».";
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, body)
+            .next()
+            .is_some(),
+        "confirmation names the actual parent"
+    );
+    assert!(
+        bridge
+            .controller
+            .borrow()
+            .thread(child)
+            .is_some_and(|thread| thread.messages.is_empty() && thread.queue.is_empty())
+    );
+    ElementHandle::find_by_element_id(&ui, "ChatPane::child-confirm-cancel")
+        .next()
+        .expect("confirm cancel")
+        .mock_single_click(PointerEventButton::Left);
+    assert!(!ui.get_child_confirm_open());
+    assert_eq!(
+        input.accessible_value().as_deref(),
+        Some("Hello child"),
+        "Cancel preserves the draft"
+    );
+    assert!(
+        bridge
+            .controller
+            .borrow()
+            .thread(child)
+            .is_some_and(|thread| thread.messages.is_empty() && thread.queue.is_empty()),
+        "Cancel sends nothing"
+    );
+
+    ElementHandle::find_by_element_id(&ui, "ChatPane::send-action")
+        .next()
+        .expect("send action")
+        .mock_single_click(PointerEventButton::Left);
+    ElementHandle::find_by_element_id(&ui, "ChatPane::child-confirm-send")
+        .next()
+        .expect("confirm send")
+        .mock_single_click(PointerEventButton::Left);
+    pump_until(&bridge, &ui, |controller| {
+        controller.thread(child).is_some_and(|thread| {
+            thread.status == akerflux::domain::ThreadStatus::Idle
+                && thread
+                    .messages
+                    .iter()
+                    .any(|message| message.kind == MessageKind::User && message.text == "Hello child")
+        })
+    });
+    assert_eq!(ui.get_draft_text().as_str(), "");
+    assert_eq!(input.accessible_value().as_deref(), Some(""));
+    pump_until(&bridge, &ui, |controller| {
+        controller.thread(parent).is_some_and(|thread| {
+            thread
+                .messages
+                .iter()
+                .any(|message| message.text.contains("[Akerflux] Subagent update"))
+                || thread
+                    .queue
+                    .iter()
+                    .any(|entry| entry.text.contains("[Akerflux] Subagent update"))
+        })
+    });
+    let parent = bridge.controller.borrow().thread(parent).unwrap().clone();
+    let notice = parent
+        .messages
+        .iter()
+        .map(|message| message.text.clone())
+        .chain(parent.queue.iter().map(|entry| entry.text.clone()))
+        .find(|text| text.contains("[Akerflux] Subagent update"))
+        .expect("parent update");
+    assert!(
+        notice.contains("started by the user directly"),
+        "{notice}"
+    );
     bridge.controller.borrow_mut().shutdown();
 }
 
@@ -1232,8 +1829,8 @@ fn subagent_stop_controls_follow_the_running_child() {
     assert!(
         ElementHandle::find_by_element_id(&ui, "ChatPane::input")
             .next()
-            .is_none(),
-        "the composer stays hidden for children"
+            .is_some(),
+        "the composer stays visible when the child is idle"
     );
 
     bridge.controller.borrow_mut().shutdown();
@@ -1690,19 +2287,19 @@ fn right_panel_fills_the_window() {
     let (ui, _bridge) = window(controller);
     ui.set_right_tab(1);
 
-    for (enabled, pane) in [(false, "DiffPane"), (true, "GitPane")] {
-        ui.global::<Settings>().set_git_manager_enabled(enabled);
+    for (tab, pane) in [(1, "GitPane"), (2, "DiffPane")] {
+        ui.set_right_tab(tab);
         for width in [810.0, 960.0, 1480.0, 1800.0] {
             ui.window().set_size(LogicalSize::new(width, 900.0));
             let chat = ElementHandle::find_by_element_type_name(&ui, "ChatPane")
                 .next()
                 .expect("chat pane");
-            let diff = ElementHandle::find_by_element_type_name(&ui, pane)
+            let right = ElementHandle::find_by_element_type_name(&ui, pane)
                 .next()
                 .expect("right pane");
             let chat_size = chat.size();
-            let diff_position = diff.absolute_position();
-            let diff_size = diff.size();
+            let diff_position = right.absolute_position();
+            let diff_size = right.size();
             if width >= 1480.0 {
                 assert!(
                     chat_size.width > 700.0,
@@ -1718,6 +2315,7 @@ fn right_panel_fills_the_window() {
     }
 
     ui.window().set_size(LogicalSize::new(1480.0, 900.0));
+    ui.set_right_tab(1);
     ui.set_right_width(5000.0);
     let chat = ElementHandle::find_by_element_type_name(&ui, "ChatPane")
         .next()
@@ -1969,6 +2567,85 @@ fn queue_edit_send_now_cancel_and_stop() {
     );
 }
 
+fn queue_steer_button_respects_opt_in_and_capability() {
+    let dir = scratch();
+    let workspace = dir.path().join("steer");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let launch: LaunchProvider = Arc::new(|_agent| {
+        Ok(Launch::new(env!("CARGO_BIN_EXE_acp-fixture")).args(["--mode", "steer"]))
+    });
+    let mut controller = Controller::load(None, launch);
+    let mut setting = controller
+        .agent_setting(AgentId::Codex)
+        .expect("codex setting");
+    setting.enabled = true;
+    setting.archived = false;
+    controller.upsert_agent_setting(setting);
+    let thread = controller.create_thread(AgentId::Codex, workspace);
+    let (ui, bridge) = window(controller);
+
+    assert!(ui.invoke_send("first task".into()));
+    pump_until(&bridge, &ui, |controller| {
+        controller.thread(thread).is_some_and(|thread| {
+            thread.messages.iter().any(|message| {
+                message.kind == MessageKind::Agent && message.text.contains("working:first task")
+            })
+        })
+    });
+    assert!(ui.invoke_send("adjust plan".into()));
+    bridge.refresh(&ui);
+    let entry = bridge
+        .controller
+        .borrow()
+        .thread(thread)
+        .expect("thread")
+        .queue[0]
+        .id;
+    assert!(!ui.get_queue().row_data(0).expect("queued row").can_steer);
+    assert!(
+        ElementHandle::find_by_element_id(&ui, "QueueRow::steer-button")
+            .next()
+            .is_none(),
+        "off by default"
+    );
+
+    ui.invoke_agent_edited(1, "steering".into(), "1".into());
+    pump_until(&bridge, &ui, |controller| {
+        controller.can_steer(thread, entry)
+    });
+    bridge.refresh(&ui);
+    assert!(ui.get_queue().row_data(0).expect("queued row").can_steer);
+    let steer = ElementHandle::find_by_element_id(&ui, "QueueRow::steer-button")
+        .next()
+        .expect("steer button");
+    steer.mock_single_click(PointerEventButton::Left);
+    let row = ui.get_queue().row_data(0).expect("steering row");
+    assert!(row.steering);
+    assert!(!row.can_steer);
+    pump_until(&bridge, &ui, |controller| {
+        controller.thread(thread).is_some_and(|thread| {
+            thread.queue.is_empty()
+                && thread.messages.iter().any(|message| {
+                    message.kind == MessageKind::User && message.text == "adjust plan"
+                })
+        })
+    });
+    bridge.refresh(&ui);
+    assert_eq!(ui.get_queue().row_count(), 0);
+    assert_eq!(
+        ui.get_agent_configs()
+            .row_data(1)
+            .expect("codex config")
+            .steering,
+        true
+    );
+    assert!(bridge.controller.borrow_mut().stop(thread));
+    pump_until(&bridge, &ui, |controller| {
+        controller.thread_state(thread) == "idle"
+    });
+    bridge.controller.borrow_mut().shutdown();
+}
+
 fn context_handoff_through_the_edit_dialog() {
     let dir = scratch();
     let workspace = dir.path().join("handoff");
@@ -2132,6 +2809,12 @@ fn historical_fork_through_the_fork_dialog() {
     );
 }
 
+fn open_first_commit_changes(ui: &AppWindow) {
+    let panel = ui.global::<GitPanelModel>();
+    let commit = panel.get_commits().row_data(0).expect("first commit");
+    panel.invoke_action("commit-diff".into(), commit.id);
+}
+
 fn selected_workspace_git_diff() {
     let dir = scratch();
     let workspace = git_workspace(dir.path());
@@ -2139,13 +2822,14 @@ fn selected_workspace_git_diff() {
     let mut controller = Controller::load(Some(store.clone()), fixture());
     let thread = controller.create_thread(AgentId::OpenCode, workspace.clone());
     let (ui, bridge) = window(controller);
-    ui.set_right_tab(1);
     let panel = ui.global::<GitPanelModel>();
+    assert_eq!(ui.get_right_tab(), 1, "Git is the default right tab");
 
     pump_until(&bridge, &ui, |controller| {
         controller
             .diff_snapshot(thread)
             .is_some_and(|snapshot| !snapshot.loading && snapshot.revision > 0)
+            && panel.get_available()
     });
     assert!(!ui.get_branch().is_empty());
     assert!(ui.get_diff_files().row_count() >= 2);
@@ -2160,20 +2844,24 @@ fn selected_workspace_git_diff() {
         "{paths:?}"
     );
     assert!(
+        ElementHandle::find_by_element_type_name(&ui, "GitPane")
+            .next()
+            .is_some()
+    );
+    ui.set_right_tab(2);
+    assert!(
         ElementHandle::find_by_element_type_name(&ui, "DiffPane")
             .next()
             .is_some()
     );
     assert!(
-        ElementHandle::find_by_element_type_name(&ui, "GitPane")
-            .next()
-            .is_none()
-    );
-    assert!(!panel.get_available());
-    assert!(
         paths
             .iter()
             .any(|path| ui.invoke_diff_reference(0, 0, 0).starts_with(path))
+    );
+    assert!(
+        ui.invoke_diff_reference(0, 0, 0)
+            .ends_with(" (uncommitted changes)")
     );
     assert!(
         ElementHandle::find_by_element_type_name(&ui, "DiffRow")
@@ -2215,33 +2903,13 @@ fn selected_workspace_git_diff() {
         .expect("draft text");
     assert_eq!(
         draft.trim(),
-        ui.get_diff_files().row_data(0).unwrap().path.as_str()
+        format!(
+            "{} (uncommitted changes)",
+            ui.get_diff_files().row_data(0).unwrap().path.as_str()
+        )
     );
     ui.window().set_size(LogicalSize::new(1480.0, 900.0));
-
-    let toggle_git_manager = || {
-        ElementHandle::find_by_element_id(&ui, "Sidebar::settings-ta")
-            .next()
-            .expect("Settings button")
-            .mock_single_click(PointerEventButton::Left);
-        ElementHandle::find_by_element_id(&ui, "GeneralPage::git-manager-check")
-            .next()
-            .expect("Git Manager checkbox")
-            .mock_single_click(PointerEventButton::Left);
-        key_event(&ui, Key::Escape.into(), true);
-        key_event(&ui, Key::Escape.into(), false);
-    };
-    toggle_git_manager();
-    pump_until(&bridge, &ui, |controller| {
-        controller.ui_settings().git_manager_enabled && panel.get_available()
-    });
-    bridge.save().expect("save enabled Git Manager");
-    assert!(store.load().unwrap().ui.git_manager_enabled);
-    assert!(
-        ElementHandle::find_by_element_type_name(&ui, "DiffPane")
-            .next()
-            .is_none()
-    );
+    ui.set_right_tab(1);
 
     let before = ui.get_diff_files().row_count();
     std::fs::write(workspace.join("third.txt"), "third\n").expect("third file");
@@ -2279,7 +2947,7 @@ fn selected_workspace_git_diff() {
     });
     assert_eq!(panel.get_staged_count(), 0);
 
-    let stage_all = ElementHandle::find_by_element_id(&ui, "GitGroup::stage-group-button")
+    let stage_all = ElementHandle::find_by_element_id(&ui, "GitPane::stage-all-button")
         .next()
         .expect("Stage all button");
     stage_all.mock_single_click(PointerEventButton::Left);
@@ -2293,7 +2961,10 @@ fn selected_workspace_git_diff() {
     pump_until(&bridge, &ui, |_| {
         !panel.get_busy() && panel.get_message() == "Hello"
     });
-    panel.invoke_action("unstage-all".into(), "".into());
+    ElementHandle::find_by_element_id(&ui, "GitPane::unstage-all-button")
+        .next()
+        .expect("Unstage all button")
+        .mock_single_click(PointerEventButton::Left);
     pump_until(&bridge, &ui, |_| {
         panel.get_staged_count() == 0 && panel.get_unstaged().row_count() == 3 && !panel.get_busy()
     });
@@ -2324,16 +2995,27 @@ fn selected_workspace_git_diff() {
         .expect("History tab")
         .mock_single_click(PointerEventButton::Left);
     assert!(panel.get_history_mode());
-    ElementHandle::find_by_element_id(&ui, "GitPane::view-commit-button")
-        .next()
-        .expect("View changes button")
-        .mock_single_click(PointerEventButton::Left);
+    pump_until(&bridge, &ui, |_| panel.get_commit_files().row_count() == 3);
+    open_first_commit_changes(&ui);
     pump_until(&bridge, &ui, |_| {
-        panel.get_commit_files().row_count() == 3 && !panel.get_diff().path.is_empty()
+        panel.get_diff_history() && panel.get_diff_history_files().row_count() == 3
     });
-    assert_eq!(panel.get_diff_label(), "Commit");
-    assert!(!panel.invoke_reference(0, 0).is_empty());
+    assert_eq!(ui.get_right_tab(), 2);
+    assert!(panel.get_diff_history_title() == "Record workspace changes");
+    assert!(!panel.get_diff_history_commit().is_empty());
+    assert!(
+        ElementHandle::find_by_element_id(&ui, "DiffPane::history-close")
+            .next()
+            .is_some()
+    );
+    ElementHandle::find_by_element_id(&ui, "DiffPane::history-close")
+        .next()
+        .expect("Close history")
+        .mock_single_click(PointerEventButton::Left);
+    assert!(!panel.get_diff_history());
+    assert_eq!(ui.get_right_tab(), 2);
 
+    ui.set_right_tab(1);
     panel.invoke_action("show-changes".into(), "".into());
     let throwaway = workspace.join("throwaway.txt");
     std::fs::write(&throwaway, "temporary\n").unwrap();
@@ -2348,29 +3030,494 @@ fn selected_workspace_git_diff() {
     panel.invoke_action("discard".into(), key);
     panel.invoke_action("confirm".into(), "".into());
     pump_until(&bridge, &ui, |_| !panel.get_busy() && !throwaway.exists());
+    bridge.save().expect("save state");
+}
 
-    toggle_git_manager();
+fn issue_12_git_rows_selection_discard_and_scroll() {
+    const TRACKED_FILES: usize = 24;
+    let dir = scratch();
+    let workspace = dir.path().join("git-rows");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    git(&workspace, &["init", "-q", "-b", "main"]);
+    let paths = (0..TRACKED_FILES)
+        .map(|index| {
+            let prefix = if index < 10 { "file" } else { "more" };
+            workspace.join(format!("{prefix}-{index}.txt"))
+        })
+        .collect::<Vec<_>>();
+    for path in &paths {
+        std::fs::write(path, "base\n").expect("file");
+    }
+    git(&workspace, &["add", "-A"]);
+    git(&workspace, &["commit", "-q", "-m", "Initial"]);
+    for (index, path) in paths.iter().enumerate() {
+        let body = (0..12)
+            .map(|line| format!("changed {index} {line}\n"))
+            .collect::<String>();
+        std::fs::write(path, body).expect("changed file");
+    }
+    std::fs::write(workspace.join("notes.txt"), "untracked\n").expect("untracked");
+    let mut controller = Controller::load(None, fixture());
+    let thread = controller.create_thread(AgentId::OpenCode, workspace.clone());
+    let (ui, bridge) = window(controller);
+    let panel = ui.global::<GitPanelModel>();
     pump_until(&bridge, &ui, |controller| {
-        !controller.ui_settings().git_manager_enabled
+        controller
+            .diff_snapshot(thread)
+            .is_some_and(|snapshot| !snapshot.loading && snapshot.files.len() > TRACKED_FILES)
+            && panel.get_available()
+            && panel.get_unstaged().row_count() == TRACKED_FILES + 1
     });
-    bridge.save().expect("save disabled Git Manager");
-    assert!(!store.load().unwrap().ui.git_manager_enabled);
-    assert!(
-        ElementHandle::find_by_element_type_name(&ui, "GitPane")
-            .next()
-            .is_none()
+    ui.window().set_size(LogicalSize::new(1480.0, 900.0));
+    ui.show().expect("show Git panel");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    assert_eq!(ui.get_right_tab(), 1);
+    assert_eq!(panel.get_selected_count(), 0);
+
+    let checkbox = ElementHandle::find_by_accessible_label(&ui, "Select file-1.txt")
+        .next()
+        .expect("file checkbox");
+    checkbox.invoke_accessible_default_action();
+    assert_eq!(panel.get_selected_count(), 1);
+    assert_eq!(ui.get_right_tab(), 1, "the checkbox must not open File Diff");
+    assert!(panel.get_selected_file().is_empty());
+    let checked = |path: &str| {
+        panel
+            .get_unstaged()
+            .iter()
+            .find(|row| row.path == path)
+            .is_some_and(|row| row.checked)
+    };
+    assert!(checked("file-1.txt"));
+    assert!(!checked("file-0.txt"));
+    ElementHandle::find_by_accessible_label(&ui, "Select file-3.txt")
+        .next()
+        .expect("second file checkbox")
+        .invoke_accessible_default_action();
+    assert_eq!(panel.get_selected_count(), 2);
+
+    ElementHandle::find_by_accessible_label(&ui, "Toggle changes")
+        .next()
+        .expect("changes group toggle")
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(ui.get_right_tab(), 1, "a group header must not open File Diff");
+    assert_eq!(panel.get_unstaged().row_count(), TRACKED_FILES + 1);
+    ElementHandle::find_by_accessible_label(&ui, "Toggle changes")
+        .next()
+        .expect("changes group toggle")
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(ui.get_right_tab(), 1);
+
+    std::fs::write(workspace.join("extra.txt"), "later\n").expect("extra file");
+    panel.invoke_action("refresh".into(), "".into());
+    pump_until(&bridge, &ui, |_| {
+        panel.get_unstaged().row_count() == TRACKED_FILES + 2 && !panel.get_loading()
+    });
+    assert_eq!(
+        panel.get_selected_count(),
+        2,
+        "selection survives refresh"
+    );
+    assert!(checked("file-1.txt"));
+    assert!(checked("file-3.txt"));
+    assert!(!checked("extra.txt"));
+
+    ElementHandle::find_by_element_id(&ui, "GitPane::discard-selected-button")
+        .next()
+        .expect("Discard Selected")
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(panel.get_dialog_title(), "Discard changes?");
+    assert!(panel.get_dialog_danger());
+    assert!(std::fs::read_to_string(workspace.join("file-1.txt"))
+        .unwrap()
+        .contains("changed"));
+    panel.invoke_action("cancel".into(), "".into());
+    assert_eq!(panel.get_selected_count(), 2, "cancel keeps the selection");
+    ElementHandle::find_by_element_id(&ui, "GitPane::discard-selected-button")
+        .next()
+        .expect("Discard Selected")
+        .mock_single_click(PointerEventButton::Left);
+    panel.invoke_action("confirm".into(), "".into());
+    pump_until(&bridge, &ui, |_| {
+        !panel.get_busy() && !panel.get_loading()
+            && panel.get_selected_count() == 0
+            && panel.get_unstaged().row_count() == TRACKED_FILES
+    });
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("file-1.txt")).unwrap(),
+        "base\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("file-3.txt")).unwrap(),
+        "base\n"
     );
     assert!(
-        ElementHandle::find_by_element_type_name(&ui, "DiffPane")
+        std::fs::read_to_string(workspace.join("file-0.txt"))
+            .unwrap()
+            .contains("changed"),
+        "unchecked files stay changed"
+    );
+
+    // Scrolling the Git list survives a round trip to File Diff.
+    let first_row = ElementHandle::find_by_accessible_label(&ui, "file-0.txt")
+        .next()
+        .expect("first row");
+    let changes_list = ElementHandle::find_by_element_id(&ui, "GitPane::changes-list")
+        .next()
+        .expect("Changes list");
+    let position = changes_list.absolute_position();
+    assert!(changes_list.size().height > 500.0);
+    let pointer = LogicalPosition::new(position.x + 120.0, position.y + 400.0);
+    let first_before = first_row.absolute_position().y;
+    ui.window().dispatch_event(WindowEvent::PointerMoved { position: pointer });
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: pointer,
+        delta_x: 0.0,
+        delta_y: -120.0,
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    let scrolled_y = first_row.absolute_position().y;
+    assert!(
+        scrolled_y < first_before - 40.0,
+        "the Git list scrolled: {first_before} -> {scrolled_y}"
+    );
+    let anchor_y = ElementHandle::find_by_accessible_label(&ui, "file-4.txt")
+        .next()
+        .expect("visible row after scrolling")
+        .absolute_position()
+        .y;
+    let key = panel
+        .get_unstaged()
+        .iter()
+        .find(|row| row.path == "file-4.txt")
+        .expect("file-4 row")
+        .key;
+    panel.invoke_action("file".into(), key.clone());
+    assert_eq!(ui.get_right_tab(), 2);
+    assert_eq!(panel.get_selected_file(), key);
+    assert_eq!(panel.get_diff_reveal_path(), "file-4.txt");
+    ui.set_right_tab(1);
+    bridge.pump(&ui);
+    bridge.pump(&ui);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    assert_eq!(ui.get_right_tab(), 1);
+    let restored_y = ElementHandle::find_by_accessible_label(&ui, "file-4.txt")
+        .next()
+        .expect("visible row after return")
+        .absolute_position()
+        .y;
+    assert!(
+        (restored_y - anchor_y).abs() <= 1.5,
+        "Git scroll position survives the round trip: {anchor_y} -> {restored_y}"
+    );
+
+    // Opening a row scrolls File Diff to that file, while headers do not open it.
+    std::fs::write(workspace.join("notes.txt"), "updated for the diff refresh\n")
+        .expect("edit a different diff file");
+    let revision_before_open = bridge
+        .controller
+        .borrow()
+        .diff_snapshot(thread)
+        .unwrap()
+        .revision;
+    panel.invoke_action("file".into(), key.clone());
+    assert_eq!(ui.get_right_tab(), 2);
+    let list = ElementHandle::find_by_element_id(&ui, "DiffPane::file-list")
+        .next()
+        .expect("File Diff list");
+    let list_top = list.absolute_position().y;
+    let target = ElementHandle::find_by_accessible_label(&ui, "Toggle file-4.txt")
+        .next()
+        .expect("target file header");
+    let target_y = target.absolute_position().y;
+    assert!(
+        target_y >= list_top - 1.0 && target_y <= list_top + list.size().height,
+        "the clicked file is visible in File Diff: {target_y} outside {list_top}"
+    );
+    let first_file = ElementHandle::find_by_accessible_label(&ui, "Toggle file-0.txt")
+        .next();
+    assert!(
+        first_file.is_none_or(|first| first.absolute_position().y < list_top - 20.0),
+        "File Diff scrolled away from the top to reach the file"
+    );
+    pump_until(&bridge, &ui, |controller| {
+        controller.diff_snapshot(thread).is_some_and(|snapshot| {
+            !snapshot.loading && snapshot.revision != revision_before_open
+        })
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    let refreshed_top = ElementHandle::find_by_element_id(&ui, "DiffPane::file-list")
+        .next()
+        .expect("refreshed File Diff list")
+        .absolute_position()
+        .y;
+    let refreshed_target = ElementHandle::find_by_accessible_label(&ui, "Toggle file-4.txt")
+        .next()
+        .expect("clicked file stays visible after the diff refresh")
+        .absolute_position()
+        .y;
+    assert!(
+        ((refreshed_target - refreshed_top) - (target_y - list_top)).abs() <= 2.0,
+        "File Diff jumped after the diff refresh: {target_y} at {list_top} -> {refreshed_target} at {refreshed_top}"
+    );
+
+    // Discard All confirms first and removes every remaining change.
+    ui.set_right_tab(1);
+    bridge.pump(&ui);
+    ElementHandle::find_by_element_id(&ui, "GitPane::discard-all-button")
+        .next()
+        .expect("Discard All")
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(panel.get_dialog_title(), "Discard changes?");
+    assert!(panel.get_dialog_danger());
+    panel.invoke_action("cancel".into(), "".into());
+    assert!(std::fs::read_to_string(workspace.join("file-0.txt"))
+        .unwrap()
+        .contains("changed"));
+    ElementHandle::find_by_element_id(&ui, "GitPane::discard-all-button")
+        .next()
+        .expect("Discard All")
+        .mock_single_click(PointerEventButton::Left);
+    panel.invoke_action("confirm".into(), "".into());
+    pump_until(&bridge, &ui, |_| {
+        !panel.get_busy() && panel.get_change_count() == 0
+    });
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("file-0.txt")).unwrap(),
+        "base\n"
+    );
+    assert!(!workspace.join("notes.txt").exists());
+    assert!(!workspace.join("extra.txt").exists());
+}
+
+fn issue_12_file_diff_history_provenance() {
+    let dir = scratch();
+    let workspace = dir.path().join("git-history");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    git(&workspace, &["init", "-q", "-b", "main"]);
+    let base = (0..18)
+        .map(|line| format!("old line {line}\n"))
+        .collect::<String>();
+    for name in ["alpha.txt", "beta.txt", "gamma.txt", "work.txt"] {
+        std::fs::write(workspace.join(name), &base).expect("base file");
+    }
+    git(&workspace, &["add", "-A"]);
+    git(&workspace, &["commit", "-q", "-m", "Initial"]);
+    for (index, name) in ["alpha.txt", "beta.txt", "gamma.txt"].iter().enumerate() {
+        let body = (0..18)
+            .map(|line| format!("new line {index} {line}\n"))
+            .collect::<String>();
+        std::fs::write(workspace.join(name), body).expect("commit file");
+    }
+    git(&workspace, &["add", "-A"]);
+    git(&workspace, &["commit", "-q", "-m", "Fix queue delivery"]);
+    let full_hash = {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&workspace)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("hash");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    std::fs::write(
+        workspace.join("work.txt"),
+        (0..8)
+            .map(|line| format!("working {line}\n"))
+            .collect::<String>(),
+    )
+    .expect("working change");
+    let mut controller = Controller::load(None, fixture());
+    let thread = controller.create_thread(AgentId::OpenCode, workspace.clone());
+    let (ui, bridge) = window(controller);
+    let panel = ui.global::<GitPanelModel>();
+    pump_until(&bridge, &ui, |controller| {
+        controller
+            .diff_snapshot(thread)
+            .is_some_and(|snapshot| !snapshot.loading && !snapshot.files.is_empty())
+            && panel.get_available()
+    });
+    ui.window().set_size(LogicalSize::new(1480.0, 900.0));
+    ui.show().expect("show Git history");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    let work_reference = ui.invoke_diff_reference(0, 0, 0);
+    assert!(
+        work_reference.ends_with(" (uncommitted changes)"),
+        "{work_reference}"
+    );
+    assert!(!work_reference.contains("commit "));
+
+    ElementHandle::find_by_element_type_name(&ui, "GitViewTab")
+        .nth(1)
+        .expect("History tab")
+        .mock_single_click(PointerEventButton::Left);
+    pump_until(&bridge, &ui, |_| panel.get_commit_files().row_count() == 3);
+    // Commit click toggles the file list.
+    let has_file = || {
+        ElementHandle::find_by_element_type_name(&ui, "GitFileLine")
+            .any(|row| row.accessible_label().as_deref() == Some("beta.txt"))
+    };
+    let activate_commit = || {
+        ElementHandle::find_by_accessible_label(&ui, "Fix queue delivery")
+            .next()
+            .expect("commit row")
+            .invoke_accessible_default_action();
+    };
+    if !has_file() {
+        activate_commit();
+        pump_until(&bridge, &ui, |_| has_file());
+    }
+    activate_commit();
+    assert!(!has_file());
+    activate_commit();
+    pump_until(&bridge, &ui, |_| has_file());
+
+    ElementHandle::find_by_accessible_label(&ui, "beta.txt")
+        .next()
+        .expect("beta commit file")
+        .invoke_accessible_default_action();
+    pump_until(&bridge, &ui, |_| {
+        panel.get_diff_history() && panel.get_diff_history_files().row_count() == 3
+    });
+    assert_eq!(ui.get_right_tab(), 2);
+    assert_eq!(panel.get_diff_history_commit(), full_hash);
+    assert_eq!(panel.get_diff_history_title(), "Fix queue delivery");
+    assert_eq!(panel.get_diff_history_branch(), "main");
+    let close = ElementHandle::find_by_element_id(&ui, "DiffPane::history-close")
+        .next()
+        .expect("history close bar");
+    let bar_y = close.absolute_position().y;
+    let list = ElementHandle::find_by_element_id(&ui, "DiffPane::file-list")
+        .next()
+        .expect("history diff list");
+    let list_top = list.absolute_position().y;
+    let beta_header = ElementHandle::find_by_accessible_label(&ui, "Toggle beta.txt")
+        .next()
+        .expect("beta history header");
+    let beta_y = beta_header.absolute_position().y;
+    assert!(
+        beta_y >= list_top - 1.0 && beta_y <= list_top + list.size().height,
+        "commit file opens scrolled to beta: {beta_y} outside {list_top}"
+    );
+    let history_reference = ui.invoke_diff_reference(1, 0, 0);
+    assert!(
+        history_reference.contains(&format!("commit {full_hash}"))
+            && history_reference.contains("branch main")
+            && history_reference.contains("\"Fix queue delivery\"")
+            && !history_reference.contains("uncommitted changes"),
+        "{history_reference}"
+    );
+    let line_reference = ui.invoke_diff_annotate_reference("beta.txt:7".into());
+    assert!(
+        line_reference.starts_with("beta.txt:7 (commit ")
+            && line_reference.contains(&full_hash)
+            && line_reference.contains("branch main")
+            && line_reference.contains("\"Fix queue delivery\""),
+        "{line_reference}"
+    );
+
+    // The pinned history bar stays put while the diff scrolls.
+    let pointer = LogicalPosition::new(
+        list.absolute_position().x + 120.0,
+        list.absolute_position().y + 80.0,
+    );
+    ui.window().dispatch_event(WindowEvent::PointerMoved { position: pointer });
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: pointer,
+        delta_x: 0.0,
+        delta_y: -140.0,
+    });
+    assert!(
+        (close.absolute_position().y - bar_y).abs() <= 1.0,
+        "the history bar is pinned to the top"
+    );
+
+    // Switching tabs keeps history mode until it is closed.
+    ui.set_right_tab(1);
+    bridge.pump(&ui);
+    assert!(panel.get_diff_history());
+    ui.set_right_tab(2);
+    bridge.pump(&ui);
+    assert!(panel.get_diff_history());
+    assert!(
+        ElementHandle::find_by_element_id(&ui, "DiffPane::history-close")
             .next()
             .is_some()
     );
+    ElementHandle::find_by_element_id(&ui, "DiffPane::history-close")
+        .next()
+        .expect("close history")
+        .mock_single_click(PointerEventButton::Left);
+    assert!(!panel.get_diff_history());
+    assert!(
+        ElementHandle::find_by_element_id(&ui, "DiffPane::history-close")
+            .next()
+            .is_none()
+    );
+    let restored_reference = ui.invoke_diff_reference(0, 0, 0);
+    assert!(restored_reference.ends_with(" (uncommitted changes)"));
+    assert!(!restored_reference.contains("commit "));
+
+    // View changes opens history mode at the top of the file list.
+    ui.set_right_tab(1);
+    bridge.pump(&ui);
+    open_first_commit_changes(&ui);
+    pump_until(&bridge, &ui, |_| panel.get_diff_history());
+    assert!(panel.get_diff_reveal_path().is_empty());
+    assert_eq!(ui.get_right_tab(), 2);
+    let first_header = ElementHandle::find_by_accessible_label(&ui, "Toggle alpha.txt")
+        .next()
+        .expect("first history file");
+    let list = ElementHandle::find_by_element_id(&ui, "DiffPane::file-list")
+        .next()
+        .expect("history file list");
+    assert!(
+        (first_header.absolute_position().y - list.absolute_position().y).abs() < 4.0,
+        "View changes opens at the top"
+    );
+
+    // Clicking a working-tree file leaves history mode.
+    ui.set_right_tab(1);
+    bridge.pump(&ui);
+    ElementHandle::find_by_element_type_name(&ui, "GitViewTab")
+        .next()
+        .expect("Changes tab")
+        .mock_single_click(PointerEventButton::Left);
+    pump_until(&bridge, &ui, |_| panel.get_unstaged().row_count() == 1);
+    ElementHandle::find_by_accessible_label(&ui, "work.txt")
+        .next()
+        .expect("working tree row")
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(ui.get_right_tab(), 2);
+    assert!(!panel.get_diff_history());
+    assert_eq!(panel.get_diff_reveal_path(), "work.txt");
+    assert!(
+        ElementHandle::find_by_element_id(&ui, "DiffPane::history-close")
+            .next()
+            .is_none()
+    );
+}
+
+fn issue_12_not_a_repository_state() {
+    let dir = scratch();
+    // Keep Git from discovering the enclosing repository through the fixture.
+    std::fs::write(dir.path().join(".git"), "gitdir: missing-metadata\n")
+        .expect("invalid repository marker");
+    let mut controller = Controller::load(None, fixture());
+    controller.create_thread(AgentId::OpenCode, dir.path());
+    let (ui, bridge) = window(controller);
+    let panel = ui.global::<GitPanelModel>();
+    pump_until(&bridge, &ui, |_| {
+        panel.get_not_repository() && !panel.get_available() && !panel.get_loading()
+    });
+    assert_eq!(ui.get_right_tab(), 1);
 }
 
 fn file_diff_scrollbar_tracks_the_pointer() {
     let ui = AppWindow::new().expect("headless Slint window");
+    ui.on_diff_annotate_reference(|reference| reference);
     ui.window().set_size(LogicalSize::new(1480.0, 900.0));
-    ui.set_right_tab(1);
+    ui.set_right_tab(2);
     ui.set_threads(ModelRc::new(VecModel::from(vec![Thread {
         id: "thread-1".into(),
         ..Default::default()

@@ -6,8 +6,8 @@ mod opencode_sessions;
 
 pub use controller::{
     ConfigChoice, ConfigControl, ConfigOption, ConfigSelection, ContextUsage, Controller,
-    DiffSnapshot, ForkAnchor, ImportSession, ImportState, LaunchProvider, PermissionId,
-    PermissionView, ReconnectOutcome, SendRejection, SessionConfigState, WorkspaceProblem,
-    WorkspaceTarget, login_hint,
+    DiffSnapshot, ForkAnchor, ImportBatchOutcome, ImportRowMark, ImportSession, ImportState,
+    LaunchProvider, PermissionId, PermissionView, ReconnectOutcome, SendRejection,
+    SessionConfigState, WorkspaceProblem, WorkspaceTarget, login_hint,
 };
-pub(crate) use controller::{ImportCallerKey, ImportListingError, ImportOwner};
+pub(crate) use controller::{ImportCallerKey, ImportConnection, ImportListingError, ImportOwner};

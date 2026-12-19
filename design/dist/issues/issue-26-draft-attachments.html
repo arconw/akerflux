@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>#26 Draft attachments · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div><div class="design-nav__group"><span class="design-nav__label">Issues</span><a href="../issues/issue-1-terminal.html">#1 Terminal surface</a><a href="../issues/issue-2-turn-steering.html">#2 Steer a running turn</a><a href="../issues/issue-3-parakeet-voice.html">#3 Parakeet voice input</a><a href="../issues/issue-4-child-stop.html">#4 Stop a child and notify the parent</a><a href="../issues/issue-5-stale-connection-notice.html">#5 Stale connection notice</a><a href="../issues/issue-6-peer-completion-updates.html">#6 Peer completion updates</a><a href="../issues/issue-7-peer-send.html">#7 Peer send by thread ID</a><a href="../issues/issue-8-discovery.html">#8 Discovery and reads</a><a href="../issues/issue-9-global-skills.html">#9 Global skills</a><a href="../issues/issue-10-batch-import.html">#10 Batch import</a><a href="../issues/issue-11-import-session-age.html">#11 Relative session age</a><a href="../issues/issue-12-git-file-diff.html">#12 Git and File Diff tabs</a><a href="../issues/issue-13-child-interaction.html">#13 Message and change a subagent</a><a href="../issues/issue-15-model-search.html">#15 Searchable model selector</a><a href="../issues/issue-16-chat-scripts.html">#16 Chat scripts</a><a href="../issues/issue-17-content-authority.html">#17 Chat content authorization</a><a href="../issues/issue-18-stop-menu.html">#18 Stop all in a parent chat</a><a href="../issues/issue-19-approval-surface.html">#19 Approval surface</a><a href="../issues/issue-20-host-diagnostics.html">#20 Host connection diagnostics</a><a href="../issues/issue-22-stop-delete-errors.html">#22 Stop and Delete persistence errors</a><a href="../issues/issue-23-file-line-links.html">#23 File and line links in chat</a><a href="../issues/issue-24-chat-permissions.html">#24 Chat and terminal permissions</a><a href="../issues/issue-25-chat-toolbar-and-group-labels.html">#25 Chat toolbar and group headings</a><a href="../issues/issue-26-draft-attachments.html" class="is-active" aria-current="page">#26 Draft attachments</a><a href="../issues/issue-27-file-diff-navigation.html">#27 File Diff toolbar and navigation</a><a href="../issues/issue-28-chat-switch-loading.html">#28 Chat switching and transcript loading</a><a href="../issues/issue-29-permission-presets.html">#29 Permission presets</a><a href="../issues/issue-30-profile-storage.html">#30 Profile storage</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>#26 Draft attachments</h1></header>
+    <p class="lead">Attach up to 50 files and images to one message. Preview them in a single row that scrolls horizontally when the cards do not fit.</p>
+<style>
+  .attachment-preview .composer { margin: 0; }
+  .attachment-preview__controls { margin-bottom: 12px; }
+  .attachment-preview__track { display: grid; grid-template-columns: 24px minmax(0, 1fr) 24px; align-items: center; gap: 4px; }
+  .attachment-preview__track button[data-attachment-scroll] { width: 24px; height: 28px; }
+  .attachment-preview__track button[data-attachment-scroll="-1"] svg { transform: rotate(180deg); }
+  .attachment-preview__track:not(.is-overflowing) button[data-attachment-scroll] { visibility: hidden; }
+  .attachment-preview__strip { display: flex; gap: 8px; overflow-x: auto; overflow-y: hidden; padding: 4px 2px 6px; scrollbar-width: thin; scrollbar-color: var(--c-border-strong) var(--c-bg); }
+  .attachment-preview__card {
+    position: relative;
+    flex: 0 0 132px;
+    min-width: 0;
+    height: 64px;
+    border-radius: 6px;
+    border: 1px solid var(--c-border);
+    background: var(--c-panel);
+    overflow: hidden;
+  }
+  .attachment-preview__card:has(.attachment-preview__thumbnail) { flex-basis: 88px; }
+  .attachment-preview__label { position: absolute; inset: auto 5px 5px; font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .attachment-preview__thumbnail { height: 42px; padding: 8px; background: var(--c-bg); display: grid; grid-template-columns: 1fr 2fr; gap: 4px; }
+  .attachment-preview__thumbnail span { display: block; border-radius: 2px; background: var(--c-selected); }
+  .attachment-preview__thumbnail span + span { background: repeating-linear-gradient(var(--c-border-strong) 0 2px, var(--c-surface) 2px 5px); }
+  .attachment-preview__file { margin: 8px; color: var(--c-muted); }
+  .attachment-preview__remove { position: absolute; top: 3px; right: 3px; width: 20px; height: 20px; background: var(--c-surface); }
+  .attachment-preview__remove svg { width: 11px; height: 11px; }
+  .attachment-preview__notice { padding: 5px 0; color: var(--c-danger); }
+</style>
+
+<section class="block attachment-preview" data-attachment-preview>
+  <h2>Interactive preview</h2>
+  <div class="row attachment-preview__controls">
+    <button class="btn" type="button" data-attachment-add>Add sample</button>
+    <button class="btn" type="button" data-attachment-fill>Fill to 50</button>
+    <button class="btn" type="button" data-attachment-reset>Reset</button>
+  </div>
+  <div class="composer">
+    <div class="attachment-preview__track">
+      <button class="icon-btn" type="button" data-attachment-scroll="-1" aria-label="Scroll to earlier attachments"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button>
+      <div class="attachment-preview__strip" data-attachment-strip role="group" aria-label="Draft attachments" tabindex="0"></div>
+      <button class="icon-btn" type="button" data-attachment-scroll="1" aria-label="Scroll to later attachments"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button>
+    </div>
+    <div class="attachment-preview__notice" role="status" data-attachment-limit hidden>One message can have up to 50 attachments.</div>
+    <div class="composer__input">Ask OpenCode anything…</div>
+  </div>
+  <template data-attachment-card>
+    <div class="attachment-preview__card">
+      <div class="attachment-preview__thumbnail" hidden aria-hidden="true"><span></span><span></span></div>
+      <div class="attachment-preview__file" aria-hidden="true"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg></div>
+      <span class="attachment-preview__label"></span>
+      <button class="icon-btn attachment-preview__remove" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </div>
+  </template>
+</section>
+
+<section class="block">
+  <h2>Attachment behavior</h2>
+  <ul class="note">
+    <li>Files and images share a limit of 50 per message. Adding a selection above the limit leaves the draft intact and shows how many attachments the message can hold. Image size limits and connector image support still apply.</li>
+    <li>The strip uses a dark, thin scrollbar. An arrow press scrolls one visible strip width with a 130 ms ease-out animation. Arrows appear only when content overflows, and each arrow is disabled at its end. Adding attachments reveals the newest cards.</li>
+  </ul>
+  <p class="hint">Sources <code>src/ui/draft.rs</code> (draft validation) and <code>ui/chat.slint</code> (attachment cards).</p>
+</section>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

@@ -26,20 +26,22 @@ impl Backend {
         // An inherited credential always wins, regardless of caller markers.
         // Owner access requires an explicit operator flag and is unavailable
         // to an ACP agent that has lost its injected chat credential.
-        let token = if let Ok(grant) = std::env::var("AKERFLUX_GRANT") {
-            grant
-        } else if owner_mode && std::env::var("AKERFLUX_CALLER").as_deref() != Ok("agent") {
-            read_owner_token(profile).map_err(|error| error.to_string())?
-        } else {
-            return Err(
-                "MCP requires an inherited AKERFLUX_GRANT or explicit operator --owner mode"
-                    .to_owned(),
-            );
-        };
+        let agent_context = std::env::var("AKERFLUX_CALLER").as_deref() == Ok("agent");
+        let inherited = std::env::var_os("AKERFLUX_GRANT");
+        if agent_context && inherited.is_none() {
+            return Err("The Akerflux chat credential is missing.".into());
+        }
         let mut client = Client::connect(profile).map_err(|error| error.to_string())?;
-        client
-            .authenticate(&token)
-            .map_err(|error| format!("MCP host authentication failed: {error}"))?;
+        let authenticated = if let Some(grant) = inherited {
+            let grant = grant.into_string().map_err(|_| "The Akerflux credential is invalid.")?;
+            client.authenticate(&grant)
+        } else if owner_mode {
+            let token = read_owner_token(profile).map_err(|error| error.to_string())?;
+            client.authenticate(&token)
+        } else {
+            client.authenticate_local()
+        };
+        authenticated.map_err(|error| format!("MCP host authentication failed: {error}"))?;
         Ok(Self { client })
     }
 
@@ -84,7 +86,11 @@ impl ServerHandler for AkerfluxMcp {
         .with_instructions(
             "Akerflux tools proxy operations to the active desktop or headless host. \
              MCP policy controls tool exposure; the host applies caller authority and approvals. \
-             Plugin tools appear only while the plugin is running and opted in.",
+             Plugin tools appear only while the plugin is running and opted in. \
+             In chat replies, link to workspace code with an absolute path and a one-based line number, \
+             for example [src/main.rs:42](/absolute/workspace/path/src/main.rs:42). \
+             Use angle brackets around destinations containing spaces. \
+             Clicking the link opens File Diff and highlights that line.",
         )
     }
 
@@ -492,9 +498,139 @@ pub fn acp_servers(profile: &Profile) -> Vec<crate::acp::wire::McpServer> {
     vec![crate::acp::wire::McpServer::Stdio(server)]
 }
 
+/// Codex starts stdio MCP servers with an allowlist of inherited variables.
+/// Its session configuration accepts variable names, while ACP stdio's `env`
+/// field would put the grant value into the protocol messages.
+pub(crate) fn configure_codex_launch(
+    launch: &mut crate::acp::Launch,
+    servers: &mut Vec<crate::acp::McpServer>,
+) -> Result<(), String> {
+    let Some((index, server)) = servers.iter().enumerate().find_map(|(index, server)| {
+        match server {
+            crate::acp::McpServer::Stdio(server)
+                if server.name == "akerflux"
+                    && server.env.is_empty()
+                    && matches!(server.args.as_slice(), [mcp, serve, ..] if mcp == "mcp" && serve == "serve") =>
+            {
+                Some((index, server))
+            }
+            _ => None,
+        }
+    }) else {
+        return Ok(());
+    };
+    let configured = launch
+        .env
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "CODEX_CONFIG")
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var_os("CODEX_CONFIG"));
+    let mut config = match configured.filter(|value| !value.is_empty()) {
+        Some(value) => serde_json::from_slice::<JsonObject>(value.as_encoded_bytes())
+            .map_err(|_| "CODEX_CONFIG must be a JSON object".to_owned())?,
+        None => JsonObject::new(),
+    };
+    if config
+        .keys()
+        .any(|key| key == "mcp_servers.akerflux" || key.starts_with("mcp_servers.akerflux."))
+    {
+        return Ok(());
+    }
+    let configured_servers = config
+        .entry("mcp_servers")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| "CODEX_CONFIG mcp_servers must be an object".to_owned())?;
+    if configured_servers.contains_key("akerflux") {
+        return Ok(());
+    }
+    let command = server.command.to_str().ok_or_else(|| {
+        "Codex ACP requires a UTF-8 executable path for the Akerflux MCP server".to_owned()
+    })?;
+    configured_servers.insert(
+        "akerflux".into(),
+        json!({
+            "command": command,
+            "args": server.args,
+            "env_vars": ["AKERFLUX_GRANT", "AKERFLUX_CALLER"],
+        }),
+    );
+    launch.env.retain(|(name, _)| name != "CODEX_CONFIG");
+    launch
+        .env
+        .push(("CODEX_CONFIG".into(), json!(config).to_string().into()));
+    servers.remove(index);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::{Launch, McpServer, McpServerStdio};
+
+    fn test_server() -> McpServer {
+        McpServer::Stdio(McpServerStdio::new("akerflux", "/bin/akerflux").args(vec![
+            "mcp".into(),
+            "serve".into(),
+            "--profile".into(),
+            "/test profile".into(),
+        ]))
+    }
+
+    #[test]
+    fn codex_mcp_inherits_the_chat_grant_by_name() {
+        let mut launch = Launch::new("codex-acp")
+            .env("AKERFLUX_GRANT", "fixture-grant")
+            .env(
+                "CODEX_CONFIG",
+                r#"{"sandbox_mode":"read-only","mcp_servers":{"other":{"command":"/bin/other"}}}"#,
+            );
+        let other = McpServer::Stdio(McpServerStdio::new("external", "/bin/external"));
+        let mut servers = vec![other.clone(), test_server()];
+
+        configure_codex_launch(&mut launch, &mut servers).expect("add the Codex MCP server");
+
+        assert_eq!(servers, vec![other]);
+        let config = launch
+            .env
+            .iter()
+            .find(|(name, _)| name == "CODEX_CONFIG")
+            .unwrap();
+        let raw = config.1.to_str().unwrap();
+        assert!(!raw.contains("fixture-grant"));
+        let config: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(config["sandbox_mode"], "read-only");
+        assert_eq!(config["mcp_servers"]["other"]["command"], "/bin/other");
+        assert_eq!(
+            config["mcp_servers"]["akerflux"],
+            json!({
+                "command": "/bin/akerflux",
+                "args": ["mcp", "serve", "--profile", "/test profile"],
+                "env_vars": ["AKERFLUX_GRANT", "AKERFLUX_CALLER"],
+            })
+        );
+    }
+
+    #[test]
+    fn codex_mcp_preserves_explicit_overrides_and_disabled_registration() {
+        for config in [
+            r#"{"mcp_servers":{"akerflux":{"enabled":false}}}"#,
+            r#"{"mcp_servers.akerflux.enabled":false}"#,
+        ] {
+            let mut launch = Launch::new("codex-acp").env("CODEX_CONFIG", config);
+            let original = launch.clone();
+            let mut servers = vec![test_server()];
+            configure_codex_launch(&mut launch, &mut servers).unwrap();
+            assert_eq!(servers, vec![test_server()]);
+            assert_eq!(launch, original);
+        }
+
+        let mut launch = Launch::new("codex-acp").env("CODEX_CONFIG", "{}");
+        let original = launch.clone();
+        configure_codex_launch(&mut launch, &mut Vec::new()).unwrap();
+        assert_eq!(launch, original);
+    }
 
     #[test]
     fn plugin_tool_names_are_stable_and_collision_free() {

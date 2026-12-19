@@ -3,6 +3,7 @@
 // chat composer keeps its own shortcuts until the terminal is clicked.
 
 import { Theme, Settings, TerminalRow } from "theme.slint";
+import { Button } from "widgets.slint";
 
 export component TerminalPane inherits Rectangle {
     in property <[TerminalRow]> rows;
@@ -11,24 +12,75 @@ export component TerminalPane inherits Rectangle {
     in property <length> font-size: Theme.font-size-lg * Settings.content-zoom;
     // Shown instead of the grid when there is no shell or it has exited.
     in property <string> message;
+    in property <bool> can-copy;
+    // Incremented by a script run to open and focus the terminal input.
+    in property <int> focus-request: 0;
+    changed focus-request => { terminal-focus.focus(); }
 
-    callback resized(length, length);
     // text, control, shift, alt, meta; returns true when the key was consumed.
     callback key-pressed(string, bool, bool, bool, bool) -> bool;
     // button (0 left, 1 middle, 2 right), x, y, shift, control, alt.
-    callback mouse-pressed(int, length, length, bool, bool, bool);
+    callback mouse-pressed(int, length, length, bool, bool, bool) -> bool;
     callback mouse-moved(length, length, bool, bool, bool);
     callback mouse-released(length, length, bool, bool, bool);
     callback mouse-cancelled;
     callback wheel(length, length, length, bool, bool, bool);
 
+    property <length> menu-x;
+    property <length> menu-y;
+
+    context-menu := PopupWindow {
+        width: 124px;
+        height: 66px;
+        x: min(root.menu-x, max(0px, root.width - self.width));
+        y: min(root.menu-y, max(0px, root.height - self.height));
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Theme.elevated;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.border;
+            FocusScope {
+                init => { self.focus(); }
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        context-menu.close();
+                        terminal-focus.focus();
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            VerticalLayout {
+                padding: 4px;
+                spacing: 2px;
+                Button {
+                    text: "Copy";
+                    subtle: true;
+                    enabled: root.can-copy;
+                    clicked => {
+                        root.key-pressed("c", true, true, false, false);
+                        context-menu.close();
+                        terminal-focus.focus();
+                    }
+                }
+                Button {
+                    text: "Paste";
+                    subtle: true;
+                    clicked => {
+                        root.key-pressed("v", true, true, false, false);
+                        context-menu.close();
+                        terminal-focus.focus();
+                    }
+                }
+            }
+        }
+    }
+
     background: Theme.bg;
     clip: true;
 
     init => { terminal-focus.focus(); }
-
-    changed width => { root.resized(root.width, root.height); }
-    changed height => { root.resized(root.width, root.height); }
 
     public function focus-terminal() {
         terminal-focus.focus();
@@ -105,11 +157,15 @@ export component TerminalPane inherits Rectangle {
                 pointer-event(event) => {
                     if event.kind == PointerEventKind.down {
                         terminal-focus.focus();
-                        root.mouse-pressed(
+                        if root.mouse-pressed(
                             event.button == PointerEventButton.left ? 0
                                 : event.button == PointerEventButton.middle ? 1 : 2,
                             self.mouse-x, self.mouse-y,
-                            event.modifiers.shift, event.modifiers.control, event.modifiers.alt);
+                            event.modifiers.shift, event.modifiers.control, event.modifiers.alt) {
+                            root.menu-x = self.mouse-x;
+                            root.menu-y = self.mouse-y;
+                            context-menu.show();
+                        }
                     } else if event.kind == PointerEventKind.move {
                         root.mouse-moved(self.mouse-x, self.mouse-y,
                             event.modifiers.shift, event.modifiers.control, event.modifiers.alt);

@@ -7,7 +7,6 @@
 use super::transcript::{SegmentOptions, first_line, tool_display_details};
 use super::{AppWindow, ChatItem, ItemKind, Settings, TranscriptSelection};
 use i_slint_core::platform::Clipboard;
-use i_slint_core::window::WindowInner;
 use slint::{ComponentHandle, Model};
 use std::{cell::RefCell, collections::HashSet, rc::Rc};
 
@@ -142,13 +141,7 @@ fn segment_options(ui: &AppWindow) -> SegmentOptions {
 }
 
 fn set_clipboard(ui: &AppWindow, text: &str) {
-    if text.is_empty() {
-        return;
-    }
-    WindowInner::from_pub(ui.window())
-        .context()
-        .platform()
-        .set_clipboard_text(text, Clipboard::DefaultClipboard);
+    super::set_text_clipboard(ui, text, Clipboard::DefaultClipboard);
 }
 
 fn copy_messages<M: Model<Data = ChatItem>>(
@@ -195,6 +188,14 @@ fn message_markdown(item: &ChatItem, options: &SegmentOptions) -> Option<String>
     match item.kind {
         // Keep the original Markdown so formatting survives the copy.
         ItemKind::User => Some(role("User", &item.text)),
+        ItemKind::Peer => Some(role(
+            if item.title == "Peer message" {
+                "Peer"
+            } else {
+                "Agent"
+            },
+            &item.text,
+        )),
         ItemKind::Agent => Some(role("Agent", &item.text)),
         ItemKind::Tool => {
             let title = first_line(&item.title);

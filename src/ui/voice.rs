@@ -4,7 +4,6 @@
 
 use super::{AppWindow, Shared, ViewState, sync_rows};
 use crate::app::Controller;
-use crate::managed::download::{self, Digest, Source};
 use crate::voice::{
     self, DefaultTranscriber, VoiceProvider, VoiceProviderKind, VoiceRoots, VoiceSettings, audio,
     catalog, key, run_pipeline,
@@ -470,16 +469,9 @@ impl VoiceUi {
             self.settings_error = "Voice input needs an Akerflux profile.".into();
             return;
         };
-        let Ok(digest) = Digest::parse(&format!("sha256:{}", model.sha256)) else {
-            self.settings_error = "The model digest is invalid.".into();
-            return;
-        };
-        let destination = catalog::installed_path(&root, model);
-        if let Some(parent) = destination.parent()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
+        if !catalog::supports_build(model) {
             self.settings_error =
-                format!("Could not create the voice model directory: {error}");
+                "Parakeet requires a build with the voice-parakeet feature.".into();
             return;
         }
         let job = self.next_job;
@@ -488,7 +480,6 @@ impl VoiceUi {
         let cancel_for_worker = Arc::clone(&cancel);
         let tx = self.events_tx.clone();
         let provider_key = provider_id.to_owned();
-        let url = catalog::url(model);
         let expected_size = model.size;
         self.download_status.insert(
             provider_key.clone(),
@@ -503,13 +494,8 @@ impl VoiceUi {
             .spawn(move || {
                 let progress_tx = tx.clone();
                 let mut last_progress = -1;
-                let result = download::fetch(
-                    &Source::Remote(url),
-                    &destination,
-                    &digest,
-                    catalog::MAX_MODEL_BYTES,
-                    &cancel_for_worker,
-                    |written, total| {
+                let result =
+                    catalog::fetch_model(&root, model, &cancel_for_worker, |written, total| {
                         let total = total.unwrap_or(expected_size).max(1);
                         let progress = (written.saturating_mul(100) / total).min(100) as i32;
                         if progress == last_progress {
@@ -527,9 +513,7 @@ impl VoiceUi {
                                 catalog::display_size(total)
                             ),
                         });
-                    },
-                )
-                .map(|_| ());
+                    });
                 let _ = tx.send(VoiceEvent::DownloadFinished {
                     provider: provider_key,
                     job,
@@ -634,7 +618,7 @@ impl VoiceUi {
                 languages: model.languages.into(),
                 installed: roots
                     .voice
-                    .is_some_and(|root| catalog::installed_path(root, model).is_file()),
+                    .is_some_and(|root| catalog::is_installed(root, model)),
             })
             .collect::<Vec<_>>();
         sync_rows(&self.models, model_rows);
@@ -659,7 +643,7 @@ impl VoiceUi {
                         catalog::model(model).is_some_and(|model| {
                             roots
                                 .voice
-                                .is_some_and(|root| catalog::installed_path(root, model).is_file())
+                                .is_some_and(|root| catalog::is_installed(root, model))
                         })
                     }
                     _ => false,

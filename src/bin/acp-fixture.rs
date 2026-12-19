@@ -83,6 +83,7 @@ fn main() {
     let mut writer = io::stdout().lock();
     let mut held = Vec::new();
     let mut pending_prompt: Option<Value> = None;
+    let mut pending_steer: Option<(Option<Value>, String)> = None;
     let (mut config_model, mut config_thought) = if mode == "subagent-child" {
         ("gpt-5".to_owned(), "low".to_owned())
     } else {
@@ -306,6 +307,7 @@ fn main() {
                     LIST_REPEAT_MODE => repeated_session_page(&cwd),
                     "list-pages"
                     | "list-load"
+                    | "list-load-partial"
                     | "list-load-resume"
                     | "list-load-resume-exit-after-turn"
                     | "list-load-tools"
@@ -368,6 +370,10 @@ fn main() {
                     .and_then(Value::as_str)
                     .unwrap_or("fixture-session")
                     .to_owned();
+                if mode == "list-load-partial" && active_session == "list-a" {
+                    respond_error(&mut writer, id, -32602, "fixture refused the listed session");
+                    continue;
+                }
                 match mode.as_str() {
                     "list-load-tools" => send_tools_replay(&mut writer, &active_session),
                     "load-middle" => send_middle_replay(&mut writer, &active_session),
@@ -421,6 +427,16 @@ fn main() {
                 mark(marker, &format!("prompt:{prompt}"));
                 mark_prompt_blocks(&message, marker);
                 prompt_count = prompt_count.saturating_add(1);
+                if mode.starts_with("steer") {
+                    if prompt_count == 1 {
+                        send_update(&mut writer, &format!("working:{prompt}"));
+                        pending_prompt = id;
+                        continue;
+                    }
+                    send_update(&mut writer, &format!("reply:{prompt}"));
+                    respond(&mut writer, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
                 if mode.starts_with("compact") && prompt.starts_with("/compact") {
                     if matches!(mode.as_str(), "compact-cancel" | "compact-cancel-error") {
                         pending_prompt = id;
@@ -1283,6 +1299,104 @@ fn main() {
                 respond(&mut writer, id, json!({}));
                 settle_config(&mut writer, marker, &mut config_settle, "model");
             }
+            "_session/steering" => {
+                let text = prompt_text(&message);
+                mark(marker, &format!("steer:{text}"));
+                let idle = message
+                    .pointer("/params/_meta/steering/idleBehavior")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                mark(marker, &format!("steer-idle:{idle}"));
+                mark_steering_blocks(&message, marker);
+                if idle != "promptRequired" {
+                    respond_error(
+                        &mut writer,
+                        id,
+                        -32602,
+                        "idleBehavior must be promptRequired",
+                    );
+                    continue;
+                }
+                if mode == "steer-close" {
+                    mark(marker, "steer-close");
+                    return;
+                }
+                match mode.as_str() {
+                    "steer" => {
+                        send_update(&mut writer, &format!("steer-applied:{text}"));
+                        respond(&mut writer, id, json!({ "outcome": "injected" }));
+                    }
+                    "steer-cancel-late-injected" | "steer-cancel-late-required" => {
+                        pending_steer = Some((id, text));
+                        mark(marker, "steer-held");
+                    }
+                    "steer-late-required" => {
+                        if let Some(prompt_id) = pending_prompt.take() {
+                            respond(
+                                &mut writer,
+                                Some(prompt_id),
+                                json!({ "stopReason": "end_turn" }),
+                            );
+                        }
+                        respond(
+                            &mut writer,
+                            id,
+                            json!({ "outcome": "promptRequired", "reason": "noRunningTurn" }),
+                        );
+                    }
+                    "steer-failed" => {
+                        if let Some(prompt_id) = pending_prompt.take() {
+                            respond(
+                                &mut writer,
+                                Some(prompt_id),
+                                json!({ "stopReason": "end_turn" }),
+                            );
+                        }
+                        respond(
+                            &mut writer,
+                            id,
+                            json!({ "outcome": "failed", "message": "fixture steer failure" }),
+                        );
+                    }
+                    "steer-started-new" => {
+                        if let Some(prompt_id) = pending_prompt.take() {
+                            respond(
+                                &mut writer,
+                                Some(prompt_id),
+                                json!({ "stopReason": "end_turn" }),
+                            );
+                        }
+                        respond(&mut writer, id, json!({ "outcome": "startedNewTurn" }));
+                    }
+                    "steer-error" => {
+                        if let Some(prompt_id) = pending_prompt.take() {
+                            respond(
+                                &mut writer,
+                                Some(prompt_id),
+                                json!({ "stopReason": "end_turn" }),
+                            );
+                        }
+                        respond_error(&mut writer, id, -32000, "fixture steering failure");
+                    }
+                    "steer-malformed" => {
+                        if let Some(prompt_id) = pending_prompt.take() {
+                            respond(
+                                &mut writer,
+                                Some(prompt_id),
+                                json!({ "stopReason": "end_turn" }),
+                            );
+                        }
+                        respond(&mut writer, id, json!({}));
+                    }
+                    _ => {
+                        respond(
+                            &mut writer,
+                            id,
+                            json!({ "outcome": "promptRequired", "reason": "noRunningTurn" }),
+                        );
+                    }
+                }
+            }
             "session/cancel" => {
                 if mode.starts_with("unsolicited") {
                     mark(marker, "unsolicited-cancel");
@@ -1300,6 +1414,17 @@ fn main() {
                             &mut writer,
                             Some(prompt_id),
                             json!({ "stopReason": "cancelled" }),
+                        );
+                    }
+                }
+                if let Some((steer_id, _)) = pending_steer.take() {
+                    if mode == "steer-cancel-late-injected" {
+                        respond(&mut writer, steer_id, json!({ "outcome": "injected" }));
+                    } else {
+                        respond(
+                            &mut writer,
+                            steer_id,
+                            json!({ "outcome": "promptRequired", "reason": "noRunningTurn" }),
                         );
                     }
                 }
@@ -1418,6 +1543,27 @@ fn prompt_text(message: &Value) -> String {
     text.chars().take(80).collect()
 }
 
+fn mark_steering_blocks(message: &Value, marker: Option<&str>) {
+    let Some(blocks) = message.pointer("/params/prompt").and_then(Value::as_array) else {
+        return;
+    };
+    let mut kinds = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+        kinds.push(kind.to_owned());
+        if kind == "image"
+            && let Some(mime) = block.get("mimeType").and_then(Value::as_str)
+            && block
+                .get("data")
+                .and_then(Value::as_str)
+                .is_some_and(|data| !data.is_empty())
+        {
+            mark(marker, &format!("steer-image:{mime}"));
+        }
+    }
+    mark(marker, &format!("steer-blocks:{}", kinds.join(",")));
+}
+
 fn mark_prompt_blocks(message: &Value, marker: Option<&str>) {
     let Some(blocks) = message.pointer("/params/prompt").and_then(Value::as_array) else {
         return;
@@ -1436,6 +1582,15 @@ fn mark_prompt_blocks(message: &Value, marker: Option<&str>) {
                         marker,
                         &format!(
                             "prompt-hint:{}",
+                            serde_json::to_string(text).unwrap_or_default()
+                        ),
+                    );
+                }
+                if text.contains("Akerflux skills are available in this profile.") {
+                    mark(
+                        marker,
+                        &format!(
+                            "prompt-skills:{}",
                             serde_json::to_string(text).unwrap_or_default()
                         ),
                     );
@@ -2342,7 +2497,9 @@ fn initialize(
                 "load" | "load-slow" | "load-middle" | "load-interleaved" => (true, false, false),
                 "resume" => (false, false, true),
                 "no-reconnect" => (false, false, false),
-                "list-load" | "list-load-tools" | "list-load-compact" => (true, true, false),
+                "list-load" | "list-load-partial" | "list-load-tools" | "list-load-compact" => {
+                    (true, true, false)
+                }
                 "list-load-resume" | "list-load-resume-exit-after-turn" => (true, true, true),
                 "list-pages" | "list-empty" | "list-error" | "list-title" | "list-alias"
                 | "list-delay-pages" | LIST_MARKER_MODE | LIST_ENDLESS_MODE | LIST_REPEAT_MODE => {
@@ -2361,7 +2518,7 @@ fn initialize(
             if mode == "titles" {
                 session_capabilities.insert("title".into(), json!({}));
             }
-            json!({
+            let mut response = json!({
                 "protocolVersion": 1,
                 "agentCapabilities": {
                     "loadSession": load_session,
@@ -2372,7 +2529,11 @@ fn initialize(
                     { "id": "fixture-login", "name": "Fixture login" }
                 ],
                 "agentInfo": { "name": "fixture-agent", "version": "1.0.0" }
-            })
+            });
+            if mode.starts_with("steer") {
+                response["_meta"] = json!({ "steering": { "supported": true } });
+            }
+            response
         }
     }
 }

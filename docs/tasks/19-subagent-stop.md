@@ -1,15 +1,20 @@
 # 19 Stopping subagents
 
-**Status** stop behavior implemented; #14 remains open for its authority and grant integration. Stop attribution is stored as `stopped_by`, separate from lifecycle status. Legacy stop locks are ignored.
+Stop attribution is stored as `stopped_by`, separate from lifecycle status. Legacy stop locks are ignored.
 
-## Deferred authority integration
+## CLI and authority
 
-Do not add an interim authority policy for #14. Its authority and approved-grant
-integration belongs in the permissions wave: implement the #19 approval
-lifecycle first, then the #17 authority work. #14 stays open until that
-integration is complete.
+Issue #14 adds `subagents stop --all` alongside `subagents stop THREAD_ID`.
+The host uses workspace authority from #17 and exact approvals from #19. Bulk
+stop only visits covered running subchats. The desktop action covers direct
+children of the selected chat.
 
-## Problem
+The bulk response includes a stopped count and each child's before and after
+status. If a stop fails to persist, the command returns `store_error` and its
+details include the count and every child's result. A failed child remains in
+its original state and can be retried.
+
+## Original problem
 
 - **The parent cannot stop a child's turn.**
   - The CLI `subagents` group has `create|read|send|watch|wait|delete`, but no

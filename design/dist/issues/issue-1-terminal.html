@@ -10,7 +10,7 @@
 <div class="design">
   <nav class="design-nav" aria-label="Design pages">
     <div class="design-nav__brand">Akerflux <span>design</span></div>
-    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div><div class="design-nav__group"><span class="design-nav__label">Issues</span><a href="../issues/issue-1-terminal.html" class="is-active" aria-current="page">#1 Terminal surface</a><a href="../issues/issue-4-child-stop.html">#4 Stop a child and notify the parent</a><a href="../issues/issue-5-stale-connection-notice.html">#5 Stale connection notice</a><a href="../issues/issue-7-peer-send.html">#7 Peer send by thread ID</a><a href="../issues/issue-8-discovery.html">#8 Discovery and reads</a><a href="../issues/issue-12-git-file-diff.html">#12 Git and File Diff tabs</a><a href="../issues/issue-13-child-interaction.html">#13 Message and change a subagent</a><a href="../issues/issue-15-model-search.html">#15 Searchable model selector</a><a href="../issues/issue-16-chat-scripts.html">#16 Chat scripts</a><a href="../issues/issue-18-stop-menu.html">#18 Stop all in a parent chat</a><a href="../issues/issue-19-approval-surface.html">#19 Approval surface</a></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div><div class="design-nav__group"><span class="design-nav__label">Issues</span><a href="../issues/issue-1-terminal.html" class="is-active" aria-current="page">#1 Terminal surface</a><a href="../issues/issue-2-turn-steering.html">#2 Steer a running turn</a><a href="../issues/issue-3-parakeet-voice.html">#3 Parakeet voice input</a><a href="../issues/issue-4-child-stop.html">#4 Stop a child and notify the parent</a><a href="../issues/issue-5-stale-connection-notice.html">#5 Stale connection notice</a><a href="../issues/issue-6-peer-completion-updates.html">#6 Peer completion updates</a><a href="../issues/issue-7-peer-send.html">#7 Peer send by thread ID</a><a href="../issues/issue-8-discovery.html">#8 Discovery and reads</a><a href="../issues/issue-9-global-skills.html">#9 Global skills</a><a href="../issues/issue-10-batch-import.html">#10 Batch import</a><a href="../issues/issue-11-import-session-age.html">#11 Relative session age</a><a href="../issues/issue-12-git-file-diff.html">#12 Git and File Diff tabs</a><a href="../issues/issue-13-child-interaction.html">#13 Message and change a subagent</a><a href="../issues/issue-15-model-search.html">#15 Searchable model selector</a><a href="../issues/issue-16-chat-scripts.html">#16 Chat scripts</a><a href="../issues/issue-17-content-authority.html">#17 Chat content authorization</a><a href="../issues/issue-18-stop-menu.html">#18 Stop all in a parent chat</a><a href="../issues/issue-19-approval-surface.html">#19 Approval surface</a><a href="../issues/issue-20-host-diagnostics.html">#20 Host connection diagnostics</a><a href="../issues/issue-22-stop-delete-errors.html">#22 Stop and Delete persistence errors</a><a href="../issues/issue-23-file-line-links.html">#23 File and line links in chat</a><a href="../issues/issue-24-chat-permissions.html">#24 Chat and terminal permissions</a><a href="../issues/issue-25-chat-toolbar-and-group-labels.html">#25 Chat toolbar and group headings</a><a href="../issues/issue-26-draft-attachments.html">#26 Draft attachments</a><a href="../issues/issue-27-file-diff-navigation.html">#27 File Diff toolbar and navigation</a><a href="../issues/issue-28-chat-switch-loading.html">#28 Chat switching and transcript loading</a><a href="../issues/issue-29-permission-presets.html">#29 Permission presets</a><a href="../issues/issue-30-profile-storage.html">#30 Profile storage</a></div>
     <div class="design-nav__tools">
       <div class="design-nav__label">Theme</div>
       <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
@@ -22,18 +22,20 @@
   </nav>
   <main class="design-main">
     <header class="page-head"><h1>#1 Terminal surface</h1></header>
-    <p class="lead">The terminal tab inside the workspace layout, for the terminal rework in issue #1. Selection, copy, font and zoom, repaint and key pass-through are shown as they are in the working tree, which is not yet checked on a real display (<code>docs/terminal.md</code>). The one new piece is the context menu: it does not exist today. The terminal ships only in the alpha build.</p>
+    <p class="lead">The terminal tab inside the workspace layout, for the terminal rework in issue #1. Terminal is available in every build.</p>
 
 <div class="block">
   <h2>What changes</h2>
   <table class="table">
     <tr><th>Element</th><th>Now</th><th>Proposed</th><th>Source</th></tr>
-    <tr><td>Selection</td><td>In the working tree: drag selects; double-click selects a word; triple-click a line; a click without movement selects nothing; any input clears it</td><td>No change. Verified on a real display before the alpha gate opens.</td><td class="source">src/ui/terminal.rs:1530–1550</td></tr>
+    <tr><td>Availability</td><td>Terminal is available in the alpha build.</td><td>Every build shows Terminal next to File Diff and restores it when Terminal was the last selected tab. Workspace scripts can run in the terminal in every build.</td><td class="source">ui/app.slint; src/ui.rs; src/ui/terminal.rs</td></tr>
+    <tr><td>Selection</td><td>In the working tree: drag selects; double-click selects a word; triple-click a line; a click without movement selects nothing; any input clears it</td><td>Confirm selection on a real display.</td><td class="source">src/ui/terminal.rs:1530–1550</td></tr>
     <tr><td>Copy</td><td>Ctrl+Shift+C copies the selection. With no selection the key is consumed and nothing is copied.</td><td>Also a Copy item in the context menu, disabled without a selection.</td><td class="source">src/ui/terminal.rs:1412, 1783</td></tr>
     <tr><td>Paste</td><td>Ctrl+Shift+V, bracketed when the app enables it. Middle-click pastes the primary selection on Linux.</td><td>Also a Paste item in the context menu.</td><td class="source">src/ui/terminal.rs:1468, 1796</td></tr>
     <tr><td>Context menu</td><td>None. Right-click goes to the app only when mouse reporting is on, and does nothing otherwise.</td><td>Copy and Paste. Opens on right-click when the app has not enabled mouse reporting.</td><td class="source">ui/terminal.slint (TouchArea); docs/terminal.md “Not implemented”</td></tr>
     <tr><td>Font</td><td><code>Theme.font-mono</code> at 13 px, multiplied by the interface scale. No terminal-only size.</td><td>No change. Open question below.</td><td class="source">ui/terminal.slint:11; ui/app.slint:298</td></tr>
     <tr><td>Zoom</td><td>Interface scale, 75–150 % in 5 % steps. The cell size is measured from the font, so the grid resizes with the text.</td><td>No change</td><td class="source">ui/settings.slint:131–137; ui/app.slint:301–302</td></tr>
+    <tr><td>Pane size</td><td>The shell may keep its initial grid after the pane grows.</td><td>The shell, rendered rows, and mouse selection use the same grid, sized to fill the area below the tabs. Widening the pane gives the shell more columns, and making it taller gives it more rows.</td><td class="source">ui/app.slint; src/ui/terminal.rs</td></tr>
     <tr><td>Repaint</td><td>Only rows marked damaged, and rows whose selection or cursor changed, are rebuilt. Theme, font or size changes repaint the whole grid.</td><td>No change. This page shows the rule.</td><td class="source">docs/terminal.md; src/ui/terminal.rs:220</td></tr>
     <tr><td>Key pass-through</td><td>A key is consumed only if it produces pty bytes. Ctrl+Shift+Space, Ctrl+Tab and Super/Meta chords pass through.</td><td>No change. Table below.</td><td class="source">src/ui/terminal.rs:601–615; src/ui/shortcuts.rs:65</td></tr>
     <tr><td>Shell exit</td><td>“Shell exited (status). Press Enter to restart.”</td><td>No change</td><td class="source">docs/terminal.md</td></tr>
@@ -158,6 +160,7 @@
         <div class="segmented segmented--block">
           <button type="button">Agent</button>
           <button type="button">Git 110</button>
+          <button type="button">File Diff</button>
           <button type="button" class="is-active">Terminal</button>
         </div>
       </div>
@@ -209,7 +212,7 @@ test result: ok. 412</span> passed; 0 failed</div>
       <div class="term" style="font-size:13px;line-height:1.45;max-width:520px"><span class="sel">test queue::tests::drain_once ... ok</span></div>
     </div>
     <div class="state">
-      <div class="state__label"><span class="tag tag--now">Now</span> <b>Mouse reporting on</b> · a TUI (vim, htop) gets the press and drag; Shift+drag still selects</div>
+      <div class="state__label"><span class="tag tag--now">Now</span> <b>Mouse reporting on</b> · a TUI (vim, htop) gets the press, drag, and release at their respective cells; Shift+drag still selects</div>
       <div class="term" style="font-size:13px;line-height:1.45;max-width:520px"><span class="dim">[htop] CPU bars, 4 cores  ·  Shift+drag selects text here</span></div>
     </div>
   </div>
@@ -297,7 +300,7 @@ test result: ok. 412</span> passed; 0 failed</div>
     <li>Ctrl+Shift+C with no selection: keep consuming it silently, or let it reach the shell? The sketch keeps it consumed and disables Copy.</li>
     <li>More menu items (Select all, Clear selection)? The sketch has Copy and Paste only.</li>
     <li>A terminal-only font size? The sketch follows Interface scale, as the code does now.</li>
-    <li>The phantom selection and the visual match with the app need a manual check on a real display before the alpha gate opens (<code>docs/tasks/18-terminal-rework.md</code>). The design cannot settle them.</li>
+    <li>Check for phantom selection and verify the visual match with the app on a real display (<code>docs/tasks/18-terminal-rework.md</code>).</li>
     <li>Multiple terminals per workspace (issue step 8, optional) is not drawn.</li>
   </ol>
 </div>

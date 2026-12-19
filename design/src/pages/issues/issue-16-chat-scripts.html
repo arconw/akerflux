@@ -6,9 +6,9 @@
   <table class="table">
     <tr><th>Element</th><th>Now</th><th>Proposed</th><th>Source</th></tr>
     <tr><td>Scripts panel</td><td>—</td><td>Two square buttons under the chat header, top left of the transcript: Manage (always for an active chat) and Run (only when a script applies)</td><td class="source">new, ui/chat.slint</td></tr>
-    <tr><td>Manage dialog</td><td>—</td><td>All scripts from both scopes. Add, edit, delete, multi-select and delete selected with confirmation.</td><td class="source">new</td></tr>
+    <tr><td>Manage dialog</td><td>—</td><td>All scripts from both scopes. Each row has an independent selection checkbox, Edit button and Delete button. Add opens the editor, and deletion asks for confirmation.</td><td class="source">ui/scripts.slint</td></tr>
     <tr><td>Script fields</td><td>—</td><td>name, description, command (multiline, composer height), scope global or folder, folder (for folder scope)</td><td class="source">new</td></tr>
-    <tr><td>Run popup</td><td>—</td><td>Filter at the top, list of scripts for this workspace, click runs. Esc or click outside closes. Filter is focused on open.</td><td class="source">new</td></tr>
+    <tr><td>Run popup</td><td>—</td><td>Filter at the top, list of scripts for this workspace, click runs. Esc, clicking outside, or switching chats closes the popup. Changing the current workspace also closes it. Filter is focused on open.</td><td class="source">ui/chat.slint; src/ui/scripts.rs</td></tr>
     <tr><td>Execution</td><td>—</td><td>Runs in the chat workspace terminal. Opens and focuses the terminal tab if it is closed.</td><td class="source">ui/app.slint (terminal tab)</td></tr>
     <tr><td>Agent access</td><td>—</td><td><code>akerflux scripts list|add|edit|remove|run</code> and a skill update</td><td class="source">src/cli, src/api/catalog.rs</td></tr>
     <tr><td>Persistence</td><td>—</td><td>Global scripts in the profile, folder scripts in the workspace. Schema-versioned, a bad file is reported.</td><td class="source">new</td></tr>

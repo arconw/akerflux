@@ -6,7 +6,7 @@ Use this workflow only when the user asks for subagents or accepts your suggesti
 
 - Spawn: `akerflux --json subagents create`.
 - Delegate: `akerflux --json subagents send`.
-- Stop: `akerflux --json subagents stop THREAD_ID` cancels one child's active turn. `akerflux --json subagents stop --all` cancels all running direct children and returns a result for each child. Children keep their session and transcript; a later `send` continues them. A stop issued by the child owner sends no update to that same owner.
+- Stop: `akerflux --json subagents stop THREAD_ID` cancels one child's active turn. `akerflux --json subagents stop --all` cancels covered running subchats and returns `stopped` and a result for each one. A top-level chat has standing authority over same-directory subchats and subchats in descendant workspaces. A subchat has standing authority over subchats in its descendant workspaces. An exact approval can cover another target. Bulk stop skips idle, cancelling and uncovered chats. Stop an uncovered one by ID to request approval. If any stop fails to save, the error details still report every attempted stop. The user's Stop all action covers only direct children. Attribution distinguishes stops by `user` and `agent`. Children keep their session and transcript, and a later `send` continues them. The owning chat receives an update when another chat stops its child.
 - Wait/subscribe: each finished child turn wakes you with a host `[Akerflux] Subagent update` prompt (queued while busy, with results coalesced), or block in-turn with `akerflux --json subagents wait THREAD_ID... --timeout SECONDS`.
 - Read: `akerflux --json subagents read THREAD_ID`.
 - Delete/cleanup: `akerflux --json subagents delete THREAD_ID` and `akerflux --json subagents list`.
@@ -14,6 +14,38 @@ Use this workflow only when the user asks for subagents or accepts your suggesti
 ## Hierarchy
 
 Depth is at most 1: children cannot create their own subagents (enforced in `create_subagent`). The parent keeps orchestration; never delegate orchestration to a child.
+
+## Sending to a peer
+
+Use `threads send THREAD_ID TEXT` for an explicitly addressed chat outside
+your direct delegation path. The host checks workspace authority and may
+return `permission_request_pending`; wait for the owner and retry the same
+message explicitly after approval. Approval allows that exact send only and
+does not grant transcript access. Read your outgoing receipt through your own
+authorized transcript, and do not infer a peer reply or forward one
+automatically. For a child you directly own, keep using `subagents send` as
+the existing orchestration and resume path.
+
+## Completion updates
+
+Akerflux pushes an `[Akerflux] Subagent update` to the parent when a child's turn
+finishes. You can finish your own turn or work on another task while waiting.
+
+A turn sent directly by the user is marked in the completion update. When the
+user changes a child's model, effort or mode, Akerflux reports the old and new
+values. If the change conflicts with the agreed setup, ask whether it applies
+to all children, this kind of task or this child. Otherwise continue. Changes
+you make through the CLI do not emit this update.
+
+When asked to follow a peer's work, use `akerflux --json threads subscribe THREAD_ID`.
+The target must be a different chat of the same rank. Workspace authority and
+the capability policy apply, with exact approval outside the standing rules.
+`[Akerflux] Peer update` names the source and completed turn. Reading the result
+transcript uses its own `threads.read` permission. A busy chat receives a grouped
+update when it is idle. Stop pauses delivery, and processing an update does not
+produce another peer update. Use `akerflux --json threads unsubscribe THREAD_ID`
+to stop updates. Deletion or loss of authority ends the subscription, and a
+host restart clears subscriptions.
 
 ## Interview the user
 

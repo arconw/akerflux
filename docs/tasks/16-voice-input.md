@@ -1,6 +1,6 @@
 # 16 Voice input
 
-**Status** done. Engines: local whisper.cpp via `whisper-rs` (default-on `voice-local` cargo feature), own GGML file, and OpenAI-compatible API. Parakeet TDT v3 / `sherpa-onnx` is deferred as future work.
+Managed downloads support local whisper.cpp with `voice-local` and Parakeet TDT v3 with `voice-parakeet`. Voice input also supports an existing GGML file or an OpenAI-compatible API.
 
 ## Goal
 
@@ -49,3 +49,15 @@ Dictate prompts into the composer. Transcription runs on a local model or throug
 - Shortcut toggling.
 - API client against a local fixture server.
 - A fake audio source for the transcription pipeline.
+
+## Parakeet TDT v3
+
+Build with `cargo build --features voice-parakeet` to enable the managed Parakeet model. The installer verifies the release archive's SHA-256 before extracting the four model files. Parakeet automatically detects the language.
+
+The table gives median wall time including model load and inference, and word errors after case and punctuation normalization. Each engine ran three times per clip on an Intel Core i7-12650H with four CPU threads. The English clip is 3.85 seconds and the Russian clip is 11.29 seconds. Parakeet used the sherpa-onnx 2.0.4 CLI and Whisper used pywhispercpp 1.5.1 with the app's pinned quantized weights. These two clips measure a smoke benchmark. [English sample](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/offline-transducer/nemo-transducer-models.html#sherpa-onnx-nemo-parakeet-tdt-0-6b-v3-int8-25-european-languages) · [Russian sample](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-ctc-giga-am-v2-russian-2025-04-19/blob/main/test_wavs/example.wav)
+
+| Engine | English time | English errors | Russian time | Russian errors |
+| --- | ---: | ---: | ---: | ---: |
+| Whisper Base Q5_1 | 1.22 s | 0/17 | 1.31 s | 9/26 |
+| Parakeet TDT v3 INT8 | 2.62 s | 0/17 | 2.66 s | 2/26 |
+| Whisper Large v3 Turbo Q5_0 | 22.20 s | 0/17 | 22.92 s | 0/26 |

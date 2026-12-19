@@ -7,4 +7,5 @@ pub mod config;
 mod server;
 
 pub use config::{CONFIG_FILE, CONFIG_VERSION, McpConfig};
+pub(crate) use server::configure_codex_launch;
 pub use server::{acp_servers, serve};

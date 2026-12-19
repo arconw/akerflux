@@ -21,6 +21,24 @@ impl Controller {
         Ok(true)
     }
 
+    /// Writes the current state before a peer admission succeeds or reaches the
+    /// adapter. A queued background snapshot finishes first, so an older
+    /// snapshot cannot land after this one.
+    pub(crate) fn persist_now(&mut self) -> Result<(), String> {
+        let _ = self.finish_background_save();
+        if let Some(error) = &self.startup_error {
+            return Err(error.clone());
+        }
+        let Some(store) = self.store.clone() else {
+            return Ok(());
+        };
+        store
+            .save(&self.persisted())
+            .map_err(|error| error.to_string())?;
+        self.dirty = false;
+        Ok(())
+    }
+
     /// Starts at most one snapshot write at a time. Validation, JSON encoding
     /// and filesystem sync run on the writer thread.
     pub(crate) fn autosave(&mut self) -> Result<(), crate::store::StoreError> {
@@ -92,6 +110,7 @@ impl Controller {
         );
         state.policy = self.policy.clone();
         state.voice = self.voice.clone();
+        state.skills = self.skills.clone();
         for thread in &mut state.threads {
             let Some(pending) = self.pending_cli.get(&thread.id) else {
                 continue;

@@ -318,6 +318,786 @@ fn child_notices_arriving_after_send_survive_a_second_parent_stop() {
     controller.shutdown();
 }
 
+fn enable_steering(controller: &mut Controller, agent: AgentId, enabled: bool) {
+    let mut setting = controller
+        .agent_setting(agent)
+        .expect("connector setting available");
+    setting.enabled = true;
+    setting.archived = false;
+    setting.steering = enabled;
+    controller.upsert_agent_setting(setting);
+}
+
+#[test]
+fn steering_requires_opt_in_and_advertised_capability_then_injects_once() {
+    let dir = temp_dir();
+    let marker = dir.path().join("steer-marker");
+    let mut controller = Controller::load(None, fixture_with_marker("steer", marker.clone()));
+    let thread = controller.create_thread(AgentId::Codex, workspace(&dir, "steer-inject"));
+    assert!(controller.send(thread, "first task"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("working:first task")
+    });
+    assert!(controller.send(thread, "adjust plan"));
+    let entry = controller.thread(thread).expect("thread").queue[0].id;
+
+    assert!(
+        !controller.can_steer(thread, entry),
+        "steering is off by default"
+    );
+    assert!(!controller.steer(thread, entry));
+    enable_steering(&mut controller, AgentId::Codex, true);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.can_steer(thread, entry)
+    });
+    assert!(controller.steer(thread, entry));
+    assert!(!controller.can_steer(thread, entry));
+    assert!(
+        controller.thread(thread).expect("thread").queue[0]
+            .steer
+            .is_some(),
+        "the queue row stays present until injection is confirmed"
+    );
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(thread).is_some_and(|thread| {
+            thread.queue.is_empty()
+                && thread.messages.iter().any(|message| {
+                    message.kind == MessageKind::User && message.text == "adjust plan"
+                })
+        })
+    });
+    let state = controller.thread(thread).expect("thread");
+    assert_eq!(state.status, akerflux::domain::ThreadStatus::Running);
+    let active = state.active_turn().expect("turn remains running");
+    let injected = state
+        .messages
+        .iter()
+        .find(|message| message.kind == MessageKind::User && message.text == "adjust plan")
+        .expect("injected message");
+    assert_eq!(injected.turn, Some(active.id));
+    assert!(outcomes(&controller, thread).is_empty());
+    assert!(controller.stop(thread));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+    });
+    controller.shutdown();
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(log.lines().any(|line| line == "steer:adjust plan"), "{log}");
+    assert!(
+        log.lines().any(|line| line == "steer-idle:promptRequired"),
+        "steering opts into host-owned idle fallback: {log}"
+    );
+    assert!(log.lines().any(|line| line == "steer-blocks:text"), "{log}");
+    assert!(!log.contains("prompt:adjust plan"), "{log}");
+}
+
+#[test]
+fn steering_sends_normal_prompt_content_blocks() {
+    let dir = temp_dir();
+    let marker = dir.path().join("steer-blocks-marker");
+    let mut controller = Controller::load(None, fixture_with_marker("steer", marker.clone()));
+    enable_steering(&mut controller, AgentId::Codex, true);
+    let thread = controller.create_thread(AgentId::Codex, workspace(&dir, "steer-blocks"));
+    assert!(controller.send(thread, "first task"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("working:first task")
+    });
+    use image::ImageEncoder as _;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+        .expect("encode synthetic screenshot");
+    assert!(
+        controller
+            .send_with_screenshots(
+                thread,
+                "inspect this".into(),
+                vec![Screenshot::from_png(&png)]
+            )
+            .unwrap()
+    );
+    let entry = controller.thread(thread).expect("thread").queue[0].id;
+    assert!(controller.can_steer(thread, entry));
+    assert!(controller.steer(thread, entry));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller
+            .thread(thread)
+            .is_some_and(|thread| thread.queue.is_empty())
+    });
+    controller.stop(thread);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+    });
+    controller.shutdown();
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(
+        log.lines().any(|line| line == "steer-blocks:text,image"),
+        "{log}"
+    );
+    assert!(
+        log.lines().any(|line| line == "steer-image:image/png"),
+        "{log}"
+    );
+}
+
+#[test]
+fn opencode_and_unsupported_adapters_never_steer() {
+    let dir = temp_dir();
+    let marker = dir.path().join("opencode-steer-marker");
+    let mut controller = Controller::load(None, fixture_with_marker("steer", marker.clone()));
+    enable_steering(&mut controller, AgentId::OpenCode, true);
+    let thread = controller.create_thread(AgentId::OpenCode, workspace(&dir, "opencode-steer"));
+    assert!(controller.send(thread, "first task"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("working:first task")
+    });
+    assert!(controller.send(thread, "ordinary queue"));
+    let entry = controller.thread(thread).expect("thread").queue[0].id;
+    assert!(!controller.can_steer(thread, entry));
+    assert!(!controller.steer(thread, entry));
+    controller.stop(thread);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+    });
+    controller.shutdown();
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(!log.contains("steer:"), "{log}");
+
+    let marker = dir.path().join("unsupported-steer-marker");
+    let mut controller = Controller::load(None, fixture_with_marker("cancel", marker.clone()));
+    enable_steering(&mut controller, AgentId::Codex, true);
+    let thread = controller.create_thread(AgentId::Codex, workspace(&dir, "unsupported-steer"));
+    assert!(controller.send(thread, "cancel me"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "running"
+            && !texts(controller, thread, MessageKind::Agent).is_empty()
+    });
+    assert!(controller.send(thread, "queued"));
+    let entry = controller.thread(thread).expect("thread").queue[0].id;
+    assert!(!controller.can_steer(thread, entry));
+    assert!(!controller.steer(thread, entry));
+    controller.stop(thread);
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(thread) == "idle"
+    });
+    controller.shutdown();
+    let log = std::fs::read_to_string(&marker).unwrap_or_default();
+    assert!(!log.contains("steer:"), "{log}");
+}
+
+#[test]
+fn steering_prompt_required_falls_back_to_normal_prompt_once() {
+    let dir = temp_dir();
+    let marker = dir.path().join("steer-required-marker");
+    let mut controller = Controller::load(
+        None,
+        fixture_with_marker("steer-late-required", marker.clone()),
+    );
+    enable_steering(&mut controller, AgentId::Codex, true);
+    let thread = controller.create_thread(AgentId::Codex, workspace(&dir, "steer-required"));
+    assert!(controller.send(thread, "first task"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("working:first task")
+    });
+    assert!(controller.send(thread, "follow up"));
+    let entry = controller.thread(thread).expect("thread").queue[0].id;
+    assert!(controller.can_steer(thread, entry));
+    assert!(controller.steer(thread, entry));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(thread).is_some_and(|thread| {
+            thread.status == akerflux::domain::ThreadStatus::Idle
+                && thread.queue.is_empty()
+                && thread.completed_turns.len() == 2
+                && joined(controller, thread.id, MessageKind::Agent).contains("reply:follow up")
+        })
+    });
+    let state = controller.thread(thread).expect("thread");
+    assert_eq!(
+        outcomes(&controller, thread),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+    for prompt in ["first task", "follow up"] {
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .filter(|message| message.kind == MessageKind::User && message.text == prompt)
+                .count(),
+            1,
+            "user prompt {prompt:?} must be delivered once"
+        );
+    }
+    controller.shutdown();
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert_eq!(
+        log.lines()
+            .filter(|line| *line == "prompt:first task")
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|line| *line == "steer:follow up")
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|line| *line == "prompt:follow up")
+            .count(),
+        1
+    );
+    assert!(!log.contains("concurrent"), "{log}");
+}
+
+#[test]
+fn uncertain_steer_results_pause_without_duplicating_the_next_prompt() {
+    for mode in [
+        "steer-failed",
+        "steer-error",
+        "steer-started-new",
+        "steer-malformed",
+    ] {
+        let dir = temp_dir();
+        let marker = dir.path().join(format!("{mode}-marker"));
+        let mut controller = Controller::load(None, fixture_with_marker(mode, marker.clone()));
+        enable_steering(&mut controller, AgentId::Codex, true);
+        let thread = controller.create_thread(AgentId::Codex, workspace(&dir, mode));
+        assert!(controller.send(thread, "first task"));
+        pump_until(&mut controller, TIMEOUT, |controller| {
+            joined(controller, thread, MessageKind::Agent).contains("working:first task")
+        });
+        assert!(controller.send(thread, "queued follow up"));
+        let entry = controller.thread(thread).expect("thread").queue[0].id;
+        assert!(controller.can_steer(thread, entry), "{mode}");
+        assert!(controller.steer(thread, entry), "{mode}");
+        pump_until(&mut controller, TIMEOUT, |controller| {
+            controller.thread(thread).is_some_and(|thread| {
+                thread.status == akerflux::domain::ThreadStatus::Idle
+                    && thread.dispatch_paused
+                    && thread.queue.len() == 1
+                    && thread.queue[0].steer_error.is_some()
+            })
+        });
+        for _ in 0..10 {
+            controller.poll();
+            std::thread::sleep(Duration::from_millis(5));
+            let state = controller.thread(thread).expect("thread");
+            assert_eq!(state.queue.len(), 1, "{mode}");
+            assert_eq!(state.completed_turns.len(), 1, "{mode}");
+            assert!(
+                !state
+                    .messages
+                    .iter()
+                    .any(|message| message.kind == MessageKind::User
+                        && message.text == "queued follow up"),
+                "{mode} must not silently duplicate the queued prompt"
+            );
+        }
+        controller.shutdown();
+        let log = std::fs::read_to_string(&marker).expect("fixture marker");
+        assert_eq!(
+            log.lines()
+                .filter(|line| *line == "prompt:first task")
+                .count(),
+            1
+        );
+        assert_eq!(
+            log.lines()
+                .filter(|line| *line == "steer:queued follow up")
+                .count(),
+            1
+        );
+        assert!(!log.contains("prompt:queued follow up"), "{mode}: {log}");
+    }
+}
+
+#[test]
+fn uncertain_steer_waits_for_user_action_before_normal_delivery() {
+    let dir = temp_dir();
+    let marker = dir.path().join("steer-failed-user-marker");
+    let mut controller =
+        Controller::load(None, fixture_with_marker("steer-failed", marker.clone()));
+    enable_steering(&mut controller, AgentId::Codex, true);
+    let thread = controller.create_thread(AgentId::Codex, workspace(&dir, "steer-failed-user"));
+    assert!(controller.send(thread, "first task"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("working:first task")
+    });
+    assert!(controller.send(thread, "queued follow up"));
+    let entry = controller.thread(thread).expect("thread").queue[0].id;
+    assert!(controller.steer(thread, entry));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(thread).is_some_and(|thread| {
+            thread.status == akerflux::domain::ThreadStatus::Idle
+                && thread.queue[0].steer_error.is_some()
+        })
+    });
+    assert!(controller.send_now(thread, entry));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(thread).is_some_and(|thread| {
+            thread.status == akerflux::domain::ThreadStatus::Idle
+                && thread.queue.is_empty()
+                && thread.completed_turns.len() == 2
+                && thread.messages.iter().any(|message| {
+                    message.kind == MessageKind::User && message.text == "queued follow up"
+                })
+        })
+    });
+    controller.shutdown();
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert_eq!(
+        log.lines()
+            .filter(|line| *line == "prompt:queued follow up")
+            .count(),
+        1
+    );
+    assert!(
+        log.lines().any(|line| line == "prompt:queued follow up"),
+        "{log}"
+    );
+}
+
+#[test]
+fn late_injected_steer_after_cancel_targets_the_original_turn_once() {
+    let dir = temp_dir();
+    let marker = dir.path().join("steer-late-injected-marker");
+    let mut controller = Controller::load(
+        None,
+        fixture_with_marker("steer-cancel-late-injected", marker.clone()),
+    );
+    enable_steering(&mut controller, AgentId::Codex, true);
+    let thread = controller.create_thread(AgentId::Codex, workspace(&dir, "steer-late-injected"));
+    assert!(controller.send(thread, "long task"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("working:long task")
+    });
+    assert!(controller.send(thread, "adjust after cancel"));
+    let entry = controller.thread(thread).expect("thread").queue[0].id;
+    assert!(controller.steer(thread, entry));
+    assert!(controller.stop(thread));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(thread).is_some_and(|thread| {
+            thread.status == akerflux::domain::ThreadStatus::Idle
+                && thread.queue.is_empty()
+                && thread.completed_turns.len() == 1
+                && thread.messages.iter().any(|message| {
+                    message.kind == MessageKind::User && message.text == "adjust after cancel"
+                })
+        })
+    });
+    let state = controller.thread(thread).expect("thread");
+    assert_eq!(outcomes(&controller, thread), [TurnOutcome::Cancelled]);
+    let original_turn = state.completed_turns[0].id;
+    let injected = state
+        .messages
+        .iter()
+        .find(|message| message.kind == MessageKind::User && message.text == "adjust after cancel")
+        .expect("confirmed message");
+    assert_eq!(injected.turn, Some(original_turn));
+    assert_eq!(
+        state
+            .messages
+            .iter()
+            .filter(|message| message.kind == MessageKind::User
+                && message.text == "adjust after cancel")
+            .count(),
+        1
+    );
+    controller.shutdown();
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert_eq!(
+        log.lines()
+            .filter(|line| *line == "prompt:long task")
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|line| *line == "steer:adjust after cancel")
+            .count(),
+        1
+    );
+    assert!(!log.contains("prompt:adjust after cancel"), "{log}");
+}
+
+#[test]
+fn late_prompt_required_after_cancel_delivers_the_queued_fallback_once() {
+    let dir = temp_dir();
+    let marker = dir.path().join("steer-late-required-cancel-marker");
+    let mut controller = Controller::load(
+        None,
+        fixture_with_marker("steer-cancel-late-required", marker.clone()),
+    );
+    enable_steering(&mut controller, AgentId::Codex, true);
+    let thread = controller.create_thread(AgentId::Codex, workspace(&dir, "steer-late-required"));
+    assert!(controller.send(thread, "long task"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("working:long task")
+    });
+    assert!(controller.send(thread, "fallback after cancel"));
+    let entry = controller.thread(thread).expect("thread").queue[0].id;
+    assert!(controller.steer(thread, entry));
+    assert!(controller.stop(thread));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(thread).is_some_and(|thread| {
+            thread.status == akerflux::domain::ThreadStatus::Idle
+                && thread.queue.is_empty()
+                && thread.completed_turns.len() == 2
+                && thread.messages.iter().any(|message| {
+                    message.kind == MessageKind::User && message.text == "fallback after cancel"
+                })
+        })
+    });
+    assert_eq!(
+        outcomes(&controller, thread),
+        [TurnOutcome::Cancelled, TurnOutcome::Completed]
+    );
+    let state = controller.thread(thread).expect("thread");
+    assert_eq!(
+        state
+            .messages
+            .iter()
+            .filter(|message| message.kind == MessageKind::User
+                && message.text == "fallback after cancel")
+            .count(),
+        1
+    );
+    controller.shutdown();
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert_eq!(
+        log.lines()
+            .filter(|line| *line == "steer:fallback after cancel")
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|line| *line == "prompt:fallback after cancel")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn closed_connection_during_steer_marks_delivery_uncertain() {
+    let dir = temp_dir();
+    let marker = dir.path().join("steer-close-marker");
+    let mut controller = Controller::load(None, fixture_with_marker("steer-close", marker.clone()));
+    enable_steering(&mut controller, AgentId::Codex, true);
+    let thread = controller.create_thread(AgentId::Codex, workspace(&dir, "steer-close"));
+    assert!(controller.send(thread, "first task"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("working:first task")
+    });
+    assert!(controller.send(thread, "queued follow up"));
+    let entry = controller.thread(thread).expect("thread").queue[0].id;
+    assert!(controller.can_steer(thread, entry));
+    assert!(controller.steer(thread, entry));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(thread).is_some_and(|thread| {
+            thread.status == akerflux::domain::ThreadStatus::Idle
+                && thread.dispatch_paused
+                && thread.queue.len() == 1
+                && thread.queue[0].steer_error.is_some()
+                && thread.completed_turns.len() == 1
+        })
+    });
+    let state = controller.thread(thread).expect("thread");
+    assert_eq!(outcomes(&controller, thread), [TurnOutcome::Interrupted]);
+    assert_eq!(
+        state
+            .messages
+            .iter()
+            .filter(
+                |message| message.kind == MessageKind::User && message.text == "queued follow up"
+            )
+            .count(),
+        0
+    );
+    controller.shutdown();
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert_eq!(
+        log.lines()
+            .filter(|line| *line == "prompt:first task")
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|line| *line == "steer:queued follow up")
+            .count(),
+        1
+    );
+    assert!(!log.contains("prompt:queued follow up"), "{log}");
+}
+
+#[test]
+fn opt_in_keeps_send_now_as_an_interrupt() {
+    let dir = temp_dir();
+    let marker = dir.path().join("steer-send-now-marker");
+    let mut controller = Controller::load(None, fixture_with_marker("steer", marker.clone()));
+    enable_steering(&mut controller, AgentId::Codex, true);
+    let thread = controller.create_thread(AgentId::Codex, workspace(&dir, "steer-send-now"));
+    assert!(controller.send(thread, "first task"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        joined(controller, thread, MessageKind::Agent).contains("working:first task")
+    });
+    assert!(controller.send(thread, "send now prompt"));
+    let entry = controller.thread(thread).expect("thread").queue[0].id;
+    assert!(controller.send_now(thread, entry));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread(thread).is_some_and(|thread| {
+            thread.status == akerflux::domain::ThreadStatus::Idle
+                && thread.queue.is_empty()
+                && thread.completed_turns.len() == 2
+                && joined(controller, thread.id, MessageKind::Agent)
+                    .contains("reply:send now prompt")
+        })
+    });
+    assert_eq!(
+        outcomes(&controller, thread),
+        [TurnOutcome::Cancelled, TurnOutcome::Completed]
+    );
+    controller.shutdown();
+    let log = std::fs::read_to_string(&marker).expect("fixture marker");
+    assert!(!log.contains("steer:"), "{log}");
+    assert_eq!(
+        log.lines()
+            .filter(|line| *line == "prompt:send now prompt")
+            .count(),
+        1
+    );
+}
+
+
+fn subagent_provider(open_code: &'static str, codex: &'static str) -> LaunchProvider {
+    Arc::new(move |agent| {
+        let mode = if agent.template_key() == "codex" {
+            codex
+        } else {
+            open_code
+        };
+        Ok(Launch::new(FIXTURE).args(["--mode", mode]))
+    })
+}
+
+fn host_updates(controller: &Controller, parent: akerflux::domain::ThreadId) -> Vec<String> {
+    let thread = controller.thread(parent).expect("parent");
+    thread
+        .messages
+        .iter()
+        .map(|message| message.text.clone())
+        .chain(thread.queue.iter().map(|entry| entry.text.clone()))
+        .filter(|text| text.contains("[Akerflux] Subagent update"))
+        .collect()
+}
+
+#[test]
+fn user_option_changes_on_child_notify_parent_once_and_coalesce() {
+    let dir = temp_dir();
+    let mut controller = Controller::load(None, subagent_provider("hang", "subagent-child"));
+    let parent = controller.create_thread(AgentId::OpenCode, workspace(&dir, "child-options-parent"));
+    controller.rename(parent, "Orchestrator Akerflux");
+    let agent = controller
+        .create_connector(ConnectorTemplate::Codex, "Reviewer".into())
+        .expect("connector");
+    let child = controller
+        .create_subagent(parent, agent, "Dev B1 (Luna)", None, None)
+        .expect("child");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(child).options.len() == 5
+    });
+    assert!(controller.send(parent, "hold"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(parent) == "running"
+    });
+
+    assert!(controller.configure_from_user(
+        child,
+        "thought_level",
+        ConfigSelection::Value("high".into()),
+    ));
+    assert!(controller.configure_from_user(
+        child,
+        "model",
+        ConfigSelection::Value("claude-sonnet".into()),
+    ));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        config_current(controller, child, "model").as_deref() == Some("claude-sonnet")
+            && config_current(controller, child, "thought_level").as_deref() == Some("high")
+            && host_updates(controller, parent)
+                .first()
+                .is_some_and(|text| text.contains("model gpt-5 → claude sonnet."))
+    });
+    let updates = host_updates(&controller, parent);
+    assert_eq!(updates.len(), 1, "option notices share one host update");
+    let update = &updates[0];
+    assert!(
+        update.contains(&format!(
+            "the user changed #{} \"Dev B1 (Luna)\" options: reasoning low → high.",
+            child.get()
+        )),
+        "{update}"
+    );
+    assert!(
+        update.contains("options: model gpt-5 → claude sonnet."),
+        "{update}"
+    );
+    assert!(
+        update.contains(
+            "If this conflicts with an agreed setup, ask the user whether to apply it to all children, only to this kind of task, or only to this child. Otherwise, continue."
+        ),
+        "{update}"
+    );
+    assert_eq!(
+        update.matches("If this conflicts with an agreed setup").count(),
+        1
+    );
+
+    assert!(controller.configure(
+        child,
+        "thought_level",
+        ConfigSelection::Value("low".into()),
+    ));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        config_current(controller, child, "thought_level").as_deref() == Some("low")
+    });
+    for _ in 0..10 {
+        controller.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let updates = host_updates(&controller, parent);
+    assert_eq!(updates.len(), 1);
+    assert!(
+        !updates[0].contains("high → low"),
+        "CLI-originated option changes must not notify the parent: {}",
+        updates[0]
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn rejected_noop_and_cli_child_options_do_not_notify_parent() {
+    let dir = temp_dir();
+    let mut controller = Controller::load(None, subagent_provider("basic", "config-fail"));
+    let parent = controller.create_thread(AgentId::OpenCode, workspace(&dir, "child-options-silent"));
+    let agent = controller
+        .create_connector(ConnectorTemplate::Codex, "Reviewer".into())
+        .expect("connector");
+    let child = controller
+        .create_subagent(parent, agent, "Silent options", None, None)
+        .expect("child");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        config_current(controller, child, "model").as_deref() == Some("claude-sonnet")
+    });
+
+    assert!(controller.configure_from_user(
+        child,
+        "model",
+        ConfigSelection::Value("gpt-5".into()),
+    ));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        config_current(controller, child, "model").as_deref() == Some("claude-sonnet")
+            && joined(controller, child, MessageKind::Error).contains("Could not change Model")
+    });
+    assert!(
+        controller.configure_from_user(
+            child,
+            "model",
+            ConfigSelection::Value("claude-sonnet".into()),
+        )
+    );
+    assert!(controller.configure(
+        child,
+        "thought_level",
+        ConfigSelection::Value("high".into()),
+    ));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        config_current(controller, child, "thought_level").as_deref() == Some("high")
+    });
+    for _ in 0..15 {
+        controller.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        host_updates(&controller, parent).is_empty(),
+        "rejected, no-op and CLI option changes must not notify the parent"
+    );
+    assert_eq!(controller.thread_state(parent), "idle");
+    controller.shutdown();
+}
+
+#[test]
+fn user_started_child_completion_notice_marks_the_turn() {
+    let dir = temp_dir();
+    let mut controller = Controller::load(None, subagent_provider("hang", "subagent-child"));
+    let parent = controller.create_thread(AgentId::OpenCode, workspace(&dir, "child-user-turn"));
+    let agent = controller
+        .create_connector(ConnectorTemplate::Codex, "Reviewer".into())
+        .expect("connector");
+    let child = controller
+        .create_subagent(parent, agent, "Dev B1 (Luna)", None, None)
+        .expect("child");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(child).options.len() == 5
+    });
+    assert!(controller.send(parent, "hold"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(parent) == "running"
+    });
+
+    assert!(
+        controller
+            .send_child_from_user(child, "Direct request")
+            .expect("user child send")
+    );
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(child) == "idle"
+            && !host_updates(controller, parent).is_empty()
+    });
+    let mut updates = host_updates(&controller, parent);
+    let update = updates.remove(0);
+    assert!(
+        update.contains(&format!("- #{} \"Dev B1 (Luna)\"", child.get()))
+            && update.contains("turn completed; started by the user directly."),
+        "{update}"
+    );
+    assert!(
+        !controller.send(child, "API must stay blocked") && {
+            controller.send_checked(child, "API must stay blocked".to_owned())
+                == Err(akerflux::app::SendRejection::Rejected)
+        },
+        "non-parent child sends keep the existing gate"
+    );
+
+    assert!(
+        controller
+            .send_subagent(child, "Parent request".into())
+            .expect("parent child send")
+    );
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(child) == "idle"
+            && controller
+                .thread(child)
+                .is_some_and(|thread| thread.completed_turns.len() == 2)
+    });
+    for _ in 0..10 {
+        controller.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let updates = host_updates(&controller, parent);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(
+        updates[0].matches("started by the user directly").count(),
+        1,
+        "only the user-started turn carries the clause: {}",
+        updates[0]
+    );
+    assert!(updates[0].matches("turn completed").count() == 2);
+    controller.shutdown();
+}
+
 fn temp_dir() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("akerflux-app-")

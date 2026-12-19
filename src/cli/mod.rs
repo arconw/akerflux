@@ -4,7 +4,6 @@
 
 use crate::api::{Client, ClientError, Profile, RpcFailure, read_owner_token};
 use crate::app::Controller;
-use crate::store::Store;
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::Write;
@@ -21,7 +20,14 @@ struct Globals {
 
 enum CliError {
     Usage(String),
+    /// Missing or refused socket: the host may simply not be running.
     Unavailable(String),
+    /// The operating system denied access to the socket.
+    AccessDenied(String),
+    /// A socket connection failed for another reason.
+    ConnectionFailed(String),
+    /// The owner token could not be read after a successful connection.
+    OwnerCredential(String),
     Permission,
     Remote(RpcFailure),
 }
@@ -30,8 +36,8 @@ impl CliError {
     fn code(&self) -> i32 {
         match self {
             Self::Usage(_) => 2,
-            Self::Unavailable(_) => 3,
-            Self::Permission => 4,
+            Self::Unavailable(_) | Self::AccessDenied(_) | Self::ConnectionFailed(_) => 3,
+            Self::Permission | Self::OwnerCredential(_) => 4,
             Self::Remote(failure) if failure.code == -32602 => 2,
             Self::Remote(failure) if matches!(failure.code, -32001 | -32011 | -32012 | -32013) => 4,
             Self::Remote(_) => 5,
@@ -42,7 +48,9 @@ impl CliError {
         match self {
             Self::Usage(_) => "invalid_argument".into(),
             Self::Unavailable(_) => "host_unavailable".into(),
-            Self::Permission => "permission_denied".into(),
+            Self::AccessDenied(_) => "host_access_denied".into(),
+            Self::ConnectionFailed(_) => "host_connection_failed".into(),
+            Self::Permission | Self::OwnerCredential(_) => "permission_denied".into(),
             Self::Remote(failure) => failure
                 .machine
                 .clone()
@@ -52,9 +60,35 @@ impl CliError {
 
     fn message(&self) -> String {
         match self {
-            Self::Usage(message) | Self::Unavailable(message) => message.clone(),
+            Self::Usage(message)
+            | Self::Unavailable(message)
+            | Self::AccessDenied(message)
+            | Self::ConnectionFailed(message)
+            | Self::OwnerCredential(message) => message.clone(),
             Self::Permission => "permission denied".into(),
             Self::Remote(failure) => failure.message.clone(),
+        }
+    }
+
+    /// Failures of the socket connection attempt keep the endpoint and OS cause
+    /// from the client. Only an owner may be told how to start a host; an agent
+    /// reports the problem to the operator instead.
+    fn from_connect(error: ClientError, owner: bool) -> Self {
+        let message = error.to_string();
+        match error {
+            ClientError::Unavailable { .. } => Self::Unavailable(format!(
+                "{message} {}",
+                if owner {
+                    "Check the selected profile. If it is correct and no host is running, start one with `akerflux host start`."
+                } else {
+                    "Check the selected profile and host, then ask the operator to check them."
+                }
+            )),
+            ClientError::AccessDenied { .. } => Self::AccessDenied(format!(
+                "{message} The host may be running; report the endpoint and OS error to the operator."
+            )),
+            ClientError::ConnectionFailed { .. } => Self::ConnectionFailed(message),
+            other => Self::from_client(other),
         }
     }
 
@@ -66,7 +100,11 @@ impl CliError {
         let non_requestable_decision = failure.data.as_deref().is_some_and(|details| {
             details["decision_operation"] == true && details["requestable"] == false
         });
-        if non_requestable_decision {
+        let named_rule = failure
+            .data
+            .as_deref()
+            .is_some_and(|details| details["rule"].as_str().is_some());
+        if non_requestable_decision || named_rule {
             Self::Remote(failure)
         } else if failure.is_permission_denied() {
             Self::Permission
@@ -187,8 +225,10 @@ fn execute(globals: &Globals, rest: &[String]) -> Result<i32, CliError> {
         "plugins" => command_plugins(globals, &rest[1..]),
         "grant" => command_grant(globals, &rest[1..]),
         "terminal" => command_terminal(globals, &rest[1..]),
+        "scripts" => command_scripts(globals, &rest[1..]),
         "mcp" => command_mcp(globals, &rest[1..]),
         "skill" => command_skill(globals, &rest[1..]),
+        "skills" => command_skills(globals, &rest[1..]),
         command => Err(CliError::Usage(format!("unknown command {command}"))),
     }
 }
@@ -264,7 +304,7 @@ fn run_host(globals: &Globals) -> Result<i32, CliError> {
         )),
         other => CliError::Unavailable(other.to_string()),
     })?;
-    let store = Store::new(profile.store_path());
+    let store = profile.store();
     let mut controller = Controller::production(Some(store));
     server.apply_launch_environment(&mut controller);
     controller.set_mcp_servers(crate::mcp::acp_servers(&profile));
@@ -321,7 +361,7 @@ fn run_host(globals: &Globals) -> Result<i32, CliError> {
 fn command_threads(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     let Some(action) = args.first().map(String::as_str) else {
         return Err(CliError::Usage(
-            "threads requires list, resolve, create, select, read, edit, rename, switch, fork, delete, send, stop or compact".into(),
+            "threads requires list, resolve, create, select, read, edit, rename, switch, fork, delete, send, stop, compact, subscribe or unsubscribe".into(),
         ));
     };
     let mut rest = args[1..].to_vec();
@@ -452,6 +492,17 @@ fn command_threads(globals: &Globals, args: &[String]) -> Result<i32, CliError> 
             let id = parse_u64(&thread, "thread")?;
             let value = call(globals, "threads.stop", json!({ "thread": id }))?;
             print_value(globals, "threads.stop", &value);
+        }
+        "subscribe" | "unsubscribe" => {
+            let thread = take_positional(&mut rest, "thread")?;
+            ensure_positional(&rest, 0, "subscribe and unsubscribe take one thread ID")?;
+            let operation = format!("threads.{action}");
+            let value = call(
+                globals,
+                &operation,
+                json!({ "thread": parse_u64(&thread, "thread")? }),
+            )?;
+            print_value(globals, &operation, &value);
         }
         "compact" => {
             let thread = take_positional(&mut rest, "thread")?;
@@ -814,17 +865,39 @@ fn command_sessions(globals: &Globals, args: &[String]) -> Result<i32, CliError>
             let listing_id = take_value(&mut rest, "--listing-id")?.ok_or_else(|| {
                 CliError::Usage("sessions import requires --listing-id ID".into())
             })?;
-            let index = take_positional(&mut rest, "index")?;
-            ensure_positional(&rest, 0, "sessions import takes INDEX --listing-id ID")?;
-            let value = call(
-                globals,
-                "sessions.import",
-                json!({
-                    "index": parse_u64(&index, "index")?,
-                    "listing_id": listing_id
-                }),
-            )?;
+            let mut indexes = Vec::new();
+            while !rest.is_empty() {
+                let index = parse_u64(&take_positional(&mut rest, "index")?, "index")?;
+                if indexes.contains(&index) {
+                    return Err(CliError::Usage(format!("duplicate index {index}")));
+                }
+                indexes.push(index);
+            }
+            if indexes.is_empty() {
+                return Err(CliError::Usage("missing index".into()));
+            }
+            let (params, batch) = if indexes.len() == 1 {
+                (
+                    json!({
+                        "index": indexes[0],
+                        "listing_id": listing_id
+                    }),
+                    false,
+                )
+            } else {
+                (
+                    json!({
+                        "indexes": indexes,
+                        "listing_id": listing_id
+                    }),
+                    true,
+                )
+            };
+            let value = call(globals, "sessions.import", params)?;
             print_value(globals, "sessions.import", &value);
+            if batch && value.get("failed").and_then(Value::as_u64).unwrap_or(0) > 0 {
+                return Ok(5);
+            }
         }
         "reconnect" => {
             let thread = take_positional(&mut rest, "thread")?;
@@ -899,9 +972,11 @@ fn command_agents(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
         }
         "config" => {
             let enabled = take_value(&mut rest, "--enabled")?;
+            let steering = take_value(&mut rest, "--steer-running-turns")?;
             let command = take_value(&mut rest, "--command")?;
             let args_value = take_value(&mut rest, "--args")?;
             let env = take_value(&mut rest, "--env")?;
+            let peer_send = take_value(&mut rest, "--peer-send")?;
             let agent = take_positional(&mut rest, "agent")?;
             let mut params = json!({ "agent": agent });
             if let Some(enabled) = enabled {
@@ -913,6 +988,17 @@ fn command_agents(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
                     }
                 });
             }
+            if let Some(steering) = steering {
+                params["steering"] = json!(match steering.as_str() {
+                    "true" | "1" | "yes" => true,
+                    "false" | "0" | "no" => false,
+                    _ => {
+                        return Err(CliError::Usage(
+                            "--steer-running-turns requires true or false".into(),
+                        ));
+                    }
+                });
+            }
             if let Some(command) = command {
                 params["command"] = json!(command);
             }
@@ -921,6 +1007,14 @@ fn command_agents(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
             }
             if let Some(env) = env {
                 params["env"] = json!(env);
+            }
+            if let Some(peer_send) = peer_send {
+                if !matches!(peer_send.as_str(), "default" | "approval" | "deny") {
+                    return Err(CliError::Usage(
+                        "--peer-send requires default, approval or deny".into(),
+                    ));
+                }
+                params["peer_send"] = json!(peer_send);
             }
             let value = call(globals, "agents.config", params)?;
             print_value(globals, "agents.config", &value);
@@ -1497,9 +1591,162 @@ fn command_terminal(globals: &Globals, args: &[String]) -> Result<i32, CliError>
     Ok(0)
 }
 
+fn command_scripts(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err(CliError::Usage(
+            "scripts requires list, add, edit, remove or run".into(),
+        ));
+    };
+    let mut rest = args[1..].to_vec();
+    match action {
+        "list" => {
+            let folder = take_value(&mut rest, "--folder")?;
+            let global_only = take_switch(&mut rest, "--global");
+            ensure_positional(&rest, 0, "scripts list takes no positional arguments")?;
+            if global_only && folder.is_some() {
+                return Err(CliError::Usage(
+                    "scripts list accepts --folder or --global, not both".into(),
+                ));
+            }
+            let mut params = json!({});
+            if !global_only {
+                params["folder"] = json!(folder.unwrap_or_else(canonical_cli_folder));
+            }
+            let value = call(globals, "scripts.list", params)?;
+            print_value(globals, "scripts.list", &value);
+        }
+        "add" => {
+            let name = take_value(&mut rest, "--name")?
+                .ok_or_else(|| CliError::Usage("scripts add requires --name".into()))?;
+            let command = take_value(&mut rest, "--command")?
+                .ok_or_else(|| CliError::Usage("scripts add requires --command".into()))?;
+            let description = take_value(&mut rest, "--description")?.unwrap_or_default();
+            let scope = take_value(&mut rest, "--scope")?.unwrap_or_else(|| "global".into());
+            let folder = take_value(&mut rest, "--folder")?;
+            ensure_positional(&rest, 0, "scripts add takes flags only")?;
+            let mut params = json!({
+                "name": name,
+                "description": description,
+                "command": command,
+                "scope": scope
+            });
+            if scope == "folder" {
+                params["folder"] = json!(folder.unwrap_or_else(canonical_cli_folder));
+            } else if let Some(folder) = folder {
+                params["folder"] = json!(folder);
+            }
+            let value = call(globals, "scripts.add", params)?;
+            print_value(globals, "scripts.add", &value);
+        }
+        "edit" => {
+            let scope = take_value(&mut rest, "--scope")?;
+            let folder = take_value(&mut rest, "--folder")?;
+            let new_name = take_value(&mut rest, "--new-name")?;
+            let description = take_value(&mut rest, "--description")?;
+            let command = take_value(&mut rest, "--command")?;
+            let new_scope = take_value(&mut rest, "--new-scope")?;
+            let new_folder = take_value(&mut rest, "--new-folder")?;
+            let name = take_positional(&mut rest, "script name")?;
+            ensure_positional(&rest, 0, "scripts edit accepts one script name")?;
+            let mut params = json!({ "name": name });
+            match scope {
+                Some(scope) => {
+                    params["scope"] = json!(scope);
+                    if scope == "folder" {
+                        params["folder"] =
+                            json!(folder.unwrap_or_else(canonical_cli_folder));
+                    } else if let Some(folder) = folder {
+                        params["folder"] = json!(folder);
+                    }
+                }
+                None => {
+                    params["folder"] =
+                        json!(folder.unwrap_or_else(canonical_cli_folder));
+                }
+            }
+            if let Some(new_name) = new_name {
+                params["new_name"] = json!(new_name);
+            }
+            if let Some(description) = description {
+                params["description"] = json!(description);
+            }
+            if let Some(command) = command {
+                params["command"] = json!(command);
+            }
+            if let Some(new_scope) = new_scope {
+                params["new_scope"] = json!(new_scope);
+            }
+            if let Some(new_folder) = new_folder {
+                params["new_folder"] = json!(new_folder);
+            }
+            let value = call(globals, "scripts.edit", params)?;
+            print_value(globals, "scripts.edit", &value);
+        }
+        "remove" => {
+            let scope = take_value(&mut rest, "--scope")?;
+            let folder = take_value(&mut rest, "--folder")?;
+            let name = take_positional(&mut rest, "script name")?;
+            ensure_positional(&rest, 0, "scripts remove accepts one script name")?;
+            let mut params = json!({ "name": name });
+            match scope {
+                Some(scope) => {
+                    params["scope"] = json!(scope);
+                    if scope == "folder" {
+                        params["folder"] =
+                            json!(folder.unwrap_or_else(canonical_cli_folder));
+                    } else if let Some(folder) = folder {
+                        params["folder"] = json!(folder);
+                    }
+                }
+                None => {
+                    params["folder"] =
+                        json!(folder.unwrap_or_else(canonical_cli_folder));
+                }
+            }
+            let value = call(globals, "scripts.remove", params)?;
+            print_value(globals, "scripts.remove", &value);
+        }
+        "run" => {
+            let scope = take_value(&mut rest, "--scope")?;
+            let folder = take_value(&mut rest, "--folder")?;
+            let workspace = take_value(&mut rest, "--workspace")?;
+            let name = take_positional(&mut rest, "script name")?;
+            ensure_positional(&rest, 0, "scripts run accepts one script name")?;
+            let workspace = workspace.or_else(|| folder.clone()).unwrap_or_else(canonical_cli_folder);
+            let folder = folder.unwrap_or_else(|| workspace.clone());
+            let mut params = json!({ "name": name, "workspace": workspace });
+            match scope {
+                Some(scope) => {
+                    params["scope"] = json!(scope);
+                    if scope == "folder" {
+                        params["folder"] = json!(folder);
+                    }
+                }
+                None => {
+                    params["folder"] = json!(folder);
+                }
+            }
+            let value = call(globals, "scripts.run", params)?;
+            print_value(globals, "scripts.run", &value);
+        }
+        other => return Err(CliError::Usage(format!("unknown scripts action {other}"))),
+    }
+    Ok(0)
+}
+
+fn canonical_cli_folder() -> String {
+    let current = current_directory_path();
+    std::fs::canonicalize(&current)
+        .unwrap_or(current)
+        .display()
+        .to_string()
+}
+
 fn command_skill(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     let Some(action) = args.first().map(String::as_str) else {
-        return Err(CliError::Usage("skill requires install or show".into()));
+        return Err(CliError::Usage(
+            "skill requires install or show".into(),
+        ));
     };
     let mut rest = args[1..].to_vec();
     match action {
@@ -1515,17 +1762,34 @@ fn command_skill(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
             install_skill(globals, &project, force)
         }
         "show" => {
-            let content = match rest.as_slice() {
-                [] => SKILL,
-                [topic] if topic == "subagents" => SUBAGENT_SKILL,
-                _ => {
-                    return Err(CliError::Usage(
-                        "skill show accepts the optional topic subagents".into(),
-                    ));
-                }
+            let builtin = match rest.as_slice() {
+                [] => Some(SKILL),
+                [topic] if topic == "subagents" => Some(SUBAGENT_SKILL),
+                _ => None,
             };
+            if let Some(content) = builtin {
+                if globals.json {
+                    print_value(globals, "skill.show", &json!({ "content": content }));
+                } else {
+                    print!("{content}");
+                    let _ = std::io::stdout().flush();
+                }
+                return Ok(0);
+            }
+            if rest.len() != 1 {
+                return Err(CliError::Usage(
+                    "skill show accepts the optional topic subagents or one stored skill name"
+                        .into(),
+                ));
+            }
+            let value = call(globals, "skills.show", json!({ "name": rest[0] }))?;
+            let content = value
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if globals.json {
-                print_value(globals, "skill.show", &json!({ "content": content }));
+                println!("{}", json!({ "content": content }));
+                let _ = std::io::stdout().flush();
             } else {
                 print!("{content}");
                 let _ = std::io::stdout().flush();
@@ -1533,6 +1797,137 @@ fn command_skill(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
             Ok(0)
         }
         other => Err(CliError::Usage(format!("unknown skill action {other}"))),
+    }
+}
+
+fn command_skills(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err(CliError::Usage(
+            "skills requires list, show, add, edit, enable, disable or delete".into(),
+        ));
+    };
+    let mut rest = args[1..].to_vec();
+    match action {
+        "list" => {
+            ensure_positional(&rest, 0, "skills list takes no arguments")?;
+            let value = call(globals, "skills.list", json!({}))?;
+            print_value(globals, "skills.list", &value);
+        }
+        "show" => {
+            let name = take_positional(&mut rest, "skill name")?;
+            ensure_positional(&rest, 0, "skills show takes one skill name")?;
+            let value = call(globals, "skills.show", json!({ "name": name }))?;
+            print_value(globals, "skills.show", &value);
+        }
+        "add" => {
+            let flag_name = take_value(&mut rest, "--name")?;
+            let mut description = take_value(&mut rest, "--description")?;
+            if description.is_none() {
+                description = take_value(&mut rest, "--desc")?;
+            }
+            let mut body = take_value(&mut rest, "--body")?;
+            if body.is_none() {
+                body = take_value(&mut rest, "--markdown")?;
+            }
+            let enabled_flag = take_value(&mut rest, "--enabled")?;
+            let disabled = take_switch(&mut rest, "--disabled");
+            let name = match flag_name {
+                Some(name) => name,
+                None => take_positional(&mut rest, "skill name")?,
+            };
+            let description = match description {
+                Some(description) => description,
+                None => take_positional(&mut rest, "skill description")?,
+            };
+            let body = match body {
+                Some(body) => {
+                    ensure_positional(&rest, 0, "unexpected skills add arguments")?;
+                    body
+                }
+                None => take_text(&rest, "skill body")?,
+            };
+            let enabled = match enabled_flag {
+                Some(value) => parse_switch_value(&value, "--enabled")?,
+                None => !disabled,
+            };
+            let value = call(
+                globals,
+                "skills.add",
+                json!({ "name": name, "description": description, "body": body, "enabled": enabled }),
+            )?;
+            print_value(globals, "skills.add", &value);
+        }
+        "edit" => {
+            let flag_name = take_value(&mut rest, "--name")?;
+            let flag_new_name = take_value(&mut rest, "--new-name")?;
+            let mut description = take_value(&mut rest, "--description")?;
+            if description.is_none() {
+                description = take_value(&mut rest, "--desc")?;
+            }
+            let mut body = take_value(&mut rest, "--body")?;
+            if body.is_none() {
+                body = take_value(&mut rest, "--markdown")?;
+            }
+            let (name, new_name) = if rest.is_empty() {
+                let Some(name) = flag_name else {
+                    return Err(CliError::Usage("missing skill name".into()));
+                };
+                (name, flag_new_name)
+            } else {
+                let name = take_positional(&mut rest, "skill name")?;
+                (name, flag_new_name.or(flag_name))
+            };
+            if description.is_none() && !rest.is_empty() {
+                description = Some(take_positional(&mut rest, "skill description")?);
+            }
+            if body.is_none() && !rest.is_empty() {
+                body = Some(take_text(&rest, "skill body")?);
+            }
+            ensure_positional(&rest, 0, "unexpected skills edit arguments")?;
+            if new_name.is_none() && description.is_none() && body.is_none() {
+                return Err(CliError::Usage(
+                    "skills edit requires --name, --new-name, --description or --body"
+                        .into(),
+                ));
+            }
+            let mut params = json!({ "name": name });
+            if let Some(new_name) = new_name {
+                params["new_name"] = json!(new_name);
+            }
+            if let Some(description) = description {
+                params["description"] = json!(description);
+            }
+            if let Some(body) = body {
+                params["body"] = json!(body);
+            }
+            let value = call(globals, "skills.edit", params)?;
+            print_value(globals, "skills.edit", &value);
+        }
+        "enable" | "disable" => {
+            let name = take_positional(&mut rest, "skill name")?;
+            ensure_positional(&rest, 0, "unexpected skills arguments")?;
+            let operation = format!("skills.{action}");
+            let value = call(globals, &operation, json!({ "name": name }))?;
+            print_value(globals, &operation, &value);
+        }
+        "delete" => {
+            let name = take_positional(&mut rest, "skill name")?;
+            ensure_positional(&rest, 0, "skills delete takes one skill name")?;
+            let value = call(globals, "skills.delete", json!({ "name": name }))?;
+            print_value(globals, "skills.delete", &value);
+        }
+        other => return Err(CliError::Usage(format!("unknown skills action {other}"))),
+    }
+    Ok(0)
+}
+
+fn parse_switch_value(value: &str, flag: &str) -> Result<bool, CliError> {
+    match value {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(CliError::Usage(format!(
+            "{flag} requires true or false"
+        ))),
     }
 }
 
@@ -1606,23 +2001,26 @@ fn call(globals: &Globals, method: &str, params: Value) -> Result<Value, CliErro
 }
 
 fn open_client(globals: &Globals) -> Result<Client, CliError> {
-    let profile = resolve_profile(globals)?;
-    let mut client = Client::connect(&profile).map_err(CliError::from_client)?;
-    let grant = grant_token(globals)?;
+    // Agent callers never reach the socket or the owner token with --owner.
     let agent_context = std::env::var("AKERFLUX_CALLER").as_deref() == Ok("agent");
-    let token = if globals.owner {
-        if agent_context || grant.is_some() {
-            return Err(CliError::Permission);
-        }
-        read_owner_token(&profile).map_err(CliError::from_client)?
-    } else if let Some(token) = grant {
-        token
+    let grant_present = globals.grant.is_some() || std::env::var_os("AKERFLUX_GRANT").is_some();
+    if globals.owner && (agent_context || grant_present) {
+        return Err(CliError::Permission);
+    }
+    let profile = resolve_profile(globals)?;
+    let mut client =
+        Client::connect(&profile).map_err(|error| CliError::from_connect(error, globals.owner))?;
+    if globals.owner {
+        let token = read_owner_token(&profile)
+            .map_err(|error| CliError::OwnerCredential(error.to_string()))?;
+        client.authenticate(&token).map_err(CliError::from_rpc)?;
+    } else if let Some(token) = grant_token(globals)? {
+        client.authenticate(&token).map_err(CliError::from_rpc)?;
+    } else if agent_context || grant_present {
+        return Err(CliError::Permission);
     } else {
-        return Err(CliError::Usage(
-            "operator access requires --owner; agent calls use --grant or AKERFLUX_GRANT".into(),
-        ));
-    };
-    client.authenticate(&token).map_err(CliError::from_rpc)?;
+        client.authenticate_local().map_err(CliError::from_rpc)?;
+    }
     Ok(client)
 }
 
@@ -1656,7 +2054,15 @@ fn report(globals: &Globals, error: &CliError) {
         if let CliError::Remote(failure) = error {
             detail["rpc_code"] = json!(failure.code);
             if let Some(data) = failure.data.as_deref() {
-                for field in ["request_id", "grant_id"] {
+                for field in [
+                    "request_id",
+                    "grant_id",
+                    "reason",
+                    "retry_after_ms",
+                    "limit",
+                    "window_ms",
+                    "rule",
+                ] {
                     if let Some(value) = data.get(field) {
                         detail[field] = value.clone();
                     }
@@ -1684,7 +2090,35 @@ fn print_value(globals: &Globals, command: &str, value: &Value) {
         "agents.catalog" => print_agents_catalog(value),
         "agents.install" => print_managed_install(value),
         "plugins.list" => print_plugins(value),
+        "skills.list" => print_skills(value),
+        "skills.show" | "skill.show" => {
+            if let Some(content) = value.get("content").and_then(Value::as_str) {
+                print!("{content}");
+            }
+        }
         "preferences.get" | "preferences.set" => print_preferences(value),
+        "scripts.list" => print_scripts(value),
+        "scripts.add" | "scripts.edit" => {
+            if let Some(script) = value.get("script") {
+                println!("{}", script_line(script));
+            }
+        }
+        "scripts.remove" => {
+            if let Some(script) = value.get("script") {
+                println!("removed {}", script_line(script));
+            }
+        }
+        "scripts.run" => {
+            let name = value
+                .pointer("/script/name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let workspace = value
+                .get("workspace")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            println!("ran {name} in {workspace}");
+        }
         "terminal.policy" => print_terminal_policy(value),
         "mcp.policy" => {
             if let Some(path) = value.get("path").and_then(Value::as_str) {
@@ -1906,12 +2340,71 @@ fn print_plugins(value: &Value) {
     }
 }
 
+fn print_skills(value: &Value) {
+    let Some(skills) = value.get("skills").and_then(Value::as_array) else {
+        return;
+    };
+    for skill in skills {
+        println!(
+            "{}\t{}\t{}",
+            skill.get("name").and_then(Value::as_str).unwrap_or(""),
+            if skill
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            skill
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        );
+    }
+}
+
 fn print_preferences(value: &Value) {
     let Some(preferences) = value.get("preferences").and_then(Value::as_object) else {
         return;
     };
     for (key, value) in preferences {
         println!("{key}={}", json_scalar(value));
+    }
+}
+
+fn script_line(script: &Value) -> String {
+    let name = script.get("name").and_then(Value::as_str).unwrap_or("");
+    let description = script
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let scope = script.get("scope").and_then(Value::as_str).unwrap_or("");
+    let folder = script.get("folder").and_then(Value::as_str);
+    let label = match (scope, folder) {
+        ("folder", Some(folder)) => format!("folder {folder}"),
+        _ => scope.to_owned(),
+    };
+    if description.is_empty() {
+        if label.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name} [{label}]")
+        }
+    } else if label.is_empty() {
+        format!("{name}: {description}")
+    } else {
+        format!("{name}: {description} [{label}]")
+    }
+}
+
+fn print_scripts(value: &Value) {
+    let Some(scripts) = value.get("scripts").and_then(Value::as_array) else {
+        return;
+    };
+    for script in scripts {
+        println!("{}", script_line(script));
     }
 }
 
@@ -2054,15 +2547,17 @@ Commands:
   threads list|resolve|create|select|read
                                     Thread metadata, transcript and control operations
   threads edit|rename|switch|fork|delete|send|stop|compact
+  threads subscribe|unsubscribe THREAD_ID
+                                    Receive or stop peer completion updates
   queue list|edit|remove|send-now   Queue operations
   workspace set|diff                Workspace and diff operations
   sessions list|state|resolve|import|reconnect
                                     Adapter session import and reconnect
-  sessions import INDEX --listing-id ID
-                                    Import a row from the listing that issued its index
+  sessions import INDEX... --listing-id ID
+                                    Import one or more rows from the listing that issued them
   subagents connectors|list|create|read|send|stop|watch|wait|delete
                                     Manage this chat's Akerflux subagents
-  subagents stop THREAD_ID|--all  Stop one or all direct child turns
+  subagents stop THREAD_ID|--all  Stop one child, or all covered running subchats
   subagents wait THREAD_ID... [--timeout SECONDS]
                                     Block until listed subagents stop running
   agents list|config|check          Adapter discovery, launch config and checks
@@ -2079,8 +2574,18 @@ Commands:
   terminal policy                   Show the agent terminal command policy
   terminal set [--all] [group|action ...]
                                     Replace the agent terminal command policy
+  scripts list|add|edit|remove|run Manage and run named workspace scripts
+  scripts list [--folder DIR|--global]
+  scripts add --name NAME --command CMD [--scope global|folder] [--description TEXT]
+  scripts edit NAME [--scope S] [--folder DIR] [--new-name N] [--command CMD]
+  scripts remove NAME [--scope S] [--folder DIR]
+  scripts run NAME [--scope S] [--folder DIR] [--workspace DIR]
   skill install [PROJECT] [--force] Install the agent skill in PROJECT/.agents/skills
-  skill show [subagents]            Print a bundled agent skill
+  skill show [subagents|NAME]       Print a bundled skill or expand a stored enabled skill
+  skills list|show|add|edit|enable|disable|delete
+                                    Manage profile skills (names, descriptions, Markdown bodies)
+  skills add NAME --description TEXT --body MARKDOWN [--disabled]
+  skills edit NAME [--name NEW] [--description TEXT] [--body MARKDOWN]
   mcp serve                         Run the scoped MCP stdio bridge for this profile
   mcp policy                        Show the MCP tool/resource policy and its path
   plugins list                      List installed plugins and runtime state
@@ -2095,29 +2600,60 @@ Commands:
   plugins health <plugin>           Run a bounded live health check
 
 Examples:
-  akerflux host start --profile ~/.config/akerflux
-  akerflux --owner --json threads list
+  akerflux host start --profile ~/.akerflux
+  akerflux --json threads list
   akerflux --owner --json threads send 1 \"Summarize the repository\"
   akerflux --owner --json events watch --scope threads --last-seq 0
   akerflux --owner --json grant issue --caller my-agent --agent opencode \\
       --allow threads.list --allow threads.read
-  akerflux --owner --json terminal set threads queue workspace
-  akerflux --owner --json terminal set --all
   akerflux skill install /path/to/project
+  akerflux --owner --json skills add release-checks --description 'Verify releases' --body '# Steps'
   akerflux --owner --json plugins install /path/to/package --digest <sha256>
   akerflux --owner --json plugins enable dev.example.notes
   akerflux --owner --json mcp policy
   akerflux --owner mcp serve
-  akerflux mcp serve --profile ~/.config/akerflux
+  akerflux mcp serve --profile ~/.akerflux
   akerflux --owner --json plugins update dev.example.notes /path/to/next \\
       --accept-capabilities
 
-Agent callers use the inherited AKERFLUX_GRANT value. ACP-launched agents are
-marked as agent callers and cannot opt into owner authority. The terminal policy
-applies to agent callers on top of their individual grants.
+Agents launched by Akerflux use the inherited AKERFLUX_GRANT and their chat's
+permissions. Independent local callers can use agent operations in their profile.
+Owner operations require explicit --owner access.
 
+
+Failure codes (stderr, and error.code with --json). The socket codes describe the
+initial connection:
+  host_unavailable        Socket missing or connection refused; check the profile
+  host_access_denied      The OS denied socket access; report the endpoint and OS error
+  host_connection_failed  Other initial connection failure; report the endpoint and OS error
+  permission_denied       Local guard, credential failure or host authorization refusal (exit 4);
+                          a permission denial alone does not show whether the host was reached
+Exit 3 is host startup or transport failure: a failed initial connection or an
+interrupted event stream. Locally generated connection and stream-read failures
+carry no rpc_code. Exit 3 does not prove the host is stopped.
+Agent callers never use --owner; they report transport failures to the operator.
 
 Exit statuses:
-  0 success, 2 usage or argument error, 3 host unavailable,
+  0 success, 2 usage or argument error, 3 host startup or transport failure,
   4 permission denied, 5 operation failed
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_transport_reports_connection_failure_without_start_hint() {
+        let error = ClientError::ConnectionFailed {
+            endpoint: "unix:/profile/host.sock".into(),
+            message: "the local application API requires Unix-domain sockets".into(),
+        };
+        let mapped = CliError::from_connect(error, true);
+        assert_eq!(mapped.code(), 3);
+        assert_eq!(mapped.machine(), "host_connection_failed");
+        let message = mapped.message();
+        assert!(message.contains("unix:/profile/host.sock"), "{message}");
+        assert!(message.contains("Unix-domain sockets"), "{message}");
+        assert!(!message.contains("host start"), "{message}");
+    }
+}

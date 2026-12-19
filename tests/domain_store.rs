@@ -118,6 +118,67 @@ fn queue_edits_preserve_position_and_send_now_starts_after_resolution() {
 }
 
 #[test]
+fn steering_waits_for_confirmed_injection_and_blocks_regular_dispatch() {
+    let directory = temp_dir();
+    let mut chat = ChatState::new();
+    let thread = chat.create_thread("Steer", directory.path(), AgentId::Codex);
+    let ticket = started(chat.send(thread, "start").expect("thread"));
+    let entry = queued(chat.send(thread, "follow up").expect("thread"));
+
+    let request = chat
+        .begin_steer(thread, entry, "session-1".into())
+        .expect("steer begins");
+    assert_eq!(request.ticket, ticket);
+    assert_eq!(request.text, "follow up");
+
+    let finished = applied(chat.finish_turn(thread, ticket, TurnOutcome::Completed));
+    assert!(
+        finished.next.is_none(),
+        "an in-flight steer blocks regular prompt dispatch"
+    );
+    assert!(
+        !chat
+            .thread_mut(thread)
+            .expect("thread")
+            .clear_steer_unconsumed(entry, ticket, "wrong-session")
+    );
+
+    let message_id = {
+        let ChatState { threads, ids, .. } = &mut chat;
+        let thread_state = threads
+            .iter_mut()
+            .find(|candidate| candidate.id == thread)
+            .unwrap();
+        thread_state
+            .confirm_steer(ids, entry, ticket, "session-1")
+            .expect("confirmed injection")
+    };
+    let thread_state = chat.thread(thread).expect("thread");
+    let injected = thread_state
+        .messages
+        .iter()
+        .find(|message| message.id == message_id)
+        .expect("message");
+    assert_eq!(injected.kind, MessageKind::User);
+    assert_eq!(injected.text, "follow up");
+    assert_eq!(injected.turn, Some(ticket.turn));
+    assert!(thread_state.queue.is_empty());
+
+    let mut chat = ChatState::new();
+    let thread = chat.create_thread("Restore", directory.path(), AgentId::Codex);
+    let _ticket = started(chat.send(thread, "start").expect("thread"));
+    let entry = queued(chat.send(thread, "pending steer").expect("thread"));
+    chat.begin_steer(thread, entry, "session-2".into())
+        .expect("steer begins");
+    chat.thread_mut(thread).unwrap().restore_interrupted();
+    let thread_state = chat.thread(thread).expect("thread");
+    assert!(thread_state.queue[0].steer.is_none());
+    assert!(thread_state.queue[0].steer_error.is_some());
+    assert!(thread_state.dispatch_paused);
+    assert!(chat.validate().is_ok());
+}
+
+#[test]
 fn stop_pauses_automatic_dispatch_until_send_now() {
     let directory = temp_dir();
     let mut chat = ChatState::new();
@@ -799,6 +860,7 @@ fn ui_settings_restore_panels_theme_fonts_and_expansion() {
         },
         right_visible: false,
         right_tab: 0,
+        right_tab_version: UiSettings::CURRENT_RIGHT_TAB_VERSION,
         right_width: 377.0,
         git_manager_enabled: true,
         chat_font_size: 12.0,
@@ -819,17 +881,38 @@ fn ui_settings_restore_panels_theme_fonts_and_expansion() {
     assert_eq!(store.load().expect("load UI settings").ui, ui);
 
     let mut legacy = serde_json::to_value(&ui).expect("serialize UI settings");
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("git_manager_enabled");
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("text_spacing_percent");
+    let legacy_object = legacy.as_object_mut().unwrap();
+    legacy_object.remove("git_manager_enabled");
+    legacy_object.remove("text_spacing_percent");
+    legacy_object.remove("right_tab_version");
+    legacy_object.insert("right_tab".into(), serde_json::json!(2));
     let loaded: UiSettings = serde_json::from_value(legacy).expect("load older UI settings");
     assert!(!loaded.git_manager_enabled);
     assert_eq!(loaded.text_spacing_percent, 120);
+    assert_eq!(loaded.right_tab, 3, "the old terminal tab stays terminal");
+    assert_eq!(
+        loaded.right_tab_version,
+        UiSettings::CURRENT_RIGHT_TAB_VERSION
+    );
+
+    let mut old_git_tab = serde_json::to_value(UiSettings::default()).unwrap();
+    old_git_tab.as_object_mut().unwrap().remove("right_tab_version");
+    old_git_tab["right_tab"] = 1.into();
+    old_git_tab["git_manager_enabled"] = true.into();
+    let loaded: UiSettings = serde_json::from_value(old_git_tab).unwrap();
+    assert_eq!(loaded.right_tab, 1, "the old second tab maps to Git");
+    assert!(loaded.git_manager_enabled, "the old switch still loads");
+    assert!(!loaded.validate().is_err());
+
+    let mut new_file_diff = serde_json::to_value(UiSettings::default()).unwrap();
+    new_file_diff["right_tab"] = 2.into();
+    let loaded: UiSettings = serde_json::from_value(new_file_diff).unwrap();
+    assert_eq!(loaded.right_tab, 2, "the new File Diff tab stays at index 2");
+    let mut invalid_tab = UiSettings::default();
+    invalid_tab.right_tab = 3;
+    assert!(invalid_tab.validate().is_ok(), "terminal index is valid");
+    invalid_tab.right_tab = 4;
+    assert!(invalid_tab.validate().is_err());
 
     let mut invalid = ui;
     invalid.chat_font_size = 0.0;
