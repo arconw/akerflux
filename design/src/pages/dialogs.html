@@ -26,3 +26,82 @@
   <h2>Confirm (git action)</h2>
   <div class="specimen"><!-- @include partials/dialogs/confirm.html --></div>
 </div>
+
+<h2 id="chat-permissions">Chat permissions</h2>
+<style>
+  .permission-presets .dialog { width: min(660px, 100%); }
+  .permission-presets .dialog__head, .permission-presets .dialog__body { padding-inline: 16px; }
+  .permission-presets__toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .permission-presets__toolbar select { flex: 1 1 170px; width: auto; }
+  .permission-presets__actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  .permission-presets__files { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  .permission-presets__files .hint { margin: 0; overflow-wrap: anywhere; }
+  .permission-presets__editor { padding: 10px; background: var(--c-surface); border: 1px solid var(--c-border); border-radius: 8px; }
+  .permission-presets__editor label { display: block; margin-bottom: 5px; font-size: var(--fs-sm); }
+  .permission-presets__editor .permission-presets__actions { margin-top: 8px; }
+  .permission-presets__group summary { padding: 8px 10px; cursor: pointer; font-weight: 600; }
+  .permission-presets__group .input { width: auto; max-width: 46%; }
+</style>
+
+<section class="block permission-presets" data-permission-presets>
+  <div class="dialog">
+    <div class="dialog__head">
+      <div>
+        <h3>Permissions · App review</h3>
+        <p>OpenCode · /workspace/akerflux</p>
+      </div>
+    </div>
+    <div class="dialog__body">
+      <div class="permission-presets__toolbar">
+        <select class="input" aria-label="Permission preset" data-preset-select></select>
+        <div class="permission-presets__actions">
+          <button type="button" class="btn btn--primary" data-preset-apply>Apply</button>
+          <button type="button" class="btn" data-preset-edit>Edit</button>
+          <button type="button" class="btn btn--danger" data-preset-delete>Delete</button>
+        </div>
+      </div>
+      <div class="permission-presets__files">
+        <p class="hint" role="status" data-preset-message>Available in all chats in this profile.</p>
+        <div class="permission-presets__actions">
+          <button type="button" class="btn btn--subtle" data-preset-import>Import presets</button>
+          <button type="button" class="btn btn--subtle" data-preset-export>Export presets</button>
+          <input type="file" accept=".json,application/json" data-preset-file hidden>
+        </div>
+      </div>
+      <form class="permission-presets__editor" data-preset-editor hidden>
+        <label for="permission-preset-name">Preset name</label>
+        <input id="permission-preset-name" class="input" required maxlength="80">
+        <div class="permission-presets__actions">
+          <button type="submit" class="btn btn--primary">Save preset</button>
+          <button type="button" class="btn btn--subtle" data-preset-cancel>Cancel</button>
+        </div>
+      </form>
+
+      <details class="row-list permission-presets__group" open>
+        <summary>Chats and sessions</summary>
+        <div class="row-list__row" data-preset-rule="threads.list" data-default-status="Allowed">
+          <div class="row-list__main"><span>List chats</span><small>This chat’s workspace</small></div>
+          <span class="badge badge--ok">Allowed</span>
+        </div>
+        <div class="row-list__row" data-preset-rule="threads.read" data-default-status="Ask">
+          <div class="row-list__main"><span>Read another chat’s transcript</span><small>Approval applies to a specific chat</small></div>
+          <span class="badge badge--warn">Ask</span>
+        </div>
+      </details>
+      <details class="row-list permission-presets__group" open>
+        <summary>Workspace and diff</summary>
+        <div class="row-list__row" data-preset-rule="diff.get" data-default-status="Allowed">
+          <div class="row-list__main"><span>Read workspace diff</span><small>This chat’s workspace</small></div>
+          <span class="badge badge--ok">Allowed</span>
+        </div>
+      </details>
+      <details class="row-list permission-presets__group" open>
+        <summary>Subagents</summary>
+        <div class="row-list__row" data-preset-rule="subagents.create" data-default-status="Allowed">
+          <div class="row-list__main"><span>Start a subagent</span><small>This chat</small></div>
+          <span class="badge badge--ok">Allowed</span>
+        </div>
+      </details>
+    </div>
+  </div>
+</section>

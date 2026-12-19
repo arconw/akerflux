@@ -4,6 +4,7 @@
 //! in `mcp.json`; host authorization and approval remain authoritative.
 
 pub mod config;
+pub mod connections;
 mod server;
 
 pub use config::{CONFIG_FILE, CONFIG_VERSION, McpConfig};

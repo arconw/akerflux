@@ -3,6 +3,7 @@
     <div class="segmented segmented--block">
       <button type="button" data-tab="agent">Agent</button>
       <button type="button" data-tab="git" class="is-active" data-git-tab>Git 110</button>
+      <button type="button" data-tab="diff">File Diff</button>
       <button type="button" data-tab="terminal">Terminal</button>
     </div>
 
@@ -33,8 +34,22 @@
         <dt>Status</dt><dd><i class="dot-ok"></i>Adapter detected</dd>
       </dl>
       <p class="hint" style="margin-top:10px">ACP version and capabilities are unavailable in preview sessions.</p>
-      <div class="section-label">MCP</div>
-      <p class="hint">Server information requires an ACP session.</p>
+      <div class="row"><div class="section-label" style="flex:1">MCP</div><button class="icon-btn" type="button" aria-label="Add MCP connection to chat" onclick="document.getElementById('agent-mcp-picker').showModal()">{{icon:plus}}</button></div>
+      <div class="row-list">
+        <div class="row-list__row"><div class="row-list__main"><span>Project reference</span><small>Browse reference material</small></div><span class="hint">All agents</span></div>
+      </div>
+      <dialog class="dialog" id="agent-mcp-picker">
+        <div class="dialog__head"><h3>Add MCP connection to chat</h3></div>
+        <div class="dialog__body"><input class="input" type="search" aria-label="Search MCP connections" placeholder="Search MCP connections">
+          <div class="row-list"><div class="row-list__row"><div class="row-list__main"><span>Local index</span><small>Search the workspace index</small></div><form method="dialog"><button class="btn" type="submit">Add</button></form></div></div>
+        </div>
+      </dialog>
+      <div class="section-label">Instruction files</div>
+      <p class="hint"><code>~/dev/AGENTS.md</code><br><code>~/dev/projects/akerflux/AGENTS.md</code></p>
+      <div class="section-label">Skills</div>
+      <p class="hint">akerflux · .agents/skills/akerflux/SKILL.md</p>
+      <div class="section-label">Skills reported by the adapter</div>
+      <p class="hint">akerflux</p>
     </div>
 
     <div class="right-pane" data-pane="git">
@@ -95,10 +110,9 @@
       </div>
 
       </div>
-      <!-- Git Manager off: the second tab shows File Diff instead of Git (ui/app.slint diff-tab-label). -->
-      <div class="js-diff" hidden>
-        <!-- @include partials/app/diff-pane.html -->
-      </div>
+    </div>
+    <div class="right-pane" data-pane="diff" hidden>
+      <!-- @include partials/app/diff-pane.html -->
     </div>
 
     <div class="right-pane" data-pane="terminal">

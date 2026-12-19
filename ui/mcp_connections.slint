@@ -1,0 +1,284 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Button, Divider, Field, IconButton, Switch, TextArea } from "widgets.slint";
+
+export struct McpConnectionRow {
+    id: string,
+    name: string,
+    description: string,
+    global: bool,
+    assigned: bool,
+}
+
+export global McpConnectionsModel {
+    in-out property <bool> available;
+    in-out property <[McpConnectionRow]> rows;
+    in-out property <[McpConnectionRow]> choices;
+    in-out property <[string]> instructions;
+    in-out property <[string]> skills;
+    in-out property <[string]> reported-skills;
+    in-out property <bool> pending;
+    in-out property <bool> editor;
+    in-out property <bool> picker;
+    in-out property <string> deletion;
+    in-out property <string> error;
+    in-out property <string> name;
+    in-out property <string> short-description;
+    in-out property <string> long-description;
+    in-out property <string> config;
+    in-out property <bool> enabled-for-all;
+    callback edit(string);
+    callback save;
+    callback delete-confirmed(string);
+    callback toggle-global(string, bool);
+    callback set-assigned(string, bool);
+    callback filter(string);
+    callback apply;
+}
+
+component McpSummary inherits VerticalLayout {
+    in property <McpConnectionRow> entry;
+    spacing: 3px;
+    Text {
+        text: root.entry.name;
+        color: Theme.text;
+        font-weight: 600;
+        overflow: elide;
+    }
+    Text {
+        text: root.entry.description;
+        font-size: Theme.font-size-sm;
+        color: Theme.muted;
+        wrap: word-wrap;
+    }
+}
+
+export component McpSettingsPage inherits VerticalLayout {
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        Button {
+            text: "Add MCP connection";
+            primary: true;
+            enabled: McpConnectionsModel.available;
+            clicked => { McpConnectionsModel.edit(""); }
+        }
+    }
+    if McpConnectionsModel.error != "": Text {
+        text: McpConnectionsModel.error;
+        color: Theme.danger;
+        wrap: word-wrap;
+    }
+    if McpConnectionsModel.rows.length == 0: Text {
+        text: "No MCP connections.";
+        color: Theme.muted;
+    }
+    for entry in McpConnectionsModel.rows: HorizontalLayout {
+        spacing: 8px;
+        McpSummary { entry: entry; horizontal-stretch: 1; }
+        Text {
+            text: "Enable for all agents";
+            color: Theme.muted;
+            font-size: Theme.font-size-sm;
+            vertical-alignment: center;
+        }
+        Switch {
+            checked: entry.global;
+            accessible-role: checkbox;
+            accessible-label: "Enable for all agents";
+            accessible-checked: self.checked;
+            toggled(value) => { McpConnectionsModel.toggle-global(entry.id, value); }
+        }
+        Button { text: "Edit"; clicked => { McpConnectionsModel.edit(entry.id); } }
+        Button {
+            text: "Delete";
+            clicked => { McpConnectionsModel.deletion = entry.id; }
+        }
+    }
+    if McpConnectionsModel.deletion != "": HorizontalLayout {
+        spacing: 8px;
+        Text { text: "Delete this MCP connection?"; color: Theme.text; horizontal-stretch: 1; }
+        Button {
+            text: "Delete connection";
+            clicked => { McpConnectionsModel.delete-confirmed(McpConnectionsModel.deletion); }
+        }
+        Button { text: "Cancel"; clicked => { McpConnectionsModel.deletion = ""; } }
+    }
+}
+
+export component McpAgentSection inherits VerticalLayout {
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 6px;
+        Text { text: "MCP"; font-weight: 700; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+        IconButton {
+            icon: @image-url("icons/plus.svg");
+            accessible-role: button;
+            accessible-label: "Add MCP connection to chat";
+            enabled: McpConnectionsModel.available;
+            clicked => {
+                McpConnectionsModel.filter("");
+                McpConnectionsModel.picker = true;
+            }
+        }
+    }
+    if McpConnectionsModel.pending: HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: "Reconnect to apply MCP changes.";
+            color: Theme.muted;
+            horizontal-stretch: 1;
+            wrap: word-wrap;
+        }
+        Button { text: "Reconnect"; clicked => { McpConnectionsModel.apply(); } }
+    }
+    if McpConnectionsModel.error != "" && !McpConnectionsModel.picker: Text {
+        text: McpConnectionsModel.error;
+        color: Theme.danger;
+        wrap: word-wrap;
+    }
+    for entry in McpConnectionsModel.rows: VerticalLayout {
+        if entry.global || entry.assigned: HorizontalLayout {
+            spacing: 8px;
+            McpSummary { entry: entry; horizontal-stretch: 1; }
+            if entry.global: Text { text: "All agents"; color: Theme.muted; font-size: Theme.font-size-sm; }
+            if !entry.global: IconButton {
+                icon: @image-url("icons/close.svg");
+                accessible-role: button;
+                accessible-label: "Remove " + entry.name + " from chat";
+                clicked => { McpConnectionsModel.set-assigned(entry.id, false); }
+            }
+        }
+    }
+    if McpConnectionsModel.instructions.length > 0 || McpConnectionsModel.skills.length > 0
+        || McpConnectionsModel.reported-skills.length > 0: Divider { }
+    if McpConnectionsModel.instructions.length > 0: Text {
+        text: "Instruction files";
+        font-weight: 700;
+        color: Theme.text;
+    }
+    for path in McpConnectionsModel.instructions: Text {
+        text: path;
+        color: Theme.muted;
+        wrap: char-wrap;
+    }
+    if McpConnectionsModel.skills.length > 0: Text {
+        text: "Skills";
+        font-weight: 700;
+        color: Theme.text;
+    }
+    for skill in McpConnectionsModel.skills: Text {
+        text: skill;
+        color: Theme.muted;
+        wrap: word-wrap;
+    }
+    if McpConnectionsModel.instructions.length > 0 || McpConnectionsModel.skills.length > 0: Text {
+        text: "Files detected in this workspace and profile.";
+        font-size: Theme.font-size-sm;
+        color: Theme.faint;
+        wrap: word-wrap;
+    }
+    if McpConnectionsModel.reported-skills.length > 0: Text {
+        text: "Skills reported by the adapter";
+        font-weight: 700;
+        color: Theme.text;
+    }
+    for skill in McpConnectionsModel.reported-skills: Text {
+        text: skill;
+        color: Theme.muted;
+        wrap: word-wrap;
+    }
+}
+
+export component McpConnectionDialog inherits Rectangle {
+    background: Theme.scrim;
+    TouchArea {
+        clicked => { McpConnectionsModel.editor = false; McpConnectionsModel.picker = false; }
+    }
+    Rectangle {
+        width: min(590px, parent.width - 30px);
+        height: min(McpConnectionsModel.editor ? 485px : 405px, parent.height - 30px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Theme.panel;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        TouchArea { }
+        VerticalLayout {
+            padding: 14px;
+            spacing: 8px;
+            HorizontalLayout {
+                Text {
+                    text: McpConnectionsModel.editor ? "MCP connection" : "Add MCP connection to chat";
+                    color: Theme.text;
+                    font-weight: 700;
+                    font-size: Theme.font-size-lg;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                IconButton {
+                    icon: @image-url("icons/close.svg");
+                    accessible-role: button;
+                    accessible-label: "Close MCP connections";
+                    clicked => { McpConnectionsModel.editor = false; McpConnectionsModel.picker = false; }
+                }
+            }
+            if McpConnectionsModel.error != "": Text {
+                text: McpConnectionsModel.error;
+                color: Theme.danger;
+                wrap: word-wrap;
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding-right: 6px;
+                    spacing: 6px;
+                    alignment: start;
+                    if McpConnectionsModel.editor: VerticalLayout {
+                        spacing: 8px;
+                        Text { text: "Name"; color: Theme.muted; }
+                        Field { text <=> McpConnectionsModel.name; }
+                        Text { text: "Short description"; color: Theme.muted; }
+                        Field { text <=> McpConnectionsModel.short-description; }
+                        Text { text: "Long description"; color: Theme.muted; }
+                        TextArea { text <=> McpConnectionsModel.long-description; height: 66px; }
+                        Text { text: "Connection JSON"; color: Theme.muted; }
+                        TextArea { text <=> McpConnectionsModel.config; height: 115px; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Switch {
+                                checked: McpConnectionsModel.enabled-for-all;
+                                accessible-role: checkbox;
+                                accessible-label: "Enable for all agents";
+                                toggled(value) => { McpConnectionsModel.enabled-for-all = value; }
+                            }
+                            Text { text: "Enable for all agents"; color: Theme.text; vertical-alignment: center; }
+                        }
+                    }
+                    if McpConnectionsModel.picker: Field {
+                        placeholder: "Search MCP connections";
+                        edited(value) => { McpConnectionsModel.filter(value); }
+                    }
+                    if McpConnectionsModel.picker && McpConnectionsModel.choices.length == 0: Text {
+                        text: "No matching connections.";
+                        color: Theme.muted;
+                    }
+                    if McpConnectionsModel.picker: VerticalLayout {
+                        spacing: 8px;
+                        for entry in McpConnectionsModel.choices: HorizontalLayout {
+                            spacing: 8px;
+                            McpSummary { entry: entry; horizontal-stretch: 1; }
+                            Button { text: "Add"; clicked => { McpConnectionsModel.set-assigned(entry.id, true); } }
+                        }
+                    }
+                }
+            }
+            if McpConnectionsModel.editor: HorizontalLayout {
+                alignment: end;
+                Button { text: "Save"; primary: true; clicked => { McpConnectionsModel.save(); } }
+            }
+        }
+    }
+}

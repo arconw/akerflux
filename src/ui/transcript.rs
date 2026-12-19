@@ -193,7 +193,6 @@ pub(super) struct SegmentOptions {
     pub thinking_expanded: bool,
     pub thinking_lines: usize,
     pub tool_expanded: bool,
-    pub tool_lines: usize,
 }
 
 fn head_lines(text: &str, lines: usize) -> String {
@@ -282,11 +281,9 @@ pub(super) fn visible_segments(item: &ChatItem, options: &SegmentOptions) -> Vec
                 } else {
                     options.tool_expanded
                 };
-                segments.push(segment(if expanded {
-                    details
-                } else {
-                    head_lines(&details, options.tool_lines)
-                }));
+                if expanded {
+                    segments.push(segment(details));
+                }
             }
             segments
         }

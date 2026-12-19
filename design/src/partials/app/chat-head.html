@@ -3,7 +3,13 @@
   <span class="chat-head__path">{{icon:file}}<span>/home/arcon/dev/akerflux</span></span>
   <span class="badge badge--agent" data-agent-badge style="--c:var(--agent-claude)">Claude Code (Private)</span>
   <span class="chat-head__spacer"></span>
-  <button class="btn btn--subtle" type="button">{{icon:fork}}Fork</button>
-  <button class="btn btn--subtle" type="button">{{icon:compact}}Compact</button>
+  <button class="icon-btn" type="button" data-toggle="#chat-actions" aria-label="Chat actions" aria-expanded="false">{{icon:more}}</button>
+  <div class="menu" id="chat-actions" data-popover hidden style="right:44px;top:44px">
+    <button class="menu-item" type="button" data-close>{{icon:fork}}Fork</button>
+    <button class="menu-item" type="button" data-close>{{icon:compact}}Compact</button>
+    <button class="menu-item" type="button" data-close>{{icon:stop}}Stop</button>
+    <button class="menu-item" type="button" data-close>{{icon:stop}}Stop all</button>
+    <a class="menu-item" href="dialogs.html#chat-permissions">{{icon:settings}}Permissions</a>
+  </div>
   <button class="icon-btn is-active" type="button" data-panel-toggle aria-label="Toggle right panel" data-tip-below="Toggle right panel">{{icon:panel}}</button>
 </header>

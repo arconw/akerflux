@@ -20,6 +20,12 @@ fn default_allow() -> Vec<String> {
         "preferences.get",
         "plugins.list",
         "plugins.views",
+        "mcp.connections.list",
+        "mcp.connections.search",
+        "mcp.connections.show",
+        "mcp.connections.add",
+        "mcp.connections.edit",
+        "mcp.connections.remove",
     ]
     .into_iter()
     .map(ToOwned::to_owned)

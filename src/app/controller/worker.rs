@@ -30,6 +30,7 @@ struct Worker {
     next_permission: u64,
     mention_subagents: bool,
     mention_file_links: bool,
+    workspace_hint: Option<String>,
     events: Sender<WorkerEvent>,
 }
 
@@ -52,6 +53,7 @@ impl Worker {
             attachments,
             handoff,
             skills_hint,
+            mcp_hint,
         } = prompt;
         if self.current.is_some() {
             self.send(WorkerEventKind::PromptFinished {
@@ -71,7 +73,13 @@ impl Worker {
         }
         let slash_command = text.trim_start().starts_with('/');
         let mut blocks = self.prompt_blocks(&text, &screenshots, &attachments, handoff.as_ref());
+        if !slash_command && let Some(hint) = self.workspace_hint.take() {
+            blocks.push(ContentBlock::from(hint));
+        }
         if let Some(hint) = skills_hint && !slash_command {
+            blocks.push(ContentBlock::from(hint));
+        }
+        if let Some(hint) = mcp_hint && !slash_command {
             blocks.push(ContentBlock::from(hint));
         }
         if self.mention_file_links && !slash_command {
@@ -669,6 +677,7 @@ pub(super) fn worker_main(
         next_permission: 1,
         mention_subagents,
         mention_file_links: true,
+        workspace_hint: crate::app::workspace_context::discover(&workspace, agent).supplement,
         events,
     };
     let mut initial = initial;

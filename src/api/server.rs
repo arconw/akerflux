@@ -162,6 +162,14 @@ fn owner_action_required(operation: &str) -> ApiError {
     .with_details(json!({ "owner_only": true, "operation": operation }))
 }
 
+fn mcp_connection_error(message: String) -> ApiError {
+    if message.starts_with("The owner must") {
+        ApiError::permission_denied_by_rule("active MCP connection", "mcp.connections")
+    } else {
+        ApiError::invalid_params(message)
+    }
+}
+
 fn approval_decision_owner_only() -> ApiError {
     ApiError::new(
         crate::api::error::codes::PERMISSION_DENIED,
@@ -963,6 +971,7 @@ impl ApiServer {
                 self.parent_manual_allows(*thread, grant, spec)
                     || matches!(spec.id, "threads.list" | "sessions.list" | "sessions.state")
                     || matches!(spec.id, "system.version" | "catalog.list" | "host.status")
+                    || matches!(spec.id, "mcp.connections.list" | "mcp.connections.search" | "mcp.connections.show")
                     || subagents::parent_operation(spec)
             }
             Caller::Agent { grant, .. } => self.grants.get(grant).is_some_and(|grant| {
@@ -4312,6 +4321,66 @@ impl ApiServer {
                         }
                     })?;
                 Ok(self.terminal_policy_json())
+            }
+            "mcp.connections.list" | "mcp.connections.search" | "mcp.connections.show" => {
+                let registry = controller.mcp_connections().map_err(ApiError::store)?;
+                let descriptions = |connection: &crate::mcp::connections::Connection, detail: bool| {
+                    let mut row = json!({
+                        "id": connection.id,
+                        "name": connection.input.name,
+                        "short_description": connection.input.short_description,
+                        "enabled_for_all": connection.input.enabled_for_all,
+                    });
+                    if detail {
+                        row["long_description"] = json!(connection.input.long_description);
+                    }
+                    row
+                };
+                if spec.id == "mcp.connections.show" {
+                    let id = params.required_str("id")?;
+                    let connection = registry.get(id).ok_or_else(|| ApiError::not_found("MCP connection not found"))?;
+                    return Ok(json!({ "connection": descriptions(connection, true) }));
+                }
+                let caller_chat = match caller {
+                    Caller::Parent { thread, .. } => controller.thread(*thread),
+                    _ => None,
+                };
+                let query = if spec.id == "mcp.connections.search" {
+                    Some(params.optional_str("query")?.unwrap_or("").trim().to_lowercase())
+                } else {
+                    None
+                };
+                let connections = registry.entries.iter().filter(|connection| {
+                    if let Some(query) = query.as_deref() {
+                        [&connection.id, &connection.input.name, &connection.input.short_description]
+                            .iter().any(|text| text.to_lowercase().contains(query))
+                    } else {
+                        caller.is_owner() || connection.input.enabled_for_all
+                            || caller_chat.is_some_and(|chat| chat.mcp_connections.contains(&connection.id))
+                    }
+                }).map(|connection| descriptions(connection, false)).collect::<Vec<_>>();
+                Ok(json!({ "connections": connections }))
+            }
+            "mcp.connections.add" | "mcp.connections.edit" => {
+                let id = params.optional_str("id")?;
+                let mut value = params.get("connection").cloned().unwrap_or_default();
+                if let Some(id) = id {
+                    let registry = controller.mcp_connections().map_err(ApiError::store)?;
+                    let existing = registry.get(id).ok_or_else(|| ApiError::not_found("MCP connection not found"))?;
+                    let mut merged = json!(existing.input);
+                    merged.as_object_mut().expect("MCP input is a JSON object")
+                        .extend(value.as_object().cloned().unwrap_or_default());
+                    value = merged;
+                }
+                let input = serde_json::from_value(value)
+                    .map_err(|error| ApiError::invalid_params(error.to_string()))?;
+                let saved = controller.save_mcp_connection(id, input, caller.is_owner()).map_err(mcp_connection_error)?;
+                Ok(json!({ "connection": { "id": saved.id, "name": saved.input.name } }))
+            }
+            "mcp.connections.remove" => {
+                controller.remove_mcp_connection(params.required_str("id")?, caller.is_owner())
+                    .map_err(mcp_connection_error)?;
+                Ok(json!({ "removed": true }))
             }
             "scripts.list" => {
                 let folder = params

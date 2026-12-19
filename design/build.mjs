@@ -2,7 +2,7 @@
 // Pages: src/pages/**/*.html, first line `<!-- @title: ... -->`.
 // Sections: `<!-- @include partials/x.html -->` (paths relative to src/).
 // Styles: src/styles/main.scss. Scripts: SCRIPTS below, concatenated in order.
-import { readFile, writeFile, readdir, mkdir, rm } from 'node:fs/promises';
+import { copyFile, readFile, writeFile, readdir, mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as sass from 'sass';
@@ -13,7 +13,7 @@ const distDir = path.join(here, 'dist');
 const INCLUDE = /<!--\s*@include\s+(\S+?)\s*-->/g;
 const TITLE = /^<!--\s*@title:\s*(.+?)\s*-->\r?\n?/;
 const NAV_ORDER = ['index.html', 'colors.html', 'typography.html', 'components.html', 'app.html', 'settings.html', 'dialogs.html'];
-const SCRIPTS = ['core.js', 'app.js', 'settings.js', 'issues.js'];
+const SCRIPTS = ['core.js', 'app.js', 'settings.js', 'presets.js'];
 
 async function expand(rel, chain = []) {
   if (chain.includes(rel)) throw new Error(`include cycle: ${[...chain, rel].join(' -> ')}`);
@@ -53,9 +53,7 @@ pages.sort((a, b) => rank(a) - rank(b) || a.out.localeCompare(b.out, undefined, 
 function nav(current, base) {
   const link = (p) => `<a href="${base}${p.out}"${p.out === current ? ' class="is-active" aria-current="page"' : ''}>${p.title}</a>`;
   const top = pages.filter((p) => !p.out.includes('/')).map(link).join('');
-  const issues = pages.filter((p) => p.out.startsWith('issues/')).map(link).join('');
-  return `<div class="design-nav__group">${top}</div>` +
-    (issues ? `<div class="design-nav__group"><span class="design-nav__label">Issues</span>${issues}</div>` : '');
+  return `<div class="design-nav__group">${top}</div>`;
 }
 
 // Icons come from ui/icons so the design uses the same SVGs as the app.
@@ -92,4 +90,5 @@ const js = (await Promise.all(SCRIPTS.map((f) => readFile(path.join(srcDir, 'scr
 await mkdir(path.join(distDir, 'assets'), { recursive: true });
 await writeFile(path.join(distDir, 'assets', 'app.css'), css);
 await writeFile(path.join(distDir, 'assets', 'app.js'), js);
+await copyFile(path.join(iconDir, 'akerflux.png'), path.join(distDir, 'assets', 'akerflux.png'));
 console.log(`built ${pages.length} pages, css ${css.length} B, js ${js.length} B -> design/dist/`);

@@ -1,0 +1,22 @@
+<div class="row" style="justify-content:flex-end">
+  <button class="btn btn--primary" type="button" onclick="document.getElementById('mcp-editor').showModal()">Add MCP connection</button>
+</div>
+<div class="row-list">
+  <div class="row-list__row">
+    <div class="row-list__main"><span>Project reference</span><small>Browse reference material</small></div>
+    <div class="row"><span class="hint">Enable for all agents</span><button class="switch" type="button" role="switch" aria-checked="true" aria-label="Enable for all agents"></button></div>
+    <button class="btn" type="button" onclick="document.getElementById('mcp-editor').showModal()">Edit</button>
+    <button class="btn" type="button">Delete</button>
+  </div>
+</div>
+<dialog class="dialog" id="mcp-editor">
+  <div class="dialog__head"><h3>MCP connection</h3></div>
+  <form class="dialog__body" method="dialog">
+    <label>Name <input class="input" value="Project reference"></label>
+    <label>Short description <input class="input" value="Browse reference material"></label>
+    <label>Long description <textarea class="textarea">Find reference material by topic.</textarea></label>
+    <label>Connection JSON <textarea class="textarea">{"type":"http","url":"https://docs.example.com/mcp"}</textarea></label>
+    <label><input type="checkbox" checked> Enable for all agents</label>
+    <div class="row" style="justify-content:flex-end"><button class="btn btn--primary" type="submit">Save</button></div>
+  </form>
+</dialog>

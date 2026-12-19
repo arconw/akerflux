@@ -2,7 +2,7 @@
   <div class="usage-row"><span class="usage">583930 / 1000000 tokens</span></div>
   <div class="voice-error" data-voice-error hidden title="Click to dismiss">No speech was recognized.</div>
   <div class="composer">
-    <div class="composer__input">Ask Claude Code (Private) anything… (Enter to send, Shift+Enter for newline)</div>
+    <textarea class="composer__input" data-composer-draft aria-label="Message" placeholder="Agent is working — your message will be queued"></textarea>
     <div class="composer__bar">
       <button class="icon-btn" type="button" aria-label="Attach file" data-tip="Attach file">{{icon:paperclip}}</button>
       <span class="hint">Model</span>
@@ -34,7 +34,7 @@
       <span class="composer__spacer"></span>
       <span class="rec" data-rec hidden data-tip="Stop dictation (Esc cancels)"><span class="rec__dot"></span><span data-rec-time>0:00</span></span>
       <button class="icon-btn" type="button" data-mic aria-label="Dictate a message" data-tip="Dictate a message">{{icon:mic}}</button>
-      <button class="composer__send" type="button" aria-label="Send" data-tip="Send">{{icon:send}}</button>
+      <button class="composer__send" type="button" aria-label="Stop current chat" data-composer-action><span data-composer-stop>{{icon:stop}}</span><span data-composer-queue hidden>{{icon:queue}}</span></button>
     </div>
   </div>
 </div>

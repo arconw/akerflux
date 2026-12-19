@@ -2949,36 +2949,38 @@ svg {
 }
 
 .tool__body {
+  display: none;
   padding: 0 10px 10px;
 }
 
-.tool__code {
-  font-family: var(--font-mono);
-  font-size: var(--font-chat);
-  color: var(--c-muted);
-  white-space: pre-wrap;
-  display: -webkit-box;
-  -webkit-line-clamp: var(--tool-lines);
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+.tool.is-open .tool__body {
+  display: block;
 }
 
-.expandable.is-open .tool__code {
-  display: block;
-  -webkit-line-clamp: unset;
+.tool__code, .tool__out {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--c-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .tool__out {
-  display: none;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--c-muted);
-  white-space: pre-wrap;
   margin-top: 6px;
 }
 
-.expandable.is-open .tool__out {
-  display: block;
+.diff-file.is-nested {
+  margin-inline-start: 14px;
+}
+
+.is-showing-all [data-diff-changed] .diff-file__name,
+.is-showing-all [data-preview-folder] button {
+  color: var(--c-warning);
+}
+
+.dl.is-linked-line {
+  box-shadow: inset 3px 0 var(--c-accent);
+  background: var(--c-accent-soft);
 }
 
 .transcript-wrap {

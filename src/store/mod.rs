@@ -434,7 +434,7 @@ fn read_portable_settings(path: &Path) -> Result<Option<PortableSettings>, Store
     Ok(Some(settings))
 }
 
-fn write_json(path: &Path, value: &impl Serialize) -> Result<(), StoreError> {
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<(), StoreError> {
     let io_error = |message| StoreError::Io { path: path.into(), message };
     let directory = path.parent().ok_or_else(|| io_error("file has no parent directory".into()))?;
     fs::create_dir_all(directory).map_err(|error| io_error(error.to_string()))?;

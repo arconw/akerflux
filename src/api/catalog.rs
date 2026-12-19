@@ -1339,6 +1339,60 @@ pub fn operations() -> Vec<OperationSpec> {
             true,
         ),
         spec(
+            "mcp.connections.list",
+            "mcp",
+            "List MCP connections available to this chat.",
+            empty_params(),
+            result(json!({"connections": json!({"type": "array"})}), &["connections"]),
+            false,
+            false,
+        ),
+        spec(
+            "mcp.connections.search",
+            "mcp",
+            "Find profile MCP connections by name or short description.",
+            params(json!({"query": string()}), &[]),
+            result(json!({"connections": json!({"type": "array"})}), &["connections"]),
+            false,
+            false,
+        ),
+        spec(
+            "mcp.connections.show",
+            "mcp",
+            "Read a profile MCP connection’s detailed description by ID.",
+            params(json!({"id": string()}), &["id"]),
+            result(json!({"connection": object()}), &["connection"]),
+            false,
+            false,
+        ),
+        spec(
+            "mcp.connections.add",
+            "mcp",
+            "Register an MCP connection in the shared profile.",
+            params(json!({"connection": object()}), &["connection"]),
+            result(json!({"connection": object()}), &["connection"]),
+            false,
+            false,
+        ),
+        spec(
+            "mcp.connections.edit",
+            "mcp",
+            "Edit a shared MCP connection by ID.",
+            params(json!({"id": string(), "connection": object()}), &["id", "connection"]),
+            result(json!({"connection": object()}), &["connection"]),
+            false,
+            false,
+        ),
+        spec(
+            "mcp.connections.remove",
+            "mcp",
+            "Remove a shared MCP connection by ID.",
+            params(json!({"id": string()}), &["id"]),
+            result(json!({"removed": boolean()}), &["removed"]),
+            false,
+            false,
+        ),
+        spec(
             "scripts.list",
             "scripts",
             "List global scripts and, when given a canonical folder, scripts stored for that exact folder.",
@@ -1556,6 +1610,8 @@ pub fn binding_shapes(capability: &str) -> &'static [BindingShape] {
             &[ProfileScript, WorkspaceScript]
         }
         "scripts.run" => &[WorkspaceScript],
+        "mcp.connections.list" | "mcp.connections.search" | "mcp.connections.show"
+        | "mcp.connections.add" | "mcp.connections.edit" | "mcp.connections.remove" => &[Profile],
         "events.subscribe" | "permissions.list" => &[Thread, Profile],
         "subagents.create" => &[Thread, Agent],
         "threads.resolve" | "threads.select" | "threads.read" | "threads.rename"
@@ -1700,6 +1756,7 @@ pub fn group_label(group: &str) -> &'static str {
         "permissions" => "Approvals",
         "plugins" => "Plugins",
         "scripts" => "Scripts",
+        "mcp" => "MCP connections",
         _ => "Other",
     }
 }

@@ -998,6 +998,9 @@ impl Controller {
             }
         };
 
+        if self.mcp_connections().is_ok_and(|registry| self.mcp_changes_pending(thread_id, &registry)) {
+            self.stop_worker(ticket.segment);
+        }
         let mut prompt = WorkerPrompt {
             ticket,
             text,
@@ -1005,6 +1008,7 @@ impl Controller {
             attachments,
             handoff,
             skills_hint: self.skills.agent_hint(),
+            mcp_hint: self.mcp_description_hint(thread_id),
         };
         if let Some(worker) = self.workers.get(&ticket.segment)
             && worker.state == RuntimeState::Alive

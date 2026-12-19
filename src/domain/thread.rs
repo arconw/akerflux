@@ -333,6 +333,8 @@ pub struct Thread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relocated_from: Option<PathBuf>,
     pub agent: AgentId,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub mcp_connections: std::collections::BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
@@ -385,6 +387,7 @@ impl Thread {
             workspace: workspace.into(),
             relocated_from: None,
             agent,
+            mcp_connections: std::collections::BTreeSet::new(),
             updated_at: Some(chrono::Utc::now()),
             segments: Vec::new(),
             active_segment: None,

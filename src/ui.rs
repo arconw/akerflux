@@ -34,6 +34,7 @@ mod diff_browser;
 mod fonts;
 mod git_panel;
 mod markdown_selection;
+mod mcp_connections;
 mod message_select;
 mod plugins;
 use plugins::{PluginAction, PluginConfirm, refresh_plugins, run_pending_plugin_action};
@@ -76,6 +77,7 @@ pub struct ViewState {
     diff_key: Option<(ThreadId, u64)>,
     diff_files: Rc<VecModel<DiffFile>>,
     diff_browser: diff_browser::DiffBrowser,
+    mcp_connections: mcp_connections::View,
     git: git_panel::GitPanel,
     threads: Rc<VecModel<Thread>>,
     thread_list: thread_list::ThreadList,
@@ -157,6 +159,7 @@ impl ViewState {
             diff_key: None,
             diff_files: Rc::new(VecModel::default()),
             diff_browser: diff_browser::DiffBrowser::default(),
+            mcp_connections: mcp_connections::View::default(),
             git: git_panel::GitPanel::default(),
             threads: Rc::new(VecModel::default()),
             thread_list: thread_list::ThreadList::default(),
@@ -679,6 +682,7 @@ fn refresh_diff_view(ui: &AppWindow, controller: &Controller, view: &mut ViewSta
 }
 
 fn refresh_selected_chat(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
+    mcp_connections::sync(ui, controller, &mut view.mcp_connections);
     chat_permissions::sync_selection(ui, controller);
     approvals::sync_chat(ui, controller, &mut view.approvals);
     sync_child_confirm(ui, controller, view);
@@ -1604,6 +1608,7 @@ impl AppBridge {
         let check_timer = connectors::bind(ui, controller.clone(), agent_configs.clone(), &view);
         approvals::bind(ui, controller.clone(), view.clone(), Rc::downgrade(&api));
         chat_permissions::bind(ui, &controller, &api);
+        mcp_connections::bind(ui, &controller, &view);
 
         {
             ui.set_threads(ModelRc::from(view.borrow().threads.clone()));
@@ -2731,6 +2736,7 @@ impl AppBridge {
                         sync_configs(&ui, &cfgs, &controller_guard);
                         refresh(&ui, &controller_guard, &mut state);
                     } else {
+                        mcp_connections::sync(&ui, &controller_guard, &mut state.mcp_connections);
                         state.git.sync(&ui, &controller_guard);
                         state.sync_diff_browser(&ui);
                     }

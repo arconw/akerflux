@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>File Diff previews · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>File Diff previews</h1></header>
+    <style>
+  .preview-diff { max-width: 720px; border: 1px solid var(--c-border); border-radius: 9px; overflow: hidden; }
+  .preview-diff__toolbar { gap: 3px; padding: 6px; border-bottom: 1px solid var(--c-border); }
+  .preview-diff__toolbar [aria-pressed="true"] { background: var(--c-selected); color: var(--c-accent); }
+  .preview-diff summary { list-style: none; cursor: pointer; }
+  .preview-diff summary::-webkit-details-marker { display: none; }
+  .preview-diff summary > svg { width: 14px; height: 14px; color: var(--c-faint); }
+  .preview-diff summary > svg:first-child { width: 11px; height: 11px; }
+  .preview-diff details[open] > summary > svg:first-child { transform: rotate(90deg); }
+  .preview-diff .is-context-target { background: var(--c-selected); }
+  [data-preview-context] { position: fixed; min-width: 172px; }
+  [data-preview-context] .menu-item:focus-visible { background: var(--c-hover); }
+  .preview-diff__directory { border-bottom: 1px solid var(--c-border); }
+  .preview-diff.is-tree .preview-diff__directory > .diff-file { margin-inline-start: 16px; }
+  .preview-diff.is-tree .preview-diff__prefix { display: none; }
+  .preview-diff.is-showing-all [data-preview-folder] .diff-file__name { color: var(--c-warning); }
+  .preview-diff .dl__code { color: var(--c-text); }
+  .preview-diff .code-keyword { color: var(--ansi-5); }
+  .preview-diff .code-string { color: var(--ansi-2); }
+  .preview-diff .code-literal { color: var(--ansi-3); }
+  .preview-diff__image { margin: 0; padding: 12px; background: var(--c-bg); }
+  .preview-diff__image figcaption { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .preview-diff__canvas {
+    display: grid; place-items: center; min-height: 124px; padding: 10px; border-radius: 5px;
+    background: conic-gradient(var(--c-bg) 25%, var(--c-surface) 0 50%, var(--c-bg) 0 75%, var(--c-surface) 0) 0 0 / 16px 16px;
+  }
+  .preview-diff__canvas img { max-width: 100%; max-height: 132px; object-fit: contain; }
+</style>
+
+<section class="diff-pane preview-diff is-tree is-showing-all" data-file-preview aria-label="File Diff">
+  <div class="diff-pane-head">
+    <span class="diff-pane-head__title" data-preview-title>All files</span>
+    <span class="diff-pane-head__meta" data-preview-count aria-live="polite">4 files</span>
+    <span class="diff-pane-head__branch">main</span>
+  </div>
+  <div class="row preview-diff__toolbar">
+    <button class="btn btn--subtle" type="button" data-preview-expand="true"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>Expand all</button>
+    <button class="btn btn--subtle" type="button" data-preview-expand="false"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/></svg>Collapse all</button>
+    <button class="btn btn--subtle" type="button" data-preview-mode="tree" aria-pressed="true">Tree</button>
+    <button class="btn btn--subtle" type="button" data-preview-mode="all" aria-pressed="true">All files</button>
+    <button class="btn btn--subtle" type="button" data-preview-mode="hidden" aria-pressed="false">Show hidden files</button>
+  </div>
+
+  <details class="preview-diff__directory" data-preview-directory open hidden>
+    <summary class="diff-file__head"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><span class="diff-file__name">.github</span></summary>
+    <details class="diff-file is-open" data-preview-file data-preview-hidden>
+      <summary class="diff-file__head"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name"><span class="preview-diff__prefix">.github/</span>ci.yml</span></summary>
+      <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter">1</span><span class="dl__marker"></span><code class="dl__code"><span class="code-keyword">name</span>: <span class="code-string">Checks</span></code></div>
+    </details>
+  </details>
+
+  <details class="preview-diff__directory" data-preview-directory open>
+    <summary class="diff-file__head" data-preview-folder><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><span class="diff-file__name">src</span></summary>
+    <details class="diff-file is-open" data-preview-file data-diff-changed open>
+      <summary class="diff-file__head">
+        <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name"><span class="preview-diff__prefix">src/</span>previews.rs</span>
+        <span class="git-file__stat" style="color:var(--c-add-fg)">+1</span><span class="git-file__stat" style="color:var(--c-del-fg)">−1</span>
+      </summary>
+      <div class="dl dl--hunk"><span class="dl__gutter"></span><span class="dl__gutter"></span><span class="dl__marker"></span><code class="dl__code">@@ -12,2 +12,2 @@</code></div>
+      <div class="dl dl--del"><span class="dl__gutter">12</span><span class="dl__gutter"></span><span class="dl__marker">−</span><code class="dl__code"><span class="code-keyword">const</span> MAX_PREVIEW_BYTES: usize = <span class="code-literal">4</span> * MIB;</code></div>
+      <div class="dl dl--add"><span class="dl__gutter"></span><span class="dl__gutter">12</span><span class="dl__marker">+</span><code class="dl__code"><span class="code-keyword">const</span> MAX_PREVIEW_BYTES: usize = <span class="code-literal">8</span> * MIB;</code></div>
+      <div class="dl is-linked-line"><span class="dl__gutter">13</span><span class="dl__gutter">13</span><span class="dl__marker"></span><code class="dl__code"><span class="code-keyword">const</span> FORMAT: &amp;<span class="code-keyword">str</span> = <span class="code-string">"png"</span>;</code></div>
+    </details>
+  </details>
+
+  <details class="preview-diff__directory" data-preview-directory open>
+    <summary class="diff-file__head" data-preview-folder><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><span class="diff-file__name">ui/icons</span></summary>
+    <details class="diff-file is-open" data-preview-file data-diff-changed open>
+      <summary class="diff-file__head"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name"><span class="preview-diff__prefix">ui/icons/</span>akerflux.png</span><span class="badge badge--ok">Added</span></summary>
+      <figure class="preview-diff__image">
+        <figcaption class="hint"><span>Working tree</span><span>1024 × 1024</span></figcaption>
+        <div class="preview-diff__canvas"><img src="../assets/akerflux.png" alt="Akerflux app icon" width="132" height="132"></div>
+      </figure>
+    </details>
+  </details>
+
+  <details class="diff-file is-open" data-preview-file data-diff-changed data-preview-hidden>
+    <summary class="diff-file__head"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name">.gitignore</span></summary>
+    <div class="dl dl--add"><span class="dl__gutter"></span><span class="dl__gutter">2</span><span class="dl__marker">+</span><code class="dl__code">/.tmp</code></div>
+  </details>
+
+  <details class="diff-file is-open" data-preview-file="script">
+    <summary class="diff-file__head"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name">install.sh</span></summary>
+    <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter">1</span><span class="dl__marker"></span><code class="dl__code"><span class="code-keyword">#!/bin/sh</span></code></div>
+    <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter">2</span><span class="dl__marker"></span><code class="dl__code"><span class="code-keyword">set</span> -eu</code></div>
+  </details>
+</section>
+
+<div class="menu" data-preview-context role="menu" aria-label="File actions" hidden>
+  <button class="menu-item" type="button" role="menuitem" data-preview-action="file">Open</button>
+  <button class="menu-item" type="button" role="menuitem" data-preview-action="file">Show in File Manager</button>
+  <div class="menu-sep" role="separator" data-preview-action="script"></div>
+  <button class="menu-item" type="button" role="menuitem" data-preview-action="script">Run in Akerflux Terminal</button>
+  <button class="menu-item" type="button" role="menuitem" data-preview-action="script">Run in External Terminal</button>
+  <button class="menu-item" type="button" role="menuitem" data-preview-action="directory">Open in File Manager</button>
+  <button class="menu-item" type="button" role="menuitem" data-preview-action="directory">Open in Akerflux Terminal</button>
+  <button class="menu-item" type="button" role="menuitem" data-preview-action="directory">Open in External Terminal</button>
+</div>
+
+<script>
+  (() => {
+    const pane = document.querySelector('[data-file-preview]');
+    const modes = new Map(Array.from(pane.querySelectorAll('[data-preview-mode]'), button => [button.dataset.previewMode, button]));
+    const enabled = name => modes.get(name).getAttribute('aria-pressed') === 'true';
+    const directories = Array.from(pane.querySelectorAll('[data-preview-directory]'));
+    const files = Array.from(pane.querySelectorAll('[data-preview-file]'));
+    const sync = () => {
+      const all = enabled('all');
+      const tree = enabled('tree');
+      const hidden = enabled('hidden');
+      pane.classList.toggle('is-showing-all', all);
+      pane.classList.toggle('is-tree', tree);
+      modes.get('hidden').disabled = !all;
+      for (const file of files) {
+        file.hidden = !file.hasAttribute('data-diff-changed') && (!all || (file.hasAttribute('data-preview-hidden') && !hidden));
+      }
+      for (const directory of directories) {
+        directory.hidden = !directory.querySelector('[data-preview-file]:not([hidden])');
+        directory.querySelector('summary').hidden = !tree;
+        if (!tree) directory.open = true;
+      }
+      const count = files.filter(file => !file.hidden).length;
+      pane.querySelector('[data-preview-title]').textContent = all ? 'All files' : 'Changes';
+      pane.querySelector('[data-preview-count]').textContent = `${count} ${count === 1 ? 'file' : 'files'}`;
+    };
+    for (const [mode, button] of modes) {
+      button.addEventListener('click', () => {
+        button.setAttribute('aria-pressed', String(!enabled(mode)));
+        sync();
+      });
+    }
+    for (const button of pane.querySelectorAll('[data-preview-expand]')) {
+      button.addEventListener('click', () => {
+        const open = button.dataset.previewExpand === 'true';
+        for (const file of files) file.open = open;
+        if (enabled('tree')) for (const directory of directories) directory.open = open;
+      });
+    }
+    sync();
+
+    const menu = document.querySelector('[data-preview-context]');
+    const entries = Array.from(menu.querySelectorAll('[data-preview-action]'));
+    const contextHeader = target => target.closest('[data-preview-file] > summary, [data-preview-directory] > summary');
+    let activeHeader;
+    let activeActions = [];
+    function closeMenu(restoreFocus = false) {
+      if (!activeHeader) return;
+      menu.hidden = true;
+      activeHeader.classList.remove('is-context-target');
+      if (restoreFocus) activeHeader.focus();
+      activeHeader = undefined;
+    }
+    function showMenu(event, header, x, y) {
+      event.preventDefault();
+      closeMenu();
+      activeHeader = header;
+      activeHeader.classList.add('is-context-target');
+      const directory = header.parentElement.hasAttribute('data-preview-directory');
+      const script = header.parentElement.dataset.previewFile === 'script';
+      menu.setAttribute('aria-label', directory ? 'Folder actions' : 'File actions');
+      for (const entry of entries) {
+        const type = entry.dataset.previewAction;
+        entry.hidden = directory ? type !== 'directory' : type !== 'file' && !(script && type === 'script');
+      }
+      activeActions = Array.from(menu.querySelectorAll('button:not([hidden])'));
+      menu.hidden = false;
+      menu.style.left = `${Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 4))}px`;
+      menu.style.top = `${Math.max(4, Math.min(y, innerHeight - menu.offsetHeight - 4))}px`;
+      activeActions[0].focus();
+    }
+    pane.addEventListener('contextmenu', event => {
+      const header = contextHeader(event.target);
+      if (header) showMenu(event, header, event.clientX, event.clientY);
+    });
+    pane.addEventListener('keydown', event => {
+      const header = contextHeader(event.target);
+      if (!header || (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10'))) return;
+      const rect = header.getBoundingClientRect();
+      showMenu(event, header, rect.left + 12, rect.bottom);
+    });
+    menu.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeMenu(true);
+      } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        const index = activeActions.indexOf(document.activeElement);
+        const step = event.key === 'ArrowDown' ? 1 : -1;
+        activeActions[(index + step + activeActions.length) % activeActions.length].focus();
+      } else if (event.key === 'Tab') {
+        closeMenu(true);
+      }
+    });
+    for (const action of menu.querySelectorAll('button')) action.addEventListener('click', () => closeMenu(true));
+    document.addEventListener('pointerdown', event => {
+      if (!menu.contains(event.target)) closeMenu();
+    });
+    window.addEventListener('resize', () => closeMenu());
+  })();
+</script>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

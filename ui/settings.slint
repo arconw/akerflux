@@ -3,6 +3,7 @@ import { Theme, Settings, AgentConfig, CommandCandidate, Logic, SkillRow, Plugin
 import { Icon, IconButton, Button, Badge, Dropdown, Segmented, Stepper, Switch, Field, TextArea, Divider, Check, PathPicker, NativePicker } from "widgets.slint";
 import { AgentColors } from "sidebar.slint";
 import { ApprovalSettings } from "approvals.slint";
+import { McpSettingsPage } from "mcp_connections.slint";
 
 component Row inherits HorizontalLayout {
     in property <string> label;
@@ -118,14 +119,6 @@ component AppearancePage inherits VerticalLayout {
             options: ["Collapsed", "Expanded"];
             index: Settings.tool-expanded ? 1 : 0;
             selected(i) => { Settings.tool-expanded = i == 1; }
-        }
-    }
-    Row {
-        label: "Visible lines when collapsed";
-        Stepper {
-            y: (parent.height - self.height) / 2;
-            value <=> Settings.tool-lines;
-            maximum: 20;
         }
     }
 }
@@ -1546,7 +1539,7 @@ export component SettingsDialog inherits Rectangle {
     in property <string> voice-notice;
     in property <string> voice-error;
     in-out property <int> page: 0;
-    property <[string]> pages: ["General", "Appearance", "Agents", "Skills", "Plugins", "Voice input"];
+    property <[string]> pages: ["General", "Appearance", "Agents", "Skills", "Plugins", "Voice input", "MCP connections"];
     changed page => { page-scroll.content-y = 0px; }
     callback close;
     callback agent-edited(int, string, string);
@@ -1652,7 +1645,7 @@ export component SettingsDialog inherits Rectangle {
                                     : i == 2 ? @image-url("icons/terminal.svg")
                                     : i == 3 ? @image-url("icons/pencil.svg")
                                     : i == 4 ? @image-url("icons/panel.svg")
-                                    : @image-url("icons/mic.svg");
+                                    : i == 5 ? @image-url("icons/mic.svg") : @image-url("icons/terminal.svg");
                                 size: 14px;
                                 colorize: i == root.page ? Theme.text : Theme.muted;
                             }
@@ -1780,6 +1773,7 @@ export component SettingsDialog inherits Rectangle {
                             delete-model(id) => { root.voice-delete-model(id); }
                             save-key(id, key) => { root.voice-save-key(id, key); }
                         }
+                        if root.page == 6: McpSettingsPage { }
                     }
                 }
             }

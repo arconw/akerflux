@@ -1840,17 +1840,15 @@ fn model_copy_spans_user_agent_and_collapsed_tool_rows() {
         offset: i32::MAX,
     };
     let options = SegmentOptions {
-        tool_lines: 2,
         ..Default::default()
     };
     assert_eq!(
         copy_selection(&model, &anchor, &focus, &options),
-        "question\nAnswer\nRun command\nfirst\nsecond"
+        "question\nAnswer\nRun command"
     );
 
     let expanded = SegmentOptions {
         tool_expanded: true,
-        tool_lines: 2,
         ..Default::default()
     };
     assert_eq!(
@@ -1905,11 +1903,10 @@ fn model_copy_reads_rows_that_were_never_instantiated() {
             &anchor,
             &focus,
             &SegmentOptions {
-                tool_lines: 2,
                 ..Default::default()
             },
         ),
-        "question\nAnswer\nRun command\nfirst\nsecond"
+        "question\nAnswer\nRun command"
     );
     assert!(model.materializations() > 0, "copy reads the backing model");
 }
@@ -1934,6 +1931,7 @@ fn transcript_drag_stays_within_the_starting_message() {
     .unwrap();
     let ui = AppWindow::new().unwrap();
     let _bridge = AppBridge::attach(&ui, transcript_controller(), Rc::new(VecModel::default()));
+    ui.global::<Settings>().set_tool_expanded(true);
     ui.set_items(ModelRc::new(VecModel::from(vec![
         ChatItem {
             id: "message-1".into(),

@@ -750,25 +750,22 @@ component ToolCall inherits Rectangle {
                 scroll-selection(delta) => { root.scroll-selection(delta); }
             }
         }
-        if root.expanded || root.details != "": Divider { }
-        if root.expanded || root.details != "": details-layout := VerticalLayout {
-            property <int> hidden: max(0, round(details-text.height / max(details-text.line-height, 1px)) - Settings.tool-lines);
+        if root.expanded: Divider { }
+        if root.expanded: details-layout := VerticalLayout {
             padding-left: 12px;
             padding-right: 12px;
             padding-top: 8px * Settings.text-spacing;
-            padding-bottom: (self.hidden > 0 ? 2px : 9px) * Settings.text-spacing;
+            padding-bottom: 9px * Settings.text-spacing;
             spacing: 6px * Settings.text-spacing;
             details-preview := Rectangle {
                 visible: root.details != "";
-                height: root.details == "" ? 0px : root.expanded ? details-text.height
-                    : min(details-text.height, details-text.line-height * Settings.tool-lines);
+                height: root.details == "" ? 0px : details-text.height;
                 clip: true;
                 details-text := TranscriptText {
                     x: 0px;
                     y: 0px;
                     width: parent.width;
                     height: self.preferred-height;
-                    property <length> line-height: (self.font-metrics.ascent - self.font-metrics.descent) * self.line-height-factor;
                     wrap: char-wrap;
                     text: root.details;
                     font-family: Theme.font-mono;
@@ -792,11 +789,6 @@ component ToolCall inherits Rectangle {
                 text: "No input or output was provided.";
                 font-size: Theme.font-size-sm;
                 color: Theme.faint;
-            }
-            if details-layout.hidden > 0: ExpandToggle {
-                expanded: root.expanded;
-                hidden: details-layout.hidden;
-                toggled => { root.toggled(); }
             }
         }
     }

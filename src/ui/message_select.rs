@@ -136,7 +136,6 @@ fn segment_options(ui: &AppWindow) -> SegmentOptions {
         thinking_expanded: settings.get_thinking_expanded(),
         thinking_lines: settings.get_thinking_lines().max(0) as usize,
         tool_expanded: settings.get_tool_expanded(),
-        tool_lines: settings.get_tool_lines().max(0) as usize,
     }
 }
 

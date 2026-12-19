@@ -177,7 +177,7 @@ fn slint_callbacks_cover_persistence_queue_edit_handoff_fork_and_diff() {
     }
 
     working_badge_overlays_transcript();
-    multiline_tool_preview_respects_settings();
+    tool_details_are_hidden_until_expanded();
     subagent_chat_is_nested_with_composer();
     subagent_send_confirmation_keeps_draft_on_cancel_and_sends_on_confirm();
     subagent_stop_controls_follow_the_running_child();
@@ -229,8 +229,12 @@ fn file_diff_browser_lists_and_reveals_nested_files() {
     let dir = scratch();
     let workspace = dir.path();
     std::fs::create_dir_all(workspace.join("src/nested")).unwrap();
+    std::fs::create_dir_all(workspace.join("src/zulu")).unwrap();
     std::fs::create_dir_all(workspace.join("docs")).unwrap();
     std::fs::write(workspace.join("src/nested/main.txt"), "before\n").unwrap();
+    std::fs::write(workspace.join("src/zulu/topic.txt"), "topic\n").unwrap();
+    std::fs::write(workspace.join("src/alpha.txt"), "alpha\n").unwrap();
+    std::fs::write(workspace.join("src/Beta.txt"), "beta\n").unwrap();
     std::fs::write(workspace.join("docs/guide.txt"), "first\nsecond\n").unwrap();
     std::fs::write(workspace.join(".gitignore"), "private.tmp\n").unwrap();
     git(workspace, &["init", "-q"]);
@@ -261,15 +265,23 @@ fn file_diff_browser_lists_and_reveals_nested_files() {
             .next().expect("All files control").mock_single_click(PointerEventButton::Left);
     };
     toggle_all();
-    pump_until(&bridge, &ui, |_| panel.get_diff_browser_count() == 3);
+    pump_until(&bridge, &ui, |_| panel.get_diff_browser_count() == 6);
     assert!(panel.get_diff_browser_rows().iter().all(|row| row.path != "private.tmp"));
 
     press("Tree");
     press("Collapse all");
+    let paths_at = |level| {
+        panel.get_diff_browser_rows().iter()
+            .filter(|row| row.level == level)
+            .map(|row| row.path.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths_at(0), ["docs", "src", ".gitignore"]);
     let lookup = |path| panel.get_diff_browser_rows().iter().find(|row| row.path == path);
     assert!(lookup("src").is_some_and(|row| row.changed && !row.expanded));
     assert!(lookup("docs").is_some_and(|row| !row.changed && !row.expanded));
     press("Expand all");
+    assert_eq!(paths_at(1), ["docs/guide.txt", "src/nested", "src/zulu", "src/alpha.txt", "src/Beta.txt"]);
     assert!(lookup("src/nested/main.txt").is_some_and(|row| row.changed && row.expanded));
     let guide = ElementHandle::find_by_accessible_label(&ui, "Toggle docs/guide.txt").next()
         .expect("expanded file header");
@@ -303,7 +315,7 @@ fn file_diff_browser_lists_and_reveals_nested_files() {
     let commit = panel.get_commits().iter()
         .find(|row| row.title == "Update the source").unwrap().id;
     panel.invoke_action("commit-diff".into(), commit);
-    pump_until(&bridge, &ui, |_| panel.get_diff_history() && panel.get_diff_browser_count() == 3);
+    pump_until(&bridge, &ui, |_| panel.get_diff_history() && panel.get_diff_browser_count() == 6);
     press("Expand all");
     pump_until(&bridge, &ui, |_| lookup("docs/guide.txt")
         .is_some_and(|row| row.source && row.file.body.contains("second")));
@@ -1549,30 +1561,26 @@ fn working_badge_overlays_transcript() {
     assert!((0.0..=4.5).contains(&(usage.absolute_position().y - bottom)));
 }
 
-fn multiline_tool_preview_respects_settings() {
+fn tool_details_are_hidden_until_expanded() {
     let ui = AppWindow::new().expect("headless Slint window");
     ui.window().set_size(LogicalSize::new(1360.0, 900.0));
     let settings = ui.global::<Settings>();
     settings.set_tool_expanded(false);
-    settings.set_tool_lines(2);
     ui.set_items(ModelRc::new(VecModel::from(vec![ChatItem {
         kind: ItemKind::Tool,
         title: "Run a command".into(),
         tool_command: format!("printf first\n{}\nprintf last", "x".repeat(900)).into(),
         ..Default::default()
     }])));
-    let preview = ElementHandle::find_by_element_id(&ui, "ToolCall::details-preview")
-        .next()
-        .expect("tool command preview");
-    let details = ElementHandle::find_by_element_id(&ui, "ToolCall::details-text")
-        .next()
-        .expect("full tool command");
-    let two_lines = preview.size().height;
-    assert!(two_lines > 0.0 && details.size().height > two_lines);
-    settings.set_tool_lines(4);
-    assert!((preview.size().height - 2.0 * two_lines).abs() <= 2.0);
+    let preview = || ElementHandle::find_by_element_id(&ui, "ToolCall::details-preview").next();
+    assert!(preview().is_none());
     settings.set_tool_expanded(true);
-    assert!((preview.size().height - details.size().height).abs() <= 1.0);
+    let shown = preview().expect("expanded tool command");
+    let details = ElementHandle::find_by_element_id(&ui, "ToolCall::details-text")
+        .next().expect("full tool command");
+    assert!((shown.size().height - details.size().height).abs() <= 1.0);
+    settings.set_tool_expanded(false);
+    assert!(preview().is_none());
 }
 
 fn subagent_chat_is_nested_with_composer() {

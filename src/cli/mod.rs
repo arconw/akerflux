@@ -1296,7 +1296,7 @@ fn command_permissions(globals: &Globals, args: &[String]) -> Result<i32, CliErr
 
 fn command_mcp(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     let Some(action) = args.first().map(String::as_str) else {
-        return Err(CliError::Usage("mcp requires serve or policy".into()));
+        return Err(CliError::Usage("mcp requires serve, policy, list, search, show, add, edit or remove".into()));
     };
     match action {
         "serve" => {
@@ -1342,6 +1342,30 @@ fn command_mcp(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
                     "policy": policy
                 }),
             );
+            Ok(0)
+        }
+        "list" | "search" | "show" | "add" | "edit" | "remove" => {
+            let positional = &args[1..];
+            let required = |index, name: &str| {
+                positional.get(index).ok_or_else(|| CliError::Usage(format!("mcp {action} requires {name}")))
+            };
+            let read = |file: &str| -> Result<Value, CliError> {
+                let contents = std::fs::read_to_string(file)
+                    .map_err(|error| CliError::Usage(format!("Could not read the MCP connection file: {error}")))?;
+                serde_json::from_str(&contents).map_err(|error| CliError::Usage(error.to_string()))
+            };
+            let (params, count) = match action {
+                "list" => (json!({}), 0),
+                "search" => (json!({ "query": positional.first().map_or("", String::as_str) }), 1),
+                "show" | "remove" => (json!({ "id": required(0, "<id>")? }), 1),
+                "add" => (json!({ "connection": read(required(0, "<json-file>")?)? }), 1),
+                "edit" => (json!({ "id": required(0, "<id>")?, "connection": read(required(1, "<json-file>")?)? }), 2),
+                _ => unreachable!(),
+            };
+            ensure_positional(positional, count, "Too many MCP arguments.")?;
+            let op = format!("mcp.connections.{action}");
+            let result = call(globals, &op, params)?;
+            print_value(globals, &op, &result);
             Ok(0)
         }
         other => Err(CliError::Usage(format!("unknown mcp action {other}"))),
@@ -2587,6 +2611,12 @@ Commands:
   skills add NAME --description TEXT --body MARKDOWN [--disabled]
   skills edit NAME [--name NEW] [--description TEXT] [--body MARKDOWN]
   mcp serve                         Run the scoped MCP stdio bridge for this profile
+  mcp list                          List connections available to this chat
+  mcp search [query]                Find connections in the shared profile
+  mcp show <id>                     Read a connection's detailed description
+  mcp add <json-file>               Add a profile connection
+  mcp edit <id> <json-file>         Edit a profile connection
+  mcp remove <id>                   Delete a profile connection
   mcp policy                        Show the MCP tool/resource policy and its path
   plugins list                      List installed plugins and runtime state
   plugins inspect <source|plugin>   Validate a package or inspect an installed plugin

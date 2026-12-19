@@ -125,6 +125,12 @@ pub(super) fn setup_connection(
         return Ok(SetupOutcome::Stopped { pending });
     }
     let supports_steering = acp::wire::initialize_supports_steering(&initialized);
+    let mcp_capabilities = &initialized.agent_capabilities.mcp_capabilities;
+    mcp_servers.retain(|server| match server {
+        crate::acp::wire::McpServer::Http(_) => mcp_capabilities.http,
+        crate::acp::wire::McpServer::Sse(_) => mcp_capabilities.sse,
+        _ => true,
+    });
     let prompt_capabilities = initialized.agent_capabilities.prompt_capabilities;
     let session_capabilities = initialized.agent_capabilities.session_capabilities;
     if let Some(existing) = existing {

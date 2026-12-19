@@ -16,6 +16,13 @@ File Diff and highlights that one-based line. For paths containing spaces, use
 angle brackets around the destination, as in
 `[notes.md:7](</workspace/Project Notes/notes.md:7>)`.
 
+Use `akerflux --json mcp list` for MCP connections available to this chat.
+Use `akerflux --json mcp show ID` for a detailed description, or
+`akerflux --json mcp search QUERY` when asked to find another connection.
+Use `mcp add FILE`, `mcp edit ID FILE` and `mcp remove ID` for inactive shared
+entries when permitted. The owner manages active transport configuration and
+global activation.
+
 ## Start with discovery
 
 An operation-wide terminal grant or profile allow names commands; it does not

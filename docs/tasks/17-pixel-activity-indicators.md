@@ -48,7 +48,7 @@ Remove the rotating arc around the agent avatar (`agent-spinner` in `ThreadRow`,
   - This is a pure function of `Motion.phase` and the cell index:
     - path position `p` of a cell: right column rows bottom→top, then left column rows top→bottom;
     - cell level `max(0, 3 - ((phase + offset - p) mod n))` for both offsets `0` and `n/2`, where `n = 2 × rows`.
-  - Reference mockup: `.ctx/pixel-activity.html`, pattern "Orbit".
+  - Reference mockup: `.tmp/pixel-activity.html`, pattern "Orbit".
   - Other patterns tried and rejected: wave, scan, sparkle, synapse, Rule 30 stream, drip, equalizer.
 - Hover actions (edit/remove) must not overlap the column. Hide the column while hovered, or reserve room for it, and keep the title elision correct.
 

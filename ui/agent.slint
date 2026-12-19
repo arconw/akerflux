@@ -1,6 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { AgentConfig, ConfigOption, Theme } from "theme.slint";
 import { Divider } from "widgets.slint";
+import { McpAgentSection } from "mcp_connections.slint";
 
 component InfoRow inherits HorizontalLayout {
     in property <string> label;
@@ -131,15 +132,6 @@ export component AgentPane inherits ScrollView {
         }
 
         if root.agent != "": Divider { }
-        if root.agent != "": VerticalLayout {
-            spacing: 8px;
-            SectionTitle { text: "MCP"; }
-            Text {
-                text: "Server information requires an ACP session.";
-                font-size: Theme.font-size-md;
-                color: Theme.muted;
-                wrap: word-wrap;
-            }
-        }
+        if root.agent != "": McpAgentSection {}
     }
 }

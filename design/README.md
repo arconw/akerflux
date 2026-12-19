@@ -1,6 +1,6 @@
 # Akerflux design
 
-Static design of the Akerflux UI: colors, typography, components, app, settings, dialogs, and issue proposals. Plain HTML, CSS and JS, compiled from sections in `src/`.
+Static design of the Akerflux UI: colors, typography, components, app, settings, and dialogs. Plain HTML, CSS and JS, compiled from sections in `src/`.
 
 ## Build
 
@@ -15,15 +15,14 @@ npm run build   # writes dist/
 ## Layout
 
 - `src/pages/` — one file per page. The first line is `<!-- @title: ... -->`.
-- `src/pages/issues/` — proposals, one page per issue, named `issue-<number>-<slug>.html`. Each page shows only the part the change affects.
 - `src/partials/` — sections, included with `<!-- @include path -->`.
 - `src/styles/` — SCSS. `_tokens.scss` mirrors `ui/theme.slint`.
-- `src/scripts/` — `core.js` (settings, theme, generic controls, loaders), `app.js`, `settings.js`, `issues.js` (mocks). Concatenated in the order set in `build.mjs`.
+- `src/scripts/` — `core.js` (settings, theme, generic controls, loaders), `app.js`, `settings.js`, `presets.js` (permission presets). Concatenated in the order set in `build.mjs`.
 - `build.mjs` — the compiler. It inlines `{{icon:name}}` from `ui/icons`, expands `{{cells:n}}` for loaders, and compiles Sass.
 
 ## Rules
 
-- Current pages show the app as it is now. Proposals go to `src/pages/issues/`.
+- Current pages show the app as it is now.
 - Sizes, ranges and states come from `ui/*.slint` and the Rust controller, not only from screenshots.
 - Any interface change starts here and needs approval first (see the root `AGENTS.md`).
 
@@ -46,7 +45,7 @@ Settings and the theme are saved in `localStorage` under `akerflux.design.*`. Cl
 
 ## Walkthrough coverage
 
-Current pages were checked frame by frame against a full-resolution walkthrough of the app. Wired behaviour: Git Manager switch (tab becomes File Diff), Changes/History view, transcript selection and copy, dictation with its error banner, Add provider, plugin install validation, permission groups. Permission groups and their operation IDs come from `akerflux --json catalog`.
+The app preview includes separate Git and File Diff tabs, folder and file navigation, transcript selection, collapsed tool calls, MCP connections and permission presets. Permission groups and operation IDs come from `akerflux --json catalog`.
 
 ## Not covered from screenshots
 

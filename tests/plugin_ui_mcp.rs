@@ -6,12 +6,12 @@ use akerflux::acp::Launch;
 use akerflux::agents::AgentId;
 use akerflux::app::{Controller, LaunchProvider};
 use akerflux::store::{AgentSetting, AgentSettings, PersistedState, Store, UiSettings};
-use akerflux::ui::{AgentConfig, AppBridge, AppWindow};
+use akerflux::ui::{AgentConfig, AppBridge, AppWindow, McpConnectionsModel};
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, ReadResourceRequestParams};
 use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
 use serde_json::{Map, Value, json};
-use slint::{Model, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -27,9 +27,8 @@ const BIN: &str = env!("CARGO_BIN_EXE_akerflux");
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 fn scratch() -> tempfile::TempDir {
-    let root =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp/akerflux-acp/11-plugin-ui-mcp/tests");
-    fs::create_dir_all(&root).expect("create 11 test root");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+    fs::create_dir_all(&root).expect("create MCP integration test root");
     tempfile::Builder::new()
         .prefix("plugin-ui-")
         .tempdir_in(root)
@@ -312,6 +311,81 @@ fn slint_plugin_manager_and_live_surfaces_work_without_restart() {
             .join("plugins/packages/dev.akerflux.uifixture")
             .exists()
     );
+}
+
+#[test]
+fn profile_mcp_connections_reach_only_assigned_chats() {
+    let scratch = scratch();
+    let root = scratch.path();
+    let marker = root.join("mcp.log");
+    let launch: LaunchProvider = {
+        let marker = marker.clone();
+        Arc::new(move |_| {
+            Ok(Launch::new(ACP_FIXTURE).args([
+                "--mode".to_owned(),
+                "list-load-resume".to_owned(),
+                "--marker-file".to_owned(),
+                marker.display().to_string(),
+            ]))
+        })
+    };
+    let profile = akerflux::api::Profile::new(root.join("profile"));
+    let mut controller = Controller::load(Some(profile.store()), launch);
+    let one = controller.create_thread(AgentId::OpenCode, root);
+    let two = controller.create_thread(AgentId::OpenCode, root);
+    controller.select(one);
+    let (ui, bridge) = window(controller);
+    let model = ui.global::<McpConnectionsModel>();
+    model.invoke_edit("".into());
+    model.set_name("Project index".into());
+    model.set_short_description("Search the index".into());
+    model.set_config(r#"{"command":"cat"}"#.into());
+    model.invoke_save();
+    assert!(model.get_error().is_empty(), "{}", model.get_error());
+    model.invoke_filter("index".into());
+    assert_eq!(model.get_choices().row_count(), 1);
+    let id = model.get_choices().row_data(0).unwrap().id;
+    pump_until(&bridge, &ui, || {
+        ui.get_chat_activity().is_empty()
+            && fs::read_to_string(&marker).is_ok_and(|log| log.contains("session/new mcp:"))
+    });
+    assert!(!fs::read_to_string(&marker).unwrap().contains(id.as_str()));
+    model.invoke_set_assigned(id.clone(), true);
+    assert!(model.get_error().is_empty(), "{}", model.get_error());
+    pump_until(&bridge, &ui, || {
+        fs::read_to_string(&marker).is_ok_and(|log| log.contains(id.as_str()))
+    });
+    assert!(
+        bridge
+            .controller
+            .borrow()
+            .thread(one)
+            .unwrap()
+            .mcp_connections
+            .contains(id.as_str())
+    );
+    assert!(
+        bridge
+            .controller
+            .borrow()
+            .thread(two)
+            .unwrap()
+            .mcp_connections
+            .is_empty()
+    );
+    assert!(
+        profile
+            .store()
+            .load()
+            .unwrap()
+            .threads
+            .iter()
+            .find(|thread| thread.id == one)
+            .unwrap()
+            .mcp_connections
+            .contains(id.as_str())
+    );
+    bridge.controller.borrow_mut().shutdown();
 }
 
 #[test]
@@ -702,7 +776,7 @@ fn mcp_serve_keeps_stdout_clean_when_startup_fails() {
         "stdout belongs to the MCP transport: {}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("AKERFLUX_GRANT"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Akerflux host is not reachable"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

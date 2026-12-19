@@ -8,6 +8,7 @@
 mod connection;
 mod connectors;
 mod import;
+mod mcp_connections;
 mod import_batch;
 mod managed_agents;
 mod notices;
@@ -306,6 +307,7 @@ pub struct DiffSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SessionCommands {
     compact: Option<String>,
+    skills: Vec<String>,
 }
 
 struct CompactRun {
@@ -504,6 +506,7 @@ struct WorkerPrompt {
     attachments: Vec<Attachment>,
     handoff: Option<HandoffPrompt>,
     skills_hint: Option<String>,
+    mcp_hint: Option<String>,
 }
 
 struct WorkerSteer {
@@ -731,6 +734,8 @@ pub struct Controller {
     parent_grants: Option<crate::api::grants::ParentGrants>,
     approval_store: Option<crate::api::approvals::ApprovalStore>,
     mcp_servers: Vec<crate::acp::wire::McpServer>,
+    applied_mcp: HashMap<ThreadId, Vec<crate::acp::wire::McpServer>>,
+    mcp_revision: u64,
     workers: HashMap<SegmentId, WorkerHandle>,
     events_tx: Sender<WorkerEvent>,
     events_rx: Receiver<WorkerEvent>,
@@ -872,6 +877,8 @@ impl Controller {
             parent_grants: None,
             approval_store: None,
             mcp_servers: Vec::new(),
+            applied_mcp: HashMap::new(),
+            mcp_revision: 0,
             workers: HashMap::new(),
             events_tx,
             events_rx,
@@ -1876,7 +1883,7 @@ impl Controller {
         agent: AgentId,
         workspace: PathBuf,
         generation: u64,
-        initial: Option<WorkerPrompt>,
+        mut initial: Option<WorkerPrompt>,
         existing: Option<ExistingSession>,
     ) -> Result<(), String> {
         let thread_id = self.thread_for_segment(segment);
@@ -1925,6 +1932,10 @@ impl Controller {
         let events = self.events_tx.clone();
         let launch = self.launch.clone();
         let stop = Arc::new(AtomicBool::new(false));
+        let mcp_servers = thread_id.map_or_else(|| self.mcp_servers.clone(), |id| self.mcp_servers_for(id));
+        if let (Some(thread), Some(prompt)) = (thread_id, initial.as_mut()) {
+            prompt.mcp_hint = self.mcp_description_hint_for(thread, &mcp_servers);
+        }
         let setup = WorkerSetup {
             worker: worker_id,
             segment,
@@ -1936,7 +1947,7 @@ impl Controller {
             extra_env,
             subagent,
             mention_subagents,
-            mcp_servers: self.mcp_servers.clone(),
+            mcp_servers: mcp_servers.clone(),
             stop: Arc::clone(&stop),
         };
         let join = thread::Builder::new()
@@ -1944,6 +1955,10 @@ impl Controller {
             .spawn(move || worker_main(setup, launch, rx, events));
         match join {
             Ok(join) => {
+                if let Some(thread) = thread_id {
+                    self.applied_mcp.insert(thread, mcp_servers);
+                    self.mcp_revision = self.mcp_revision.wrapping_add(1);
+                }
                 self.workers.insert(
                     segment,
                     WorkerHandle {
@@ -2059,13 +2074,25 @@ impl Controller {
                 .then(|| name.to_owned())
         });
         let key = (thread_id, segment);
-        if compact.is_none() {
+        let mut skills = update.available_commands.iter().filter_map(|command| {
+            command.name.trim().trim_start_matches('/').strip_prefix('$')
+                .filter(|name| !name.is_empty()).map(str::to_owned)
+        }).collect::<Vec<_>>();
+        skills.sort();
+        skills.dedup();
+        if compact.is_none() && skills.is_empty() {
             return self.commands.remove(&key).is_some();
         }
-        let commands = SessionCommands { compact };
+        let commands = SessionCommands { compact, skills };
         let changed = self.commands.get(&key) != Some(&commands);
         self.commands.insert(key, commands);
         changed
+    }
+
+    pub(crate) fn advertised_skills(&self, thread: ThreadId) -> &[String] {
+        self.thread(thread).and_then(|thread| thread.active_segment)
+            .and_then(|segment| self.commands.get(&(thread, segment)))
+            .map_or(&[], |commands| commands.skills.as_slice())
     }
 
     fn apply_compaction_update(

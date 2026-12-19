@@ -256,7 +256,18 @@ impl DiffBrowser {
 
         let mut seen_dirs = HashSet::new();
         let mut rows = Vec::new();
-        'files: for (path, (changed, diff)) in &files {
+        let mut ordered: Vec<_> = files.iter().collect();
+        if self.tree {
+            ordered.sort_by_cached_key(|(path, _)| {
+                let mut parts = path.split('/').peekable();
+                let mut key = Vec::new();
+                while let Some(part) = parts.next() {
+                    key.push((parts.peek().is_none(), part.to_lowercase(), part.to_owned()));
+                }
+                key
+            });
+        }
+        'files: for (path, (changed, diff)) in ordered {
             let mut level = 0;
             if self.tree {
                 for ancestor in ancestors(path) {

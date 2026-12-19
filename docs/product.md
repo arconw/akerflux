@@ -126,6 +126,32 @@ content and `akerflux skill show subagents` prints the subagent workflow offline
 Profile skills are managed with `akerflux skills list|show|add|edit|enable|disable|delete`
 or in Settings → Skills.
 
+## MCP connections and workspace context
+
+Settings → MCP connections stores shared entries in `config/mcp-connections.json`.
+Use names and short descriptions for discovery. The Agent pane's MCP picker adds
+an entry to one chat. Connections enabled for all agents apply across the profile.
+Changes apply on reconnect or before the next turn. Active turns continue with
+their existing connections.
+
+Connection settings accept JSON for stdio (`command`, `args`, `env`) or
+HTTP/SSE (`type`, `url`, `headers`) when the adapter supports the transport.
+Keep credentials in the user's protected profile. Agent discovery returns
+descriptions and identifiers. An owner chooses
+which connections to activate and can inspect the complete configuration in Settings.
+
+`akerflux mcp list` shows available connections. Use `mcp search` to look up
+other entries and `mcp show` for the detailed description. Agents can add or
+edit inactive entries through `mcp add`, `mcp edit` and `mcp remove`, subject
+to chat permissions.
+
+The Agent pane lists instruction files and skills found for the workspace.
+ACP session setup supplies the workspace directory. Akerflux adds context for
+ancestor instructions outside Codex's project root and for compatible file names
+or skill layouts the adapter does not read. A symlink to the same instruction file
+appears once. Standard ACP session responses do not confirm which files the model
+loaded. Skills that Codex advertises as session commands are shown separately.
+
 Live smoke tests are opt-in and must select one flow, because each test asserts
 that its own agent is enabled. For example:
 

@@ -1,6 +1,7 @@
 //! The application controller: chat state, ACP segment workers and persistence.
 
 mod controller;
+pub(crate) mod workspace_context;
 pub mod handoff;
 mod opencode_sessions;
 

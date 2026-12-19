@@ -5,14 +5,22 @@
   const AK = window.AK;
   if (!AK) return;
 
-  const gitOn = () => AK.store.get('git-manager', true);
+  function setDiffExpanded(file, open) {
+    file.classList.toggle('is-open', open);
+    file.querySelector('[data-expand]').setAttribute('aria-expanded', String(open));
+  }
 
-  // Git Manager on: Git tab with the Git pane. Off: the tab reads File Diff and shows the diff pane.
-  function syncRight(app) {
-    const off = !gitOn();
-    app.querySelectorAll('[data-git-tab]').forEach((t) => { t.textContent = off ? 'File Diff' : 'Git 110'; });
-    app.querySelectorAll('.js-git').forEach((el) => { el.hidden = off; });
-    app.querySelectorAll('.js-diff').forEach((el) => { el.hidden = !off; });
+  function syncDiffTree(pane) {
+    const tree = pane.querySelector('[data-diff-tree]').checked;
+    const all = pane.querySelector('[data-diff-all]').checked;
+    const folder = pane.querySelector('[data-preview-folder]');
+    const expanded = folder.querySelector('button').getAttribute('aria-expanded') === 'true';
+    const nested = pane.querySelector('[data-preview-nested]');
+    folder.hidden = !tree;
+    nested.hidden = tree && !expanded;
+    nested.classList.toggle('is-nested', tree);
+    pane.querySelector('[data-diff-unchanged]').hidden = !all;
+    pane.classList.toggle('is-showing-all', all);
   }
 
   function selectThread(row) {
@@ -123,12 +131,51 @@
       app.classList.toggle('is-right-hidden');
       toggle.classList.toggle('is-active', !app.classList.contains('is-right-hidden'));
     }
+    const expand = e.target.closest('[data-diff-expand]');
+    if (expand) {
+      const open = expand.dataset.diffExpand === 'true';
+      const pane = expand.closest('.diff-pane');
+      pane.querySelector('[data-toggle-folder]').setAttribute('aria-expanded', String(open));
+      pane.querySelectorAll('.diff-file').forEach((file) => setDiffExpanded(file, open));
+      syncDiffTree(pane);
+    }
+    const folder = e.target.closest('[data-toggle-folder]');
+    if (folder) {
+      folder.setAttribute('aria-expanded', String(folder.getAttribute('aria-expanded') !== 'true'));
+      syncDiffTree(folder.closest('.diff-pane'));
+    }
+    const link = e.target.closest('[data-preview-file-link]');
+    if (link) {
+      e.preventDefault();
+      const app = link.closest('.app');
+      app.classList.remove('is-right-hidden');
+      app.querySelector('[data-tab="diff"]').click();
+      const target = document.querySelector(link.hash);
+      const pane = target.closest('.diff-pane');
+      pane.querySelector('[data-toggle-folder]').setAttribute('aria-expanded', 'true');
+      syncDiffTree(pane);
+      setDiffExpanded(target.closest('.diff-file'), true);
+      target.classList.add('is-linked-line');
+      target.scrollIntoView?.({ block: 'center' });
+    }
     const view = e.target.closest('[data-view-tabs] [data-view]');
     if (view) setView(view.closest('[data-view-tabs]').parentElement, view.dataset.view);
   });
 
+  document.addEventListener('change', (event) => {
+    if (event.target.matches('[data-diff-tree], [data-diff-all]')) syncDiffTree(event.target.closest('.diff-pane'));
+  });
+
+  document.addEventListener('input', (event) => {
+    if (!event.target.matches('[data-composer-draft]')) return;
+    const action = event.target.closest('.composer').querySelector('[data-composer-action]');
+    const hasDraft = event.target.value.length > 0;
+    action.querySelector('[data-composer-stop]').hidden = hasDraft;
+    action.querySelector('[data-composer-queue]').hidden = !hasDraft;
+    action.setAttribute('aria-label', hasDraft ? 'Queue message' : 'Stop current chat');
+  });
+
   document.addEventListener('DOMContentLoaded', () => {
-    document.querySelectorAll('.app').forEach(syncRight);
     document.querySelectorAll('[data-view-tabs]').forEach((tabs) => setView(tabs.parentElement, 'changes'));
     document.querySelectorAll('[data-transcript]').forEach(initTranscript);
     document.querySelectorAll('.composer-area').forEach(initDictation);
