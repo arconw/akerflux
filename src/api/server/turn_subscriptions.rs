@@ -146,7 +146,7 @@ impl ApiServer {
         controller: &Controller,
     ) -> bool {
         const CAPABILITY: &str = "threads.subscribe";
-        if self.authorize(caller, CAPABILITY).is_err() {
+        if self.authorize(caller, CAPABILITY, controller).is_err() {
             return false;
         }
         self.approval_attempt(

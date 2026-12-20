@@ -335,6 +335,8 @@ pub struct Thread {
     pub agent: AgentId,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub mcp_connections: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "crate::store::ScopedSettings::is_empty")]
+    pub(crate) scoped_settings: crate::store::ScopedSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
@@ -388,6 +390,7 @@ impl Thread {
             relocated_from: None,
             agent,
             mcp_connections: std::collections::BTreeSet::new(),
+            scoped_settings: crate::store::ScopedSettings::default(),
             updated_at: Some(chrono::Utc::now()),
             segments: Vec::new(),
             active_segment: None,
@@ -836,35 +839,71 @@ impl Thread {
                     .position(|message| message.turn == Some(active.id))
             })
             .unwrap_or(self.messages.len());
-        let reconstructed = {
+        let insertions = {
             let existing = &self.messages[..insert_at];
+            // A replay can contain old chunks without a matching local row.
+            // Look up candidates by content so each miss does not scan the rest of the chat.
+            let mut text_rows = HashMap::<MessageKind, HashMap<std::borrow::Cow<'_, str>, Vec<usize>>>::new();
+            let mut tool_rows = HashMap::<&str, Vec<usize>>::new();
+            for (index, message) in existing.iter().enumerate() {
+                if message.kind == MessageKind::Tool
+                    && let Some(id) = message.stream_id.as_deref()
+                {
+                    tool_rows.entry(id).or_default().push(index);
+                }
+                let rows = text_rows.entry(message.kind).or_default();
+                rows.entry(message.text.as_str().into()).or_default().push(index);
+                if !message.attachments.is_empty() {
+                    let expanded = expanded_text(&message.text, &message.attachments, false);
+                    if expanded != message.text {
+                        rows.entry(expanded.into()).or_default().push(index);
+                    }
+                }
+            }
             let mut cursor = 0;
-            let mut rebuilt = Vec::with_capacity(existing.len() + merged.len());
+            let mut insertions = Vec::new();
             let mut pending = Vec::new();
             for entry in merged {
-                let matched = existing[cursor..]
-                    .iter()
-                    .enumerate()
-                    .find(|(_, message)| history_matches(message, &entry))
-                    .map(|(offset, _)| cursor + offset);
+                let candidates = match &entry {
+                    HistoryEntry::Text { kind, text, .. } => {
+                        text_rows.get(kind).and_then(|rows| rows.get(text.as_str()))
+                    }
+                    HistoryEntry::Tool { stream_id, .. } => tool_rows.get(stream_id.as_str()),
+                };
+                let matched = candidates.and_then(|rows| {
+                    rows[rows.partition_point(|index| *index < cursor)..]
+                        .iter().copied()
+                        .find(|index| history_matches(&existing[*index], &entry))
+                });
                 match matched {
                     Some(index) => {
-                        rebuilt.extend_from_slice(&existing[cursor..index]);
-                        rebuilt.extend(pending.drain(..).map(|entry| history_message(ids, entry)));
-                        rebuilt.push(existing[index].clone());
+                        if !pending.is_empty() {
+                            insertions.push((index, pending.drain(..).map(|entry| history_message(ids, entry)).collect::<Vec<_>>()));
+                        }
                         cursor = index + 1;
                     }
                     None => pending.push(entry),
                 }
             }
-            rebuilt.extend_from_slice(&existing[cursor..]);
-            rebuilt.extend(pending.drain(..).map(|entry| history_message(ids, entry)));
-            rebuilt
+            if !pending.is_empty() {
+                insertions.push((insert_at, pending.into_iter().map(|entry| history_message(ids, entry)).collect()));
+            }
+            insertions
         };
-        if reconstructed.len() == insert_at {
+        if insertions.is_empty() {
             return false;
         }
-        self.messages.splice(..insert_at, reconstructed);
+        let extra = insertions.iter().map(|(_, rows)| rows.len()).sum::<usize>();
+        let mut rebuilt = Vec::with_capacity(self.messages.len() + extra);
+        let mut existing = std::mem::take(&mut self.messages).into_iter();
+        let mut cursor = 0;
+        for (index, rows) in insertions {
+            rebuilt.extend(existing.by_ref().take(index - cursor));
+            rebuilt.extend(rows);
+            cursor = index;
+        }
+        rebuilt.extend(existing);
+        self.messages = rebuilt;
         true
     }
 

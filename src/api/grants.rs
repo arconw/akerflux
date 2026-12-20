@@ -399,13 +399,8 @@ impl GrantStore {
             .map(|action| (action.clone(), PermissionRule::Ask))
             .chain(self.policy.chat_blocks.get(&thread.get()).into_iter().flatten()
                 .map(|action| (action.clone(), PermissionRule::Block)))
+            .filter(|(action, _)| !super::catalog::is_retired_operation(action))
             .collect()
-    }
-
-    pub(crate) fn set_chat_rule(&mut self, thread: ThreadId, action: &str, rule: PermissionRule) -> Result<(), String> {
-        let mut rules = self.chat_rules(thread);
-        rules.insert(action.into(), rule);
-        self.replace_chat_rules(thread, &rules)
     }
 
     pub(crate) fn replace_chat_rules(&mut self, thread: ThreadId, rules: &PermissionRules) -> Result<(), String> {
@@ -418,7 +413,7 @@ impl GrantStore {
             let map = match rule {
                 PermissionRule::Ask => &mut self.policy.chat_asks,
                 PermissionRule::Block => &mut self.policy.chat_blocks,
-                PermissionRule::Default => continue,
+                PermissionRule::Default | PermissionRule::Allow => continue,
             };
             map.entry(id).or_default().insert(action.clone());
         }

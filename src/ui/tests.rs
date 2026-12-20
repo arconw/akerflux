@@ -1127,30 +1127,35 @@ fn diff_references_follow_the_displayed_snapshot() {
             old_no: "".into(),
             new_no: "".into(),
             text: "@@ -10,3 +10,4 @@".into(),
+            ..Default::default()
         },
         DiffLine {
             kind: 0,
             old_no: "10".into(),
             new_no: "10".into(),
             text: "context".into(),
+            ..Default::default()
         },
         DiffLine {
             kind: 2,
             old_no: "11".into(),
             new_no: "".into(),
             text: "removed".into(),
+            ..Default::default()
         },
         DiffLine {
             kind: 1,
             old_no: "".into(),
             new_no: "11".into(),
             text: "added".into(),
+            ..Default::default()
         },
         DiffLine {
             kind: 1,
             old_no: "".into(),
             new_no: "12".into(),
             text: "added too".into(),
+            ..Default::default()
         },
     ];
     let body = lines
@@ -1165,6 +1170,7 @@ fn diff_references_follow_the_displayed_snapshot() {
         body: body.clone().into(),
         lines: ModelRc::new(VecModel::from(lines)),
         collapsed: false,
+        ..Default::default()
     };
     assert_eq!(
         diff_reference(Some(&file), 0, 0),
@@ -1757,7 +1763,7 @@ fn programmatic_text_input_selection_renders_without_focus() {
     ui.set_items(ModelRc::new(VecModel::from(vec![ChatItem {
         id: "message-1".into(),
         kind: ItemKind::Thinking,
-        text: "select me".into(),
+        text: "\n\nselect me\nThe full reasoning is below.".into(),
         title: "Thinking".into(),
         ..Default::default()
     }])));
@@ -1776,7 +1782,7 @@ fn programmatic_text_input_selection_renders_without_focus() {
     let mut found = None;
     root.visit_descendants::<()>(|item| {
         if let Some(text) = item.downcast::<TextInput>()
-            && text.as_pin_ref().text() == "select me"
+            && text.as_pin_ref().text() == "select me …"
         {
             found = Some(text);
             return ControlFlow::Break(());
@@ -2822,6 +2828,10 @@ fn scroll_to_bottom_button_follows_the_transcript_tail() {
         "the button hides while the transcript follows the tail"
     );
 
+    let permissions = ui.global::<crate::ui::ChatPermissionsModel>();
+    permissions.set_open(true);
+    assert!(!ui.invoke_scroll_chat_wheel(700.0, 300.0, 100000.0));
+    permissions.set_open(false);
     assert!(ui.invoke_scroll_chat_wheel(700.0, 300.0, 100000.0));
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
     let handle = button().expect("the button appears after scrolling up");

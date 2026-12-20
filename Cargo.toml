@@ -27,7 +27,7 @@ flate2 = "1"
 getrandom = "0.4"
 # Markdown selection shares Slint's glyph hit testing across blocks.
 i-slint-core = { version = "=1.19.1", default-features = false, features = ["shared-parley"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 keyring = { version = "4.2", default-features = false, features = ["v1"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 rmcp = { version = "3", default-features = false, features = ["server", "transport-io"] }
@@ -39,6 +39,7 @@ sherpa-onnx = { version = "=2.0.4", optional = true }
 shell-words = "1"
 rfd = "0.17.2"
 slint = { version = "=1.19.1", features = ["renderer-skia", "unstable-winit-030", "raw-window-handle-06", "unstable-fontique-012"] }
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
 tar = "0.4"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
@@ -60,6 +61,7 @@ tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "ti
 
 # Load fontconfig at runtime: no pkg-config needed to build on Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = "0.12.1"
 fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
 i-slint-backend-qt = { version = "=1.19.1", optional = true }
 qttypes = { version = "0.2.12", default-features = false, optional = true }

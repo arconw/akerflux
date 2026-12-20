@@ -8,7 +8,7 @@ use crate::app::{
 };
 use crate::domain::{MessageKind, MessageOrigin, QueueEntry, QueuedPeerMetadata, ThreadId, TurnId};
 use crate::store::{
-    MAX_MAX_SUBAGENTS, MIN_MAX_SUBAGENTS, ThreadGroupBy, ThreadListSettings, ThreadSortBy,
+    MAX_MAX_SUBAGENTS, MIN_MAX_SUBAGENTS, ThreadListSettings, ThreadSortBy,
     UiSettings,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -17,7 +17,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::Path,
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 slint::include_modules!();
@@ -31,13 +31,14 @@ use connectors::{
 };
 mod draft;
 mod diff_browser;
+mod diff_actions;
+mod diff_syntax;
+mod project_settings;
 mod fonts;
 mod git_panel;
 mod markdown_selection;
 mod mcp_connections;
 mod message_select;
-mod plugins;
-use plugins::{PluginAction, PluginConfirm, refresh_plugins, run_pending_plugin_action};
 mod screenshots;
 mod search;
 mod scripts;
@@ -50,10 +51,12 @@ pub use transcript::TranscriptModel;
 mod voice;
 pub(crate) mod wheel;
 
+const CHAT_CONNECTION_DELAY: Duration = Duration::from_millis(120);
+
 pub struct ViewState {
     ids: Vec<ThreadId>,
     current: Option<ThreadId>,
-    pending_connection: Option<ThreadId>,
+    pending_connection: Option<(ThreadId, Instant)>,
     child_confirm: Option<PendingChildSend>,
     permission: Option<PermissionId>,
     // Last permission model contents, so a poll that changes nothing visible
@@ -88,23 +91,6 @@ pub struct ViewState {
     paste_dir: Option<std::path::PathBuf>,
     draft_attachments: Rc<VecModel<DraftAttachment>>,
     import_rows: Rc<VecModel<ImportRow>>,
-    plugin_rows: Rc<VecModel<PluginRow>>,
-    plugin_views: Rc<VecModel<PluginViewRow>>,
-    plugin_commands: Rc<VecModel<PluginCommandRow>>,
-    plugin_pending: Option<PluginAction>,
-    plugin_confirm: Option<PluginConfirm>,
-    plugin_busy: bool,
-    plugin_notice: String,
-    plugin_error: String,
-    plugin_view_id: Option<String>,
-    plugin_view_open: bool,
-    plugin_view_kind: String,
-    plugin_view_url: String,
-    plugin_view_title: String,
-    plugin_view_content: String,
-    plugin_view_schema: String,
-    plugin_view_error: String,
-    plugin_view_event_seq: u64,
     terminal: terminal::TerminalUi,
     approvals: approvals::ApprovalUi,
     scripts: scripts::ScriptUi,
@@ -119,9 +105,16 @@ pub(super) struct PendingChildSend {
 
 impl ViewState {
     fn connect_selected(&mut self, controller: &mut Controller) -> bool {
-        let Some(id) = self.pending_connection.take().filter(|id| controller.selection() == Some(*id)) else {
+        let Some((id, due)) = self.pending_connection else {
             return false;
         };
+        if Instant::now() < due {
+            return false;
+        }
+        self.pending_connection = None;
+        if controller.selection() != Some(id) {
+            return false;
+        }
         if let Err(error) = controller.connect(id) {
             controller.report_connect_error(id, &error);
         }
@@ -170,23 +163,6 @@ impl ViewState {
             paste_dir: None,
             draft_attachments: Rc::new(VecModel::default()),
             import_rows: Rc::new(VecModel::default()),
-            plugin_rows: Rc::new(VecModel::default()),
-            plugin_views: Rc::new(VecModel::default()),
-            plugin_commands: Rc::new(VecModel::default()),
-            plugin_pending: None,
-            plugin_confirm: None,
-            plugin_busy: false,
-            plugin_notice: String::new(),
-            plugin_error: String::new(),
-            plugin_view_id: None,
-            plugin_view_open: false,
-            plugin_view_kind: String::new(),
-            plugin_view_url: String::new(),
-            plugin_view_title: String::new(),
-            plugin_view_content: String::new(),
-            plugin_view_schema: String::new(),
-            plugin_view_error: String::new(),
-            plugin_view_event_seq: 0,
             terminal: terminal::TerminalUi::new(),
             approvals: approvals::ApprovalUi::default(),
             scripts: scripts::ScriptUi::default(),
@@ -234,6 +210,7 @@ fn thread_row(
 }
 
 fn workspace_file(file: &crate::git_diff::DiffFile) -> DiffFile {
+    let mut syntax = diff_syntax::highlight(file).into_iter();
     let lines = file
         .lines
         .iter()
@@ -255,6 +232,7 @@ fn workspace_file(file: &crate::git_diff::DiffFile) -> DiffFile {
                 .unwrap_or_default()
                 .into(),
             text: line.text.clone().into(),
+            tokens: ModelRc::new(VecModel::from(syntax.next().unwrap_or_default())),
         })
         .collect::<Vec<_>>();
     DiffFile {
@@ -264,6 +242,7 @@ fn workspace_file(file: &crate::git_diff::DiffFile) -> DiffFile {
         body: file.body.clone().into(),
         lines: ModelRc::new(VecModel::from(lines)),
         collapsed: false,
+        ..Default::default()
     }
 }
 
@@ -643,7 +622,6 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     view.git.sync(ui, controller);
     refresh_diff_view(ui, controller, view);
     view.sync_diff_browser(ui);
-    refresh_plugins(ui, controller, view);
     skills::refresh_skills(ui, controller, view);
     scripts::refresh(ui, controller, &mut view.scripts);
     refresh_import(ui, controller, view);
@@ -689,7 +667,8 @@ fn refresh_selected_chat(ui: &AppWindow, controller: &Controller, view: &mut Vie
     let selected = controller.selection();
     ui.set_transcript_loading(selected.is_some_and(|id| {
         controller.transcript_loading(id)
-            || (view.pending_connection == Some(id) && controller.transcript_needs_history(id))
+            || (view.pending_connection.is_some_and(|(pending, _)| pending == id)
+                && controller.transcript_needs_history(id))
     }));
     ui.set_connection_notice(
         selected
@@ -1226,7 +1205,6 @@ fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings, max_subagents: usize
     ui.global::<Theme>().set_index(settings.theme_index());
     let ui_settings = ui.global::<Settings>();
     ui_settings.set_scale_percent(settings.scale_percent);
-    ui_settings.set_thread_group_by(settings.thread_list.group_by as i32);
     ui_settings.set_thread_sort_by(settings.thread_list.sort_by as i32);
     ui_settings.set_thread_sort_ascending(settings.thread_list.ascending);
     ui_settings.set_chat_font(settings.chat_font_size);
@@ -1235,7 +1213,6 @@ fn apply_ui_settings(ui: &AppWindow, settings: &UiSettings, max_subagents: usize
     ui_settings.set_user_font(settings.user_font_size);
     ui_settings.set_text_spacing_percent(settings.text_spacing_percent);
     ui_settings.set_thinking_expanded(settings.thinking_expanded);
-    ui_settings.set_thinking_lines(settings.thinking_lines as i32);
     ui_settings.set_tool_expanded(settings.tool_expanded);
     ui_settings.set_tool_lines(settings.tool_lines as i32);
     ui_settings.set_max_subagents(max_subagents as i32);
@@ -1255,12 +1232,6 @@ fn current_ui_settings(ui: &AppWindow, previous: &UiSettings) -> UiSettings {
         sidebar_width: ui.get_sidebar_width(),
         collapsed_thread_groups: previous.collapsed_thread_groups.clone(),
         thread_list: ThreadListSettings {
-            group_by: match settings.get_thread_group_by() {
-                1 => ThreadGroupBy::Folder,
-                2 => ThreadGroupBy::Date,
-                3 => ThreadGroupBy::Harness,
-                _ => ThreadGroupBy::None,
-            },
             sort_by: if settings.get_thread_sort_by() == 0 {
                 ThreadSortBy::ChatName
             } else {
@@ -1279,7 +1250,7 @@ fn current_ui_settings(ui: &AppWindow, previous: &UiSettings) -> UiSettings {
         user_font_size: settings.get_user_font(),
         text_spacing_percent: settings.get_text_spacing_percent(),
         thinking_expanded: settings.get_thinking_expanded(),
-        thinking_lines: settings.get_thinking_lines().max(1) as usize,
+        thinking_lines: previous.thinking_lines,
         tool_expanded: settings.get_tool_expanded(),
         tool_lines: settings.get_tool_lines().max(1) as usize,
     }
@@ -1428,7 +1399,6 @@ pub struct AppBridge {
     agent_configs: Rc<VecModel<AgentConfig>>,
     api: Shared<Option<ApiServer>>,
     _check_timer: Timer,
-    _plugin_timer: Timer,
     _poll_timer: Timer,
     _save_timer: Timer,
     _terminal_timer: Rc<Timer>,
@@ -1499,21 +1469,7 @@ impl AppBridge {
         }
         let api: Shared<Option<ApiServer>> = Rc::new(RefCell::new(api));
         let logic = ui.global::<Logic>();
-        logic.on_head_lines(|text, n| {
-            text.lines()
-                .take(n.max(0) as usize)
-                .collect::<Vec<_>>()
-                .join("\n")
-                .into()
-        });
-        logic.on_first_line(|text| {
-            let mut lines = text.lines().skip_while(|line| line.trim().is_empty());
-            let mut line = lines.next().unwrap_or_default().trim_end().to_owned();
-            if lines.any(|line| !line.trim().is_empty()) {
-                line.push_str(" …");
-            }
-            line.into()
-        });
+        logic.on_first_line(|text| transcript::first_line(&text).into());
         logic.on_search_rows(|query, groups, labels, ids| {
             let projection = search::project(&query, &groups, &labels, &ids);
             SearchRows {
@@ -1609,6 +1565,7 @@ impl AppBridge {
         approvals::bind(ui, controller.clone(), view.clone(), Rc::downgrade(&api));
         chat_permissions::bind(ui, &controller, &api);
         mcp_connections::bind(ui, &controller, &view);
+        project_settings::bind(ui, &controller);
 
         {
             ui.set_threads(ModelRc::from(view.borrow().threads.clone()));
@@ -1616,9 +1573,6 @@ impl AppBridge {
             ui.set_queue(ModelRc::from(view.borrow().queue.clone()));
             ui.set_draft_attachments(ModelRc::from(view.borrow().draft_attachments.clone()));
             ui.set_import_sessions(ModelRc::from(view.borrow().import_rows.clone()));
-            ui.set_plugins(ModelRc::from(view.borrow().plugin_rows.clone()));
-            ui.set_plugin_views(ModelRc::from(view.borrow().plugin_views.clone()));
-            ui.set_plugin_commands(ModelRc::from(view.borrow().plugin_commands.clone()));
             ui.set_skills(ModelRc::from(view.borrow().skill_ui.model()));
             let diff_files = view.borrow().diff_files.clone();
             ui.set_diff_files(ModelRc::from(diff_files.clone()));
@@ -1716,7 +1670,7 @@ impl AppBridge {
                 controller.select(id);
                 view.pending_connection = controller.thread(id)
                     .filter(|thread| thread.subagent.is_none())
-                    .map(|_| id);
+                    .map(|_| (id, Instant::now() + CHAT_CONNECTION_DELAY));
                 refresh_selected_chat(&ui, &controller, &mut view);
                 scripts::select_chat(&ui, &controller, &mut view.scripts);
                 view.git.sync(&ui, &controller);
@@ -1940,6 +1894,8 @@ impl AppBridge {
             );
             ui.on_new_thread_submit(move || {
                 let Some(ui) = weak.upgrade() else { return };
+                let configuring = ui.get_configure_new_thread();
+                ui.set_configure_new_thread(false);
                 let agent =
                     enabled_agent_at(&cfgs, ui.get_new_thread_agent_index().max(0) as usize);
                 let Some(agent) = agent else {
@@ -1966,7 +1922,7 @@ impl AppBridge {
                 let connected = {
                     let mut controller = controller.borrow_mut();
                     let id = controller.create_thread(agent, path.to_path_buf());
-                    controller.connect(id).map_err(|error| (id, error))
+                    if configuring { Ok(()) } else { controller.connect(id).map_err(|error| (id, error)) }
                 };
                 if let Err((id, error)) = connected {
                     controller.borrow_mut().report_connect_error(id, &error);
@@ -1974,6 +1930,7 @@ impl AppBridge {
                     ui.set_startup_notice("".into());
                 }
                 refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+                if configuring { ui.global::<ProjectSettingsModel>().invoke_open_scope("new-agent".into()); }
             });
         }
 
@@ -2667,23 +2624,9 @@ impl AppBridge {
             });
         }
 
-        plugins::bind(ui, &controller, &view);
         skills::bind(ui, &controller, &view);
         scripts::bind(ui, &controller, &view);
         voice::bind(ui, controller.clone(), &view);
-
-        let plugin_timer = Timer::default();
-        {
-            let (weak, controller, view) = (ui.as_weak(), controller.clone(), view.clone());
-            plugin_timer.start(TimerMode::Repeated, Duration::from_millis(25), move || {
-                if !run_pending_plugin_action(&controller, &view) {
-                    return;
-                }
-                if let Some(ui) = weak.upgrade() {
-                    refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
-                }
-            });
-        }
 
         let poll_timer = Timer::default();
         let terminal_timer = Rc::new(Timer::default());
@@ -2711,7 +2654,6 @@ impl AppBridge {
                         | view.git.refresh_workspace(&mut controller)
                         | controller.poll()
                 };
-                changed |= run_pending_plugin_action(&controller, &view);
                 let (api_changed, stopped) = service_api(&api, &controller);
                 changed |= api_changed;
                 if stopped {
@@ -2782,7 +2724,6 @@ impl AppBridge {
             agent_configs,
             api,
             _check_timer: check_timer,
-            _plugin_timer: plugin_timer,
             _poll_timer: poll_timer,
             _save_timer: save_timer,
             _terminal_timer: terminal_timer,
@@ -2800,7 +2741,6 @@ impl AppBridge {
                 | view.git.refresh_workspace(&mut controller)
                 | controller.poll()
         };
-        changed |= run_pending_plugin_action(&self.controller, &self.view);
         let (api_changed, stopped) = service_api(&self.api, &self.controller);
         changed |= api_changed;
         if stopped {

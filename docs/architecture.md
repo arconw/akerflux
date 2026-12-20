@@ -172,4 +172,4 @@ The right tabs persist as 0 Agent, 1 Git, 2 File Diff, 3 Terminal. When loading 
 
 [ACP v1](https://agentclientprotocol.com/protocol/v1/overview) · [OpenCode ACP](https://opencode.ai/docs/cli/acp/) · [Codex adapter](https://github.com/agentclientprotocol/codex-acp) · [Claude Code adapter](https://github.com/agentclientprotocol/claude-agent-acp)
 
-See [Akerflux extensions and automation](extensions.md) for the plugin host, CLI, MCP and terminal permission architecture.
+The CLI and built-in MCP bridge dispatch through the same local API catalog and caller authorization. See [Local API and agent operations](product.md) for entry points and configuration.

@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme, ScriptRow } from "theme.slint";
-import { Badge, Button, Check, Divider, Field, Icon, IconButton, NativePicker, Segmented, VerticalScrollbar } from "widgets.slint";
+import { Badge, Button, Check, Divider, Field, Icon, IconButton, Segmented, VerticalScrollbar } from "widgets.slint";
 
 export component ScriptSquareButton inherits Rectangle {
     in property <image> icon;
@@ -316,8 +316,7 @@ export component ScriptEditorDialog inherits Rectangle {
     in-out property <string> description;
     in-out property <string> command;
     in-out property <int> scope-index;
-    in-out property <string> folder;
-    in property <string> current-folder;
+    in property <string> folder;
     in property <string> title;
     in property <string> error;
     callback close;
@@ -375,7 +374,7 @@ export component ScriptEditorDialog inherits Rectangle {
                         vertical-alignment: center;
                     }
                     Text {
-                        text: "Name and command are required. A folder scope needs a folder.";
+                        text: "Name and command are required.";
                         font-size: Theme.font-size-sm;
                         color: Theme.muted;
                         vertical-alignment: center;
@@ -492,34 +491,16 @@ export component ScriptEditorDialog inherits Rectangle {
                         vertical-alignment: center;
                     }
                     Segmented {
-                        options: ["global", "folder"];
+                        options: ["Global", "Current Folder"];
                         index <=> root.scope-index;
                     }
                 }
-                if root.scope-index == 1: HorizontalLayout {
-                    spacing: 10px;
-                    height: 30px;
-                    Text {
-                        width: 84px;
-                        text: "Folder";
-                        font-size: Theme.font-size-sm;
-                        font-weight: 600;
-                        color: Theme.faint;
-                        vertical-alignment: center;
-                    }
-                    Field {
-                        horizontal-stretch: 1;
-                        text <=> root.folder;
-                        placeholder: "/absolute/folder";
-                        mono: true;
-                    }
-                    Button {
-                        text: "Browse…";
-                        clicked => {
-                            let path = NativePicker.folder(root.folder != "" ? root.folder : root.current-folder);
-                            if path != "" { root.folder = path; }
-                        }
-                    }
+                if root.scope-index == 1: Text {
+                    text: root.folder == "" ? "No current folder" : root.folder;
+                    font-family: Theme.font-mono;
+                    font-size: Theme.font-size-sm;
+                    color: Theme.muted;
+                    wrap: word-wrap;
                 }
                 if root.error != "": Text {
                     text: root.error;

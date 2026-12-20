@@ -18,14 +18,15 @@ fn default_allow() -> Vec<String> {
         "threads.read",
         "queue.list",
         "preferences.get",
-        "plugins.list",
-        "plugins.views",
         "mcp.connections.list",
         "mcp.connections.search",
         "mcp.connections.show",
         "mcp.connections.add",
         "mcp.connections.edit",
         "mcp.connections.remove",
+        "projects.access",
+        "projects.mcp",
+        "projects.skills",
     ]
     .into_iter()
     .map(ToOwned::to_owned)
@@ -56,8 +57,6 @@ pub struct McpConfig {
     pub enabled: bool,
     #[serde(default = "default_allow")]
     pub allow: Vec<String>,
-    #[serde(default)]
-    pub plugin_tools: bool,
     #[serde(default = "default_resources")]
     pub resources: bool,
 }
@@ -68,7 +67,6 @@ impl Default for McpConfig {
             version: CONFIG_VERSION,
             enabled: default_enabled(),
             allow: default_allow(),
-            plugin_tools: false,
             resources: default_resources(),
         }
     }
@@ -94,8 +92,17 @@ impl McpConfig {
             }
             Err(error) => return Err(format!("could not read {}: {error}", path.display())),
         };
-        let config: Self = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("invalid MCP policy in {}: {error}", path.display()))?;
+        let invalid = |error: serde_json::Error| {
+            format!("invalid MCP policy in {}: {error}", path.display())
+        };
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("plugin_tools");
+            if let Some(allow) = fields.get_mut("allow").and_then(serde_json::Value::as_array_mut) {
+                allow.retain(|entry| !entry.as_str().is_some_and(catalog::is_retired_operation));
+            }
+        }
+        let config: Self = serde_json::from_value(value).map_err(invalid)?;
         config.validate()?;
         Ok(config)
     }
@@ -187,7 +194,6 @@ mod tests {
         let config = McpConfig {
             allow: vec![
                 "threads.list".into(),
-                "plugins.install".into(),
                 "grants.*".into(),
             ],
             ..McpConfig::default()
@@ -198,7 +204,6 @@ mod tests {
             .into_iter()
             .map(|operation| operation.id)
             .collect::<Vec<_>>();
-        assert!(ids.contains(&"plugins.install"));
         assert!(ids.contains(&"grant.issue"));
 
         let config = McpConfig {

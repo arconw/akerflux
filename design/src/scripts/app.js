@@ -19,8 +19,71 @@
     folder.hidden = !tree;
     nested.hidden = tree && !expanded;
     nested.classList.toggle('is-nested', tree);
-    pane.querySelector('[data-diff-unchanged]').hidden = !all;
+    const hidden = pane.querySelector('[data-diff-hidden]');
+    hidden.disabled = !all;
+    pane.querySelectorAll('[data-diff-unchanged]').forEach((file) => {
+      file.hidden = !all || (file.hasAttribute('data-hidden-file') && !hidden.checked);
+    });
     pane.classList.toggle('is-showing-all', all);
+  }
+
+  function initFileContext(pane) {
+    const menu = pane.querySelector('[data-file-context-menu]');
+    const entries = Array.from(menu.querySelectorAll('[data-file-context-action]'));
+    let activeHeader;
+    let activeActions = [];
+
+    function close(restoreFocus = false) {
+      if (!activeHeader) return;
+      menu.hidden = true;
+      activeHeader.classList.remove('is-context-target');
+      if (restoreFocus) activeHeader.focus();
+      activeHeader = undefined;
+    }
+
+    function open(event, header, x, y) {
+      event.preventDefault();
+      close();
+      activeHeader = header;
+      header.classList.add('is-context-target');
+      const { fileContextTarget } = header.dataset;
+      const directory = fileContextTarget === 'directory';
+      menu.setAttribute('aria-label', directory ? 'Folder actions' : 'File actions');
+      for (const entry of entries) {
+        const type = entry.dataset.fileContextAction;
+        entry.hidden = directory ? type !== 'directory' : type !== 'file' && !(fileContextTarget === 'runnable' && type === 'run');
+      }
+      activeActions = Array.from(menu.querySelectorAll('button:not([hidden])'));
+      menu.hidden = false;
+      menu.style.left = `${Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 4))}px`;
+      menu.style.top = `${Math.max(4, Math.min(y, innerHeight - menu.offsetHeight - 4))}px`;
+      activeActions[0].focus();
+    }
+
+    pane.addEventListener('contextmenu', event => {
+      const header = event.target.closest('[data-file-context-target]');
+      if (header) open(event, header, event.clientX, event.clientY);
+    });
+    pane.addEventListener('keydown', event => {
+      const header = event.target.closest('[data-file-context-target]');
+      if (!header || (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10'))) return;
+      const rect = header.getBoundingClientRect();
+      open(event, header, rect.left + 12, rect.bottom);
+    });
+    menu.addEventListener('keydown', event => {
+      if (event.key === 'Escape' || event.key === 'Tab') {
+        if (event.key === 'Escape') event.preventDefault();
+        close(true);
+      } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        const index = activeActions.indexOf(document.activeElement);
+        const step = event.key === 'ArrowDown' ? 1 : -1;
+        activeActions[(index + step + activeActions.length) % activeActions.length].focus();
+      }
+    });
+    menu.querySelectorAll('button').forEach(button => button.addEventListener('click', () => close(true)));
+    document.addEventListener('pointerdown', event => { if (!menu.contains(event.target)) close(); });
+    window.addEventListener('resize', () => close());
   }
 
   function selectThread(row) {
@@ -163,7 +226,7 @@
   });
 
   document.addEventListener('change', (event) => {
-    if (event.target.matches('[data-diff-tree], [data-diff-all]')) syncDiffTree(event.target.closest('.diff-pane'));
+    if (event.target.matches('[data-diff-tree], [data-diff-all], [data-diff-hidden]')) syncDiffTree(event.target.closest('.diff-pane'));
   });
 
   document.addEventListener('input', (event) => {
@@ -179,5 +242,6 @@
     document.querySelectorAll('[data-view-tabs]').forEach((tabs) => setView(tabs.parentElement, 'changes'));
     document.querySelectorAll('[data-transcript]').forEach(initTranscript);
     document.querySelectorAll('.composer-area').forEach(initDictation);
+    document.querySelectorAll('[data-file-context]').forEach(initFileContext);
   });
 })();

@@ -2,10 +2,10 @@ use super::{AppWindow, ThreadChildren, ThreadGroup};
 use crate::agents::AgentId;
 use crate::app::Controller;
 use crate::domain::{Thread, ThreadId};
-use crate::store::{ThreadGroupBy, ThreadListSettings, ThreadSortBy};
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use crate::store::{ProjectSettings, ThreadListSettings, ThreadSortBy};
+use chrono::{DateTime, Utc};
 use slint::{ModelRc, VecModel};
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -32,15 +32,6 @@ impl From<&Thread> for Entry {
             parent: thread.subagent.as_ref().map(|child| child.parent),
         }
     }
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Group {
-    All,
-    Folder(PathBuf),
-    Day(Reverse<NaiveDate>),
-    UnknownDate,
-    Harness(&'static str),
 }
 
 #[derive(Default)]
@@ -91,7 +82,7 @@ impl ThreadList {
             }
         }
         let mut children_model = Vec::with_capacity(entries.len());
-        let mut groups = BTreeMap::<Group, Vec<(usize, String)>>::new();
+        let mut groups = BTreeMap::<PathBuf, Vec<(usize, String)>>::new();
         for (index, entry) in entries.iter().enumerate() {
             let matches = matching(entry);
             let rows = children
@@ -108,15 +99,7 @@ impl ThreadList {
                 continue;
             }
             let title = entry.title.to_lowercase();
-            let harness = entry.agent.display_name();
-            let group = match settings.group_by {
-                ThreadGroupBy::None => Group::All,
-                ThreadGroupBy::Folder => Group::Folder(entry.folder.clone()),
-                ThreadGroupBy::Date => entry.updated_at.map_or(Group::UnknownDate, |date| {
-                    Group::Day(Reverse(date.with_timezone(&Local).date_naive()))
-                }),
-                ThreadGroupBy::Harness => Group::Harness(harness),
-            };
+            let group = ProjectSettings::workspace_key(&entry.folder);
             groups.entry(group).or_default().push((index, title));
         }
         let groups = groups
@@ -141,28 +124,10 @@ impl ThreadList {
                     };
                     order.then_with(|| left.cmp(right))
                 });
-                let (key, title, path) = match group {
-                    Group::All => (String::new(), String::new(), String::new()),
-                    Group::Folder(folder) => {
-                        let path = folder.display().to_string();
-                        let title = folder
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.clone());
-                        let key = format!("folder:{path}");
-                        let path = if title == path { String::new() } else { path };
-                        (key, title, path)
-                    }
-                    Group::Day(Reverse(date)) => {
-                        (format!("date:{date}"), date.to_string(), String::new())
-                    }
-                    Group::UnknownDate => {
-                        ("date:unknown".into(), "Unknown date".into(), String::new())
-                    }
-                    Group::Harness(harness) => {
-                        (format!("harness:{harness}"), harness.into(), String::new())
-                    }
-                };
+                let path = group.display().to_string();
+                let title = group.file_name().map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                let key = format!("folder:{path}");
                 let title = title.chars().next().map_or_else(String::new, |initial| {
                     initial.to_uppercase().chain(title.chars().skip(1)).collect()
                 });

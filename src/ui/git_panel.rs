@@ -61,6 +61,7 @@ struct FileLinkRequest {
 struct FileLink {
     path: String,
     source: Result<crate::git_diff::DiffFile, String>,
+    image: Option<image::RgbaImage>,
 }
 
 enum Outcome {
@@ -554,6 +555,14 @@ impl GitPanel {
             model.set_diff_source(false);
             self.reveal_at(&model, Some(link.path), row);
         } else {
+            if let Some(image) = link.image {
+                let mut file = super::DiffFile { path: link.path.as_str().into(), ..Default::default() };
+                super::diff_browser::add_images(&mut file, crate::git_panel::ImagePreview { before: None, after: Some(image) });
+                model.set_diff_source_files(rows(std::iter::once(file)));
+                model.set_diff_source_status("".into());
+                self.reveal_at(&model, Some(link.path), -1);
+                return;
+            }
             match link.source {
                 Ok(file) => {
                     let row = linked_row(&file, line).unwrap_or(-1);
@@ -1235,6 +1244,10 @@ impl GitPanel {
         self.pending_tab.take()
     }
 
+    pub(super) fn repository_root(&self) -> Option<&Path> {
+        self.snapshot.as_ref().map(|snapshot| snapshot.repository.root())
+    }
+
     pub(super) fn annotate_reference(&self, reference: &str) -> String {
         let note = self
             .history
@@ -1275,8 +1288,12 @@ fn resolve_file_link(
         .or_else(|| path.strip_prefix(workspace).ok())
         .expect("the file is inside the workspace");
     let label = relative.to_string_lossy().to_string();
+    if line.is_none() && crate::git_panel::is_preview_image(&label) {
+        let image = crate::git_panel::read_image_preview(&path)?;
+        return Ok(FileLink { path: label, source: Err("Image preview".into()), image: Some(image) });
+    }
     let source = read_source_excerpt(&path, &label, line.unwrap_or(1));
-    Ok(FileLink { path: label, source })
+    Ok(FileLink { path: label, source, image: None })
 }
 
 fn read_source_excerpt(

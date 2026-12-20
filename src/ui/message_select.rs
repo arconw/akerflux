@@ -134,7 +134,6 @@ fn segment_options(ui: &AppWindow) -> SegmentOptions {
     let settings = ui.global::<Settings>();
     SegmentOptions {
         thinking_expanded: settings.get_thinking_expanded(),
-        thinking_lines: settings.get_thinking_lines().max(0) as usize,
         tool_expanded: settings.get_tool_expanded(),
     }
 }

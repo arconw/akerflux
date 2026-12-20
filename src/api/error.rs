@@ -17,8 +17,6 @@ pub mod codes {
     pub const INVALID_STATE: i32 = -32005;
     pub const RESYNC_REQUIRED: i32 = -32007;
     pub const STORE_ERROR: i32 = -32008;
-    pub const HOOK_DENIED: i32 = -32009;
-    pub const CAPABILITY_REVIEW: i32 = -32010;
     pub const PERMISSION_REQUEST_PENDING: i32 = -32011;
     pub const PERMISSION_REQUEST_DENIED: i32 = -32012;
     pub const GRANT_REVOKED: i32 = -32013;
@@ -184,20 +182,6 @@ impl ApiError {
     #[must_use]
     pub fn store(message: impl Into<String>) -> Self {
         Self::new(codes::STORE_ERROR, "store_error", message)
-    }
-
-    #[must_use]
-    pub fn hook_denied(message: impl Into<String>) -> Self {
-        Self::new(codes::HOOK_DENIED, "hook_denied", message)
-    }
-
-    #[must_use]
-    pub fn capability_review(message: impl Into<String>) -> Self {
-        Self::new(
-            codes::CAPABILITY_REVIEW,
-            "capability_review_required",
-            message,
-        )
     }
 
     #[must_use]

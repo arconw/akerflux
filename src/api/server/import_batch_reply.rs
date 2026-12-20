@@ -46,7 +46,7 @@ impl ApiServer {
         if self.peers[index].closed {
             return;
         }
-        if let Err(error) = self.authorize(&pending.caller, "sessions.import") {
+        if let Err(error) = self.authorize(&pending.caller, "sessions.import", controller) {
             self.peers[index].queue_error(pending.id, &error);
             return;
         }
@@ -76,7 +76,6 @@ impl ApiServer {
                 controller.close_completed_import(&owner, &pending.listing);
             }
         }
-        controller.plugin_action_post("sessions.import", &pending.result);
         self.peers[index].queue_result(pending.id, pending.result);
     }
 }

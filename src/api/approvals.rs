@@ -212,10 +212,7 @@ fn validate_binding(attempt: &ApprovalAttempt, inspect: bool) -> Result<(), Appr
                 ))
             }
         }
-        BindingShape::Agent
-        | BindingShape::Plugin
-        | BindingShape::Contribution
-        | BindingShape::View => {
+        BindingShape::Agent => {
             if valid_resource_key(target) {
                 Ok(())
             } else {

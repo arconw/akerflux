@@ -1,4 +1,4 @@
-// Settings mocks (ui/settings.slint): voice download, provider add row, plugin install validation.
+// Settings mocks (ui/settings.slint): voice download and provider add row.
 (() => {
   const AK = window.AK;
   if (!AK) return;
@@ -28,11 +28,6 @@
       const open = row.hidden;
       row.hidden = !open;
       addProvider.lastChild.textContent = open ? addProvider.dataset.labelClose : addProvider.dataset.labelOpen;
-    }
-    const install = e.target.closest('[data-plugin-install]');
-    if (install) {
-      const error = install.closest('.settings__page').querySelector('[data-plugin-error]');
-      if (error) error.hidden = false;
     }
   });
 })();

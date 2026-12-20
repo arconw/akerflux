@@ -198,12 +198,17 @@ export struct ImportRow {
 }
 
 // kind: 0 context, 1 added, 2 removed, 3 hunk header
-export struct DiffLine { kind: int, old-no: string, new-no: string, text: string }
+export struct DiffToken { text: string, kind: int }
+export struct DiffLine { kind: int, old-no: string, new-no: string, text: string, tokens: [DiffToken] }
 
 // body: all line texts joined with "\n" (selectable layer)
 export struct DiffFile {
     path: string, added: int, removed: int, lines: [DiffLine], body: string,
     collapsed: bool,
+    image-before: image,
+    image-after: image,
+    has-image-before: bool,
+    has-image-after: bool,
 }
 
 export struct DiffBrowserRow {
@@ -300,45 +305,10 @@ export struct SkillRow {
     enabled: bool,
 }
 
-// One installed plugin row in the Settings plugin manager.
-export struct PluginRow {
-    id: string,
-    name: string,
-    version: string,
-    // "disabled" | "starting" | "running" | "stopped" | "error"
-    state: string,
-    enabled: bool,
-    capabilities: string,
-    granted: string,
-    // True when the manifest declares capabilities that are not currently granted.
-    review: bool,
-    settings: string,
-    error: string,
-    source: string,
-}
-
-// A live contributed view registered by a running plugin.
-export struct PluginViewRow {
-    // Stable global view ID written by the host.
-    id: string,
-    plugin: string,
-    title: string,
-    // "panel" | "command" | "settings" | "url"
-    kind: string,
-    description: string,
-    url: string,
-}
-
-// A live contributed command that can be invoked from the plugin manager.
-export struct PluginCommandRow {
-    plugin: string,
-    id: string,
-    title: string,
-}
-
 // One pending shared approval request.
 export struct ApprovalRequestRow {
     id: string,
+    category: string,
     requester: string,
     // Owning chat title when the request is bound to a known chat.
     requester-title: string,
@@ -355,6 +325,7 @@ export struct ApprovalRequestRow {
 
 export struct ApprovalGrantRow {
     id: string,
+    category: string,
     request-id: string,
     requester: string,
     requester-title: string,
@@ -372,6 +343,7 @@ export struct ApprovalGrantRow {
 
 export struct ApprovalAuditRow {
     key: string,
+    category: string,
     // "requested" | "approved" | "denied" | "revoked" | "invalidated"
     event: string,
     label: string,
@@ -510,7 +482,6 @@ export global Theme {
 export global Settings {
     in-out property <int> scale-percent: 100;
     in property <float> content-zoom: 1;
-    in-out property <int> thread-group-by: 0;
     in-out property <int> thread-sort-by: 1;
     in-out property <bool> thread-sort-ascending: false;
     in-out property <length> chat-font: Theme.font-size-lg;
@@ -520,7 +491,6 @@ export global Settings {
     in-out property <int> text-spacing-percent: 120;
     out property <float> text-spacing: text-spacing-percent / 100;
     in-out property <bool> thinking-expanded: false;
-    in-out property <int> thinking-lines: 3;
     in-out property <bool> tool-expanded: false;
     in-out property <int> tool-lines: 2;
     in-out property <int> max-subagents: 10;
@@ -528,7 +498,6 @@ export global Settings {
     callback settings-changed;
 
     changed scale-percent => { settings-changed(); }
-    changed thread-group-by => { settings-changed(); }
     changed thread-sort-by => { settings-changed(); }
     changed thread-sort-ascending => { settings-changed(); }
     changed chat-font => { settings-changed(); }
@@ -537,7 +506,6 @@ export global Settings {
     changed user-font => { settings-changed(); }
     changed text-spacing-percent => { settings-changed(); }
     changed thinking-expanded => { settings-changed(); }
-    changed thinking-lines => { settings-changed(); }
     changed tool-expanded => { settings-changed(); }
     changed tool-lines => { settings-changed(); }
     changed max-subagents => { settings-changed(); }
@@ -552,7 +520,6 @@ export global Motion {
 // Small string helpers implemented in Rust.
 export global Logic {
     // First `n` lines of `text`.
-    pure callback head-lines(string, int) -> string;
     // First non-empty line, suffixed with " …" when another non-empty line follows.
     pure callback first-line(string) -> string;
     pure callback line-count(string) -> int;

@@ -30,13 +30,13 @@
       <button type="button" data-tab="general" class="is-active"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg>General</button>
       <button type="button" data-tab="appearance"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2z"/></svg>Appearance</button>
       <button type="button" data-tab="agents"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l4 4-4 4M12 17h7"/></svg>Agents</button>
-      <button type="button" data-tab="plugins"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>Plugins</button>
       <button type="button" data-tab="skills"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg>Skills</button>
       <button type="button" data-tab="mcp"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l4 4-4 4M12 17h7"/></svg>MCP connections</button>
       <button type="button" data-tab="voice"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
   <rect x="9" y="2" width="6" height="12" rx="3"/>
   <path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4M8 22h8"/>
 </svg>Voice input</button>
+      <button type="button" data-tab="access"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg>Access</button>
     </nav>
     <section class="settings__body">
       <header class="settings__head"><span data-title>General</span><button class="icon-btn" type="button" aria-label="Close"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
@@ -55,12 +55,6 @@
 <div class="s-row">
   <div><div class="s-row__label">Configuration folder</div><div class="s-row__hint"><code>~/.akerflux/config</code></div></div>
   <div class="s-row__control"><button class="btn" type="button">Open folder</button></div>
-</div>
-<div class="section-label">Approvals</div>
-<div class="row-list">
-  <div class="row-list__row"><div class="row-list__main"><span>Pending requests</span><small>No pending approval requests.</small></div></div>
-  <div class="row-list__row"><div class="row-list__main"><span>Grants</span><small>No approval grants. Approving a request creates one.</small></div></div>
-  <div class="row-list__row"><div class="row-list__main"><span>Audit history</span><small>No approval history yet.</small></div></div>
 </div>
 
         </div>
@@ -102,10 +96,6 @@
 <div class="s-row">
   <div class="s-row__label">By default</div>
   <div class="s-row__control"><div class="segmented" data-segmented data-store="thinking-default"><button type="button" data-value="collapsed" class="is-active">Collapsed</button><button type="button" data-value="expanded">Expanded</button></div></div>
-</div>
-<div class="s-row">
-  <div class="s-row__label">Visible lines when collapsed</div>
-  <div class="s-row__control"><div class="stepper" data-setting="thinking-lines"><button type="button" data-step="-1" aria-label="Decrease">−</button><span class="stepper__value"></span><button type="button" data-step="1" aria-label="Increase">+</button></div></div>
 </div>
 <div class="section-label">Tool calls</div>
 <div class="s-row">
@@ -244,28 +234,6 @@
 </div>
 
         </div>
-        <div class="settings__page" data-pane="plugins" hidden>
-          <div class="row" style="justify-content:space-between;align-items:flex-start;margin-bottom:12px">
-  <p class="note" style="max-width:560px">Plugins are native packages installed by the operator. Lifecycle changes update this list without restarting Akerflux.</p>
-  <button class="btn" type="button"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8M4 4v4h4M4 13a8 8 0 0 0 14.5 4.5L20 16M20 20v-4h-4"/></svg>Refresh</button>
-</div>
-<div class="row" style="justify-content:space-between">
-  <span class="hint" style="font-family:var(--font-mono)">No package selected</span>
-  <div class="row">
-    <button class="btn" type="button">Folder…</button>
-    <button class="btn" type="button">Archive…</button>
-    <button class="btn" type="button">Inspect</button>
-    <button class="btn btn--primary" type="button" data-plugin-install>Install</button>
-  </div>
-</div>
-<p class="error-text" data-plugin-error hidden style="margin-top:10px">Choose a package folder or archive file.</p>
-<p class="note" style="margin:14px 0">No plugins installed.</p>
-<div class="section-label">Contributed views</div>
-<p class="note">No live views. Enable a plugin that declares a UI surface.</p>
-<div class="section-label">Contributed commands</div>
-<p class="note">No live commands.</p>
-
-        </div>
         <div class="settings__page" data-pane="skills" hidden>
           <div class="section-label">Profile skills</div>
           <div class="s-row"><span>Release notes</span><button class="btn" type="button">Edit</button></div>
@@ -277,9 +245,12 @@
 <div class="row-list">
   <div class="row-list__row">
     <div class="row-list__main"><span>Project reference</span><small>Browse reference material</small></div>
-    <div class="row"><span class="hint">Enable for all agents</span><button class="switch" type="button" role="switch" aria-checked="true" aria-label="Enable for all agents"></button></div>
-    <button class="btn" type="button" onclick="document.getElementById('mcp-editor').showModal()">Edit</button>
-    <button class="btn" type="button">Delete</button>
+    <div class="mcp-row-actions">
+      <span class="hint">Off</span>
+      <button class="switch" type="button" role="switch" aria-checked="false" aria-label="Global default"></button>
+      <button class="btn" type="button" onclick="document.getElementById('mcp-editor').showModal()">Edit</button>
+      <button class="btn" type="button">Delete</button>
+    </div>
   </div>
 </div>
 <dialog class="dialog" id="mcp-editor">
@@ -289,11 +260,19 @@
     <label>Short description <input class="input" value="Browse reference material"></label>
     <label>Long description <textarea class="textarea">Find reference material by topic.</textarea></label>
     <label>Connection JSON <textarea class="textarea">{"type":"http","url":"https://docs.example.com/mcp"}</textarea></label>
-    <label><input type="checkbox" checked> Enable for all agents</label>
+    <label><input type="checkbox" checked> Enabled by default</label>
     <div class="row" style="justify-content:flex-end"><button class="btn btn--primary" type="submit">Save</button></div>
   </form>
 </dialog>
 
+        </div>
+        <div class="settings__page" data-pane="access" hidden>
+          <a class="btn" href="issues/issue-32-project-settings.html">Global access rules</a>
+          <div class="section-label">Pending requests</div>
+          <p class="hint">No pending approval requests.</p>
+          <div class="section-label">Active approvals</div>
+          <p class="hint">No active approvals.</p>
+          <details class="row-list"><summary>History</summary><p class="hint">No approval history yet.</p></details>
         </div>
         <div class="settings__page" data-pane="voice" hidden>
           <div class="row" style="justify-content:space-between;align-items:flex-start;margin-bottom:10px">

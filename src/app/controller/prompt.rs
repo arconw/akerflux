@@ -10,7 +10,7 @@ enum PromptSource {
 
 impl Controller {
     /// The shared send operation used by the desktop and the local API. It runs
-    /// the deterministic `threads.send` pre-action hooks before any domain or
+    /// prompt validation before any domain or
     /// worker side effects and reports a typed denial to either caller.
     pub fn send_checked(
         &mut self,
@@ -253,7 +253,7 @@ impl Controller {
                 }
             }
         }
-        let hook_input = {
+        {
             let thread = self.chat.thread(id).ok_or(SendRejection::Rejected)?;
             if (thread.subagent.is_some() && source == PromptSource::User)
                 || (thread.subagent.is_none() && source == PromptSource::UserChild)
@@ -263,39 +263,6 @@ impl Controller {
             if self.agents.is_missing(thread.agent) {
                 return Err(SendRejection::MissingConnector);
             }
-            let hook_text = if attachments.is_empty() {
-                std::borrow::Cow::Borrowed(text.as_str())
-            } else {
-                expanded_text(&text, &attachments, false).into()
-            };
-            let preview = hook_text.chars().take(4096).collect::<String>();
-            let truncated = preview.len() < hook_text.len();
-            serde_json::json!({
-                "action": "threads.send",
-                "thread": {
-                    "id": thread.id.get(),
-                    "agent": thread.agent.as_str(),
-                    "workspace": thread.workspace,
-                    "status": thread.status,
-                    "queued": thread.queue.len()
-                },
-                "text": preview,
-                "text_truncated": truncated,
-                "screenshot_count": image_count,
-                "attachment_count": attachments.len()
-            })
-        };
-        if let HookOutcome::Deny {
-            plugin,
-            hook,
-            message,
-        } = self.plugin_pre_action("threads.send", hook_input)
-        {
-            return Err(SendRejection::HookDenied {
-                plugin,
-                hook,
-                message,
-            });
         }
         let resume_paused_idle_queue = from_parent
             || peer.is_none()
@@ -1007,7 +974,7 @@ impl Controller {
             screenshots,
             attachments,
             handoff,
-            skills_hint: self.skills.agent_hint(),
+            skills_hint: self.skills_for_scope(&super::SettingsScope::Agent(thread_id)).agent_hint(),
             mcp_hint: self.mcp_description_hint(thread_id),
         };
         if let Some(worker) = self.workers.get(&ticket.segment)

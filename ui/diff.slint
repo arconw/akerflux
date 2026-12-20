@@ -51,7 +51,7 @@ component DiffRow inherits Rectangle {
         }
         Rectangle { }
     }
-    Text {
+    if root.line.tokens.length == 0: Text {
         x: root.text-x;
         y: 0;
         height: root.height;
@@ -61,6 +61,20 @@ component DiffRow inherits Rectangle {
         color: root.highlighted ? Theme.text
             : root.line.kind == 3 ? Theme.info : root.line.kind == 1 ? Theme.add-fg : root.line.kind == 2 ? Theme.del-fg : Theme.text;
         vertical-alignment: top;
+    }
+    if root.line.tokens.length > 0: HorizontalLayout {
+        x: root.text-x;
+        height: parent.height;
+        alignment: start;
+        width: self.preferred-width;
+        for token in root.line.tokens: Text {
+            text: token.text;
+            font-family: Theme.font-mono;
+            font-size: Theme.font-size-md;
+            color: token.kind == 1 ? Theme.muted : token.kind == 2 ? Theme.success
+                : token.kind == 3 ? Theme.accent : token.kind == 4 ? Theme.warning
+                : token.kind == 5 ? Theme.info : Theme.text;
+        }
     }
 }
 
@@ -138,6 +152,7 @@ component FileSection inherits Rectangle {
     in property <bool> show-source;
     in property <string> notice;
     callback request-source;
+    callback context-menu(length, length);
     in property <length> view-bottom;
     in property <string> reveal-path;
     in property <int> reveal-token;
@@ -155,7 +170,9 @@ component FileSection inherits Rectangle {
         : root.section-y + header.height + root.target-row * body.row-height;
     height: header.height + (root.expanded ? body-height + 6px : 0px) + 1px;
     clip: true;
-    property <length> body-height: body.height + (root.notice == "" ? 0px : 24px);
+    property <bool> has-image: root.file.has-image-before || root.file.has-image-after;
+    property <length> image-height: root.has-image ? 200px : 0px;
+    property <length> body-height: (root.has-image ? root.image-height : body.height) + (root.notice == "" ? 0px : 24px);
     property <bool> source-visible: root.expanded && root.notice == "Loading file…"
         && root.section-y <= root.view-bottom && root.section-y + root.height >= root.view-top;
     changed source-visible => { if root.source-visible { root.request-source(); } }
@@ -188,15 +205,29 @@ component FileSection inherits Rectangle {
                 body := DiffBody {
                     width: parent.width;
                     file: root.file;
-                    shown: root.expanded;
+                    shown: root.expanded && !root.has-image;
                     highlight-row: root.target-row;
                     visible-start: root.view-top - root.section-y - header.height - 60px;
                     visible-end: root.view-bottom - root.section-y - header.height + 60px;
                     ask-reference(reference) => { root.ask-reference(reference); }
                 }
+                if root.has-image: HorizontalLayout {
+                    width: parent.width;
+                    height: root.image-height;
+                    padding: 8px;
+                    spacing: 10px;
+                    if root.file.has-image-before: VerticalLayout {
+                        Text { text: "Before"; color: Theme.muted; }
+                        Image { source: root.file.image-before; image-fit: contain; vertical-stretch: 1; }
+                    }
+                    if root.file.has-image-after: VerticalLayout {
+                        Text { text: root.file.has-image-before ? "After" : "Image preview"; color: Theme.muted; }
+                        Image { source: root.file.image-after; image-fit: contain; vertical-stretch: 1; }
+                    }
+                }
                 if root.notice != "": Text {
                     x: 10px;
-                    y: body.height;
+                    y: root.has-image ? root.image-height : body.height;
                     width: parent.width - 20px;
                     height: 24px;
                     text: root.notice;
@@ -217,6 +248,11 @@ component FileSection inherits Rectangle {
                     accessible-role: button;
                     accessible-label: "Toggle " + root.file.path;
                     clicked => { root.set-collapsed(root.expanded); }
+                    pointer-event(event) => {
+                        if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                            root.context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                        }
+                    }
                 }
                 HorizontalLayout {
                     x: 0;
@@ -302,10 +338,15 @@ export component DiffPane inherits Rectangle {
     in property <bool> source-preview;
     in property <bool> tree;
     in property <bool> all-files;
+    in property <bool> hidden-files;
+    in property <bool> image-browsing;
+    in property <bool> context-available;
+    in property <bool> context-runnable;
+    in property <string> context-error;
     in property <[DiffBrowserRow]> browser-rows;
     in property <int> browser-count;
     in property <string> browser-status;
-    property <bool> browsing: root.tree || root.all-files;
+    property <bool> browsing: root.tree || root.all-files || root.image-browsing;
     property <int> file-count: root.browsing ? root.browser-count : root.files.length;
     property <string> pane-status: root.browser-status != "" ? root.browser-status
         : root.file-count > 0 && root.all-files && root.status == "Working tree clean" ? "" : root.status;
@@ -319,6 +360,58 @@ export component DiffPane inherits Rectangle {
     callback close-history;
     // A refresh can recreate every FileSection while the request is still set.
     property <int> handled-reveal-token: 0;
+    property <string> menu-path;
+    property <bool> menu-directory;
+    property <length> menu-x;
+    property <length> menu-y;
+
+    function show-menu(path: string, directory: bool, x: length, y: length) {
+        root.menu-path = path;
+        root.menu-directory = directory;
+        root.menu-x = x - root.absolute-position.x;
+        root.menu-y = y - root.absolute-position.y;
+        root.browser-action("menu", path);
+        file-menu.show();
+    }
+
+    function menu-action(action: string) {
+        file-menu.close();
+        root.browser-action(action, root.menu-path);
+    }
+
+    file-menu := PopupWindow {
+        x: clamp(root.menu-x, 0px, max(0px, root.width - self.width));
+        y: clamp(root.menu-y, 0px, max(0px, root.height - self.height));
+        width: 215px;
+        height: 8px + (root.menu-directory ? 3 : root.context-runnable ? 4 : 2) * 31px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Theme.elevated;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            VerticalLayout {
+                padding: 4px;
+                spacing: 2px;
+                if !root.menu-directory: Button { text: "Open"; subtle: true; enabled: root.context-available; clicked => { root.menu-action("open"); } }
+                Button {
+                    text: root.menu-directory ? "Open in File Manager" : "Show in File Manager";
+                    subtle: true; enabled: root.context-available;
+                    clicked => { root.menu-action("reveal"); }
+                }
+                if root.menu-directory || root.context-runnable: Button {
+                    text: root.menu-directory ? "Open in Akerflux Terminal" : "Run in Akerflux Terminal";
+                    subtle: true; enabled: root.context-available;
+                    clicked => { root.menu-action("terminal"); }
+                }
+                if root.menu-directory || root.context-runnable: Button {
+                    text: root.menu-directory ? "Open in External Terminal" : "Run in External Terminal";
+                    subtle: true; enabled: root.context-available;
+                    clicked => { root.menu-action("external"); }
+                }
+            }
+        }
+    }
 
     background: Theme.panel;
 
@@ -454,6 +547,13 @@ export component DiffPane inherits Rectangle {
                     accessible-label: "All files";
                     clicked => { root.browser-action("all", ""); }
                 }
+                Button {
+                    text: "Show hidden files"; subtle: !root.hidden-files;
+                    enabled: root.all-files;
+                    accessible-role: checkbox;
+                    accessible-checked: root.hidden-files;
+                    clicked => { root.browser-action("hidden", ""); }
+                }
             }
             Divider { y: parent.height - self.height; width: parent.width; }
         }
@@ -465,6 +565,11 @@ export component DiffPane inherits Rectangle {
             color: Theme.accent;
             vertical-alignment: center;
             overflow: elide;
+        }
+        if root.context-error != "": Text {
+            text: root.context-error;
+            color: Theme.danger;
+            wrap: word-wrap;
         }
 
         if root.history-active && root.file-count == 0 && root.pane-status == "": Text {
@@ -567,6 +672,11 @@ export component DiffPane inherits Rectangle {
                             folder-touch := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => { root.browser-action("folder", row.entry.path); }
+                                pointer-event(event) => {
+                                    if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                                        root.show-menu(row.entry.path, true, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                    }
+                                }
                             }
                         }
                         if !row.entry.directory: FileSection {
@@ -591,6 +701,7 @@ export component DiffPane inherits Rectangle {
                                 else { root.set-collapsed(i, collapsed); }
                             }
                             request-source => { root.browser-action("source", row.entry.path); }
+                            context-menu(x, y) => { root.show-menu(row.file.path, false, x, y); }
                             revealed(y, token) => { file-view.reveal-section(y, token); }
                         }
                     }

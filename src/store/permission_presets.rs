@@ -17,6 +17,7 @@ pub enum PermissionRule {
     Default,
     Ask,
     Block,
+    Allow,
 }
 
 pub type PermissionRules = BTreeMap<String, PermissionRule>;
@@ -78,7 +79,7 @@ impl PermissionPresets {
             preset.name = preset.name.trim().to_owned();
             preset
                 .rules
-                .retain(|_, rule| *rule != PermissionRule::Default);
+                .retain(|id, rule| *rule != PermissionRule::Default && !catalog::is_retired_operation(id));
         }
         library.validate()?;
         Ok(library)

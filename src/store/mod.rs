@@ -7,14 +7,16 @@
 
 mod settings;
 mod permission_presets;
+mod project_settings;
 
 pub use permission_presets::{PermissionPreset, PermissionPresets, PermissionRule, PermissionRules};
 pub(crate) use permission_presets::{FILE_NAME as PERMISSION_PRESETS_FILE, validate_rules};
+pub(crate) use project_settings::{AccessSettings, ProjectSettings, ScopedSettings};
 
 pub use crate::skills::{Skill, SkillError, SkillsSettings, normalize_skill_name};
 pub use settings::{
     AgentSetting, AgentSettings, DEFAULT_MAX_SUBAGENTS, MAX_MAX_SUBAGENTS, MAX_SCALE_PERCENT,
-    MIN_MAX_SUBAGENTS, MIN_SCALE_PERCENT, PeerSendPolicy, PolicySettings, ThreadGroupBy,
+    MIN_MAX_SUBAGENTS, MIN_SCALE_PERCENT, PeerSendPolicy, PolicySettings,
     ThreadListSettings, ThreadSortBy, UiSettings,
 };
 

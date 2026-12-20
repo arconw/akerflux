@@ -152,39 +152,6 @@ component SelectionArea inherits TouchArea {
     double-clicked => { MarkdownSelection.select-word(self.position()); }
 }
 
-// "Show N more lines" / "Show less" toggle under a clipped block.
-component ExpandToggle inherits Rectangle {
-    in property <bool> expanded;
-    in property <int> hidden;
-    callback toggled;
-
-    height: 24px;
-    min-width: hl.preferred-width;
-    preferred-width: hl.preferred-width;
-
-    hl := HorizontalLayout {
-        spacing: 4px;
-        Icon {
-            y: (parent.height - self.height) / 2;
-            source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
-            size: 12px;
-            colorize: ta.has-hover ? Theme.accent : Theme.faint;
-        }
-        Text {
-            text: root.expanded ? "Show less" : "Show " + root.hidden + (root.hidden == 1 ? " more line" : " more lines");
-            font-size: Theme.font-size-sm;
-            font-weight: 500;
-            color: ta.has-hover ? Theme.accent : Theme.faint;
-            vertical-alignment: center;
-        }
-    }
-
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.toggled(); }
-    }
-}
-
 component MarkdownText inherits StyledText {
     in property <length> size: Settings.agent-font;
     in property <color> text-color: Theme.text;
@@ -573,51 +540,91 @@ component Thinking inherits Rectangle {
     callback scroll-selection(length);
     property <bool> selected: TranscriptSelection.active
         && TranscriptSelection.is-selected(root.item.id, TranscriptSelection.revision);
-    property <int> total: Logic.line-count(item.text);
-    property <int> hidden: max(0, total - Settings.thinking-lines);
+    property <string> preview: Logic.first-line(root.item.text);
+    property <string> label: root.item.title != "" ? root.item.title : "Thinking";
     border-radius: 8px;
     background: root.selected ? Theme.selected : transparent;
 
     VerticalLayout {
         spacing: 4px * Settings.text-spacing;
-        HorizontalLayout {
-            spacing: 7px;
-            height: 22px;
-            if root.hidden > 0: Rectangle {
-                width: 12px;
+        header := Rectangle {
+            height: max(22px, Settings.chat-font * 1.35);
+            accessible-role: button;
+            accessible-label: root.label;
+            accessible-expanded: root.expanded;
+            accessible-action-default => { root.toggled(); }
+            HorizontalLayout {
+                spacing: 7px;
                 Icon {
                     y: (parent.height - self.height) / 2;
                     source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
                     size: 12px;
                     colorize: Theme.faint;
                 }
-                TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.toggled(); }
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    source: @image-url("icons/sparkle.svg");
+                    size: 13px;
+                    colorize: Theme.accent;
+                }
+                Text {
+                    text: root.label;
+                    font-size: Settings.chat-font;
+                    font-weight: 600;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+                if root.preview != "": Text {
+                    text: "—";
+                    font-size: Settings.chat-font;
+                    color: Theme.faint;
+                    vertical-alignment: center;
+                }
+                if !root.expanded: Rectangle {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    clip: true;
+                    TranscriptText {
+                        width: parent.width;
+                        height: self.preferred-height;
+                        y: (parent.height - self.height) / 2;
+                        text: root.preview;
+                        single-line: true;
+                        wrap: no-wrap;
+                        font-size: Settings.chat-font;
+                        font-italic: true;
+                        color: Theme.muted;
+                        selection-row: root.item.id;
+                        selection-index: root.index;
+                        selection-segment: 0;
+                    }
+                }
+                if root.expanded: Text {
+                    text: root.preview;
+                    font-size: Settings.chat-font;
+                    font-italic: true;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if root.item.meta != "": Text {
+                    text: root.item.meta;
+                    font-size: Settings.chat-font - 1px;
+                    color: Theme.faint;
+                    vertical-alignment: center;
                 }
             }
-            Icon {
-                y: (parent.height - self.height) / 2;
-                source: @image-url("icons/sparkle.svg");
-                size: 13px;
-                colorize: Theme.accent;
+            SelectionArea {
+                tap-enabled: true;
+                text-cursor: false;
+                selection-row: root.item.id;
+                tapped => { root.toggled(); }
+                focus-row => { root.focus-row(); }
+                scroll-selection(delta) => { root.scroll-selection(delta); }
             }
-            Text {
-                text: root.item.title != "" ? root.item.title : "Thinking";
-                font-size: Settings.chat-font;
-                font-weight: 600;
-                color: Theme.muted;
-                vertical-alignment: center;
-            }
-            if root.item.meta != "": Text {
-                text: root.item.meta;
-                font-size: Settings.chat-font - 1px;
-                color: Theme.faint;
-                vertical-alignment: center;
-            }
-            Rectangle { horizontal-stretch: 1; }
         }
-        HorizontalLayout {
+        if root.expanded: HorizontalLayout {
             spacing: 12px;
             // Left rail
             Rectangle {
@@ -632,7 +639,7 @@ component Thinking inherits Rectangle {
                     thinking-text := TranscriptText {
                         width: parent.width;
                         height: self.preferred-height;
-                        text: root.expanded || root.hidden == 0 ? root.item.text : Logic.head-lines(root.item.text, Settings.thinking-lines);
+                        text: root.item.text;
                         font-size: Settings.chat-font;
                         font-italic: true;
                         color: Theme.muted;
@@ -647,11 +654,6 @@ component Thinking inherits Rectangle {
                         focus-row => { root.focus-row(); }
                         scroll-selection(delta) => { root.scroll-selection(delta); }
                     }
-                }
-                if root.hidden > 0: ExpandToggle {
-                    expanded: root.expanded;
-                    hidden: root.hidden;
-                    toggled => { root.toggled(); }
                 }
             }
         }

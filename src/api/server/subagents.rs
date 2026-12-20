@@ -60,8 +60,10 @@ pub(super) fn dispatch(
             }
             let model = params.optional_str("model")?.map(ToOwned::to_owned);
             let effort = params.optional_str("effort")?.map(ToOwned::to_owned);
+            let settings = controller.initial_subagent_settings(parent, params.get("configuration"))
+                .map_err(ApiError::invalid_params)?;
             let id = controller
-                .create_subagent(parent, agent, title, model, effort)
+                .create_configured_subagent(parent, agent, title, model, effort, settings)
                 .map_err(ApiError::invalid_state)?;
             let mut summary = thread_summary(controller, expect_thread(controller, id)?);
             summary["parent"] = json!(parent.get());

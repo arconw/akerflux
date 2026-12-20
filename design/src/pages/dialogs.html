@@ -26,6 +26,26 @@
   <h2>Confirm (git action)</h2>
   <div class="specimen"><!-- @include partials/dialogs/confirm.html --></div>
 </div>
+<div class="block">
+  <h2>Add script</h2>
+  <div class="specimen">
+    <div class="dialog">
+      <div class="dialog__head"><h3>Add script</h3></div>
+      <div class="dialog__body">
+        <label>Name <input class="input" placeholder="Script name"></label>
+        <label>Description <input class="input" placeholder="What does it do?"></label>
+        <label>Command <textarea class="textarea"></textarea></label>
+        <fieldset>
+          <legend>Scope</legend>
+          <label><input type="radio" name="script-scope"> Global</label>
+          <label><input type="radio" name="script-scope" checked> Current Folder</label>
+        </fieldset>
+        <code>/workspace/akerflux</code>
+      </div>
+      <div class="dialog__foot"><button class="btn btn--subtle" type="button">Cancel</button><button class="btn btn--primary" type="button">Save</button></div>
+    </div>
+  </div>
+</div>
 
 <h2 id="chat-permissions">Chat permissions</h2>
 <style>

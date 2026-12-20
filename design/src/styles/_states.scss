@@ -45,18 +45,23 @@
 .thinking__head {
   display: flex;
   align-items: center;
+  width: 100%;
+  text-align: left;
   gap: 6px;
   font-size: var(--fs-md);
   color: var(--c-muted);
   svg { color: var(--c-accent); }
   .chev-closed svg, .chev-open svg { color: var(--c-faint); }
 }
+.thinking__preview { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-style: italic; }
 .msg-thinking__text {
+  display: none;
   font-style: italic;
   border-left: 2px solid var(--c-border-strong);
   padding-left: 10px;
   margin: 6px 0 0 2px;
 }
+.msg-thinking.is-open .msg-thinking__text { display: block; }
 
 .tool__head { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; }
 .tool__head .tool__cmd { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -74,6 +79,16 @@
 .is-showing-all [data-diff-changed] .diff-file__name,
 .is-showing-all [data-preview-folder] button { color: var(--c-warning); }
 .dl.is-linked-line { box-shadow: inset 3px 0 var(--c-accent); background: var(--c-accent-soft); }
+.diff-code-comment { color: var(--c-muted); }
+.diff-code-keyword { color: var(--ansi-5); }
+.diff-image { display: none; margin: 0; padding: 8px; }
+.diff-file.is-open .diff-image { display: block; }
+.diff-image__canvas {
+  display: grid; place-items: center; padding: 8px; margin-top: 6px; border-radius: 5px;
+  background: conic-gradient(var(--c-bg) 25%, var(--c-surface) 0 50%, var(--c-bg) 0 75%, var(--c-surface) 0) 0 0 / 16px 16px;
+}
+.diff-image__canvas img { max-width: 100%; height: auto; }
+.diff-context-menu { position: fixed; min-width: 190px; }
 
 // Transcript selection: checkboxes per message, floating controls on the right.
 .transcript-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }

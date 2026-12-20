@@ -36,7 +36,10 @@ export global ChatPermissionsModel {
 
 export component ChatPermissionsDialog inherits Rectangle {
     background: Theme.scrim;
-    TouchArea { clicked => { ChatPermissionsModel.open = false; } }
+    TouchArea {
+        clicked => { ChatPermissionsModel.open = false; }
+        scroll-event(_) => { return accept; }
+    }
 
     panel := Rectangle {
         width: min(680px, parent.width - 32px);
@@ -47,7 +50,7 @@ export component ChatPermissionsDialog inherits Rectangle {
         border-radius: 12px;
         border-width: 1px;
         border-color: Theme.border-strong;
-        TouchArea { }
+        TouchArea { scroll-event(_) => { return accept; } }
         focus := FocusScope {
             init => { self.focus(); }
             key-pressed(event) => {
@@ -199,7 +202,7 @@ export component ChatPermissionsDialog inherits Rectangle {
                                     bg: self.fg.with-alpha(12%);
                                 }
                                 Dropdown {
-                                    options: ["Use chat default", "Ask", "Block"];
+                                    options: ["Use folder rules", "Ask", "Block", "Allow"];
                                     index: action.rule;
                                     accessible-role: button;
                                     accessible-label: "Rule for " + action.id;
@@ -360,6 +363,8 @@ export component ApprovalSettings inherits VerticalLayout {
     callback dismiss-error;
 
     spacing: 8px;
+    property <bool> history-open;
+    property <bool> has-active: root.grants.length > 0 && root.grants[0].active;
 
     if root.error != "": ApprovalError {
         message: root.error;
@@ -379,7 +384,11 @@ export component ApprovalSettings inherits VerticalLayout {
         font-size: Theme.font-size-sm;
         color: Theme.faint;
     }
-    for r in root.pending: Rectangle {
+    for r[i] in root.pending: VerticalLayout {
+      if i == 0 || root.pending[i - 1].category != r.category: Text {
+        text: r.category; color: Theme.muted; font-weight: 600; height: 22px;
+      }
+      Rectangle {
         horizontal-stretch: 1;
         border-radius: 8px;
         background: Theme.bg;
@@ -424,20 +433,25 @@ export component ApprovalSettings inherits VerticalLayout {
         }
     }
 
+    }
     Text {
-        text: "Grants";
+        text: "Active approvals";
         font-size: Theme.font-size-md;
         font-weight: 700;
         color: Theme.text;
         height: 26px;
         vertical-alignment: bottom;
     }
-    if root.grants.length == 0: Text {
-        text: "No approval grants. Approving a request creates one.";
+    if !root.has-active: Text {
+        text: "No active approvals.";
         font-size: Theme.font-size-sm;
         color: Theme.faint;
     }
-    for g in root.grants: Rectangle {
+    for g[i] in root.grants: VerticalLayout {
+      if g.active && (i == 0 || root.grants[i - 1].category != g.category): Text {
+        text: g.category; color: Theme.muted; font-weight: 600; height: 22px;
+      }
+      if g.active: Rectangle {
         horizontal-stretch: 1;
         border-radius: 8px;
         background: Theme.bg;
@@ -486,20 +500,23 @@ export component ApprovalSettings inherits VerticalLayout {
         }
     }
 
-    Text {
-        text: "Audit history";
-        font-size: Theme.font-size-md;
-        font-weight: 700;
-        color: Theme.text;
-        height: 26px;
-        vertical-alignment: bottom;
     }
-    if root.audit.length == 0: Text {
+    Button {
+        text: "History";
+        subtle: true;
+        accessible-role: button;
+        accessible-expanded: root.history-open;
+        clicked => { root.history-open = !root.history-open; }
+    }
+    if root.history-open && root.audit.length == 0: Text {
         text: "No approval events yet.";
-        font-size: Theme.font-size-sm;
         color: Theme.faint;
     }
-    for event in root.audit: Rectangle {
+    for event[i] in (root.history-open ? root.audit : []): VerticalLayout {
+      if i == 0 || root.audit[i - 1].category != event.category: Text {
+        text: event.category; color: Theme.muted; font-weight: 600; height: 22px;
+      }
+      Rectangle {
         horizontal-stretch: 1;
         border-radius: 8px;
         background: Theme.bg;
@@ -530,7 +547,7 @@ export component ApprovalSettings inherits VerticalLayout {
                     wrap: word-wrap;
                 }
                 Text {
-                    text: event.actor + " · " + event.detail;
+                    text: event.detail;
                     font-size: Theme.font-size-xs;
                     font-family: Theme.font-mono;
                     color: Theme.muted;
@@ -544,5 +561,6 @@ export component ApprovalSettings inherits VerticalLayout {
                 vertical-alignment: center;
             }
         }
+    }
     }
 }

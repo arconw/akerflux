@@ -7,10 +7,16 @@ Native desktop client for coding agents (Codex, Claude Code, OpenCode, …), Zed
 Threads list (left) · Agent chat (center) · Agent, Git, File Diff, and Terminal tabs (right).
 The Git tab keeps file lists and history; per-file diffs open in File Diff. File Diff history mode names its commit, branch and subject in Ask references, while working-tree references carry an uncommitted-changes marker.
 
+File Diff highlights supported languages and previews PNG, JPEG, WebP and GIF.
+All files hides unchanged dotfiles until **Show hidden files** is enabled.
+Right-click a file or folder to open it in a system app or file manager. Runnable
+files and folders also offer the embedded and external terminals.
+
 ## Features
 
 - **Threads:** import from agent CLIs, rename, fork from local or imported history, and compact. The sidebar can group chats by folder, activity date, or harness and sort within each group by name or date.
-- **Thinking:** first 3 lines shown, rest collapsed; expand/collapse.
+- **Thinking:** the first line sits beside the heading. The chevron opens the full thought.
+- **Session warnings:** ACP notices stay visible in the transcript. Repeated instruction-budget and model-resume warnings appear once per distinct warning.
 - **Tool calls:** first 2 lines shown, rest collapsed; expand/collapse.
 - **Message select mode:** the Select button over the transcript checks whole messages to copy the chat, copy checked messages, or quote them into the composer.
 - **Queue:** input sent while the agent is running is queued (like CLIs). Each item: send now, edit, cancel. A connector can opt into steering so eligible queued rows also offer Steer while the adapter advertises `_session/steering`; confirmed injection joins the active turn, while unconsumed or uncertain results keep the row safely queued. Stop interrupts the turn and sends the first queued message; a second Stop keeps the queue paused.
@@ -22,7 +28,6 @@ The Git tab keeps file lists and history; per-file diffs open in File Diff. File
 - **Settings → Appearance:** theme, interface scale, font sizes, text spacing, and expansion defaults for thinking and tool calls.
 - **Agents (settings):** add named ACP connectors from Claude Code, Codex, OpenCode, or Custom ACP templates. Each has its own command, arguments, environment, and enable switch. **Download & Install** verifies and reuses an app-managed package for supported templates. Deleting a connector disconnects its chats and keeps their history.
 - **Skills (settings):** manage profile-owned skills with validated unique names, descriptions, Markdown bodies and an enabled switch. Enabled skills add their name and description to agent prompts; agents expand the body with `akerflux skill show NAME`. Disabled skills stay editable and deletable in Settings.
-- **Plugins (settings):** install, inspect, configure, enable, disable, update and uninstall local plugin packages, with live status, capabilities, contributed commands, panel views and external URL surfaces.
 - **Agent terminal permissions:** the collapsed “Akerflux Terminal Command Permissions” section in Settings lists catalog groups and actions with all/none/mixed checkboxes. The persisted policy is enforced server-side on every agent call and applies immediately to running callers.
 - **Chat scripts:** named multiline shell commands managed from the chat in global or exact-folder scope. Manage adds, edits and deletes with confirmation; Run filters and sends the selected script verbatim to the current workspace terminal, opening and focusing it. See [scripts](scripts.md) and `akerflux scripts list|add|edit|remove|run`.
 - **Agent Skill:** the portable `akerflux` skill teaches agents to discover the live catalog, use explicit IDs and JSON output, handle permission failures and poll async work safely.
@@ -96,7 +101,7 @@ The same operations are available as `akerflux agents catalog`,
 Open Permissions from a chat's Actions menu. Chat rules apply to the CLI and
 MCP using the same chat identity. A matching approval is reused for its target.
 An independent local agent can call agent operations in its profile. Grant
-issuance, approval decisions and plugin lifecycle require explicit owner access.
+issuance and approval decisions require explicit owner access.
 Existing standalone tokens issued with `grant issue` retain their configured
 operation allowlist.
 
@@ -128,17 +133,36 @@ or in Settings → Skills.
 
 ## MCP connections and workspace context
 
+The sidebar uses the chat's workspace directory as its project. The project
+gear opens Access, MCP and Skills. Global, folder and agent settings resolve
+in that order. A folder or agent can override each MCP connection or skill
+independently. An off entry stays in the settings catalog and is omitted from
+the MCP session configuration and skill prompt hints. Configure a new chat
+before its first connection with **Configure** in the New chat dialog.
+
+Folder settings are stored in `config/projects.json` in the active profile.
+Agents with project access can call `projects.access`, `projects.mcp` and
+`projects.skills`, or use `akerflux projects <access|mcp|skills> <json-file>`.
+The request includes an absolute `workspace` and may include `thread` for
+agent settings. MCP and skill actions are `list`, `add`, `edit`, `remove`
+and `enabled`. A parent can set initial `mcp_enabled` and `skill_enabled`
+maps and optional `mcp_connections` and `skills` lists with
+`subagents create --configuration <json-file>`, subject to project permissions.
+
+Settings → Access contains global rules and pending and active approvals by
+category. Approval history opens on demand and shows a timeline per request.
+
 Settings → MCP connections stores shared entries in `config/mcp-connections.json`.
-Use names and short descriptions for discovery. The Agent pane's MCP picker adds
-an entry to one chat. Connections enabled for all agents apply across the profile.
+Use names and short descriptions for discovery. Agent settings let each chat
+override inherited connections. Connections enabled globally apply across the profile.
 Changes apply on reconnect or before the next turn. Active turns continue with
 their existing connections.
 
 Connection settings accept JSON for stdio (`command`, `args`, `env`) or
 HTTP/SSE (`type`, `url`, `headers`) when the adapter supports the transport.
 Keep credentials in the user's protected profile. Agent discovery returns
-descriptions and identifiers. An owner chooses
-which connections to activate and can inspect the complete configuration in Settings.
+descriptions and identifiers. The profile owner can inspect the complete configuration in Settings.
+Global Allow all and explicit shared MCP permissions also let agents manage active connections.
 
 `akerflux mcp list` shows available connections. Use `mcp search` to look up
 other entries and `mcp show` for the detailed description. Agents can add or
@@ -173,8 +197,7 @@ and working-tree changes, commit graph, and selectable diffs. It supports
 staging, commits, branches, remote sync, stash, and history actions. With an
 empty index, Commit stages the working-tree changes before writing the commit.
 The normal Slint window starts, and its callbacks and models are exercised with the headless
-Slint backend. Remaining work is covered by the later automation and plugin
-tasks.
+Slint backend.
 
 ## Interoperability limits
 

@@ -500,7 +500,6 @@ fn write_mcp_policy(host: &Host, allow: &[&str]) {
         "version": 1,
         "enabled": true,
         "allow": allow,
-        "plugin_tools": false,
         "resources": true
     });
     std::fs::write(

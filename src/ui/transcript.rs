@@ -191,12 +191,7 @@ pub(super) struct VisibleSegment {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct SegmentOptions {
     pub thinking_expanded: bool,
-    pub thinking_lines: usize,
     pub tool_expanded: bool,
-}
-
-fn head_lines(text: &str, lines: usize) -> String {
-    text.lines().take(lines).collect::<Vec<_>>().join("\n")
 }
 
 pub(super) fn first_line(text: &str) -> String {
@@ -268,7 +263,7 @@ pub(super) fn visible_segments(item: &ChatItem, options: &SegmentOptions) -> Vec
             let text = if expanded {
                 item.text.to_string()
             } else {
-                head_lines(&item.text, options.thinking_lines)
+                first_line(&item.text)
             };
             vec![segment(text)]
         }

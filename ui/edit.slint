@@ -92,6 +92,7 @@ export component NewThreadDialog inherits DialogFrame {
     in-out property <string> workspace;
     in property <string> error;
     callback submit;
+    callback configure;
     callback set-default;
 
     heading: "New chat";
@@ -153,6 +154,11 @@ export component NewThreadDialog inherits DialogFrame {
             text: "Cancel";
             subtle: true;
             clicked => { root.close(); }
+        }
+        Button {
+            text: "Configure";
+            enabled: root.agent-index >= 0 && root.agent-index < root.agents.length;
+            clicked => { root.configure(); }
         }
         Button {
             text: "Create";

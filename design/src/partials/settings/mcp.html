@@ -4,9 +4,12 @@
 <div class="row-list">
   <div class="row-list__row">
     <div class="row-list__main"><span>Project reference</span><small>Browse reference material</small></div>
-    <div class="row"><span class="hint">Enable for all agents</span><button class="switch" type="button" role="switch" aria-checked="true" aria-label="Enable for all agents"></button></div>
-    <button class="btn" type="button" onclick="document.getElementById('mcp-editor').showModal()">Edit</button>
-    <button class="btn" type="button">Delete</button>
+    <div class="mcp-row-actions">
+      <span class="hint">Off</span>
+      <button class="switch" type="button" role="switch" aria-checked="false" aria-label="Global default"></button>
+      <button class="btn" type="button" onclick="document.getElementById('mcp-editor').showModal()">Edit</button>
+      <button class="btn" type="button">Delete</button>
+    </div>
   </div>
 </div>
 <dialog class="dialog" id="mcp-editor">
@@ -16,7 +19,7 @@
     <label>Short description <input class="input" value="Browse reference material"></label>
     <label>Long description <textarea class="textarea">Find reference material by topic.</textarea></label>
     <label>Connection JSON <textarea class="textarea">{"type":"http","url":"https://docs.example.com/mcp"}</textarea></label>
-    <label><input type="checkbox" checked> Enable for all agents</label>
+    <label><input type="checkbox" checked> Enabled by default</label>
     <div class="row" style="justify-content:flex-end"><button class="btn btn--primary" type="submit">Save</button></div>
   </form>
 </dialog>

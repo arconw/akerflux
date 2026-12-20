@@ -168,10 +168,16 @@ impl ConnectionInput {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Connections {
     version: u32,
     pub entries: Vec<Connection>,
+}
+
+impl Default for Connections {
+    fn default() -> Self {
+        Self { version: 1, entries: Vec::new() }
+    }
 }
 
 impl Connections {
@@ -225,7 +231,16 @@ impl Connections {
     pub fn save_entry(
         &mut self,
         id: Option<&str>,
+        input: ConnectionInput,
+    ) -> Result<Connection, String> {
+        self.save_scoped_entry(id, input, "")
+    }
+
+    pub(crate) fn save_scoped_entry(
+        &mut self,
+        id: Option<&str>,
         mut input: ConnectionInput,
+        prefix: &str,
     ) -> Result<Connection, String> {
         input.normalize()?;
         if self.entries.iter().any(|entry| {
@@ -256,12 +271,18 @@ impl Connections {
         } else {
             slug
         };
+        let base = if prefix.is_empty() {
+            base.to_owned()
+        } else {
+            let nonce = getrandom::u32().map_err(|error| error.to_string())?;
+            format!("{prefix}{nonce:08x}-{base}")
+        };
         let id = (2..)
             .map(|suffix| format!("{base}-{suffix}"))
             .find(|id| self.get(id).is_none());
         let entry = Connection {
-            id: if self.get(base).is_none() {
-                base.into()
+            id: if self.get(&base).is_none() {
+                base
             } else {
                 id.expect("unused MCP ID")
             },

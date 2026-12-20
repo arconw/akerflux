@@ -7,10 +7,10 @@
       <button type="button" data-tab="general" class="is-active">{{icon:settings}}General</button>
       <button type="button" data-tab="appearance">{{icon:sparkle}}Appearance</button>
       <button type="button" data-tab="agents">{{icon:terminal}}Agents</button>
-      <button type="button" data-tab="plugins">{{icon:queue}}Plugins</button>
       <button type="button" data-tab="skills">{{icon:pencil}}Skills</button>
       <button type="button" data-tab="mcp">{{icon:terminal}}MCP connections</button>
       <button type="button" data-tab="voice">{{icon:mic}}Voice input</button>
+      <button type="button" data-tab="access">{{icon:settings}}Access</button>
     </nav>
     <section class="settings__body">
       <header class="settings__head"><span data-title>General</span><button class="icon-btn" type="button" aria-label="Close">{{icon:close}}</button></header>
@@ -24,15 +24,20 @@
         <div class="settings__page" data-pane="agents" hidden>
           <!-- @include partials/settings/agents.html -->
         </div>
-        <div class="settings__page" data-pane="plugins" hidden>
-          <!-- @include partials/settings/plugins.html -->
-        </div>
         <div class="settings__page" data-pane="skills" hidden>
           <div class="section-label">Profile skills</div>
           <div class="s-row"><span>Release notes</span><button class="btn" type="button">Edit</button></div>
         </div>
         <div class="settings__page" data-pane="mcp" hidden>
           <!-- @include partials/settings/mcp.html -->
+        </div>
+        <div class="settings__page" data-pane="access" hidden>
+          <a class="btn" href="{{base}}issues/issue-32-project-settings.html">Global access rules</a>
+          <div class="section-label">Pending requests</div>
+          <p class="hint">No pending approval requests.</p>
+          <div class="section-label">Active approvals</div>
+          <p class="hint">No active approvals.</p>
+          <details class="row-list"><summary>History</summary><p class="hint">No approval history yet.</p></details>
         </div>
         <div class="settings__page" data-pane="voice" hidden>
           <!-- @include partials/settings/voice.html -->

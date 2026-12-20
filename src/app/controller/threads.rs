@@ -112,6 +112,18 @@ impl Controller {
         model: Option<String>,
         effort: Option<String>,
     ) -> Result<ThreadId, String> {
+        self.create_configured_subagent(parent, agent, title, model, effort, Default::default())
+    }
+
+    pub(crate) fn create_configured_subagent(
+        &mut self,
+        parent: ThreadId,
+        agent: AgentId,
+        title: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        settings: crate::store::ScopedSettings,
+    ) -> Result<ThreadId, String> {
         let Some(root) = self.thread(parent) else {
             return Err("The parent chat is unavailable.".into());
         };
@@ -144,6 +156,7 @@ impl Controller {
         let workspace = root.workspace.clone();
         let id = self.chat.ids.thread();
         let mut thread = Thread::new(id, title, workspace, agent);
+        thread.scoped_settings = settings;
         thread.title_edited = true;
         thread.agent_created = true;
         thread.subagent = Some(crate::domain::Subagent {

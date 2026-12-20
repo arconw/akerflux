@@ -122,6 +122,7 @@ export component Button inherits Rectangle {
     in property <string> text;
     in property <image> icon;
     in property <bool> has-icon;
+    in property <bool> left-aligned;
     in property <bool> primary;
     in property <bool> subtle;
     in property <bool> enabled: true;
@@ -144,7 +145,7 @@ export component Button inherits Rectangle {
         padding-left: 10px;
         padding-right: 10px;
         spacing: 6px;
-        alignment: center;
+        alignment: root.left-aligned ? start : center;
         if root.has-icon: Icon {
             y: (parent.height - self.height) / 2;
             source: root.icon;
@@ -212,6 +213,7 @@ export component PathPicker inherits HorizontalLayout {
 // Compact pill with an upward-opening option menu.
 export component Dropdown inherits Rectangle {
     horizontal-stretch: 0;
+    in property <bool> enabled: true;
     in property <string> label;
     in property <[string]> options;
     // Optional group label per option; consecutive equal labels render once.
@@ -241,12 +243,13 @@ export component Dropdown inherits Rectangle {
         root.searchable ? root.query : "", root.groups, root.options, root.search-values);
 
     function open() {
+        if !root.enabled { return; }
         root.query = "";
         root.hl = root.searchable ? Logic.search-step(root.projection.rows, root.index, 0) : -1;
         popup.show();
     }
     function choose(option: int) {
-        if option >= 0 && option < root.options.length {
+        if root.enabled && option >= 0 && option < root.options.length {
             if root.searchable { popup.close(); }
             root.selected(option);
         }
@@ -256,7 +259,8 @@ export component Dropdown inherits Rectangle {
     min-width: trigger-row.min-width;
     preferred-width: trigger-row.preferred-width;
     border-radius: 6px;
-    background: ta.has-hover ? Theme.hover : transparent;
+    background: root.enabled && ta.has-hover ? Theme.hover : transparent;
+    opacity: root.enabled ? 1 : 0.55;
     animate background { duration: 90ms; }
 
     trigger-row := HorizontalLayout {
@@ -292,6 +296,7 @@ export component Dropdown inherits Rectangle {
     }
 
     ta := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => { root.open(); }
     }

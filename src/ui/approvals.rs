@@ -11,7 +11,7 @@ use crate::api::approvals::{
 use crate::api::catalog::BindingShape;
 use crate::app::Controller;
 use crate::domain::ThreadId;
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::SystemTime;
@@ -175,9 +175,6 @@ fn target_text(capability: &str, target: &str) -> String {
             }
         }
         Some(BindingShape::Agent) => format!("Agent {raw}"),
-        Some(BindingShape::Plugin) => format!("Plugin {raw}"),
-        Some(BindingShape::Contribution) => format!("Contribution {raw}"),
-        Some(BindingShape::View) => format!("View {raw}"),
         Some(BindingShape::Session) => format!("Session {raw}"),
         _ => raw,
     }
@@ -218,6 +215,12 @@ fn requester_title(
         .unwrap_or_default()
 }
 
+fn category(capability: &str) -> SharedString {
+    crate::api::catalog::operation(capability)
+        .map_or("Other", |operation| crate::api::catalog::group_label(operation.group))
+        .into()
+}
+
 fn request_row(
     request: &ApprovalRequest,
     controller: &Controller,
@@ -237,6 +240,7 @@ fn request_row(
     };
     ApprovalRequestRow {
         id: request.id.clone().into(),
+        category: category(&request.capability),
         requester: requester.into(),
         requester_title: title.into(),
         requester_detail: requester_detail.into(),
@@ -273,6 +277,7 @@ fn grant_row(
         .unwrap_or_default();
     ApprovalGrantRow {
         id: grant.id.clone().into(),
+        category: category(&grant.capability),
         request_id: grant.request_id.clone().into(),
         requester: requester.into(),
         requester_title: title.into(),
@@ -283,9 +288,7 @@ fn grant_row(
         status: status.into(),
         status_label: status_label.into(),
         detail: format!(
-            "{} · requester {requester_detail} · scope {}{ended}",
-            safe_label(&grant.id, 140),
-            scope_text(&grant.scope)
+            "{requester_detail} · {}{ended}", scope_text(&grant.scope)
         )
         .into(),
         time: time_text(grant.ended_at.unwrap_or(grant.issued_at)).into(),
@@ -318,18 +321,10 @@ fn audit_row(
         ApprovalEventKind::Revoked => ("revoked", "Revoked"),
         ApprovalEventKind::Invalidated => ("invalidated", "Invalidated"),
     };
-    let mut detail = format!(
-        "requester {requester_detail} · scope {}",
-        scope_text(&event.scope)
-    );
-    if !event.request_id.is_empty() {
-        detail.push_str(&format!(" · {}", safe_label(&event.request_id, 140)));
-    }
-    if let Some(grant_id) = &event.grant_id {
-        detail.push_str(&format!(" · {}", safe_label(grant_id, 140)));
-    }
+    let detail = format!("{requester_detail} · {}", scope_text(&event.scope));
     ApprovalAuditRow {
         key: format!("{}-{}-{index}", event.request_id, event.timestamp).into(),
+        category: category(&event.capability),
         event: event_key.into(),
         label: label.into(),
         actor: safe_label(&event.actor, 140).into(),
@@ -364,17 +359,26 @@ fn build_rows(
         }
         pending.push(row);
     }
-    let grants = snapshot
+    pending.sort_by(|left, right| left.category.as_str().cmp(right.category.as_str()));
+    let mut grants: Vec<_> = snapshot
         .grants
         .iter()
         .map(|grant| grant_row(grant, controller, request_threads))
         .collect();
-    let audit = snapshot
-        .audit
-        .iter()
-        .enumerate()
-        .map(|(index, event)| audit_row(index, event, controller, request_threads))
-        .collect();
+    grants.sort_by(|left, right| (!left.active, left.category.as_str()).cmp(&(!right.active, right.category.as_str())));
+    let mut timelines = std::collections::BTreeMap::<&str, Vec<_>>::new();
+    for event in &snapshot.audit { timelines.entry(&event.request_id).or_default().push(event); }
+    let mut audit = timelines.into_values().enumerate().filter_map(|(index, events)| {
+        let last = events.last()?;
+        let mut row = audit_row(index, last, controller, request_threads);
+        let history = events.into_iter().map(|event| {
+            let step = audit_row(index, event, controller, request_threads);
+            format!("{} {}", step.label, step.time)
+        }).collect::<Vec<_>>().join(" · ");
+        row.detail = format!("{} · {history}", row.detail).into();
+        Some(row)
+    }).collect::<Vec<_>>();
+    audit.sort_by(|left, right| left.category.as_str().cmp(right.category.as_str()));
     let bound = active_requests
         .iter()
         .filter_map(|request| request.owning_thread)
@@ -453,11 +457,16 @@ fn load_snapshot(
     server: &mut ApiServer,
     controller: &mut Controller,
 ) -> Result<ApprovalSnapshot, ApiError> {
-    Ok(ApprovalSnapshot {
+    let mut snapshot = ApprovalSnapshot {
         pending: server.desktop_permissions_pending(controller)?,
         grants: server.desktop_approval_grants(controller)?,
         audit: server.desktop_approval_audit(controller)?,
-    })
+    };
+    use crate::api::catalog::is_retired_operation;
+    snapshot.pending.retain(|entry| !is_retired_operation(&entry.capability));
+    snapshot.grants.retain(|entry| !is_retired_operation(&entry.capability));
+    snapshot.audit.retain(|entry| !is_retired_operation(&entry.capability));
+    Ok(snapshot)
 }
 
 #[cfg(unix)]
@@ -1147,10 +1156,10 @@ mod tests {
         assert_eq!(ui.get_active_approvals().row_count(), 0);
         assert_eq!(ui.get_approval_pending().row_count(), 0);
         assert!(!thread_row(&ui, thread).needs_approval);
-        assert_eq!(ui.get_approval_audit().row_count(), 2);
+        assert_eq!(ui.get_approval_audit().row_count(), 1);
         assert_eq!(
             ui.get_approval_audit()
-                .row_data(1)
+                .row_data(0)
                 .expect("denied audit row")
                 .event
                 .as_str(),

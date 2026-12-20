@@ -1,0 +1,249 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Button, Divider, Dropdown, Field, IconButton, Switch, TextArea } from "widgets.slint";
+import { ChatCapabilityGroup } from "approvals.slint";
+
+export struct ProjectItem {
+    id: string, name: string, description: string, origin: string, enabled: bool, local: bool,
+}
+
+export global ProjectSettingsModel {
+    in-out property <bool> open;
+    in-out property <bool> global-scope;
+    in-out property <bool> draft-chat;
+    in-out property <string> title;
+    in-out property <string> path;
+    in-out property <int> tab;
+    in-out property <string> error;
+    in-out property <bool> inherits;
+    in-out property <bool> allow-all;
+    in-out property <string> inheritance-label;
+    in-out property <[ChatCapabilityGroup]> groups;
+    in-out property <[string]> presets;
+    in-out property <int> preset: -1;
+    in-out property <string> preset-name;
+    in-out property <bool> saving-preset;
+    in-out property <int> editing-preset: -1;
+    in-out property <bool> deleting-preset;
+    in-out property <[ProjectItem]> items;
+    in-out property <bool> editor;
+    in-out property <string> edit-id;
+    in-out property <string> delete-id;
+    in-out property <string> name;
+    in-out property <string> description;
+    in-out property <string> details;
+    in-out property <string> content;
+    in-out property <bool> enabled;
+    callback open-scope(string);
+    callback select-tab(int);
+    callback inherit(bool);
+    callback allow(bool);
+    callback expand(string, bool);
+    callback rule(string, int);
+    callback preset-action(string);
+    callback toggle(string, bool);
+    callback edit(string);
+    callback save;
+    callback remove(string);
+    callback start-agent;
+}
+
+export component ProjectSettingsDialog inherits Rectangle {
+    background: Theme.scrim;
+    TouchArea {
+        clicked => { ProjectSettingsModel.open = false; }
+        scroll-event(_) => { return accept; }
+    }
+    Rectangle {
+        width: min(660px, parent.width - 30px);
+        height: min(590px, parent.height - 30px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        background: Theme.panel;
+        TouchArea { scroll-event(_) => { return accept; } }
+        FocusScope {
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if event.text == Key.Escape { ProjectSettingsModel.open = false; return accept; }
+                return reject;
+            }
+        }
+        VerticalLayout {
+            padding: 14px;
+            spacing: 8px;
+            HorizontalLayout {
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Text { text: ProjectSettingsModel.title; color: Theme.text; font-weight: 700; font-size: Theme.font-size-lg; overflow: elide; }
+                    Text { text: ProjectSettingsModel.path; color: Theme.muted; overflow: elide; }
+                }
+                IconButton {
+                    icon: @image-url("icons/close.svg");
+                    accessible-role: button;
+                    accessible-label: "Close settings";
+                    clicked => { ProjectSettingsModel.open = false; }
+                }
+            }
+            Divider { }
+            if !ProjectSettingsModel.global-scope: HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                for label[index] in ["Access", "MCP", "Skills"]: Button {
+                    text: label;
+                    subtle: ProjectSettingsModel.tab != index;
+                    clicked => { ProjectSettingsModel.select-tab(index); }
+                }
+            }
+            if ProjectSettingsModel.error != "": Text { text: ProjectSettingsModel.error; color: Theme.danger; wrap: word-wrap; }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 8px;
+                    padding-right: 6px;
+                    if ProjectSettingsModel.tab == 0: VerticalLayout {
+                        spacing: 8px;
+                        if !ProjectSettingsModel.global-scope: Dropdown {
+                            options: [ProjectSettingsModel.inheritance-label, "Customize"];
+                            index: ProjectSettingsModel.inherits ? 0 : 1;
+                            selected(index) => { ProjectSettingsModel.inherit(index == 0); }
+                        }
+                        if !ProjectSettingsModel.inherits: HorizontalLayout {
+                            spacing: 8px;
+                            Switch {
+                                checked: ProjectSettingsModel.allow-all;
+                                accessible-role: checkbox;
+                                accessible-label: "Allow all";
+                                toggled(value) => { ProjectSettingsModel.allow(value); }
+                            }
+                            Text { text: "Allow all"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                        }
+                        if !ProjectSettingsModel.inherits: HorizontalLayout {
+                            spacing: 6px;
+                            Dropdown {
+                                options: ProjectSettingsModel.presets;
+                                index: ProjectSettingsModel.preset;
+                                value-label: "Access preset";
+                                searchable: true;
+                                enabled: !ProjectSettingsModel.allow-all;
+                                if ProjectSettingsModel.allow-all: Tooltip { text: @markdown("Turn off Allow all to apply a preset."); }
+                                selected(index) => { ProjectSettingsModel.preset = index; }
+                            }
+                            Button { text: "Apply"; enabled: ProjectSettingsModel.preset >= 0 && !ProjectSettingsModel.allow-all; clicked => { ProjectSettingsModel.preset-action("apply"); } }
+                            Button { text: "Edit"; enabled: ProjectSettingsModel.preset >= 0 && !ProjectSettingsModel.allow-all; clicked => { ProjectSettingsModel.preset-action("edit"); } }
+                            Button {
+                                text: ProjectSettingsModel.deleting-preset ? "Confirm delete" : "Delete";
+                                enabled: ProjectSettingsModel.preset >= 0 && !ProjectSettingsModel.allow-all;
+                                clicked => {
+                                    if ProjectSettingsModel.deleting-preset { ProjectSettingsModel.preset-action("delete"); }
+                                    else { ProjectSettingsModel.deleting-preset = true; }
+                                }
+                            }
+                        }
+                        if !ProjectSettingsModel.inherits: HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Button { text: "Save as preset"; enabled: !ProjectSettingsModel.allow-all; clicked => {
+                                ProjectSettingsModel.preset-action("new");
+                            } }
+                            Button { text: "Import presets"; enabled: !ProjectSettingsModel.allow-all; clicked => { ProjectSettingsModel.preset-action("import"); } }
+                            Button { text: "Export presets"; enabled: !ProjectSettingsModel.allow-all; clicked => { ProjectSettingsModel.preset-action("export"); } }
+                            if ProjectSettingsModel.deleting-preset: Button { text: "Cancel"; clicked => { ProjectSettingsModel.deleting-preset = false; } }
+                        }
+                        if ProjectSettingsModel.saving-preset && !ProjectSettingsModel.inherits && !ProjectSettingsModel.allow-all: HorizontalLayout {
+                            Field { text <=> ProjectSettingsModel.preset-name; placeholder: "Preset name"; }
+                            Button { text: "Save"; clicked => { ProjectSettingsModel.preset-action("save"); } }
+                            Button { text: "Cancel"; clicked => { ProjectSettingsModel.preset-action("cancel"); } }
+                        }
+                        for group in ProjectSettingsModel.groups: VerticalLayout {
+                            spacing: 4px;
+                            Button {
+                                text: group.title;
+                                left-aligned: true;
+                                has-icon: true;
+                                icon: group.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                                accessible-role: button;
+                                accessible-expanded: group.expanded;
+                                clicked => { ProjectSettingsModel.expand(group.id, !group.expanded); }
+                            }
+                            if group.expanded: VerticalLayout {
+                                spacing: 4px;
+                                for action in group.actions: HorizontalLayout {
+                                    spacing: 6px;
+                                    Text { text: action.summary; color: Theme.text; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                    Rectangle {
+                                        width: 140px;
+                                        min-height: 28px;
+                                        if ProjectSettingsModel.allow-all: Tooltip { text: @markdown("Turn off Allow all to edit this access rule."); }
+                                        Dropdown {
+                                            width: parent.width;
+                                            options: ["Default", "Ask", "Block", "Allow"];
+                                            index: action.rule;
+                                            enabled: !ProjectSettingsModel.inherits && !ProjectSettingsModel.allow-all;
+                                            selected(index) => { ProjectSettingsModel.rule(action.id, index); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ProjectSettingsModel.tab > 0: VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            alignment: end;
+                            Button {
+                                primary: true;
+                                text: ProjectSettingsModel.tab == 1 ? "Add connection" : "Add skill";
+                                clicked => { ProjectSettingsModel.edit(""); }
+                            }
+                        }
+                        for item in ProjectSettingsModel.items: HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: item.name; font-weight: 600; color: Theme.text; overflow: elide; }
+                                Text { text: item.origin + " · " + item.description; color: Theme.muted; font-size: Theme.font-size-sm; wrap: word-wrap; }
+                            }
+                            Text { text: item.enabled ? "On" : "Off"; color: Theme.muted; vertical-alignment: center; }
+                            Switch {
+                                checked: item.enabled;
+                                accessible-role: checkbox;
+                                accessible-label: item.name;
+                                accessible-checked: self.checked;
+                                toggled(value) => { ProjectSettingsModel.toggle(item.id, value); }
+                            }
+                            if item.local: Button { text: "Edit"; clicked => { ProjectSettingsModel.edit(item.id); } }
+                            if item.local: Button { text: "Delete"; clicked => { ProjectSettingsModel.delete-id = item.id; } }
+                        }
+                        if ProjectSettingsModel.delete-id != "": HorizontalLayout {
+                            Text { text: "Delete this entry?"; color: Theme.text; horizontal-stretch: 1; }
+                            Button { text: "Delete"; clicked => { ProjectSettingsModel.remove(ProjectSettingsModel.delete-id); } }
+                            Button { text: "Cancel"; clicked => { ProjectSettingsModel.delete-id = ""; } }
+                        }
+                        if ProjectSettingsModel.editor: VerticalLayout {
+                            spacing: 6px;
+                            Divider { }
+                            Field { text <=> ProjectSettingsModel.name; placeholder: "Name"; }
+                            Field { text <=> ProjectSettingsModel.description; placeholder: "Short description"; }
+                            if ProjectSettingsModel.tab == 1: TextArea { text <=> ProjectSettingsModel.details; height: 65px; placeholder: "Long description"; }
+                            TextArea { text <=> ProjectSettingsModel.content; height: 105px; placeholder: ProjectSettingsModel.tab == 1 ? "Connection JSON" : "Instructions"; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Switch { checked: ProjectSettingsModel.enabled; accessible-role: checkbox; accessible-label: "Enabled"; toggled(value) => { ProjectSettingsModel.enabled = value; } }
+                                Text { text: "Enabled"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                                Button { text: "Save"; primary: true; clicked => { ProjectSettingsModel.save(); } }
+                                Button { text: "Cancel"; clicked => { ProjectSettingsModel.editor = false; } }
+                            }
+                        }
+                    }
+                }
+            }
+            if ProjectSettingsModel.draft-chat: HorizontalLayout {
+                alignment: end;
+                Button { text: "Start agent"; primary: true; clicked => { ProjectSettingsModel.start-agent(); } }
+            }
+        }
+    }
+}

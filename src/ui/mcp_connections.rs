@@ -1,9 +1,9 @@
 use super::{AppWindow, McpConnectionRow, McpConnectionsModel, Shared};
-use crate::app::Controller;
 use crate::app::workspace_context;
+use crate::app::{Controller, SettingsScope};
 use crate::domain::ThreadId;
 use crate::mcp::connections::{ConnectionConfig, ConnectionInput, Connections};
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -41,7 +41,6 @@ pub(super) fn sync(ui: &AppWindow, control: &Controller, view: &mut View) {
     if view.identity != identity {
         global.set_instructions(ModelRc::default());
         global.set_skills(ModelRc::default());
-        global.set_picker(false);
         view.context = identity.as_ref().and_then(|(_, path, agent)| {
             let (send, receive) = mpsc::channel();
             let (path, agent) = (path.clone(), *agent);
@@ -85,6 +84,19 @@ pub(super) fn sync(ui: &AppWindow, control: &Controller, view: &mut View) {
             global.set_pending(
                 thread.is_some_and(|thread| control.mcp_changes_pending(thread.id, &registry)),
             );
+            let agent_rows = thread
+                .map(|thread| control.mcp_for_scope(&SettingsScope::Agent(thread.id), &registry))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| McpConnectionRow {
+                    id: entry.id.into(),
+                    name: entry.input.name.into(),
+                    description: entry.input.short_description.into(),
+                    global: false,
+                    assigned: entry.input.enabled_for_all,
+                })
+                .collect::<Vec<_>>();
+            global.set_agent_rows(ModelRc::new(VecModel::from(agent_rows)));
             let rows = registry
                 .entries
                 .into_iter()
@@ -102,6 +114,7 @@ pub(super) fn sync(ui: &AppWindow, control: &Controller, view: &mut View) {
         Err(error) => {
             global.set_available(false);
             global.set_rows(ModelRc::default());
+            global.set_agent_rows(ModelRc::default());
             global.set_pending(false);
             if control.profile_dir().is_some() {
                 global.set_error(error.into());
@@ -215,42 +228,11 @@ pub(super) fn bind(
     }
     {
         let update = update();
-        global.on_set_assigned(move |id, enabled| {
-            update(&|ui, control| {
-                let thread = control.selection().ok_or("The chat is unavailable.")?;
-                control.assign_mcp_connection(thread, id.as_str(), enabled)?;
-                ui.global::<McpConnectionsModel>().set_picker(false);
-                Ok(())
-            })
-        });
-    }
-    {
-        let update = update();
         global.on_apply(move || {
             update(&|_, control| {
                 let thread = control.selection().ok_or("The chat is unavailable.")?;
                 control.apply_mcp_connections(thread)
             })
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        global.on_filter(move |query| {
-            let Some(ui) = weak.upgrade() else { return };
-            let global = ui.global::<McpConnectionsModel>();
-            let query = query.trim().to_lowercase();
-            let rows = global
-                .get_rows()
-                .iter()
-                .filter(|row| !row.global && !row.assigned)
-                .filter(|row| {
-                    [&row.name, &row.id, &row.description]
-                        .iter()
-                        .any(|text| text.to_lowercase().contains(&query))
-                })
-                .collect::<Vec<_>>();
-            global.set_error("".into());
-            global.set_choices(ModelRc::new(VecModel::from(rows)));
         });
     }
 }

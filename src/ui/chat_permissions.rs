@@ -85,6 +85,7 @@ mod desktop {
             .map(|group| group.id)
             .collect::<HashSet<_>>();
         let operations = catalog::grantable_operations();
+        let local_rules = server.chat_rules(control, id);
         let grants = grants_for_chat(server, control, id);
         let mut group_ids = Vec::new();
         for operation in &operations {
@@ -100,15 +101,14 @@ mod desktop {
                     .iter()
                     .filter(|operation| group(operation) == group_id)
                     .map(|operation| {
-                        let rule = draft.map_or_else(
-                            || server.chat_rule(id, operation.id),
-                            |rules| rules.get(operation.id).copied().unwrap_or_default(),
-                        );
-                        let state = match rule {
+                        let rule = draft.unwrap_or(&local_rules).get(operation.id).copied().unwrap_or_default();
+                        let effective = if draft.is_some() { rule } else { server.chat_rule(control, id, operation.id) };
+                        let state = match effective {
                             PermissionRule::Block => "Blocked",
                             PermissionRule::Ask => "Ask",
+                            PermissionRule::Allow => "Allowed",
                             PermissionRule::Default
-                                if server.chat_action_standing(id, operation.id) =>
+                                if server.chat_action_standing(control, id, operation.id) =>
                             {
                                 "Allowed"
                             }
@@ -189,6 +189,7 @@ mod desktop {
             PermissionRule::Default => 0,
             PermissionRule::Ask => 1,
             PermissionRule::Block => 2,
+            PermissionRule::Allow => 3,
         }
     }
 
@@ -395,7 +396,7 @@ mod desktop {
                         None,
                         PermissionPreset {
                             name: String::new(),
-                            rules: server.chat_rules(id),
+                            rules: server.chat_rules(&control, id),
                         },
                     );
                     refresh(
@@ -481,6 +482,7 @@ mod desktop {
                     0 => PermissionRule::Default,
                     1 => PermissionRule::Ask,
                     2 => PermissionRule::Block,
+                    3 => PermissionRule::Allow,
                     _ => return,
                 };
                 let (Some(ui), Some(api)) = (weak.upgrade(), api.upgrade()) else {

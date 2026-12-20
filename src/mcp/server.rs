@@ -60,18 +60,9 @@ struct AkerfluxMcp {
 }
 
 #[derive(Clone, Debug)]
-enum Route {
-    Operation(String),
-    Plugin {
-        plugin: String,
-        contribution: String,
-    },
-}
-
-#[derive(Clone, Debug)]
 struct Advertised {
     tool: Tool,
-    route: Route,
+    operation: &'static str,
 }
 
 impl ServerHandler for AkerfluxMcp {
@@ -86,7 +77,6 @@ impl ServerHandler for AkerfluxMcp {
         .with_instructions(
             "Akerflux tools proxy operations to the active desktop or headless host. \
              MCP policy controls tool exposure; the host applies caller authority and approvals. \
-             Plugin tools appear only while the plugin is running and opted in. \
              In chat replies, link to workspace code with an absolute path and a one-based line number, \
              for example [src/main.rs:42](/absolute/workspace/path/src/main.rs:42). \
              Use angle brackets around destinations containing spaces. \
@@ -99,9 +89,8 @@ impl ServerHandler for AkerfluxMcp {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let mut state = self.lock()?;
-        let tools =
-            advertised_tools(&mut state).map_err(|error| McpError::internal_error(error, None))?;
+        let state = self.lock()?;
+        let tools = advertised_tools(&state.config);
         Ok(ListToolsResult::with_all_items(
             tools.into_iter().map(|entry| entry.tool).collect(),
         ))
@@ -113,14 +102,13 @@ impl ServerHandler for AkerfluxMcp {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let mut state = self.lock()?;
-        let tools =
-            advertised_tools(&mut state).map_err(|error| McpError::internal_error(error, None))?;
+        let tools = advertised_tools(&state.config);
         let name = request.name.as_ref();
-        let route =
+        let operation =
             if let Some(advertised) = tools.into_iter().find(|entry| entry.tool.name == name) {
-                advertised.route
+                advertised.operation
             } else if crate::api::catalog::operation(name).is_some() {
-                Route::Operation(name.to_owned())
+                name
             } else {
                 return Err(McpError::invalid_params(
                     format!("unknown or disabled MCP tool {name}"),
@@ -131,30 +119,7 @@ impl ServerHandler for AkerfluxMcp {
             .arguments
             .map(Value::Object)
             .unwrap_or_else(|| json!({}));
-        let result = match route {
-            Route::Operation(operation) => state.backend.call(&operation, arguments),
-            Route::Plugin {
-                plugin,
-                contribution,
-            } => {
-                if !state.config.plugin_tools {
-                    return Err(McpError::invalid_params(
-                        "plugin tools are not enabled by the MCP policy",
-                        None,
-                    ));
-                }
-                state.backend.call(
-                    "plugins.invoke",
-                    json!({
-                        "plugin": plugin,
-                        "kind": "tool",
-                        "contribution": contribution,
-                        "input": arguments
-                    }),
-                )
-            }
-        };
-        match result {
+        match state.backend.call(operation, arguments) {
             Ok(value) => Ok(CallToolResult::structured(value).into()),
             Err(failure) => Ok(CallToolResult::structured_error(failure_json(&failure)).into()),
         }
@@ -220,14 +185,6 @@ impl ServerHandler for AkerfluxMcp {
                 }
             }
         }
-        if state.config.allows("plugins.list") {
-            resources.push(
-                Resource::new("akerflux://plugins", "plugins")
-                    .with_title("Akerflux plugins")
-                    .with_description("Installed plugins, capabilities and live contributions.")
-                    .with_mime_type("application/json"),
-            );
-        }
         Ok(ListResourcesResult::with_all_items(resources))
     }
 
@@ -246,7 +203,6 @@ impl ServerHandler for AkerfluxMcp {
         let (operation, params) = match request.uri.as_str() {
             "akerflux://catalog" => ("catalog.list", json!({})),
             "akerflux://threads" => ("threads.list", json!({})),
-            "akerflux://plugins" => ("plugins.list", json!({})),
             uri => match uri.strip_prefix("akerflux://thread/") {
                 Some(id) => {
                     let id = id.parse::<u64>().map_err(|_| {
@@ -289,10 +245,10 @@ impl AkerfluxMcp {
     }
 }
 
-fn advertised_tools(state: &mut State) -> Result<Vec<Advertised>, String> {
+fn advertised_tools(config: &McpConfig) -> Vec<Advertised> {
     let mut tools = Vec::new();
     let mut names = BTreeSet::new();
-    for spec in state.config.operations() {
+    for spec in config.operations() {
         let schema = object_schema(&spec.params);
         let tool = Tool::new(
             unique_name(&format!("akerflux_{}", tool_component(spec.id)), &mut names),
@@ -302,67 +258,10 @@ fn advertised_tools(state: &mut State) -> Result<Vec<Advertised>, String> {
         .with_title(spec.id.to_owned());
         tools.push(Advertised {
             tool,
-            route: Route::Operation(spec.id.to_owned()),
+            operation: spec.id,
         });
     }
-    if state.config.plugin_tools {
-        let listing = state
-            .backend
-            .call("plugins.list", json!({}))
-            .map_err(|failure| failure.message)?;
-        for plugin in listing
-            .get("plugins")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if plugin.get("state").and_then(Value::as_str) != Some("running") {
-                continue;
-            }
-            let Some(plugin_id) = plugin.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            for contribution in plugin
-                .get("contributions")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if contribution.get("kind").and_then(Value::as_str) != Some("tool") {
-                    continue;
-                }
-                let Some(id) = contribution.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let title = contribution
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or(id);
-                let description = contribution
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Plugin-exported MCP tool");
-                let name = plugin_tool_name(plugin_id, id);
-                if !names.insert(name.clone()) {
-                    continue;
-                }
-                let tool = Tool::new(
-                    name,
-                    format!("{title}: {description}"),
-                    object_schema(&json!({ "type": "object", "additionalProperties": true })),
-                )
-                .with_title(title.to_owned());
-                tools.push(Advertised {
-                    tool,
-                    route: Route::Plugin {
-                        plugin: plugin_id.to_owned(),
-                        contribution: id.to_owned(),
-                    },
-                });
-            }
-        }
-    }
-    Ok(tools)
+    tools
 }
 
 fn object_schema(value: &Value) -> JsonObject {
@@ -397,33 +296,6 @@ fn unique_name(candidate: &str, names: &mut BTreeSet<String>) -> String {
         }
         index += 1;
     }
-}
-
-/// Encodes a plugin or contribution ID without collisions. Alphanumerics and
-/// dashes stay readable; every other byte becomes `_xx` hex. Since `_` only
-/// appears as an escape prefix, the `__` separator below cannot occur inside an
-/// encoded component. Tool names therefore stay stable across lifecycle changes.
-fn encode_tool_id(value: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push('_');
-            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
-    }
-    encoded
-}
-
-fn plugin_tool_name(plugin_id: &str, contribution_id: &str) -> String {
-    format!(
-        "plugin_{}__{}",
-        encode_tool_id(plugin_id),
-        encode_tool_id(contribution_id)
-    )
 }
 
 fn failure_json(failure: &RpcFailure) -> Value {
@@ -632,27 +504,4 @@ mod tests {
         assert_eq!(launch, original);
     }
 
-    #[test]
-    fn plugin_tool_names_are_stable_and_collision_free() {
-        let dashed = plugin_tool_name("dev.example.a-b", "lookup");
-        let dotted = plugin_tool_name("dev.example.a.b", "lookup");
-        assert_ne!(dashed, dotted);
-        assert_eq!(dashed, plugin_tool_name("dev.example.a-b", "lookup"));
-        assert_eq!(dotted, plugin_tool_name("dev.example.a.b", "lookup"));
-
-        let underscore_plugin = plugin_tool_name("dev.example.a_b", "lookup");
-        let underscore_contribution = plugin_tool_name("dev.example.a", "b_lookup");
-        assert_ne!(underscore_plugin, underscore_contribution);
-        assert_ne!(dotted, underscore_plugin);
-
-        for name in [dashed, dotted, underscore_plugin, underscore_contribution] {
-            assert!(
-                name.chars()
-                    .all(|character| character.is_ascii_alphanumeric()
-                        || character == '_'
-                        || character == '-'),
-                "{name}"
-            );
-        }
-    }
 }

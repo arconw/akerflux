@@ -13,7 +13,8 @@ mod import_batch;
 mod managed_agents;
 mod notices;
 mod persistence;
-mod plugins;
+mod project_settings;
+pub(crate) use project_settings::SettingsScope;
 mod prompt;
 mod session_config;
 mod threads;
@@ -50,17 +51,13 @@ use crate::api::approvals::{
     AdapterPermissionBinding, AdapterPermissionChoice, AdapterPermissionDecision, ApprovalError,
     ApprovalGrant, ApprovalRequest, NATIVE_PERMISSION_CAPABILITY,
 };
-use crate::domain::attachment::{PromptPart, expanded_text, prompt_parts};
+use crate::domain::attachment::{PromptPart, prompt_parts};
 use crate::domain::{
     Attachment, AttachmentContent, ChatState, ContextHandoff, FinishOutcome, HistoryEntry,
     HostPromptOutcome, IdGenerator, Message, MessageKind, MessageOrigin, PeerDirection,
     PeerMessage, PeerNotice, PeerStatus, QueueEntryId, Screenshot, SegmentId, SendNowOutcome,
     SendOutcome, StopOutcome, StoppedBy, Thread, ThreadId, ThreadStatus, ToolStatus, ToolUpdate,
     TurnEffect, TurnOutcome, TurnTicket,
-};
-use crate::extensions::{
-    ContributionKind, ExtensionHost, HookOutcome, PackageInspection, PluginSummary, PluginView,
-    SurfaceSummary,
 };
 use crate::managed::{
     self, InstallError, ManagedCheckStatus, ManagedInstall, ManagedSettings, ManagedStatus, Phase,
@@ -120,15 +117,9 @@ pub struct PermissionView {
     pub request_id: Option<String>,
 }
 
-/// Why a send was rejected. Hook denials are returned with the plugin and hook
-/// identity so both the desktop and the API can report the same reason.
+/// Why a send was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SendRejection {
-    HookDenied {
-        plugin: String,
-        hook: String,
-        message: String,
-    },
     Rejected,
     MissingConnector,
     ScreenshotUnavailable(&'static str),
@@ -146,14 +137,6 @@ pub(crate) struct PeerSendResult {
 impl std::fmt::Display for SendRejection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::HookDenied {
-                plugin,
-                hook,
-                message,
-            } => write!(
-                formatter,
-                "Plugin {plugin} hook {hook} denied the message: {message}"
-            ),
             Self::Rejected => formatter.write_str("The thread cannot accept a prompt now"),
             Self::MissingConnector => LaunchError::MissingConnector.fmt(formatter),
             Self::ScreenshotUnavailable(message) => formatter.write_str(message),
@@ -727,6 +710,7 @@ pub struct Controller {
     agents: AgentSettings,
     policy: PolicySettings,
     skills: SkillsSettings,
+    project_settings: Result<crate::store::ProjectSettings, String>,
     launch: LaunchProvider,
     launch_settings: Option<Arc<Mutex<AgentSettings>>>,
     launch_env_defaults: Vec<(OsString, OsString)>,
@@ -786,7 +770,6 @@ pub struct Controller {
     revision: u64,
     dirty: bool,
     startup_error: Option<String>,
-    extensions: Option<ExtensionHost>,
     script_terminal_runner:
         Option<Box<dyn FnMut(&Path, &str) -> Result<(), crate::scripts::TerminalRunError>>>,
     script_revision: u64,
@@ -831,6 +814,8 @@ impl Controller {
         let voice = state.voice.clone();
         let policy = state.policy.clone();
         let skills = state.skills.clone();
+        let project_settings = store.as_ref().and_then(Store::profile_dir)
+            .map(crate::store::ProjectSettings::load).unwrap_or_else(|| Ok(Default::default()));
         let managed_root = store
             .as_ref()
             .and_then(|store| store.path().parent())
@@ -844,6 +829,7 @@ impl Controller {
             .and_then(|store| store.path().parent())
             .map(|directory| directory.join("voice-keys"));
         for thread in &mut state.threads {
+            updates::normalize_legacy_setup_warnings(&mut thread.messages);
             let Some(handoff) = thread.handoff.as_mut() else {
                 continue;
             };
@@ -870,6 +856,7 @@ impl Controller {
             agents,
             policy,
             skills,
+            project_settings,
             launch,
             launch_settings: None,
             launch_env_defaults: Vec::new(),
@@ -929,7 +916,6 @@ impl Controller {
             revision: 1,
             dirty: false,
             startup_error,
-            extensions: None,
             script_terminal_runner: None,
             script_revision: 0,
         }
@@ -958,16 +944,6 @@ impl Controller {
         let mut controller = Self::new(store, state, error, launch);
         controller.launch_settings = Some(settings);
         controller.sync_launch_settings();
-        if let Some(directory) = controller
-            .store
-            .as_ref()
-            .and_then(|store| store.path().parent())
-            .map(Path::to_path_buf)
-        {
-            let mut host = ExtensionHost::open(directory);
-            host.start_enabled();
-            controller.extensions = Some(host);
-        }
         controller
     }
 
@@ -1722,11 +1698,7 @@ impl Controller {
     /// Applies worker events in order, leaving large bursts for subsequent
     /// polls so input and rendering can run between batches.
     pub fn poll(&mut self) -> bool {
-        let mut changed = false;
-        if let Some(host) = &mut self.extensions {
-            changed |= host.poll();
-        }
-        changed |= self.expire_connection_notices(Instant::now());
+        let mut changed = self.expire_connection_notices(Instant::now());
         let deadline = Instant::now() + WORKER_EVENT_BUDGET;
         let mut backlog = false;
         for _ in 0..MAX_WORKER_EVENTS_PER_POLL {
@@ -1761,9 +1733,6 @@ impl Controller {
 
     /// Stops every worker and drops outstanding permissions.
     pub fn shutdown(&mut self) {
-        if let Some(host) = &mut self.extensions {
-            host.shutdown();
-        }
         self.close_import();
         self.close_all_chat_imports();
         for (_, job) in self.managed_jobs.drain() {

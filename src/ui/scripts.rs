@@ -257,8 +257,7 @@ pub(super) fn bind(ui: &AppWindow, controller: &Shared<Controller>, view: &Share
             ui.set_scripts_editor_description("".into());
             ui.set_scripts_editor_command("".into());
             ui.set_scripts_editor_scope(0);
-            ui.set_scripts_editor_folder(current.clone().into());
-            ui.set_scripts_editor_current_folder(current.into());
+            ui.set_scripts_editor_folder(current.into());
             ui.set_scripts_editor_error("".into());
             ui.set_scripts_editor_open(true);
         });
@@ -306,7 +305,6 @@ pub(super) fn bind(ui: &AppWindow, controller: &Shared<Controller>, view: &Share
                 .map(|folder| folder.display().to_string())
                 .unwrap_or_else(|| current.clone());
             ui.set_scripts_editor_folder(folder.into());
-            ui.set_scripts_editor_current_folder(current.into());
             ui.set_scripts_editor_error("".into());
             ui.set_scripts_editor_open(true);
         });
@@ -426,7 +424,7 @@ pub(super) fn bind(ui: &AppWindow, controller: &Shared<Controller>, view: &Share
                 let folder = ui.get_scripts_editor_folder().to_string();
                 if folder.trim().is_empty() {
                     let mut view = view.borrow_mut();
-                    view.scripts.editor_error = "Folder scope requires a folder.".to_owned();
+                    view.scripts.editor_error = "Current Folder requires a chat workspace.".to_owned();
                     ui.set_scripts_editor_error(view.scripts.editor_error.clone().into());
                     return;
                 }

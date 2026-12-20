@@ -15,7 +15,6 @@ use crate::app::{
     ImportSession, PermissionView, SendRejection,
 };
 use crate::domain::{QueueEntryId, Thread, ThreadId, TurnId};
-use crate::extensions::ContributionKind;
 use crate::skills::{SkillError, normalize_skill_name};
 use crate::scripts::{ScriptError, ScriptScope, ScriptStore, ScriptUpdate, ScopedScript};
 use crate::store::{PermissionRule, PermissionRules};
@@ -34,6 +33,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod local_caller;
+mod project_settings;
 
 const MAX_CONNECTIONS: usize = 64;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -304,7 +304,6 @@ struct Fingerprints {
     permissions: BTreeMap<u64, String>,
     configs: BTreeMap<u64, String>,
     diffs: BTreeMap<u64, Option<DiffFingerprint>>,
-    plugins: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -414,7 +413,6 @@ impl Fingerprints {
             permissions,
             configs,
             diffs,
-            plugins: serde_json::to_string(&plugin_rows(controller)).unwrap_or_default(),
         }
     }
 
@@ -457,9 +455,6 @@ impl Fingerprints {
             if self.chat_imports.get(scope) != next.chat_imports.get(scope) {
                 scopes.push(scope.clone());
             }
-        }
-        if self.plugins != next.plugins {
-            scopes.push("plugins".to_owned());
         }
         let mut session_changed = false;
         for (id, value) in &next.configs {
@@ -628,7 +623,6 @@ impl ApiServer {
                 permissions: BTreeMap::new(),
                 configs: BTreeMap::new(),
                 diffs: BTreeMap::new(),
-                plugins: "[]".to_owned(),
             },
             published_revision: 0,
             terminal_revision: 0,
@@ -765,6 +759,13 @@ impl ApiServer {
             .approval_identity(caller)
             .and_then(|(thread, _)| thread);
 
+        if spec.group == "projects" && params.get("thread").is_none() {
+            let workspace = Path::new(params.required_str("workspace")?);
+            let scope = workspace_scope(workspace)?;
+            let target = owning_thread.map_or_else(|| "profile".to_owned(), |id| id.get().to_string());
+            return self.approval_attempt(caller, capability.into(), target, scope,
+                format!("Manage project settings in {}.", workspace.display()));
+        }
         if spec.group == "skills" {
             let (target, reason) = if spec.id == "skills.list" {
                 ("profile".to_owned(), "List profile skills.".to_owned())
@@ -804,29 +805,12 @@ impl ApiServer {
                 owning_thread.map_or_else(|| "profile".to_owned(), |id| id.get().to_string())
             };
             (target, destination.scope.clone())
-        } else if let Some(contribution) = params.get("contribution").and_then(Value::as_str) {
-            (
-                format!(
-                    "{}:{contribution}",
-                    params
-                        .get("plugin")
-                        .and_then(Value::as_str)
-                        .unwrap_or("plugin")
-                ),
-                "contribution".to_owned(),
-            )
         } else if let Some(caller) = params.get("caller").and_then(Value::as_str) {
             (caller.to_owned(), "agent".to_owned())
         } else if let Some(thread) = params.get("thread").and_then(Value::as_u64) {
             (thread.to_string(), "thread".to_owned())
         } else if let Some(agent) = params.get("agent").and_then(Value::as_str) {
             (agent.to_owned(), "agent".to_owned())
-        } else if let Some(plugin) = params.get("plugin").and_then(Value::as_str) {
-            (plugin.to_owned(), "plugin".to_owned())
-        } else if let Some(view) = params.get("view").and_then(Value::as_str) {
-            (view.to_owned(), "view".to_owned())
-        } else if let Some(source) = params.get("source").and_then(Value::as_str) {
-            (source.to_owned(), "plugin".to_owned())
         } else {
             ("profile".to_owned(), "profile".to_owned())
         };
@@ -965,13 +949,14 @@ impl ApiServer {
         let standing_allowed = attempt.capability != "threads.create"
             && !(live && matches!(caller, Caller::Agent { .. }))
             && (spec.group != "scripts" || script_workspace_in_scope(caller, params, &attempt, controller));
-        let ask = attempt.owning_thread.is_some_and(|thread| self.chat_requires_approval(thread, spec.id));
+        let ask = attempt.owning_thread.is_some_and(|thread| self.chat_requires_approval(controller, thread, spec.id));
         let individually_allowed = match caller {
             Caller::Parent { thread, grant } => {
                 self.parent_manual_allows(*thread, grant, spec)
                     || matches!(spec.id, "threads.list" | "sessions.list" | "sessions.state")
                     || matches!(spec.id, "system.version" | "catalog.list" | "host.status")
                     || matches!(spec.id, "mcp.connections.list" | "mcp.connections.search" | "mcp.connections.show")
+                    || matches!(spec.id, "skills.list" | "skills.show")
                     || subagents::parent_operation(spec)
             }
             Caller::Agent { grant, .. } => self.grants.get(grant).is_some_and(|grant| {
@@ -982,7 +967,13 @@ impl ApiServer {
             }),
             Caller::Owner { .. } | Caller::Local => true,
         };
-        if standing_allowed && !spec.owner_only && !ask && individually_allowed {
+        let configured = matches!(caller, Caller::Parent { thread, .. }
+            if self.chat_rule(controller, *thread, spec.id) == PermissionRule::Allow)
+            && (matches!(spec.group, "workspace" | "projects")
+                || spec.group == "scripts" && attempt.scope.starts_with("workspace:") || matches!(
+                spec.id, "skills.list" | "skills.show" | "mcp.connections.list"
+            ) || self.profile_operation_allowed(caller, spec.id, controller));
+        if standing_allowed && !spec.owner_only && !ask && (individually_allowed || configured) {
             return Ok(());
         }
 
@@ -1501,11 +1492,14 @@ impl ApiServer {
         }
         // Independent standing authority satisfies the gate before any recorded
         // pending, denied or revoked outcome, and leaves that record unchanged.
-        let ask = attempt.owning_thread.is_some_and(|thread| self.chat_requires_approval(thread, operation));
+        let ask = attempt.owning_thread.is_some_and(|thread| self.chat_requires_approval(controller, thread, operation));
         let own_diff = operation == "diff.get" && attempt.owning_thread.is_some_and(|thread| {
             attempt.target.parse::<u64>() == Ok(thread.get())
         });
-        Ok(in_scope && !ask && (own_diff || in_scope_auto_allowed(operation)))
+        let allowed = attempt.owning_thread.is_some_and(|thread| {
+            self.chat_rule(controller, thread, operation) == PermissionRule::Allow
+        });
+        Ok(in_scope && !ask && (own_diff || in_scope_auto_allowed(operation) || allowed))
     }
 
     /// Running subchats a bulk Stop may touch: covered by standing workspace
@@ -1676,7 +1670,7 @@ impl ApiServer {
             });
         let auto_allowed = policy == crate::store::PeerSendPolicy::Default
             && in_scope
-            && !self.chat_requires_approval(*sender, operation)
+            && !self.chat_requires_approval(controller, *sender, operation)
             && in_scope_auto_allowed("threads.send");
         if auto_allowed {
             return Ok(());
@@ -1796,7 +1790,7 @@ impl ApiServer {
         if caller.profile_access() {
             return true;
         }
-        if matches!(caller, Caller::Parent { thread, .. } if self.grants.chat_blocks(*thread, capability)) {
+        if matches!(caller, Caller::Parent { thread, .. } if self.chat_rule(controller, *thread, capability) == PermissionRule::Block) {
             return false;
         }
         let attempt = self.approval_attempt(
@@ -1812,15 +1806,15 @@ impl ApiServer {
         if self.approvals.allows(&attempt) {
             return true;
         }
-        !matches!(caller, Caller::Parent { thread, .. } if self.chat_requires_approval(*thread, "events.subscribe"))
+        !matches!(caller, Caller::Parent { thread, .. } if self.chat_requires_approval(controller, *thread, "events.subscribe"))
             && in_scope_auto_allowed("events.subscribe")
     }
 
-    fn global_event_authorized(&self, caller: &Caller, manual: bool) -> bool {
+    fn global_event_authorized(&self, caller: &Caller, manual: bool, controller: &Controller) -> bool {
         if caller.profile_access() {
             return true;
         }
-        if matches!(caller, Caller::Parent { thread, .. } if self.grants.chat_blocks(*thread, "events.subscribe")) {
+        if matches!(caller, Caller::Parent { thread, .. } if self.chat_rule(controller, *thread, "events.subscribe") == PermissionRule::Block) {
             return false;
         }
         let Some(spec) = catalog::operation("events.subscribe") else {
@@ -1838,7 +1832,7 @@ impl ApiServer {
             return true;
         }
         match caller {
-            Caller::Parent { thread, .. } => manual && !self.chat_requires_approval(*thread, "events.subscribe"),
+            Caller::Parent { thread, .. } => manual && !self.chat_requires_approval(controller, *thread, "events.subscribe"),
             Caller::Agent { grant, .. } => {
                 self.grants.get(grant).is_some_and(|grant| {
                     self.grants.policy_allows("events.subscribe")
@@ -1859,11 +1853,12 @@ impl ApiServer {
         caller: &Caller,
         target: ThreadId,
         in_scope: bool,
+        controller: &Controller,
     ) -> Result<(), ApiError> {
         if caller.profile_access() {
             return Ok(());
         }
-        if matches!(caller, Caller::Parent { thread, .. } if self.grants.chat_blocks(*thread, "threads.read")) {
+        if matches!(caller, Caller::Parent { thread, .. } if self.chat_rule(controller, *thread, "threads.read") == PermissionRule::Block) {
             return Err(ApiError::permission_denied_by_rule("chat permissions", "threads.read"));
         }
         let reason = format!("Read thread {}.", target.get());
@@ -1886,8 +1881,9 @@ impl ApiServer {
         // Independent standing read authority proceeds past a revoked record,
         // as the direct evaluator does. The record itself stays unchanged.
         if in_scope && matches!(caller, Caller::Parent { thread, .. }
-            if !self.chat_requires_approval(*thread, "threads.read")
-                && (*thread == target || self.transcript_standing_allowed(caller)))
+            if !self.chat_requires_approval(controller, *thread, "threads.read")
+                && (*thread == target || self.transcript_standing_allowed(caller)
+                    || self.chat_rule(controller, *thread, "threads.read") == PermissionRule::Allow))
         {
             return Ok(());
         }
@@ -2018,23 +2014,38 @@ impl ApiServer {
         self.grants.policy_allow()
     }
 
-    pub(crate) fn chat_rule(&self, thread: ThreadId, action: &str) -> PermissionRule {
-        self.grants.chat_rule(thread, action)
+    pub(crate) fn chat_rule(&self, controller: &Controller, thread: ThreadId, action: &str) -> PermissionRule {
+        let local = self.grants.chat_rule(thread, action);
+        if local == PermissionRule::Default || controller.thread(thread)
+            .is_some_and(|chat| chat.scoped_settings.access.configured)
+        {
+            controller.inherited_access_rule(thread, action)
+        } else {
+            local
+        }
     }
 
-    fn chat_requires_approval(&self, thread: ThreadId, operation: &str) -> bool {
-        self.chat_rule(thread, operation) == PermissionRule::Ask
+    fn chat_requires_approval(&self, controller: &Controller, thread: ThreadId, operation: &str) -> bool {
+        self.chat_rule(controller, thread, operation) == PermissionRule::Ask
             || catalog::chat_authority_capability(operation)
-                .is_some_and(|capability| self.chat_rule(thread, capability) == PermissionRule::Ask)
+                .is_some_and(|capability| self.chat_rule(controller, thread, capability) == PermissionRule::Ask)
     }
 
-    pub(crate) fn chat_rules(&self, thread: ThreadId) -> PermissionRules {
-        self.grants.chat_rules(thread)
+    fn profile_operation_allowed(&self, caller: &Caller, operation: &str, controller: &Controller) -> bool {
+        matches!(caller, Caller::Parent { thread, .. }
+            if self.chat_rule(controller, *thread, operation) == PermissionRule::Allow
+                && controller.allows_profile_operation(*thread, operation))
     }
 
-    pub(crate) fn chat_action_standing(&self, thread: ThreadId, action: &str) -> bool {
-        !self.chat_requires_approval(thread, action)
-            && catalog::standing_chat_action(action)
+    pub(crate) fn chat_rules(&self, controller: &Controller, thread: ThreadId) -> PermissionRules {
+        let settings = controller.access_settings(&crate::app::SettingsScope::Agent(thread)).unwrap_or_default();
+        if settings.configured { settings.rules } else { self.grants.chat_rules(thread) }
+    }
+
+    pub(crate) fn chat_action_standing(&self, controller: &Controller, thread: ThreadId, action: &str) -> bool {
+        !self.chat_requires_approval(controller, thread, action)
+            && (catalog::standing_chat_action(action)
+                || self.chat_rule(controller, thread, action) == PermissionRule::Allow)
     }
 
     pub(crate) fn set_chat_rule(
@@ -2047,10 +2058,9 @@ impl ApiServer {
         if controller.thread(thread).is_none() {
             return Err("The chat is unavailable.".into());
         }
-        self.grants.set_chat_rule(thread, action, rule)?;
-        self.terminal_revision = self.terminal_revision.saturating_add(1);
-        self.publish_terminal_change(controller);
-        Ok(())
+        let mut rules = self.chat_rules(controller, thread);
+        if rule == PermissionRule::Default { rules.remove(action); } else { rules.insert(action.into(), rule); }
+        self.apply_chat_rules(controller, thread, &rules)
     }
 
     pub(crate) fn apply_chat_rules(
@@ -2062,6 +2072,13 @@ impl ApiServer {
         if controller.thread(thread).is_none() {
             return Err("The chat is unavailable.".into());
         }
+        crate::store::validate_rules(rules)?;
+        let scope = crate::app::SettingsScope::Agent(thread);
+        controller.update_settings(&scope, |settings| {
+            settings.access.rules = rules.clone();
+            settings.access.configured = true;
+            Ok(())
+        })?;
         self.grants.replace_chat_rules(thread, rules)?;
         self.terminal_revision = self.terminal_revision.saturating_add(1);
         self.publish_terminal_change(controller);
@@ -2371,10 +2388,10 @@ impl ApiServer {
         }
         let outcome = match method.as_str() {
             "events.subscribe" => self
-                .authorize(&caller, &method)
+                .authorize(&caller, &method, controller)
                 .and_then(|spec| self.subscribe(index, params, controller, &spec)),
             "events.unsubscribe" => self
-                .authorize(&caller, &method)
+                .authorize(&caller, &method, controller)
                 .and_then(|spec| {
                     Params::new(params)?.validate(&spec)?;
                     Ok(())
@@ -2390,11 +2407,6 @@ impl ApiServer {
         if let Some(listing) = batch_listing && let Ok(result) = outcome {
             self.start_import_batch_reply(index, id, caller, listing, result, controller);
             return;
-        }
-        if let Ok(result) = &outcome
-            && !matches!(method.as_str(), "events.subscribe" | "events.unsubscribe")
-        {
-            controller.plugin_action_post(&method, result);
         }
         if let Some(peer) = self.peers.get_mut(index) {
             match outcome {
@@ -2419,7 +2431,7 @@ impl ApiServer {
             .get(index)
             .and_then(|peer| peer.caller.clone())
             .ok_or_else(ApiError::permission_denied)
-            .and_then(|caller| self.authorize(&caller, "agents.check"))
+            .and_then(|caller| self.authorize(&caller, "agents.check", controller))
             .and_then(|spec| {
                 let params = Params::new(params)?;
                 params.validate(&spec)?;
@@ -2757,10 +2769,6 @@ impl ApiServer {
                     .collect::<Vec<_>>()
             );
         }
-        if everything || scopes.contains("plugins") {
-            state["plugins"] = json!(plugin_rows(controller));
-            state["views"] = json!(controller.plugin_views().unwrap_or_default());
-        }
         if everything
             || scopes.contains("session")
             || scopes.iter().any(|scope| scope.starts_with("thread:"))
@@ -2803,7 +2811,7 @@ impl ApiServer {
         state
     }
 
-    fn authorize(&self, caller: &Caller, operation: &str) -> Result<OperationSpec, ApiError> {
+    fn authorize(&self, caller: &Caller, operation: &str, controller: &Controller) -> Result<OperationSpec, ApiError> {
         let spec = catalog::operation(operation).ok_or_else(ApiError::method_not_found)?;
         if matches!(caller, Caller::Local) {
             return if spec.owner_only { Err(owner_action_required(operation)) } else { Ok(spec) };
@@ -2812,10 +2820,8 @@ impl ApiServer {
             if self.parent_grants.get(*thread, grant).is_none() {
                 return Err(ApiError::no_standing_grant());
             }
-            if self.grants.chat_blocks(*thread, spec.id)
-                    || catalog::chat_authority_capability(spec.id).is_some_and(|capability| {
-                        self.grants.chat_blocks(*thread, capability)
-                    })
+            if [Some(spec.id), catalog::chat_authority_capability(spec.id)].into_iter().flatten()
+                .any(|action| self.chat_rule(controller, *thread, action) == PermissionRule::Block)
             {
                 return Err(ApiError::permission_denied_by_rule("chat permissions", spec.id));
             }
@@ -2852,7 +2858,7 @@ impl ApiServer {
         };
         let subscriptions = peer.subscriptions.clone();
         let manual_events = peer.parent_manual_events;
-        let Ok(_spec) = self.authorize(&caller, "events.subscribe") else {
+        let Ok(_spec) = self.authorize(&caller, "events.subscribe", controller) else {
             return false;
         };
         if matches!(caller, Caller::Parent { .. }) {
@@ -2862,7 +2868,7 @@ impl ApiServer {
                     if let Ok(Some(id)) = parse_event_thread_scope(scope) {
                         self.chat_target_authorized(&caller, id, "events.subscribe", controller)
                     } else {
-                        self.global_event_authorized(&caller, manual_events)
+                        self.global_event_authorized(&caller, manual_events, controller)
                     }
                 })
                 .cloned()
@@ -2885,9 +2891,9 @@ impl ApiServer {
                             format!("Subscribe to thread {} events.", target.get()),
                         )
                         .is_ok_and(|attempt| self.approvals.allows(&attempt))
-                            || self.global_event_authorized(&caller, false)
+                            || self.global_event_authorized(&caller, false, controller)
                     } else {
-                        self.global_event_authorized(&caller, false)
+                        self.global_event_authorized(&caller, false, controller)
                     }
                 })
                 .cloned()
@@ -2934,9 +2940,14 @@ impl ApiServer {
         // so audit is current even before this call. A failed write is reported
         // to the affected grant's own call as `store_error`.
         let _ = controller.settle_session_identities();
-        let spec = self.authorize(caller, method)?;
-        let params = Params::new(params)?;
+        let spec = self.authorize(caller, method, controller)?;
+        let mut params = Params::new(params)?;
         params.validate(&spec)?;
+        if spec.group == "projects" {
+            let scope = project_settings::checked_scope(caller, &mut params, controller)?;
+            self.require_operation_authority(caller, &spec, &params, &Prepared::None, controller)?;
+            return project_settings::dispatch(&spec, &params, &scope, controller);
+        }
         // A symlink destination and connector resolve once here. Authorization,
         // the implicit request and execution all use this prepared input.
         let prepared = Prepared::for_operation(spec.id, &params, controller)?;
@@ -2995,7 +3006,7 @@ impl ApiServer {
                 caller, target, spec.id, "thread", in_scope, controller,
             )?;
             if content_gated_operation(spec.id) {
-                self.require_transcript_access(caller, target, in_scope)?;
+                self.require_transcript_access(caller, target, in_scope, controller)?;
             }
         }
         if let Caller::Parent {
@@ -3049,6 +3060,26 @@ impl ApiServer {
                     true,
                     controller,
                 )?;
+                if let Some(configuration) = params.get("configuration") {
+                    let initial = controller.initial_subagent_settings(*caller_thread, Some(configuration))
+                        .map_err(ApiError::invalid_params)?;
+                    let workspace = controller.thread(*caller_thread)
+                        .ok_or_else(|| ApiError::not_found("Parent chat unavailable"))?
+                        .workspace.clone().canonicalize().map_err(|error| ApiError::invalid_params(error.to_string()))?;
+                    let scoped = Params::new(json!({"workspace":workspace}))?;
+                    for (operation, changed) in [
+                        ("projects.mcp", !initial.mcp_enabled.is_empty() || !initial.mcp.entries.is_empty()),
+                        ("projects.skills", !initial.skill_enabled.is_empty() || !initial.skills.skills.is_empty()),
+                    ] {
+                        if changed {
+                            let operation = self.authorize(caller, operation, controller)?;
+                            if self.chat_rule(controller, *caller_thread, operation.id) == PermissionRule::Block {
+                                return Err(ApiError::permission_denied_by_rule("chat permissions", operation.id));
+                            }
+                            self.require_operation_authority(caller, &operation, &scoped, &Prepared::None, controller)?;
+                        }
+                    }
+                }
             } else if spec.id == "subagents.stop" && params.optional_bool("all")?.unwrap_or(false) {
                 // Bulk Stop never requests approval. Dispatch selects the
                 // covered running subchats and skips the rest.
@@ -3094,7 +3125,7 @@ impl ApiServer {
                 }
                 if transcript_gated_operation(spec.id) {
                     let in_scope = self.caller_can_see_thread(caller, controller, target);
-                    self.require_transcript_access(caller, target, in_scope)?;
+                    self.require_transcript_access(caller, target, in_scope, controller)?;
                 }
             }
         }
@@ -3387,15 +3418,6 @@ impl ApiServer {
                     }
                     Err(SendRejection::StoreFailed(message)) => {
                         return Err(ApiError::store(message));
-                    }
-                    Err(SendRejection::HookDenied {
-                        plugin,
-                        hook,
-                        message,
-                    }) => {
-                        return Err(ApiError::hook_denied(format!(
-                            "plugin {plugin} hook {hook} denied threads.send: {message}"
-                        )));
                     }
                 }
                 let thread = expect_thread(controller, id)?;
@@ -3779,6 +3801,9 @@ impl ApiServer {
                 Ok(json!({ "agent": row }))
             }
             "skills.list" => {
+                let scoped = if let Caller::Parent { thread, .. } = caller {
+                    controller.skills_for_scope(&crate::app::SettingsScope::Agent(*thread))
+                } else { controller.skills().clone() };
                 let skills = if caller.is_owner() {
                     controller
                         .skills()
@@ -3787,15 +3812,17 @@ impl ApiServer {
                         .map(crate::skills::Skill::summary_json)
                         .collect::<Vec<_>>()
                 } else {
-                    controller.skills().enabled_summaries_json()
+                    scoped.enabled_summaries_json()
                 };
                 Ok(json!({ "skills": skills }))
             }
             "skills.show" => {
                 let name = params.required_str("name")?;
                 let name = normalize_skill_name(name).map_err(ApiError::invalid_params)?;
-                let skill = controller
-                    .skills()
+                let scoped = if let Caller::Parent { thread, .. } = caller {
+                    controller.skills_for_scope(&crate::app::SettingsScope::Agent(*thread))
+                } else { controller.skills().clone() };
+                let skill = scoped
                     .skill(&name)
                     .ok_or_else(|| ApiError::not_found("skill does not exist"))?;
                 if !caller.is_owner() && !skill.enabled {
@@ -4129,119 +4156,6 @@ impl ApiServer {
                     .map_err(approval_api_error)?;
                 Ok(json!({ "resolved": true }))
             }
-            "plugins.list" => Ok(json!({
-                "plugins": plugin_rows(controller),
-                "error": controller.plugin_startup_error()
-            })),
-            "plugins.inspect" => {
-                let source = params.optional_str("source")?;
-                let plugin = params.optional_str("plugin")?;
-                let digest = params.optional_str("digest")?;
-                match (source, plugin) {
-                    (Some(source), None) => {
-                        let source = local_source(source)?;
-                        let package = controller
-                            .plugin_inspect_source(&source, digest)
-                            .map_err(plugin_error)?;
-                        Ok(json!({ "package": package }))
-                    }
-                    (None, Some(plugin)) => {
-                        let summary = controller
-                            .plugin_inspect_installed(plugin)
-                            .map_err(plugin_error)?;
-                        Ok(json!({ "plugin": summary }))
-                    }
-                    _ => Err(ApiError::invalid_params(
-                        "plugins.inspect requires exactly one of source or plugin",
-                    )),
-                }
-            }
-            "plugins.install" => {
-                let source = local_source(params.required_str("source")?)?;
-                let digest = params.optional_str("digest")?;
-                let summary = controller
-                    .plugin_install(&source, digest)
-                    .map_err(plugin_error)?;
-                Ok(json!({ "plugin": summary }))
-            }
-            "plugins.configure" => {
-                let plugin = params.required_str("plugin")?;
-                let settings = params
-                    .get("settings")
-                    .and_then(Value::as_object)
-                    .ok_or_else(|| ApiError::invalid_params("settings must be an object"))?;
-                let settings = settings
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect::<BTreeMap<_, _>>();
-                let summary = controller
-                    .plugin_configure(plugin, &settings)
-                    .map_err(plugin_error)?;
-                Ok(json!({ "plugin": summary }))
-            }
-            "plugins.enable" => {
-                let plugin = params.required_str("plugin")?;
-                let summary = controller.plugin_enable(plugin).map_err(plugin_error)?;
-                Ok(json!({ "plugin": summary }))
-            }
-            "plugins.disable" => {
-                let plugin = params.required_str("plugin")?;
-                let summary = controller.plugin_disable(plugin).map_err(plugin_error)?;
-                Ok(json!({ "plugin": summary }))
-            }
-            "plugins.update" => {
-                let plugin = params.required_str("plugin")?;
-                let source = local_source(params.required_str("source")?)?;
-                let digest = params.optional_str("digest")?;
-                let accept = params
-                    .optional_bool("accept_capabilities")?
-                    .unwrap_or(false);
-                let summary = controller
-                    .plugin_update(plugin, &source, digest, accept)
-                    .map_err(plugin_error)?;
-                Ok(json!({ "plugin": summary }))
-            }
-            "plugins.uninstall" => {
-                let plugin = params.required_str("plugin")?;
-                let summary = controller.plugin_uninstall(plugin).map_err(plugin_error)?;
-                Ok(json!({ "plugin": summary, "removed": true }))
-            }
-            "plugins.invoke" => {
-                let plugin = params.required_str("plugin")?;
-                let kind = ContributionKind::parse(params.required_str("kind")?)
-                    .ok_or_else(|| ApiError::invalid_params("unknown plugin contribution kind"))?;
-                let contribution = params.required_str("contribution")?;
-                let input = params.get("input").cloned().unwrap_or(Value::Null);
-                let timeout = params.optional_u64("timeout_ms")?;
-                controller
-                    .plugin_invoke(plugin, kind, contribution, input, timeout)
-                    .map_err(plugin_error)
-            }
-            "plugins.health" => {
-                let plugin = params.required_str("plugin")?;
-                let result = controller.plugin_health(plugin).map_err(plugin_error)?;
-                let status = result
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                Ok(json!({ "status": status, "result": result }))
-            }
-            "plugins.views" => Ok(json!({
-                "views": controller.plugin_views().map_err(plugin_error)?
-            })),
-            "plugins.view.open" => {
-                let view = params.required_str("view")?;
-                let opened = controller.plugin_open_view(view).map_err(plugin_error)?;
-                Ok(json!({ "view": opened }))
-            }
-            "plugins.view.message" => {
-                let view = params.required_str("view")?;
-                let message = params.get("message").cloned().unwrap_or(Value::Null);
-                let updated = controller
-                    .plugin_view_message(view, message)
-                    .map_err(plugin_error)?;
-                Ok(json!({ "view": updated }))
-            }
             "grant.issue" => {
                 let caller = params.required_str("caller")?;
                 if caller.trim().is_empty() {
@@ -4324,6 +4238,9 @@ impl ApiServer {
             }
             "mcp.connections.list" | "mcp.connections.search" | "mcp.connections.show" => {
                 let registry = controller.mcp_connections().map_err(ApiError::store)?;
+                let entries = if let Caller::Parent { thread, .. } = caller {
+                    controller.mcp_for_scope(&crate::app::SettingsScope::Agent(*thread), &registry)
+                } else { registry.entries };
                 let descriptions = |connection: &crate::mcp::connections::Connection, detail: bool| {
                     let mut row = json!({
                         "id": connection.id,
@@ -4338,25 +4255,21 @@ impl ApiServer {
                 };
                 if spec.id == "mcp.connections.show" {
                     let id = params.required_str("id")?;
-                    let connection = registry.get(id).ok_or_else(|| ApiError::not_found("MCP connection not found"))?;
+                    let connection = entries.iter().find(|entry| entry.id == id)
+                        .ok_or_else(|| ApiError::not_found("MCP connection not found"))?;
                     return Ok(json!({ "connection": descriptions(connection, true) }));
                 }
-                let caller_chat = match caller {
-                    Caller::Parent { thread, .. } => controller.thread(*thread),
-                    _ => None,
-                };
                 let query = if spec.id == "mcp.connections.search" {
                     Some(params.optional_str("query")?.unwrap_or("").trim().to_lowercase())
                 } else {
                     None
                 };
-                let connections = registry.entries.iter().filter(|connection| {
+                let connections = entries.iter().filter(|connection| {
                     if let Some(query) = query.as_deref() {
                         [&connection.id, &connection.input.name, &connection.input.short_description]
                             .iter().any(|text| text.to_lowercase().contains(query))
                     } else {
                         caller.is_owner() || connection.input.enabled_for_all
-                            || caller_chat.is_some_and(|chat| chat.mcp_connections.contains(&connection.id))
                     }
                 }).map(|connection| descriptions(connection, false)).collect::<Vec<_>>();
                 Ok(json!({ "connections": connections }))
@@ -4374,11 +4287,13 @@ impl ApiServer {
                 }
                 let input = serde_json::from_value(value)
                     .map_err(|error| ApiError::invalid_params(error.to_string()))?;
-                let saved = controller.save_mcp_connection(id, input, caller.is_owner()).map_err(mcp_connection_error)?;
+                let manage_active = caller.is_owner() || self.profile_operation_allowed(caller, spec.id, controller);
+                let saved = controller.save_mcp_connection(id, input, manage_active).map_err(mcp_connection_error)?;
                 Ok(json!({ "connection": { "id": saved.id, "name": saved.input.name } }))
             }
             "mcp.connections.remove" => {
-                controller.remove_mcp_connection(params.required_str("id")?, caller.is_owner())
+                let manage_active = caller.is_owner() || self.profile_operation_allowed(caller, spec.id, controller);
+                controller.remove_mcp_connection(params.required_str("id")?, manage_active)
                     .map_err(mcp_connection_error)?;
                 Ok(json!({ "removed": true }))
             }
@@ -4670,7 +4585,6 @@ fn validate_scope(scope: &str) -> Result<(), ApiError> {
             | "permissions"
             | "session"
             | "diff"
-            | "plugins"
             | "terminal"
     ) {
         return Ok(());
@@ -4833,71 +4747,6 @@ fn approval_api_error(error: ApprovalError) -> ApiError {
         ApprovalError::PermissionDenied => ApiError::permission_denied(),
         ApprovalError::Storage(message) => ApiError::store(message),
     }
-}
-
-fn local_source(value: &str) -> Result<PathBuf, ApiError> {
-    if value.trim().is_empty() {
-        return Err(ApiError::invalid_params("source must not be empty"));
-    }
-    let path = PathBuf::from(value);
-    if path.is_absolute() {
-        return Ok(path);
-    }
-    std::env::current_dir()
-        .map(|directory| directory.join(path))
-        .map_err(|error| ApiError::internal(format!("could not resolve the package path: {error}")))
-}
-
-fn plugin_error(message: String) -> ApiError {
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("not installed")
-        || lower.contains("not running")
-        || lower.contains("does not exist")
-    {
-        ApiError::not_found(message)
-    } else if lower.contains("needs review") || lower.contains("accept_capabilities") {
-        ApiError::capability_review(message)
-    } else if lower.contains("already installed")
-        || lower.contains("already has version")
-        || lower.contains("already exists")
-        || lower.contains("does not match")
-        || lower.contains("digest mismatch")
-        || lower.contains("invalid")
-        || lower.contains("must ")
-        || lower.contains("exceeds")
-        || lower.contains("unknown")
-        || lower.contains("unsupported")
-        || lower.contains("no entry for this platform")
-    {
-        ApiError::invalid_params(message)
-    } else if lower.contains("timed out")
-        || lower.contains("did not answer")
-        || lower.contains("exited")
-        || lower.contains("failed")
-        || lower.contains("not writable")
-        || lower.contains("queue is full")
-    {
-        ApiError::invalid_state(message)
-    } else if lower.contains("could not read")
-        || lower.contains("could not write")
-        || lower.contains("could not create")
-        || lower.contains("could not replace")
-        || lower.contains("could not sync")
-        || lower.contains("registry")
-    {
-        ApiError::store(message)
-    } else {
-        ApiError::invalid_state(message)
-    }
-}
-
-fn plugin_rows(controller: &Controller) -> Vec<Value> {
-    controller
-        .plugin_list()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|plugin| serde_json::to_value(plugin).unwrap_or(Value::Null))
-        .collect()
 }
 
 fn skill_api_error(error: SkillError) -> ApiError {
@@ -5463,13 +5312,6 @@ fn send_rejection_error(error: SendRejection) -> ApiError {
         SendRejection::Rejected => ApiError::invalid_state("the thread cannot accept a prompt now"),
         SendRejection::ScreenshotUnavailable(message) => ApiError::invalid_state(message),
         error @ SendRejection::MissingConnector => ApiError::invalid_state(error.to_string()),
-        SendRejection::HookDenied {
-            plugin,
-            hook,
-            message,
-        } => ApiError::hook_denied(format!(
-            "plugin {plugin} hook {hook} denied threads.send: {message}"
-        )),
         SendRejection::StoreFailed(message) => ApiError::store(message),
     }
 }
@@ -5921,8 +5763,6 @@ fn capabilities() -> Value {
         "scoped_grants": true,
         "owner_authorization": true,
         "headless_host": true,
-        "plugin_operations": true,
-        "plugin_views": true,
         "mcp_bridge": true,
         "embedded_webview": false,
         "terminal_policy": true,
@@ -6353,7 +6193,7 @@ mod tests {
     }
 
     #[test]
-    fn approval_bindings_prefer_contributions_and_grant_callers() {
+    fn approval_bindings_prefer_grant_callers() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
         std::fs::create_dir_all(&root).unwrap();
         let directory = tempfile::Builder::new()
@@ -6362,20 +6202,6 @@ mod tests {
             .unwrap();
         let server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
         let caller = chat_caller(&server, ThreadId::new(41), AgentId::OpenCode);
-
-        let invoke = catalog::operation("plugins.invoke").unwrap();
-        let invoke_params = Params::new(json!({
-            "plugin": "dev.example.notes",
-            "contribution": "lookup",
-            "kind": "tool",
-            "input": {}
-        }))
-        .unwrap();
-        let invoke_attempt = server
-            .operation_approval_attempt(&caller, &invoke, &invoke_params, &Prepared::None)
-            .unwrap();
-        assert_eq!(invoke_attempt.target, "dev.example.notes:lookup");
-        assert_eq!(invoke_attempt.scope, "contribution");
 
         let issue = catalog::operation("grant.issue").unwrap();
         let issue_params = Params::new(json!({
@@ -7792,6 +7618,84 @@ mod tests {
     }
 
     #[test]
+    fn project_operations_follow_folder_authority_and_do_not_create_duplicate_requests() {
+        let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let directory = tempfile::tempdir_in(scratch).unwrap();
+        let profile = Profile::new(directory.path().join("profile"));
+        let workspace = directory.path().join("workspace");
+        let other = directory.path().join("other");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let mut server = ApiServer::start(&profile).unwrap();
+        let mut controller = Controller::load(Some(profile.store()), std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)));
+        let thread = controller.create_thread(AgentId::OpenCode, &workspace);
+        let caller = chat_caller(&server, thread, AgentId::OpenCode);
+        let operation = "projects.skills";
+        let params = json!({"workspace":workspace, "action":"add", "entry":{
+            "name":"project-review","description":"Review the workspace","body":"# Review","enabled":true
+        }});
+        let pending = server.dispatch(&caller, operation, params.clone(), &mut controller).unwrap_err();
+        assert_eq!(pending.machine, "permission_request_pending");
+        let owner = Caller::Owner { client: "test".into() };
+        server.dispatch(&owner, "projects.access", json!({
+            "workspace": workspace, "access": { "rules": { "projects.skills":"allow" } }
+        }), &mut controller).unwrap();
+        server.dispatch(&caller, operation, params.clone(), &mut controller).unwrap();
+        assert_eq!(server.approvals().requests().len(), 1);
+        let list = server.dispatch(&caller, operation, json!({"workspace":workspace, "action":"list"}), &mut controller).unwrap();
+        assert_eq!(list["entries"][0]["name"], "project-review");
+        let mut outside = params;
+        outside["workspace"] = json!(other);
+        let denied = server.dispatch(&caller, operation, outside, &mut controller).unwrap_err();
+        assert_eq!(denied.machine, "permission_denied");
+        controller.shutdown();
+    }
+
+    #[test]
+    fn global_allow_all_covers_active_profile_mcp_connections() {
+        let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let directory = tempfile::tempdir_in(scratch).unwrap();
+        let profile = Profile::new(directory.path().join("profile"));
+        let mut server = ApiServer::start(&profile).unwrap();
+        let mut controller = Controller::load(
+            Some(profile.store()),
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        let thread = controller.create_thread(AgentId::OpenCode, directory.path());
+        let caller = chat_caller(&server, thread, AgentId::OpenCode);
+        let folder = crate::app::SettingsScope::Folder(directory.path().into());
+        controller.update_settings(&folder, |settings| {
+            settings.access.allow_all = Some(true);
+            Ok(())
+        }).unwrap();
+        let params = json!({ "connection": {
+            "name": "Workspace browser",
+            "short_description": "Inspect local test pages",
+            "config": { "command": "sh", "args": ["-c", "exit 0"] },
+            "enabled_for_all": true
+        }});
+        let err = server.dispatch(&caller, "mcp.connections.add", params.clone(), &mut controller).unwrap_err();
+        assert_eq!(err.machine, "permission_request_pending");
+
+        controller.update_settings(&crate::app::SettingsScope::Global, |settings| {
+            settings.access.allow_all = Some(true);
+            Ok(())
+        }).unwrap();
+        let added = server.dispatch(&caller, "mcp.connections.add", params, &mut controller).unwrap();
+        let id = added["connection"]["id"].as_str().unwrap();
+        let listed = server.dispatch(&caller, "mcp.connections.list", json!({}), &mut controller).unwrap();
+        assert_eq!(listed["connections"][0]["enabled_for_all"], true);
+        server.dispatch(&caller, "mcp.connections.edit", json!({
+            "id": id, "connection": { "enabled_for_all": false }
+        }), &mut controller).unwrap();
+        server.dispatch(&caller, "mcp.connections.remove", json!({ "id": id }), &mut controller).unwrap();
+        assert_eq!(server.approvals().requests().len(), 1);
+        controller.shutdown();
+    }
+
+    #[test]
     fn chat_rules_apply_across_groups_and_local_access_stays_non_owner() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
         std::fs::create_dir_all(&root).unwrap();
@@ -7979,7 +7883,7 @@ mod tests {
                 .is_ok()
         );
         assert!(controller.delete(parent));
-        assert!(server.authorize(&caller, "subagents.list").is_err());
+        assert!(server.authorize(&caller, "subagents.list", &controller).is_err());
     }
 
     #[test]

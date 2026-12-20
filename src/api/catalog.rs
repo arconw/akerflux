@@ -515,7 +515,7 @@ pub fn operations() -> Vec<OperationSpec> {
             "subagents",
             "Start a child chat with an enabled connector and optional model and reasoning effort IDs.",
             params(
-                json!({"agent": string(), "title": string(), "model": string(), "effort": string()}),
+                json!({"agent": string(), "title": string(), "model": string(), "effort": string(), "configuration": object()}),
                 &["agent", "title"],
             ),
             result(json!({"thread": object()}), &["thread"]),
@@ -1101,165 +1101,6 @@ pub fn operations() -> Vec<OperationSpec> {
             true,
         ),
         spec(
-            "plugins.list",
-            "plugins",
-            "List installed plugins, versions, runtime state, capabilities and contributions.",
-            empty_params(),
-            result(
-                json!({
-                    "plugins": json!({ "type": "array" }),
-                    "error": json!({ "type": ["string", "null"] })
-                }),
-                &["plugins"],
-            ),
-            false,
-            false,
-        ),
-        spec(
-            "plugins.inspect",
-            "plugins",
-            "Inspect an installed plugin or validate a local package without installing it.",
-            params(
-                json!({
-                    "source": string(),
-                    "plugin": string(),
-                    "digest": string()
-                }),
-                &[],
-            ),
-            result(json!({ "plugin": object(), "package": object() }), &[]),
-            false,
-            false,
-        ),
-        spec(
-            "plugins.install",
-            "plugins",
-            "Validate and install a local package without enabling it.",
-            params(
-                json!({ "source": string(), "digest": string() }),
-                &["source"],
-            ),
-            result(json!({ "plugin": object() }), &["plugin"]),
-            false,
-            true,
-        ),
-        spec(
-            "plugins.configure",
-            "plugins",
-            "Validate and persist typed plugin settings.",
-            params(
-                json!({ "plugin": string(), "settings": object() }),
-                &["plugin", "settings"],
-            ),
-            result(json!({ "plugin": object() }), &["plugin"]),
-            false,
-            true,
-        ),
-        spec(
-            "plugins.enable",
-            "plugins",
-            "Start a plugin, negotiate the protocol and run its health check.",
-            params(json!({ "plugin": string() }), &["plugin"]),
-            result(json!({ "plugin": object() }), &["plugin"]),
-            false,
-            true,
-        ),
-        spec(
-            "plugins.disable",
-            "plugins",
-            "Stop a plugin and revoke its live registrations and subscriptions.",
-            params(json!({ "plugin": string() }), &["plugin"]),
-            result(json!({ "plugin": object() }), &["plugin"]),
-            false,
-            true,
-        ),
-        spec(
-            "plugins.update",
-            "plugins",
-            "Stage a package update and roll back the current version on startup or health failure.",
-            params(
-                json!({
-                    "plugin": string(),
-                    "source": string(),
-                    "digest": string(),
-                    "accept_capabilities": boolean()
-                }),
-                &["plugin", "source"],
-            ),
-            result(json!({ "plugin": object() }), &["plugin"]),
-            false,
-            true,
-        ),
-        spec(
-            "plugins.uninstall",
-            "plugins",
-            "Stop and remove a plugin, its package files and plugin data.",
-            params(json!({ "plugin": string() }), &["plugin"]),
-            result(
-                json!({ "plugin": object(), "removed": boolean() }),
-                &["plugin", "removed"],
-            ),
-            false,
-            true,
-        ),
-        spec(
-            "plugins.invoke",
-            "plugins",
-            "Invoke a registered plugin command, query, update or exported tool by stable ID.",
-            params(
-                json!({
-                    "plugin": string(),
-                    "kind": string(),
-                    "contribution": string(),
-                    "input": json!({}),
-                    "timeout_ms": json!({ "type": "integer", "minimum": 1 })
-                }),
-                &["plugin", "kind", "contribution"],
-            ),
-            result(json!({ "output": json!({}) }), &["output"]),
-            true,
-            true,
-        ),
-        spec(
-            "plugins.health",
-            "plugins",
-            "Run a bounded live health check against a running plugin.",
-            params(json!({ "plugin": string() }), &["plugin"]),
-            result(
-                json!({ "status": string(), "result": object() }),
-                &["status"],
-            ),
-            false,
-            true,
-        ),
-        spec(
-            "plugins.views",
-            "plugins",
-            "List live contributed views with their stable registration IDs.",
-            empty_params(),
-            result(json!({ "views": json!({ "type": "array" }) }), &["views"]),
-            false,
-            false,
-        ),
-        spec(
-            "plugins.view.open",
-            "plugins",
-            "Open a live panel view or external URL surface owned by a plugin.",
-            params(json!({ "view": string() }), &["view"]),
-            result(json!({ "view": object() }), &["view"]),
-            false,
-            true,
-        ),
-        spec(
-            "plugins.view.message",
-            "plugins",
-            "Deliver one scoped message to a live panel view and return its update.",
-            params(json!({ "view": string(), "message": json!({}) }), &["view"]),
-            result(json!({ "view": object() }), &["view"]),
-            false,
-            true,
-        ),
-        spec(
             "grant.issue",
             "grants",
             "Issue a revocable scoped terminal grant to an agent caller.",
@@ -1389,6 +1230,33 @@ pub fn operations() -> Vec<OperationSpec> {
             "Remove a shared MCP connection by ID.",
             params(json!({"id": string()}), &["id"]),
             result(json!({"removed": boolean()}), &["removed"]),
+            false,
+            false,
+        ),
+        spec(
+            "projects.access",
+            "projects",
+            "Read or update Access rules in a folder or chat.",
+            params(json!({"workspace": string(), "thread": int(), "access": object()}), &["workspace"]),
+            result(object(), &[]),
+            false,
+            false,
+        ),
+        spec(
+            "projects.mcp",
+            "projects",
+            "List, add, edit, remove or enable a folder or chat MCP connection.",
+            params(json!({"workspace": string(), "thread": int(), "action": string(), "id": string(), "entry": object(), "enabled": boolean()}), &["workspace", "action"]),
+            result(object(), &[]),
+            false,
+            false,
+        ),
+        spec(
+            "projects.skills",
+            "projects",
+            "List, add, edit, remove or enable a folder or chat skill.",
+            params(json!({"workspace": string(), "thread": int(), "action": string(), "id": string(), "entry": object(), "enabled": boolean()}), &["workspace", "action"]),
+            result(object(), &[]),
             false,
             false,
         ),
@@ -1558,12 +1426,6 @@ pub enum BindingShape {
     WorkspaceScript,
     /// A connector or caller key with scope `agent`.
     Agent,
-    /// A plugin ID or source with scope `plugin`.
-    Plugin,
-    /// A `plugin:contribution` key with scope `contribution`.
-    Contribution,
-    /// A view key with scope `view`.
-    View,
     /// An ACP `connector:session_id` key with a lexical workspace scope.
     Session,
     /// A canonical thread ID moved to a canonical workspace scope.
@@ -1582,9 +1444,6 @@ impl BindingShape {
             Self::Thread => "thread",
             Self::Profile | Self::Skill | Self::ProfileScript => "profile",
             Self::Agent => "agent",
-            Self::Plugin => "plugin",
-            Self::Contribution => "contribution",
-            Self::View => "view",
             Self::Session | Self::MoveThread | Self::CreateInWorkspace | Self::WorkspaceScript => "workspace",
         }
     }
@@ -1596,11 +1455,12 @@ impl BindingShape {
 #[must_use]
 pub fn binding_shapes(capability: &str) -> &'static [BindingShape] {
     use BindingShape::{
-        Agent, Contribution, CreateInWorkspace, MoveThread, Plugin, Profile, ProfileScript,
-        Session, Skill, Thread, View, WorkspaceScript,
+        Agent, CreateInWorkspace, MoveThread, Profile, ProfileScript, Session, Skill, Thread,
+        WorkspaceScript,
     };
     match capability {
         "threads.create" => &[CreateInWorkspace],
+        "projects.access" | "projects.mcp" | "projects.skills" => &[CreateInWorkspace, Thread],
         "workspace.set" => &[MoveThread],
         "sessions.resolve" => &[Session],
         "skills.list" => &[Profile],
@@ -1628,12 +1488,6 @@ pub fn binding_shapes(capability: &str) -> &'static [BindingShape] {
         | "agents.install.status"
         | "agents.install.cancel"
         | "grant.issue" => &[Agent],
-        "plugins.inspect" | "plugins.install" | "plugins.configure" | "plugins.enable"
-        | "plugins.disable" | "plugins.update" | "plugins.uninstall" | "plugins.health" => {
-            &[Plugin]
-        }
-        "plugins.invoke" => &[Contribution, Plugin],
-        "plugins.view.open" | "plugins.view.message" => &[View],
         "system.version"
         | "catalog.list"
         | "host.status"
@@ -1650,8 +1504,6 @@ pub fn binding_shapes(capability: &str) -> &'static [BindingShape] {
         | "events.unsubscribe"
         | "permissions.pending"
         | "permissions.audit"
-        | "plugins.list"
-        | "plugins.views"
         | "grant.list"
         | "grant.revoke"
         | "terminal.policy"
@@ -1681,6 +1533,11 @@ pub fn grantable_operations() -> Vec<OperationSpec> {
         .into_iter()
         .filter(|operation| !operation.owner_only)
         .collect()
+}
+
+pub(crate) fn is_retired_operation(id: &str) -> bool {
+    let id = id.trim();
+    id == "plugins" || id.starts_with("plugins.")
 }
 
 /// Catalog order groups that contain at least one grantable operation.
@@ -1754,9 +1611,9 @@ pub fn group_label(group: &str) -> &'static str {
         "preferences" => "App preferences",
         "events" => "Events",
         "permissions" => "Approvals",
-        "plugins" => "Plugins",
         "scripts" => "Scripts",
         "mcp" => "MCP connections",
+        "projects" => "Project settings",
         _ => "Other",
     }
 }
@@ -1790,7 +1647,7 @@ pub fn catalog_json(group: Option<&str>) -> Value {
         "events": {
             "method": "event",
             "framing": "jsonrpc-notification",
-            "scopes": ["app", "threads", "selection", "session", "agents", "skills", "preferences", "import", "permissions", "diff", "plugins", "terminal", "thread:<id>"],
+            "scopes": ["app", "threads", "selection", "session", "agents", "skills", "preferences", "import", "permissions", "diff", "terminal", "thread:<id>"],
             "kinds": ["changed", "resync_required", "grant_revoked"],
             "non_replayable_kinds": ["grant_revoked"],
             "replay": true,
@@ -1807,8 +1664,6 @@ pub fn catalog_json(group: Option<&str>) -> Value {
             "owner_authorization": true,
             "headless_host": true,
             "error_codes": true,
-            "plugin_operations": true,
-            "plugin_views": true,
             "mcp_bridge": true,
             "embedded_webview": false,
             "terminal_policy": true,
@@ -1838,8 +1693,6 @@ pub fn error_codes() -> Vec<Value> {
         json!({ "code": codes::INVALID_STATE, "machine": "invalid_state", "summary": "The application state does not allow the operation." }),
         json!({ "code": codes::RESYNC_REQUIRED, "machine": "resync_required", "summary": "The event stream fell behind and needs a full snapshot." }),
         json!({ "code": codes::STORE_ERROR, "machine": "store_error", "summary": "Persisted state could not be read or written." }),
-        json!({ "code": codes::HOOK_DENIED, "machine": "hook_denied", "summary": "A plugin pre-action hook denied the operation." }),
-        json!({ "code": codes::CAPABILITY_REVIEW, "machine": "capability_review_required", "summary": "An update adds capabilities that must be accepted." }),
         json!({ "code": codes::PERMISSION_REQUEST_PENDING, "machine": "permission_request_pending", "summary": "The requested exact scope is waiting for a user decision." }),
         json!({ "code": codes::PERMISSION_REQUEST_DENIED, "machine": "permission_request_denied", "summary": "The user denied this exact requester and scope binding." }),
         json!({ "code": codes::GRANT_REVOKED, "machine": "grant_revoked", "summary": "The exact-scope approval grant was revoked." }),
@@ -1899,10 +1752,6 @@ mod tests {
         );
         assert_eq!(binding_shapes("terminal.set"), &[BindingShape::Profile]);
         assert_eq!(binding_shapes("agents.config"), &[BindingShape::Agent]);
-        assert_eq!(
-            binding_shapes("plugins.invoke"),
-            &[BindingShape::Contribution, BindingShape::Plugin]
-        );
         assert_eq!(
             binding_shapes("events.subscribe"),
             &[BindingShape::Thread, BindingShape::Profile],

@@ -181,7 +181,6 @@ fn slint_callbacks_cover_persistence_queue_edit_handoff_fork_and_diff() {
     subagent_chat_is_nested_with_composer();
     subagent_send_confirmation_keeps_draft_on_cancel_and_sends_on_confirm();
     subagent_stop_controls_follow_the_running_child();
-    stop_all_menu_stops_only_running_direct_children();
     stop_all_menu_stays_visible_when_children_are_idle();
     parent_stop_menu_is_disabled_while_cancelling();
     file_drop_uses_the_draft_insertion_point();
@@ -217,10 +216,46 @@ fn git_and_file_diff_panels() {
     selected_workspace_git_diff();
     file_link_reveals_a_line_in_unchanged_source();
     file_diff_browser_lists_and_reveals_nested_files();
+    file_diff_previews_images_and_highlights_source();
     issue_12_git_rows_selection_discard_and_scroll();
     issue_12_file_diff_history_provenance();
     issue_12_not_a_repository_state();
     file_diff_scrollbar_tracks_the_pointer();
+}
+
+fn file_diff_previews_images_and_highlights_source() {
+    let dir = scratch();
+    let workspace = dir.path();
+    let picture = workspace.join("icon.png");
+    let source = workspace.join("sample.rs");
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&picture).unwrap();
+    std::fs::write(&source, "const NAME: &str = \"before\";\n").unwrap();
+    git(workspace, &["init", "-q"]);
+    git(workspace, &["add", "."]);
+    git(workspace, &["commit", "-qm", "Initial"]);
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 255, 0, 255])).save(&picture).unwrap();
+    std::fs::write(&source, "const NAME: &str = \"after\";\n").unwrap();
+    let mut controller = Controller::load(None, fixture());
+    let thread = controller.create_thread(AgentId::OpenCode, workspace);
+    controller.refresh_diff(thread);
+    let (ui, bridge) = window(controller);
+    ui.window().set_size(LogicalSize::new(1360.0, 900.0));
+    ui.show().unwrap();
+    ui.set_right_visible(true);
+    ui.set_right_tab(2);
+    let panel = ui.global::<GitPanelModel>();
+    pump_until(&bridge, &ui, |_| panel.get_diff_browser_rows().iter().any(|row| row.path == "icon.png"));
+    let image_header = ElementHandle::find_by_accessible_label(&ui, "Toggle icon.png")
+        .next().expect("changed image header");
+    let _ = image_header.absolute_position();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
+    pump_until(&bridge, &ui, |_| panel.get_diff_browser_rows().iter().any(|row| {
+        row.path == "icon.png" && row.file.has_image_before && row.file.has_image_after
+    }));
+    let file = ui.get_diff_files().iter().find(|file| file.path == "sample.rs").unwrap();
+    let line = file.lines.iter().find(|line| line.kind == 1).unwrap();
+    assert!(line.tokens.iter().any(|token| token.kind == 2));
+    assert_eq!(line.tokens.iter().map(|token| token.text.to_string()).collect::<String>(), line.text.as_str());
 }
 
 fn file_diff_browser_lists_and_reveals_nested_files() {
@@ -265,6 +300,9 @@ fn file_diff_browser_lists_and_reveals_nested_files() {
             .next().expect("All files control").mock_single_click(PointerEventButton::Left);
     };
     toggle_all();
+    pump_until(&bridge, &ui, |_| panel.get_diff_browser_count() == 5);
+    assert!(!panel.get_diff_browser_rows().iter().any(|row| row.path == ".gitignore"));
+    press("Show hidden files");
     pump_until(&bridge, &ui, |_| panel.get_diff_browser_count() == 6);
     assert!(panel.get_diff_browser_rows().iter().all(|row| row.path != "private.tmp"));
 
@@ -363,6 +401,10 @@ fn chat_selection_shows_only_the_selected_transcript_while_loading() {
     assert!(!ui.get_transcript_loading());
     assert_eq!(ui.get_items().row_data(0).unwrap().text, "Local message");
     assert_eq!(ui.get_draft_text(), "Local draft");
+    assert!(bridge.controller.borrow().thread(pending).unwrap().messages.is_empty());
+    ui.invoke_select_thread(index(pending));
+    pump_until(&bridge, &ui, |_| ui.get_chat_activity() == "Importing session…");
+    ui.invoke_select_thread(index(loaded));
     pump_until(&bridge, &ui, |controller| !controller.thread(pending).unwrap().messages.is_empty());
     assert_eq!(ui.get_current_thread(), index(loaded));
     assert_eq!(ui.get_items().row_data(0).unwrap().text, "Local message");
@@ -553,6 +595,15 @@ fn issue_16_manage_script_row_controls_accept_pointer_clicks() {
     click_id("ScriptsManageDialog::confirm-delete-button");
     assert_eq!(ui.get_manage_scripts().row_count(), 0);
     assert!(scripts.get(&ScriptScope::Global, "build").is_err());
+
+    ui.invoke_scripts_add_clicked();
+    assert_eq!(ui.get_scripts_editor_folder().as_str(), dir.path().to_str().unwrap());
+    ui.set_scripts_editor_scope(1);
+    ui.set_scripts_editor_name("check".into());
+    ui.set_scripts_editor_command("echo check".into());
+    assert!(ElementHandle::find_by_accessible_label(&ui, "Browse…").next().is_none());
+    click_id("ScriptEditorDialog::save-button");
+    assert!(scripts.get(&ScriptScope::Folder(dir.path().into()), "check").is_ok());
     bridge.controller.borrow_mut().shutdown();
 }
 
@@ -1062,7 +1113,7 @@ fn sidebar_groups_and_sorts_threads() {
     };
     assert_eq!(
         groups(),
-        [("".into(), "Zebra, Middle, apple, Legacy".into())]
+        [("Alpha".into(), "Zebra, apple".into()), ("Beta".into(), "Middle, Legacy".into())]
     );
     ElementHandle::find_by_element_id(&ui, "Sidebar::organize-button")
         .next()
@@ -1075,15 +1126,6 @@ fn sidebar_groups_and_sorts_threads() {
             .mock_single_click(PointerEventButton::Left);
         settle_transcript(&ui, &bridge);
     };
-    choose("Date");
-    assert_eq!(
-        groups().last().unwrap(),
-        &("Unknown date".into(), "Legacy".into())
-    );
-    assert_eq!(groups()[0].1, "Zebra, Middle");
-    choose("Harness");
-    assert_eq!(groups()[0], ("Codex".into(), "apple, Legacy".into()));
-    choose("Folder");
     choose("Chat Name");
     assert_eq!(groups()[0], ("Alpha".into(), "Zebra, apple".into()));
     ElementHandle::find_by_element_id(&ui, "Sidebar::sort-direction")
@@ -1145,7 +1187,6 @@ fn sidebar_groups_and_sorts_threads() {
     bridge.save().unwrap();
     let saved = store.load().unwrap().ui;
     let settings = saved.thread_list;
-    assert_eq!(settings.group_by, akerflux::store::ThreadGroupBy::Folder);
     assert_eq!(settings.sort_by, akerflux::store::ThreadSortBy::ChatName);
     assert!(settings.ascending);
     assert_eq!(
@@ -1844,9 +1885,11 @@ fn subagent_stop_controls_follow_the_running_child() {
     bridge.controller.borrow_mut().shutdown();
 }
 
+#[test]
 fn stop_all_menu_stops_only_running_direct_children() {
     use akerflux::agents::ConnectorTemplate;
 
+    i_slint_backend_testing::init_no_event_loop();
     let dir = scratch();
     let mut controller = Controller::load(None, fixture());
     let parent = controller.create_thread(AgentId::OpenCode, dir.path());
@@ -1881,6 +1924,11 @@ fn stop_all_menu_stops_only_running_direct_children() {
         controller.thread_state(parent) == "running"
             && controller.thread_state(stopping) == "running"
             && controller.thread_state(running) == "running"
+            && [stopping, running].iter().all(|id| {
+                controller.thread(*id).is_some_and(|thread| {
+                    thread.messages.iter().any(|message| message.kind == MessageKind::Agent && message.text == "Hello")
+                })
+            })
     });
     let session_id = |child| {
         bridge

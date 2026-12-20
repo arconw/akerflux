@@ -854,7 +854,6 @@ fn ui_settings_restore_panels_theme_fonts_and_expansion() {
         sidebar_width: 311.0,
         collapsed_thread_groups: ["folder:/project".to_owned()].into(),
         thread_list: akerflux::store::ThreadListSettings {
-            group_by: akerflux::store::ThreadGroupBy::Folder,
             sort_by: akerflux::store::ThreadSortBy::ChatName,
             ascending: true,
         },

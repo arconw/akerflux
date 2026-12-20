@@ -201,6 +201,31 @@ impl Repository {
         Ok(DiffFile { path: path.into(), added: 0, removed: 0, lines, body, binary: false, truncated })
     }
 
+    pub(crate) fn image_preview(
+        &self, path: &str, commit: Option<&str>, changed: bool,
+    ) -> Result<ImagePreview, String> {
+        if let Some(commit) = commit { check_oid(commit)?; }
+        let revision = |revision: &str| {
+            let (bytes, clipped) = read_git_bounded(&self.root, &["cat-file", "blob", &format!("{revision}:{path}")], IMAGE_PREVIEW_LIMIT)?;
+            if clipped { return Err("Image preview exceeds the size limit.".to_owned()); }
+            decode_preview(&bytes)
+        };
+        let after = match commit {
+            Some(commit) => revision(commit),
+            None => (|| {
+                let root = self.root.canonicalize().map_err(|error| error.to_string())?;
+                let file = root.join(path).canonicalize().map_err(|error| error.to_string())?;
+                if !file.starts_with(&root) || !file.is_file() {
+                    return Err("The file is unavailable in this repository.".to_owned());
+                }
+                read_image_preview(&file)
+            })(),
+        };
+        let before = changed.then(|| revision(&commit.map_or_else(|| "HEAD".into(), |commit| format!("{commit}^"))).ok()).flatten();
+        if before.is_none() && after.is_err() { return Err(after.err().unwrap_or_default()); }
+        Ok(ImagePreview { before, after: after.ok() })
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot, String> {
         let branch = self.maybe_value(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
         let head = self.maybe_value(&["rev-parse", "--verify", "HEAD"]);
@@ -974,6 +999,39 @@ impl Repository {
         }
         Ok(())
     }
+}
+
+const IMAGE_PREVIEW_LIMIT: usize = 20 * 1024 * 1024;
+
+pub(crate) struct ImagePreview {
+    pub before: Option<image::RgbaImage>,
+    pub after: Option<image::RgbaImage>,
+}
+
+pub(crate) fn is_preview_image(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
+    })
+}
+
+pub(crate) fn read_image_preview(path: &Path) -> Result<image::RgbaImage, String> {
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(IMAGE_PREVIEW_LIMIT as u64 + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    if bytes.len() > IMAGE_PREVIEW_LIMIT { return Err("Image preview exceeds the size limit.".into()); }
+    decode_preview(&bytes)
+}
+
+fn decode_preview(bytes: &[u8]) -> Result<image::RgbaImage, String> {
+    let mut image = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+        .map_err(|error| error.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(12_000);
+    limits.max_image_height = Some(12_000);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    image.limits(limits);
+    let preview = image.decode().map_err(|error| format!("Could not preview image: {error}"))?;
+    Ok(preview.thumbnail(900, 600).to_rgba8())
 }
 
 fn change(entry: &StatusEntry, side: Side, stats: Option<(usize, usize)>) -> Change {

@@ -1,17 +1,18 @@
-<div class="diff-pane">
+<div class="diff-pane" data-file-context>
   <div class="diff-pane-head"><span class="diff-pane-head__title">Changes</span><span class="diff-pane-head__meta">110 files</span><span class="diff-pane-head__branch">main</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Refresh">{{icon:refresh}}</button></div>
   <div class="row" style="padding:6px;flex-wrap:wrap" data-diff-controls>
     <button class="btn btn--subtle" type="button" data-diff-expand="true">Expand all</button>
     <button class="btn btn--subtle" type="button" data-diff-expand="false">Collapse all</button>
     <label><input type="checkbox" data-diff-tree> Tree</label>
     <label><input type="checkbox" data-diff-all> All files</label>
+    <label><input type="checkbox" data-diff-hidden disabled> Show hidden files</label>
   </div>
   <div class="diff-directory" data-preview-folder hidden>
-    <button class="btn btn--subtle" type="button" aria-expanded="true" data-toggle-folder>{{icon:chevron-down}}.agents/skills/akerflux</button>
+    <button class="btn btn--subtle" type="button" aria-expanded="true" data-toggle-folder data-file-context-target="directory">{{icon:chevron-down}}.agents/skills/akerflux</button>
   </div>
   <div class="diff-file expandable is-open" data-preview-nested data-diff-changed>
     <div class="diff-file__head">
-      <button class="diff-file__toggle" type="button" data-expand aria-expanded="true" aria-label="Collapse subagents.md"><span class="chev-open">{{icon:chevron-down}}</span><span class="chev-closed">{{icon:chevron-right}}</span>{{icon:file}}<span class="diff-file__name">.agents/skills/akerflux/subagents.md</span></button>
+      <button class="diff-file__toggle" type="button" data-expand data-file-context-target="file" aria-expanded="true" aria-label="Collapse subagents.md"><span class="chev-open">{{icon:chevron-down}}</span><span class="chev-closed">{{icon:chevron-right}}</span>{{icon:file}}<span class="diff-file__name">.agents/skills/akerflux/subagents.md</span></button>
       <button class="ask-btn" type="button">{{icon:chat}}Ask</button>
       <span class="git-file__stat" style="color:var(--c-add-fg)">+2</span><span class="git-file__stat" style="color:var(--c-del-fg)">−1</span>
     </div>
@@ -24,17 +25,34 @@
   </div>
   <div class="diff-file expandable" data-diff-changed>
     <div class="diff-file__head">
-      <button class="diff-file__toggle" type="button" data-expand aria-expanded="false" aria-label="Expand AGENTS.md"><span class="chev-open">{{icon:chevron-down}}</span><span class="chev-closed">{{icon:chevron-right}}</span>{{icon:file}}<span class="diff-file__name">AGENTS.md</span></button>
+      <button class="diff-file__toggle" type="button" data-expand data-file-context-target="file" aria-expanded="false" aria-label="Expand AGENTS.md"><span class="chev-open">{{icon:chevron-down}}</span><span class="chev-closed">{{icon:chevron-right}}</span>{{icon:file}}<span class="diff-file__name">AGENTS.md</span></button>
       <button class="ask-btn" type="button">{{icon:chat}}Ask</button>
       <span class="git-file__stat" style="color:var(--c-add-fg)">+7</span><span class="git-file__stat" style="color:var(--c-del-fg)">−0</span>
     </div>
     <div class="dl"><span class="dl__gutter">1</span><span class="dl__gutter">1</span><span class="dl__marker"></span><span class="dl__code"># Agent Rules</span></div>
   </div>
+  <div class="diff-file expandable is-open" data-diff-changed>
+    <div class="diff-file__head">
+      <button class="diff-file__toggle" type="button" data-expand data-file-context-target="file" aria-expanded="true"><span class="chev-open">{{icon:chevron-down}}</span><span class="chev-closed">{{icon:chevron-right}}</span>{{icon:file}}<span class="diff-file__name">ui/icons/akerflux.png</span></button>
+    </div>
+    <figure class="diff-image">
+      <figcaption class="hint">Image preview</figcaption>
+      <div class="diff-image__canvas"><img src="{{base}}assets/akerflux.png" alt="Akerflux app icon" width="132" height="132"></div>
+    </figure>
+  </div>
   <div class="diff-file expandable" data-diff-unchanged hidden>
     <div class="diff-file__head">
-      <button class="diff-file__toggle" type="button" data-expand aria-expanded="false">{{icon:chevron-right}}{{icon:file}}install.sh</button>
+      <button class="diff-file__toggle" type="button" data-expand data-file-context-target="runnable" aria-expanded="false"><span class="chev-open">{{icon:chevron-down}}</span><span class="chev-closed">{{icon:chevron-right}}</span>{{icon:file}}install.sh</button>
       <button class="ask-btn" type="button">{{icon:chat}}Ask</button>
     </div>
-    <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter">1</span><span class="dl__marker"></span><span class="dl__code">#!/bin/sh</span></div>
+    <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter">1</span><span class="dl__marker"></span><span class="dl__code"><span class="diff-code-comment">#!/bin/sh</span></span></div>
+    <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter">2</span><span class="dl__marker"></span><span class="dl__code"><span class="diff-code-keyword">set</span> -eu</span></div>
   </div>
+  <div class="diff-file expandable" data-diff-unchanged data-hidden-file hidden>
+    <div class="diff-file__head">
+      <button class="diff-file__toggle" type="button" data-expand data-file-context-target="file" aria-expanded="false">{{icon:chevron-right}}{{icon:file}}.gitignore</button>
+    </div>
+    <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter">1</span><span class="dl__marker"></span><span class="dl__code">/.tmp</span></div>
+  </div>
+  <!-- @include partials/app/file-context-menu.html -->
 </div>

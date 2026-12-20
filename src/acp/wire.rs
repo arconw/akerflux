@@ -72,8 +72,11 @@ pub fn client_info() -> Implementation {
 /// decide whether to advertise a compact command.
 #[must_use]
 pub fn client_capabilities() -> ClientCapabilities {
-    ClientCapabilities::new()
-        .session(ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()))
+    ClientCapabilities::new().session(
+        ClientSessionCapabilities::new()
+            .compaction(CompactionCapabilities::new())
+            .notices(NoticeCapabilities::new()),
+    )
 }
 
 /// Whether the adapter advertised the `_session/steering` extension in its

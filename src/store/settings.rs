@@ -13,16 +13,6 @@ pub const MAX_MAX_SUBAGENTS: usize = 50;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ThreadGroupBy {
-    #[default]
-    None,
-    Folder,
-    Date,
-    Harness,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ThreadSortBy {
     ChatName,
     #[default]
@@ -32,7 +22,6 @@ pub enum ThreadSortBy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThreadListSettings {
-    pub group_by: ThreadGroupBy,
     pub sort_by: ThreadSortBy,
     pub ascending: bool,
 }

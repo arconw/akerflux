@@ -1,6 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Button, Divider, Field, IconButton, Switch, TextArea } from "widgets.slint";
+import { ProjectSettingsModel } from "project_settings.slint";
 
 export struct McpConnectionRow {
     id: string,
@@ -13,13 +14,12 @@ export struct McpConnectionRow {
 export global McpConnectionsModel {
     in-out property <bool> available;
     in-out property <[McpConnectionRow]> rows;
-    in-out property <[McpConnectionRow]> choices;
+    in-out property <[McpConnectionRow]> agent-rows;
     in-out property <[string]> instructions;
     in-out property <[string]> skills;
     in-out property <[string]> reported-skills;
     in-out property <bool> pending;
     in-out property <bool> editor;
-    in-out property <bool> picker;
     in-out property <string> deletion;
     in-out property <string> error;
     in-out property <string> name;
@@ -31,8 +31,6 @@ export global McpConnectionsModel {
     callback save;
     callback delete-confirmed(string);
     callback toggle-global(string, bool);
-    callback set-assigned(string, bool);
-    callback filter(string);
     callback apply;
 }
 
@@ -77,23 +75,34 @@ export component McpSettingsPage inherits VerticalLayout {
     for entry in McpConnectionsModel.rows: HorizontalLayout {
         spacing: 8px;
         McpSummary { entry: entry; horizontal-stretch: 1; }
-        Text {
-            text: "Enable for all agents";
-            color: Theme.muted;
-            font-size: Theme.font-size-sm;
-            vertical-alignment: center;
-        }
-        Switch {
-            checked: entry.global;
-            accessible-role: checkbox;
-            accessible-label: "Enable for all agents";
-            accessible-checked: self.checked;
-            toggled(value) => { McpConnectionsModel.toggle-global(entry.id, value); }
-        }
-        Button { text: "Edit"; clicked => { McpConnectionsModel.edit(entry.id); } }
-        Button {
-            text: "Delete";
-            clicked => { McpConnectionsModel.deletion = entry.id; }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            HorizontalLayout {
+                height: 28px;
+                spacing: 8px;
+                Text {
+                    text: entry.global ? "On" : "Off";
+                    color: Theme.muted;
+                    font-size: Theme.font-size-sm;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Switch {
+                        checked: entry.global;
+                        accessible-role: checkbox;
+                        accessible-label: "Global default for " + entry.name;
+                        accessible-checked: self.checked;
+                        toggled(value) => { McpConnectionsModel.toggle-global(entry.id, value); }
+                    }
+                }
+                Button { text: "Edit"; clicked => { McpConnectionsModel.edit(entry.id); } }
+                Button {
+                    text: "Delete";
+                    clicked => { McpConnectionsModel.deletion = entry.id; }
+                }
+            }
         }
     }
     if McpConnectionsModel.deletion != "": HorizontalLayout {
@@ -113,13 +122,12 @@ export component McpAgentSection inherits VerticalLayout {
         spacing: 6px;
         Text { text: "MCP"; font-weight: 700; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
         IconButton {
-            icon: @image-url("icons/plus.svg");
+            icon: @image-url("icons/settings.svg");
             accessible-role: button;
-            accessible-label: "Add MCP connection to chat";
+            accessible-label: "Agent settings";
             enabled: McpConnectionsModel.available;
             clicked => {
-                McpConnectionsModel.filter("");
-                McpConnectionsModel.picker = true;
+                ProjectSettingsModel.open-scope("agent");
             }
         }
     }
@@ -133,23 +141,15 @@ export component McpAgentSection inherits VerticalLayout {
         }
         Button { text: "Reconnect"; clicked => { McpConnectionsModel.apply(); } }
     }
-    if McpConnectionsModel.error != "" && !McpConnectionsModel.picker: Text {
+    if McpConnectionsModel.error != "": Text {
         text: McpConnectionsModel.error;
         color: Theme.danger;
         wrap: word-wrap;
     }
-    for entry in McpConnectionsModel.rows: VerticalLayout {
-        if entry.global || entry.assigned: HorizontalLayout {
-            spacing: 8px;
-            McpSummary { entry: entry; horizontal-stretch: 1; }
-            if entry.global: Text { text: "All agents"; color: Theme.muted; font-size: Theme.font-size-sm; }
-            if !entry.global: IconButton {
-                icon: @image-url("icons/close.svg");
-                accessible-role: button;
-                accessible-label: "Remove " + entry.name + " from chat";
-                clicked => { McpConnectionsModel.set-assigned(entry.id, false); }
-            }
-        }
+    for entry in McpConnectionsModel.agent-rows: HorizontalLayout {
+        spacing: 8px;
+        McpSummary { entry: entry; horizontal-stretch: 1; }
+        Text { text: entry.assigned ? "On" : "Off"; color: Theme.muted; font-size: Theme.font-size-sm; }
     }
     if McpConnectionsModel.instructions.length > 0 || McpConnectionsModel.skills.length > 0
         || McpConnectionsModel.reported-skills.length > 0: Divider { }
@@ -194,11 +194,11 @@ export component McpAgentSection inherits VerticalLayout {
 export component McpConnectionDialog inherits Rectangle {
     background: Theme.scrim;
     TouchArea {
-        clicked => { McpConnectionsModel.editor = false; McpConnectionsModel.picker = false; }
+        clicked => { McpConnectionsModel.editor = false; }
     }
     Rectangle {
         width: min(590px, parent.width - 30px);
-        height: min(McpConnectionsModel.editor ? 485px : 405px, parent.height - 30px);
+        height: min(485px, parent.height - 30px);
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         background: Theme.panel;
@@ -211,7 +211,7 @@ export component McpConnectionDialog inherits Rectangle {
             spacing: 8px;
             HorizontalLayout {
                 Text {
-                    text: McpConnectionsModel.editor ? "MCP connection" : "Add MCP connection to chat";
+                    text: "MCP connection";
                     color: Theme.text;
                     font-weight: 700;
                     font-size: Theme.font-size-lg;
@@ -222,7 +222,7 @@ export component McpConnectionDialog inherits Rectangle {
                     icon: @image-url("icons/close.svg");
                     accessible-role: button;
                     accessible-label: "Close MCP connections";
-                    clicked => { McpConnectionsModel.editor = false; McpConnectionsModel.picker = false; }
+                    clicked => { McpConnectionsModel.editor = false; }
                 }
             }
             if McpConnectionsModel.error != "": Text {
@@ -251,28 +251,13 @@ export component McpConnectionDialog inherits Rectangle {
                             Switch {
                                 checked: McpConnectionsModel.enabled-for-all;
                                 accessible-role: checkbox;
-                                accessible-label: "Enable for all agents";
+                                accessible-label: "Enabled by default";
                                 toggled(value) => { McpConnectionsModel.enabled-for-all = value; }
                             }
-                            Text { text: "Enable for all agents"; color: Theme.text; vertical-alignment: center; }
+                            Text { text: McpConnectionsModel.enabled-for-all ? "On" : "Off"; color: Theme.text; vertical-alignment: center; }
                         }
                     }
-                    if McpConnectionsModel.picker: Field {
-                        placeholder: "Search MCP connections";
-                        edited(value) => { McpConnectionsModel.filter(value); }
-                    }
-                    if McpConnectionsModel.picker && McpConnectionsModel.choices.length == 0: Text {
-                        text: "No matching connections.";
-                        color: Theme.muted;
-                    }
-                    if McpConnectionsModel.picker: VerticalLayout {
-                        spacing: 8px;
-                        for entry in McpConnectionsModel.choices: HorizontalLayout {
-                            spacing: 8px;
-                            McpSummary { entry: entry; horizontal-stretch: 1; }
-                            Button { text: "Add"; clicked => { McpConnectionsModel.set-assigned(entry.id, true); } }
-                        }
-                    }
+
                 }
             }
             if McpConnectionsModel.editor: HorizontalLayout {

@@ -1,4 +1,4 @@
-use super::{Controller, RuntimeState};
+use super::{Controller, RuntimeState, SettingsScope};
 use crate::acp::wire::McpServer;
 use crate::domain::{ThreadId, ThreadStatus};
 use crate::mcp::connections::{Connection, ConnectionInput, Connections};
@@ -75,32 +75,17 @@ impl Controller {
         enabled: bool,
     ) -> Result<(), String> {
         let registry = self.mcp_connections()?;
-        let entry = registry.get(id).ok_or("MCP connection not found.")?;
-        if entry.input.enabled_for_all {
-            return Err("This connection is enabled for all agents.".into());
-        }
-        let target = self
-            .chat
-            .thread_mut(thread)
-            .ok_or("The chat is unavailable.")?;
-        let previous = target.mcp_connections.clone();
+        let scope = SettingsScope::Agent(thread);
+        let entry = self.mcp_for_scope(&scope, &registry).into_iter()
+            .find(|entry| entry.id == id).ok_or("MCP connection not found.")?;
         if enabled {
             entry.input.config.server(id)?;
-            target.mcp_connections.insert(id.into());
-        } else {
-            target.mcp_connections.remove(id);
         }
-        self.touch();
-        if let Err(error) = self.persist_now() {
-            if let Some(target) = self.chat.thread_mut(thread) {
-                target.mcp_connections = previous;
-            }
-            return Err(error);
-        }
-        self.mcp_revision = self.mcp_revision.wrapping_add(1);
-        if self.can_apply_mcp(thread) {
-            self.apply_mcp_connections(thread)?;
-        }
+        self.update_settings(&scope, |settings| {
+            settings.mcp_enabled.insert(id.into(), enabled);
+            Ok(())
+        })?;
+        if self.can_apply_mcp(thread) { self.apply_mcp_connections(thread)?; }
         Ok(())
     }
 
@@ -157,13 +142,9 @@ impl Controller {
 
     fn mcp_servers_from(&self, thread: ThreadId, registry: &Connections) -> Vec<McpServer> {
         let mut servers = self.mcp_servers.clone();
-        if let Some(thread) = self.thread(thread) {
-            servers.extend(
-                registry
-                    .effective(&thread.mcp_connections)
-                    .filter_map(|entry| entry.input.config.server(&entry.id).ok()),
-            );
-        }
+        servers.extend(self.mcp_for_scope(&SettingsScope::Agent(thread), registry)
+            .into_iter().filter(|entry| entry.input.enabled_for_all)
+            .filter_map(|entry| entry.input.config.server(&entry.id).ok()));
         servers
     }
 
@@ -177,9 +158,8 @@ impl Controller {
         servers: &[McpServer],
     ) -> Option<String> {
         let registry = self.mcp_connections().ok()?;
-        let assigned = &self.thread(thread)?.mcp_connections;
-        let lines = registry
-            .effective(assigned)
+        let lines = self.mcp_for_scope(&SettingsScope::Agent(thread), &registry)
+            .into_iter().filter(|entry| entry.input.enabled_for_all)
             .filter(|entry| {
                 servers.iter().any(|server| match server {
                     McpServer::Stdio(server) => server.name == entry.id,

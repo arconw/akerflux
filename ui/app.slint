@@ -1,8 +1,10 @@
 import "fonts/AdwaitaSans-Regular.ttf";
 import "fonts/AdwaitaMono-Regular.ttf";
 import { Palette } from "std-widgets.slint";
-import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, ThreadGroup, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, SkillRow, ApprovalRequestRow, ApprovalGrantRow, ApprovalAuditRow, TerminalColors, TerminalRow, ScriptRow, VoiceProviderRow, VoiceModelRow } from "theme.slint";
+import { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, ThreadGroup, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, SkillRow, ApprovalRequestRow, ApprovalGrantRow, ApprovalAuditRow, TerminalColors, TerminalRow, ScriptRow, VoiceProviderRow, VoiceModelRow } from "theme.slint";
 import { ChatPermissionsDialog, ChatPermissionsModel } from "approvals.slint";
+import { ProjectSettingsDialog, ProjectSettingsModel } from "project_settings.slint";
+export { ProjectSettingsModel, ProjectItem } from "project_settings.slint";
 import { McpConnectionDialog, McpConnectionsModel } from "mcp_connections.slint";
 export { McpConnectionsModel, McpConnectionRow } from "mcp_connections.slint";
 export { DiffBrowserRow } from "theme.slint";
@@ -16,14 +18,13 @@ import { DiffPane } from "diff.slint";
 import { SettingsDialog } from "settings.slint";
 import { ImportDialog } from "import.slint";
 import { NewThreadDialog, ThreadDialog, ForkDialog } from "edit.slint";
-import { PluginViewDialog } from "plugin_view.slint";
 import { AttachmentPreviewDialog } from "attachment_preview.slint";
 import { WorkspaceRelocateDialog } from "workspace_relocate.slint";
 import { TerminalPane } from "terminal.slint";
 import { ScriptsManageDialog, ScriptEditorDialog } from "scripts.slint";
 import { Divider, NativePicker, Segmented } from "widgets.slint";
 
-export { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, PluginRow, PluginViewRow, PluginCommandRow, ApprovalRequestRow, ApprovalGrantRow, ApprovalAuditRow, TerminalColors }
+export { Theme, Settings, Logic, Motion, ChatItem, ItemKind, Thread, Queued, DiffFile, DiffLine, AgentConfig, CommandCandidate, ConfigOption, ConfigChoice, MarkdownBlock, MarkdownCell, MarkdownRow, ImportRow, ApprovalRequestRow, ApprovalGrantRow, ApprovalAuditRow, TerminalColors }
 export { ScriptRow, SkillRow, VoiceProviderRow, VoiceModelRow }
 export { MarkdownSelection, SelectionSpan, TranscriptSelection }
 export { NativePicker }
@@ -91,7 +92,7 @@ export component AppWindow inherits Window {
     in property <string> attachment-preview-text;
     in property <image> attachment-preview-image;
     property <bool> thread-dialog-open: root.settings-open || root.import-open || root.new-thread-open
-        || root.edit-open || root.fork-open || root.plugin-view-open
+        || root.edit-open || root.fork-open
         || root.attachment-preview-open || root.workspace-relocate-open
         || root.scripts-manage-open || root.scripts-run-open
         || root.child-confirm-open
@@ -112,8 +113,7 @@ export component AppWindow inherits Window {
     in-out property <string> scripts-editor-description;
     in-out property <string> scripts-editor-command;
     in-out property <int> scripts-editor-scope: 0;
-    in-out property <string> scripts-editor-folder;
-    in property <string> scripts-editor-current-folder;
+    in property <string> scripts-editor-folder;
     in property <string> scripts-editor-error;
     in property <bool> scripts-confirm-open;
     in property <string> scripts-confirm-message;
@@ -121,15 +121,6 @@ export component AppWindow inherits Window {
     // Names of enabled agents.
     in property <[string]> agents;
     in property <[AgentConfig]> agent-configs;
-    in property <[PluginRow]> plugins;
-    in property <[PluginViewRow]> plugin-views;
-    in property <[PluginCommandRow]> plugin-commands;
-    in property <string> plugin-notice;
-    in property <string> plugin-error;
-    in property <bool> plugin-busy;
-    in property <bool> plugin-confirm-open;
-    in property <string> plugin-confirm-title;
-    in property <string> plugin-confirm-detail;
     in property <[SkillRow]> skills;
     in property <string> skill-notice;
     in property <string> skill-error;
@@ -145,16 +136,6 @@ export component AppWindow inherits Window {
     in property <string> approval-error;
     in property <string> approval-settings-error;
     in property <int> approval-unbound-count;
-    in-out property <bool> plugin-view-open;
-    in property <string> plugin-view-title;
-    in property <string> plugin-view-kind;
-    in property <string> plugin-view-url;
-    in property <string> plugin-view-content;
-    in property <string> plugin-view-schema;
-    in property <bool> plugin-view-busy;
-    in property <string> plugin-view-error;
-    in property <bool> plugin-view-can-message;
-    in-out property <string> plugin-view-message;
 
     // Voice input. The microphone is only shown when the default provider is
     // configured and ready. Settings rows live on the Settings dialog.
@@ -236,6 +217,7 @@ export component AppWindow inherits Window {
     callback new-thread;
     callback new-thread-close;
     callback new-thread-submit;
+    in-out property <bool> configure-new-thread;
     callback new-thread-set-default;
     callback import-from(int);
     callback import-close;
@@ -312,27 +294,12 @@ export component AppWindow inherits Window {
     callback scripts-run-closed;
     callback scripts-filter-changed(string);
     callback scripts-run-script(string, string, string);
-    callback plugin-install(string);
-    callback plugin-inspect-source(string);
-    callback plugin-refresh;
-    callback plugin-enable(string);
-    callback plugin-disable(string);
-    callback plugin-configure(string, string);
-    callback plugin-request-update(string, string);
-    callback plugin-request-uninstall(string);
-    callback plugin-confirm;
-    callback plugin-cancel-confirm;
-    callback plugin-open-view(string);
-    callback plugin-run-command(string, string);
     callback skill-add(string, string, string);
     callback skill-edit(string, string, string, string);
     callback skill-toggle(string, bool);
     callback skill-request-delete(string);
     callback skill-confirm;
     callback skill-cancel-confirm;
-    callback plugin-view-close;
-    callback plugin-view-send(string);
-    callback plugin-view-browse;
     callback voice-add(string, string);
     callback voice-remove(string);
     callback voice-default(string);
@@ -406,6 +373,7 @@ export component AppWindow inherits Window {
     property <length> right-divider-height: 1px;
     property <length> right-body-height: max(0px, content.height - right-tabs-height - right-divider-height);
     property <bool> settings-open;
+    in-out property <int> settings-page;
 
     public function receive-file-drop(data: data-transfer) -> bool {
         if root.file-drop-target == "" { return false; }
@@ -413,7 +381,10 @@ export component AppWindow inherits Window {
     }
 
     public function scroll-chat-wheel(x: length, y: length, delta: length) -> bool {
-        return !root.thread-dialog-open && root.active-thread.id != "" && chat.scroll-wheel(x, y, delta);
+        return !root.thread-dialog-open && !root.settings-open && !ChatPermissionsModel.open
+            && !root.scripts-manage-open && !root.scripts-editor-open
+            && !McpConnectionsModel.editor && !ProjectSettingsModel.open
+            && root.active-thread.id != "" && chat.scroll-wheel(x, y, delta);
     }
 
     public function open-transcript-tail() {
@@ -460,6 +431,7 @@ export component AppWindow inherits Window {
                 groups: root.thread-groups;
                 children: root.thread-children;
                 group-collapsed(key, collapsed) => { root.thread-group-collapsed(key, collapsed); }
+                project-settings(path) => { ProjectSettingsModel.open-scope(path); }
                 query <=> root.thread-query;
                 current <=> root.current-thread;
                 import-sources: root.agents;
@@ -469,7 +441,10 @@ export component AppWindow inherits Window {
                 remove(i) => { root.delete-thread(i); }
                 new-thread => { root.new-thread(); }
                 import-from(i) => { root.import-from(i); }
-                open-settings => { root.settings-open = true; }
+                open-settings => {
+                    if root.approval-unbound-count > 0 { root.settings-page = 6; }
+                    root.settings-open = true;
+                }
             }
             Splitter {
                 dragged(dx) => {
@@ -624,6 +599,11 @@ export component AppWindow inherits Window {
                             source-preview: GitPanelModel.diff-source;
                             tree: GitPanelModel.diff-tree;
                             all-files: GitPanelModel.diff-all-files;
+                            hidden-files: GitPanelModel.diff-hidden-files;
+                            image-browsing: GitPanelModel.diff-image-browsing;
+                            context-available: GitPanelModel.diff-context-available;
+                            context-runnable: GitPanelModel.diff-context-runnable;
+                            context-error: GitPanelModel.diff-context-error;
                             browser-rows: GitPanelModel.diff-browser-rows;
                             browser-count: GitPanelModel.diff-browser-count;
                             browser-status: GitPanelModel.diff-browser-status;
@@ -711,8 +691,7 @@ export component AppWindow inherits Window {
             description <=> root.scripts-editor-description;
             command <=> root.scripts-editor-command;
             scope-index <=> root.scripts-editor-scope;
-            folder <=> root.scripts-editor-folder;
-            current-folder: root.scripts-editor-current-folder;
+            folder: root.scripts-editor-folder;
             title: root.scripts-editor-title;
             error: root.scripts-editor-error;
             close => { root.scripts-editor-closed(); }
@@ -725,20 +704,12 @@ export component AppWindow inherits Window {
         }
 
         if root.settings-open: SettingsDialog {
+            page <=> root.settings-page;
             configuration-folder: root.configuration-folder;
             open-configuration-folder => { root.open-configuration-folder(); }
             width: 100%;
             height: 100%;
             agents: root.agent-configs;
-            plugins: root.plugins;
-            plugin-views: root.plugin-views;
-            plugin-commands: root.plugin-commands;
-            plugin-notice: root.plugin-notice;
-            plugin-error: root.plugin-error;
-            plugin-busy: root.plugin-busy;
-            plugin-confirm-open: root.plugin-confirm-open;
-            plugin-confirm-title: root.plugin-confirm-title;
-            plugin-confirm-detail: root.plugin-confirm-detail;
             skills: root.skills;
             skill-notice: root.skill-notice;
             skill-error: root.skill-error;
@@ -768,18 +739,6 @@ export component AppWindow inherits Window {
             approval-settings-deny(id, scope) => { root.approval-settings-deny(id, scope); }
             approval-revoke(id) => { root.approval-revoke(id); }
             approval-dismiss-settings-error => { root.approval-dismiss-settings-error(); }
-            plugin-install(source) => { root.plugin-install(source); }
-            plugin-inspect-source(source) => { root.plugin-inspect-source(source); }
-            plugin-refresh => { root.plugin-refresh(); }
-            plugin-enable(id) => { root.plugin-enable(id); }
-            plugin-disable(id) => { root.plugin-disable(id); }
-            plugin-configure(id, settings) => { root.plugin-configure(id, settings); }
-            plugin-request-update(id, source) => { root.plugin-request-update(id, source); }
-            plugin-request-uninstall(id) => { root.plugin-request-uninstall(id); }
-            plugin-confirm => { root.plugin-confirm(); }
-            plugin-cancel-confirm => { root.plugin-cancel-confirm(); }
-            plugin-open-view(id) => { root.plugin-open-view(id); }
-            plugin-run-command(plugin, id) => { root.plugin-run-command(plugin, id); }
             skill-add(name, description, body) => { root.skill-add(name, description, body); }
             skill-edit(original, name, description, body) => { root.skill-edit(original, name, description, body); }
             skill-toggle(name, enabled) => { root.skill-toggle(name, enabled); }
@@ -797,26 +756,9 @@ export component AppWindow inherits Window {
             voice-save-key(id, key) => { root.voice-save-key(id, key); }
         }
 
-        if McpConnectionsModel.editor || McpConnectionsModel.picker: McpConnectionDialog {
+        if McpConnectionsModel.editor: McpConnectionDialog {
             width: 100%;
             height: 100%;
-        }
-
-        if root.plugin-view-open: PluginViewDialog {
-            width: 100%;
-            height: 100%;
-            view-title: root.plugin-view-title;
-            view-kind: root.plugin-view-kind;
-            view-url: root.plugin-view-url;
-            view-content: root.plugin-view-content;
-            view-schema: root.plugin-view-schema;
-            view-busy: root.plugin-view-busy;
-            view-error: root.plugin-view-error;
-            can-message: root.plugin-view-can-message;
-            view-message <=> root.plugin-view-message;
-            close => { root.plugin-view-close(); }
-            send(message) => { root.plugin-view-send(message); }
-            browse => { root.plugin-view-browse(); }
         }
 
         if root.import-open: ImportDialog {
@@ -862,6 +804,7 @@ export component AppWindow inherits Window {
             error: root.new-thread-error;
             close => { root.new-thread-close(); }
             submit => { root.new-thread-submit(); }
+            configure => { root.configure-new-thread = true; root.new-thread-submit(); }
             set-default => { root.new-thread-set-default(); }
         }
 
@@ -903,6 +846,10 @@ export component AppWindow inherits Window {
             preview-text: root.attachment-preview-text;
             preview-image: root.attachment-preview-image;
             close => { root.attachment-preview-close(); }
+        }
+        if ProjectSettingsModel.open: ProjectSettingsDialog {
+            width: 100%;
+            height: 100%;
         }
     }
 }

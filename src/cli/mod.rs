@@ -222,15 +222,30 @@ fn execute(globals: &Globals, rest: &[String]) -> Result<i32, CliError> {
         "preferences" => command_preferences(globals, &rest[1..]),
         "events" => command_events(globals, &rest[1..]),
         "permissions" => command_permissions(globals, &rest[1..]),
-        "plugins" => command_plugins(globals, &rest[1..]),
         "grant" => command_grant(globals, &rest[1..]),
         "terminal" => command_terminal(globals, &rest[1..]),
         "scripts" => command_scripts(globals, &rest[1..]),
         "mcp" => command_mcp(globals, &rest[1..]),
+        "projects" => command_projects(globals, &rest[1..]),
         "skill" => command_skill(globals, &rest[1..]),
         "skills" => command_skills(globals, &rest[1..]),
         command => Err(CliError::Usage(format!("unknown command {command}"))),
     }
+}
+
+fn command_projects(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
+    let [kind, file] = args else {
+        return Err(CliError::Usage("projects requires access, mcp or skills and a JSON parameter file".into()));
+    };
+    if !matches!(kind.as_str(), "access" | "mcp" | "skills") {
+        return Err(CliError::Usage("Unknown project settings section".into()));
+    }
+    let bytes = std::fs::read(file).map_err(|error| CliError::Usage(error.to_string()))?;
+    let params = serde_json::from_slice(&bytes).map_err(|error| CliError::Usage(error.to_string()))?;
+    let operation = format!("projects.{kind}");
+    let value = call(globals, &operation, params)?;
+    print_value(globals, &operation, &value);
+    Ok(0)
 }
 
 fn command_catalog(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
@@ -626,6 +641,7 @@ fn command_subagents(globals: &Globals, args: &[String]) -> Result<i32, CliError
         "create" => {
             let model = take_value(&mut rest, "--model")?;
             let effort = take_value(&mut rest, "--effort")?;
+            let configuration = take_value(&mut rest, "--configuration")?;
             let agent = take_positional(&mut rest, "connector ID")?;
             let title = take_positional(&mut rest, "title")?;
             ensure_positional(&rest, 0, "subagents create takes a connector ID and title")?;
@@ -635,6 +651,10 @@ fn command_subagents(globals: &Globals, args: &[String]) -> Result<i32, CliError
             }
             if let Some(effort) = effort {
                 params["effort"] = json!(effort);
+            }
+            if let Some(path) = configuration {
+                let bytes = std::fs::read(path).map_err(|error| CliError::Usage(error.to_string()))?;
+                params["configuration"] = serde_json::from_slice(&bytes).map_err(|error| CliError::Usage(error.to_string()))?;
             }
             params
         }
@@ -1372,157 +1392,6 @@ fn command_mcp(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     }
 }
 
-fn command_plugins(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
-    let Some(action) = args.first().map(String::as_str) else {
-        return Err(CliError::Usage(
-            "plugins requires list, inspect, install, configure, enable, disable, update, uninstall, invoke or health".into(),
-        ));
-    };
-    let mut rest = args[1..].to_vec();
-    match action {
-        "list" => {
-            ensure_positional(&rest, 0, "plugins list takes no arguments")?;
-            let value = call(globals, "plugins.list", json!({}))?;
-            print_value(globals, "plugins.list", &value);
-        }
-        "inspect" => {
-            let digest = take_value(&mut rest, "--digest")?;
-            let target = take_positional(&mut rest, "source or plugin id")?;
-            ensure_positional(&rest, 0, "plugins inspect accepts one target")?;
-            let mut params = if looks_like_source(&target) {
-                json!({ "source": absolute_source(target) })
-            } else {
-                json!({ "plugin": target })
-            };
-            if let Some(digest) = digest {
-                params["digest"] = json!(digest);
-            }
-            let value = call(globals, "plugins.inspect", params)?;
-            print_value(globals, "plugins.inspect", &value);
-        }
-        "install" => {
-            let digest = take_value(&mut rest, "--digest")?;
-            let source = take_positional(&mut rest, "source")?;
-            ensure_positional(&rest, 0, "plugins install accepts one source")?;
-            let mut params = json!({ "source": absolute_source(source) });
-            if let Some(digest) = digest {
-                params["digest"] = json!(digest);
-            }
-            let value = call(globals, "plugins.install", params)?;
-            print_value(globals, "plugins.install", &value);
-        }
-        "configure" => {
-            let plugin = take_positional(&mut rest, "plugin")?;
-            let raw = take_positional(&mut rest, "settings JSON")?;
-            ensure_positional(&rest, 0, "plugins configure accepts one settings object")?;
-            let settings: Value = serde_json::from_str(&raw)
-                .map_err(|error| CliError::Usage(format!("invalid settings JSON: {error}")))?;
-            if !settings.is_object() {
-                return Err(CliError::Usage(
-                    "plugins configure requires a JSON object".into(),
-                ));
-            }
-            let value = call(
-                globals,
-                "plugins.configure",
-                json!({ "plugin": plugin, "settings": settings }),
-            )?;
-            print_value(globals, "plugins.configure", &value);
-        }
-        "enable" => {
-            let plugin = take_positional(&mut rest, "plugin")?;
-            ensure_positional(&rest, 0, "plugins enable accepts one plugin")?;
-            let value = call(globals, "plugins.enable", json!({ "plugin": plugin }))?;
-            print_value(globals, "plugins.enable", &value);
-        }
-        "disable" => {
-            let plugin = take_positional(&mut rest, "plugin")?;
-            ensure_positional(&rest, 0, "plugins disable accepts one plugin")?;
-            let value = call(globals, "plugins.disable", json!({ "plugin": plugin }))?;
-            print_value(globals, "plugins.disable", &value);
-        }
-        "update" => {
-            let digest = take_value(&mut rest, "--digest")?;
-            let accept = take_switch(&mut rest, "--accept-capabilities");
-            let plugin = take_positional(&mut rest, "plugin")?;
-            let source = take_positional(&mut rest, "source")?;
-            ensure_positional(&rest, 0, "plugins update accepts one source")?;
-            let mut params = json!({
-                "plugin": plugin,
-                "source": absolute_source(source),
-                "accept_capabilities": accept
-            });
-            if let Some(digest) = digest {
-                params["digest"] = json!(digest);
-            }
-            let value = call(globals, "plugins.update", params)?;
-            print_value(globals, "plugins.update", &value);
-        }
-        "uninstall" => {
-            let plugin = take_positional(&mut rest, "plugin")?;
-            ensure_positional(&rest, 0, "plugins uninstall accepts one plugin")?;
-            let value = call(globals, "plugins.uninstall", json!({ "plugin": plugin }))?;
-            print_value(globals, "plugins.uninstall", &value);
-        }
-        "invoke" => {
-            let timeout = take_value(&mut rest, "--timeout-ms")?;
-            let plugin = take_positional(&mut rest, "plugin")?;
-            let kind = take_positional(&mut rest, "kind")?;
-            let contribution = take_positional(&mut rest, "contribution")?;
-            let input = rest
-                .first()
-                .map(|raw| {
-                    serde_json::from_str(raw)
-                        .map_err(|error| CliError::Usage(format!("invalid JSON input: {error}")))
-                })
-                .transpose()?
-                .unwrap_or(Value::Null);
-            if rest.len() > 1 {
-                return Err(CliError::Usage(
-                    "plugins invoke accepts one input value".into(),
-                ));
-            }
-            let mut params = json!({
-                "plugin": plugin,
-                "kind": kind,
-                "contribution": contribution,
-                "input": input
-            });
-            if let Some(timeout) = timeout {
-                params["timeout_ms"] = json!(parse_u64(&timeout, "timeout")?);
-            }
-            let value = call(globals, "plugins.invoke", params)?;
-            print_value(globals, "plugins.invoke", &value);
-        }
-        "health" => {
-            let plugin = take_positional(&mut rest, "plugin")?;
-            ensure_positional(&rest, 0, "plugins health accepts one plugin")?;
-            let value = call(globals, "plugins.health", json!({ "plugin": plugin }))?;
-            print_value(globals, "plugins.health", &value);
-        }
-        other => return Err(CliError::Usage(format!("unknown plugins action {other}"))),
-    }
-    Ok(0)
-}
-
-fn looks_like_source(value: &str) -> bool {
-    let path = std::path::Path::new(value);
-    path.exists()
-        || value.ends_with(".tar.gz")
-        || value.ends_with(".tgz")
-        || value.contains(std::path::MAIN_SEPARATOR)
-}
-
-fn absolute_source(value: String) -> String {
-    let path = PathBuf::from(&value);
-    if path.is_absolute() {
-        return value;
-    }
-    std::env::current_dir()
-        .map(|directory| directory.join(path).display().to_string())
-        .unwrap_or(value)
-}
-
 fn command_grant(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     let Some(action) = args.first().map(String::as_str) else {
         return Err(CliError::Usage(
@@ -2113,7 +1982,6 @@ fn print_value(globals: &Globals, command: &str, value: &Value) {
         "agents.list" => print_agents(value),
         "agents.catalog" => print_agents_catalog(value),
         "agents.install" => print_managed_install(value),
-        "plugins.list" => print_plugins(value),
         "skills.list" => print_skills(value),
         "skills.show" | "skill.show" => {
             if let Some(content) = value.get("content").and_then(Value::as_str) {
@@ -2340,28 +2208,6 @@ fn print_managed_install(value: &Value) {
         install.get("version").and_then(Value::as_str).unwrap_or(""),
         install.get("detail").and_then(Value::as_str).unwrap_or("")
     );
-}
-
-fn print_plugins(value: &Value) {
-    let Some(plugins) = value.get("plugins").and_then(Value::as_array) else {
-        return;
-    };
-    for plugin in plugins {
-        println!(
-            "{}\t{}\t{}\tstate={}\tenabled={}",
-            plugin.get("id").and_then(Value::as_str).unwrap_or(""),
-            plugin.get("version").and_then(Value::as_str).unwrap_or(""),
-            plugin.get("name").and_then(Value::as_str).unwrap_or(""),
-            plugin.get("state").and_then(Value::as_str).unwrap_or(""),
-            plugin
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        );
-        if let Some(error) = plugin.get("last_error").and_then(Value::as_str) {
-            println!("  error: {error}");
-        }
-    }
 }
 
 fn print_skills(value: &Value) {
@@ -2618,16 +2464,8 @@ Commands:
   mcp edit <id> <json-file>         Edit a profile connection
   mcp remove <id>                   Delete a profile connection
   mcp policy                        Show the MCP tool/resource policy and its path
-  plugins list                      List installed plugins and runtime state
-  plugins inspect <source|plugin>   Validate a package or inspect an installed plugin
-  plugins install <source>          Install a local directory or .tar.gz package
-  plugins configure <plugin> <json> Update typed plugin settings
-  plugins enable|disable <plugin>   Start or stop a plugin and its contributions
-  plugins update <plugin> <source>  Stage an update with capability review
-  plugins uninstall <plugin>        Remove a plugin and its data
-  plugins invoke <plugin> <kind> <id> [json]
-                                    Invoke a registered contribution
-  plugins health <plugin>           Run a bounded live health check
+  projects <access|mcp|skills> <json-file>
+                                    Manage configuration in a workspace or chat
 
 Examples:
   akerflux host start --profile ~/.akerflux
@@ -2638,13 +2476,9 @@ Examples:
       --allow threads.list --allow threads.read
   akerflux skill install /path/to/project
   akerflux --owner --json skills add release-checks --description 'Verify releases' --body '# Steps'
-  akerflux --owner --json plugins install /path/to/package --digest <sha256>
-  akerflux --owner --json plugins enable dev.example.notes
   akerflux --owner --json mcp policy
   akerflux --owner mcp serve
   akerflux mcp serve --profile ~/.akerflux
-  akerflux --owner --json plugins update dev.example.notes /path/to/next \\
-      --accept-capabilities
 
 Agents launched by Akerflux use the inherited AKERFLUX_GRANT and their chat's
 permissions. Independent local callers can use agent operations in their profile.

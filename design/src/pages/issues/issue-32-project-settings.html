@@ -1,0 +1,722 @@
+<!-- @title: Project settings and access -->
+<style>
+  .project-example { display: grid; grid-template-columns: minmax(200px, 270px) minmax(0, 1fr); max-width: 860px; min-height: 340px; border: 1px solid var(--c-border); border-radius: 9px; overflow: hidden; }
+  .project-example .app__sidebar { display: flex; flex-direction: column; min-width: 0; width: auto; }
+  .project-example .sb-search { position: relative; }
+  .project-example .sb-search .menu { top: 100%; right: 8px; min-width: 180px; }
+  .project-example .sb-search .menu label { display: grid; gap: 5px; padding: 6px; }
+  .project-example .project-row { display: flex; align-items: center; padding-inline: 5px; }
+  .project-example .project-row .sb-group { flex: 1; min-width: 0; width: auto; }
+  .project-example .project-row .sb-group__path { overflow: hidden; text-overflow: ellipsis; }
+  .project-example .sb-scroll { flex: 1; }
+  .project-example .sb-children { padding-inline: 5px; }
+  .project-example .project-chat { min-width: 0; background: var(--c-bg); }
+  .project-example .project-chat__head { display: flex; justify-content: space-between; gap: 8px; align-items: center; min-height: 45px; padding: 6px 12px; border-bottom: 1px solid var(--c-border); }
+  .project-example .project-chat__messages { overflow: auto; height: 270px; padding: 4px 14px; }
+  .project-example .project-chat__messages p { max-width: 44ch; margin-block: 0; padding-block: 18px; border-bottom: 1px solid var(--c-border); }
+  .project-dialog { color: var(--c-text); padding: 0; width: min(660px, calc(100vw - 28px)); max-height: min(610px, calc(100vh - 28px)); margin: auto; overflow: hidden; }
+  .project-dialog[open] { display: flex; flex-direction: column; }
+  .project-dialog::backdrop { background: var(--c-scrim); }
+  html:has(.project-dialog[open]) { overflow: hidden; }
+  .project-dialog .dialog__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .project-dialog .dialog__head p { margin: 3px 0 0; color: var(--c-muted); overflow-wrap: anywhere; }
+  .project-dialog .dialog__body { min-height: 0; max-height: 410px; overflow: auto; overscroll-behavior: contain; }
+  .project-dialog .dialog__body > * { flex-shrink: 0; }
+  #chat-access .dialog__body { max-height: min(300px, calc(100vh - 120px)); }
+  .project-dialog .project-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 12px; border-bottom: 1px solid var(--c-border); }
+  .project-dialog .project-tabs .is-active { color: var(--c-accent); background: var(--c-selected); }
+  .project-dialog .project-source { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+  .project-dialog .project-source select, .project-dialog .project-rule { width: auto; }
+  .project-dialog .project-subhead { font-size: var(--fs-md); margin: 14px 0 6px; }
+  .project-dialog .project-presets { gap: 6px; margin-bottom: 10px; }
+  .project-dialog .project-presets select, .project-dialog .project-presets input { width: auto; }
+  .project-dialog [data-access-locked] { cursor: help; }
+  .project-dialog [data-access-locked] > * { opacity: .58; pointer-events: none; }
+  .project-dialog .project-chain { margin-bottom: 8px; color: var(--c-muted); }
+  .project-dialog .project-chain strong { color: var(--c-text); }
+  .project-dialog .agent-create-fields { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--c-border); }
+  .project-dialog .agent-create-fields label { display: grid; gap: 3px; flex: 1 1 150px; }
+  .project-dialog input[role="switch"] { appearance: none; flex: none; width: 32px; height: 18px; border: 1px solid var(--c-border-strong); border-radius: 12px; background: var(--c-surface); cursor: pointer; }
+  .project-dialog input[role="switch"]::after { content: ""; display: block; width: 12px; height: 12px; margin: 2px; border-radius: 50%; background: var(--c-muted); }
+  .project-dialog input[role="switch"]:checked { background: var(--c-accent-soft); border-color: var(--c-accent); }
+  .project-dialog input[role="switch"]:checked::after { transform: translateX(14px); background: var(--c-accent); }
+  .project-dialog fieldset { margin: 0; border: 0; padding: 0; min-width: 0; }
+  .project-dialog .project-hint { color: var(--c-muted); margin: 7px 0; }
+  .project-dialog .project-access { margin-bottom: 10px; }
+  .project-dialog .project-access label { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+  .project-dialog .project-editor { margin: 8px; }
+  .project-dialog .project-editor summary { cursor: pointer; color: var(--c-accent); padding: 5px 2px; }
+  .project-dialog .project-editor form { display: grid; gap: 8px; margin-block: 4px; }
+  .project-dialog .project-editor label { display: grid; gap: 4px; }
+  .project-dialog .project-editor label.row { display: flex; }
+  .project-dialog details.row-list { margin-bottom: 6px; }
+  .project-dialog details.row-list > summary { cursor: pointer; padding: 9px 10px; font-weight: 600; }
+  .project-dialog details:has([data-access-rule]) > summary { display: flex; align-items: center; gap: 8px; }
+  .project-dialog details:has([data-access-rule]) > summary::before {
+    content: ""; width: 7px; height: 7px; border-right: 1px solid currentColor;
+    border-bottom: 1px solid currentColor; transform: rotate(-45deg);
+  }
+  .project-dialog details[open]:has([data-access-rule]) > summary::before { transform: rotate(45deg); }
+  .project-dialog .approval-detail { margin-top: 3px; color: var(--c-muted); font-weight: 400; }
+  .project-dialog .approval-detail summary { cursor: pointer; font-size: var(--fs-sm); }
+  .project-dialog .project-approval-category { font-weight: 600; color: var(--c-muted); padding: 8px 10px 4px; border-top: 1px solid var(--c-border); }
+  @media (max-width: 620px) { .project-example { grid-template-columns: minmax(0, 1fr); } }
+</style>
+
+<section class="project-example" data-project-example aria-label="Chats by project">
+  <aside class="app__sidebar" aria-label="Threads">
+    <div class="sb-head"><span>Threads</span><button class="icon-btn icon-btn--sm" type="button" aria-label="New agent" data-new-agent>{{icon:plus}}</button></div>
+    <div class="sb-search">
+      <input class="input" type="search" id="project-thread-query" placeholder="Search threads" aria-label="Search threads">
+      <button class="icon-btn" type="button" aria-label="Sort chats" data-toggle="#project-sort">{{icon:more}}</button>
+      <div class="menu" id="project-sort" data-popover hidden>
+        <label>Sort chats by <select class="input" data-project-sort><option value="recent">Last activity</option><option value="name">Name</option></select></label>
+      </div>
+    </div>
+    <div class="sb-scroll">
+      <div class="project-row">
+        <button class="sb-group" type="button" data-collapse-target="#project-akerflux-chats" aria-expanded="true">
+          <span class="sb-group__name">Akerflux</span><span class="sb-group__path">~/dev/projects/akerflux</span>
+        </button>
+        <button class="icon-btn icon-btn--sm" type="button" aria-label="Akerflux project settings" title="Project settings" data-project-open="Akerflux" data-project-path="~/dev/projects/akerflux">{{icon:settings}}</button>
+      </div>
+      <div class="sb-children" id="project-akerflux-chats">
+        <div class="sb-row is-selected" data-project-chat data-agent-select="workspace-review" data-recency="3"><span class="avatar" style="--c:var(--agent-codex)">C</span><div class="sb-row__body"><div class="sb-row__title">Workspace review</div><div class="sb-row__meta">Codex</div></div></div>
+        <div class="sb-row" data-project-chat data-recency="2"><span class="avatar" style="--c:var(--agent-claude)">C</span><div class="sb-row__body"><div class="sb-row__title">Review attachment layout</div><div class="sb-row__meta">Claude Code</div></div></div>
+      </div>
+      <div class="project-row">
+        <button class="sb-group" type="button" data-collapse-target="#project-treadmill-chats" aria-expanded="true">
+          <span class="sb-group__name">Treadmill</span><span class="sb-group__path">~/dev/projects/treadmill</span>
+        </button>
+        <button class="icon-btn icon-btn--sm" type="button" aria-label="Treadmill project settings" title="Project settings" data-project-open="Treadmill" data-project-path="~/dev/projects/treadmill">{{icon:settings}}</button>
+      </div>
+      <div class="sb-children" id="project-treadmill-chats">
+        <div class="sb-row" data-project-chat data-recency="1"><span class="avatar" style="--c:var(--agent-opencode)">O</span><div class="sb-row__body"><div class="sb-row__title">Find the setup guide</div><div class="sb-row__meta">OpenCode</div></div></div>
+      </div>
+    </div>
+    <div class="sb-foot"><button class="btn btn--subtle" type="button" data-project-dialog-open="global-access">{{icon:settings}}Settings</button></div>
+  </aside>
+  <div class="project-chat">
+    <div class="project-chat__head">
+      <strong data-selected-agent>Workspace review</strong>
+      <button class="btn btn--subtle" type="button" data-project-dialog-open="chat-access">{{icon:settings}}Agent settings</button>
+    </div>
+    <div class="project-chat__messages" aria-label="Conversation">
+      <p class="hint">The project has three workspaces. Two of their settings are inherited from the profile.</p>
+      <p class="hint">I found the setup notes and the project’s release checklist.</p>
+      <p class="hint">The existing release script can be run from the project directory.</p>
+      <p class="hint">The workspace uses its own MCP connections and inherits the profile skills.</p>
+      <p class="hint">The test run finished. I’m checking the generated files.</p>
+      <p class="hint">The review is complete. The workspace diff is ready to open.</p>
+    </div>
+  </div>
+</section>
+
+<dialog class="dialog project-dialog" id="project-settings" aria-labelledby="project-settings-title" data-tabs>
+  <div class="dialog__head">
+    <div><h3 id="project-settings-title">Akerflux settings</h3><p data-project-directory>~/dev/projects/akerflux</p></div>
+    <form method="dialog"><button class="icon-btn" type="submit" aria-label="Close project settings">{{icon:close}}</button></form>
+  </div>
+  <nav class="project-tabs" aria-label="Project settings sections">
+    <button class="btn btn--subtle is-active" type="button" data-tab="project-access">Access</button>
+    <button class="btn btn--subtle" type="button" data-tab="project-mcp">MCP</button>
+    <button class="btn btn--subtle" type="button" data-tab="project-skills">Skills</button>
+  </nav>
+  <div class="dialog__body">
+    <div class="project-chain hint">Global → <strong>Folder</strong> → Agent</div>
+    <section data-pane="project-access">
+      <label class="project-source">Access rules <select class="input" data-project-source><option value="inherit">Inherit global</option><option value="custom">Customize</option></select></label>
+      <p class="project-hint" data-project-inherited>Using global access rules.</p>
+      <div data-access-presets></div>
+      <fieldset disabled>
+        <div class="project-access"><label><input type="checkbox" data-project-allow-all> Allow all</label><p class="project-hint">Allow operations covered by this project without an approval prompt.</p></div>
+        <div data-project-rules>
+          <details class="row-list" open>
+            <summary>Chats and sessions</summary>
+            <label class="row-list__row"><span class="row-list__main">Read project chat transcripts</span><select class="input project-rule" data-access-rule="threads.read"><option>Ask</option><option>Allow</option><option>Block</option></select></label>
+            <label class="row-list__row"><span class="row-list__main">Delete project chats</span><select class="input project-rule" data-access-rule="threads.delete"><option>Ask</option><option>Block</option><option>Allow</option></select></label>
+          </details>
+          <details class="row-list">
+            <summary>Workspace and diff</summary>
+            <label class="row-list__row"><span class="row-list__main">Read workspace diffs</span><select class="input project-rule" data-access-rule="diff.get"><option>Allow</option><option>Ask</option><option>Block</option></select></label>
+          </details>
+          <details class="row-list">
+            <summary>Scripts</summary>
+            <label class="row-list__row"><span class="row-list__main">Run workspace scripts</span><select class="input project-rule" data-access-rule="scripts.run"><option>Ask</option><option>Allow</option><option>Block</option></select></label>
+          </details>
+          <details class="row-list">
+            <summary>Project settings</summary>
+            <label class="row-list__row"><span class="row-list__main">Manage folder access</span><select class="input project-rule" data-access-rule="project.settings"><option>Ask</option><option>Allow</option><option>Block</option></select></label>
+            <label class="row-list__row"><span class="row-list__main"><span>Manage folder MCP connections</span><small>Add, edit and delete folder connections.</small></span><select class="input project-rule" data-access-rule="project.mcp"><option>Ask</option><option>Allow</option><option>Block</option></select></label>
+            <label class="row-list__row"><span class="row-list__main"><span>Manage folder skills</span><small>Add, edit and delete folder skills.</small></span><select class="input project-rule" data-access-rule="project.skills"><option>Ask</option><option>Allow</option><option>Block</option></select></label>
+          </details>
+        </div>
+      </fieldset>
+      <details class="row-list" data-project-approvals>
+        <summary>Approvals · 1 active</summary>
+        <div class="project-approval-category">Scripts</div>
+        <div class="row-list__row"><div class="row-list__main"><span>Run release script</span><small>Workspace review · Codex</small></div><button class="btn" type="button" data-approval-revoke>Revoke</button></div>
+      </details>
+    </section>
+    <section data-pane="project-mcp" hidden>
+      <h4 class="project-subhead">Global connections</h4>
+      <div class="row-list" data-folder-global-items></div>
+      <h4 class="project-subhead">Folder connections</h4>
+      <div class="row-list">
+        <div data-project-custom-items></div>
+        <details class="project-editor">
+          <summary data-new-label="Add folder connection" data-edit-label="Edit folder connection">Add folder connection</summary>
+          <form data-project-item-form>
+            <label>Name <input class="input" name="name" required></label>
+            <label>Short description <input class="input" name="description" required></label>
+            <label>Long description <textarea class="textarea" name="details"></textarea></label>
+            <label>Connection JSON <textarea class="textarea" name="config" required></textarea></label>
+            <div><label class="row"><input type="checkbox" role="switch" name="default-enabled"> Enable by default for agents in this folder</label></div>
+            <div class="row"><button class="btn btn--primary" type="submit">Save connection</button><button class="btn btn--subtle" type="button" data-folder-editor-cancel>Cancel</button></div>
+          </form>
+        </details>
+      </div>
+    </section>
+    <section data-pane="project-skills" hidden>
+      <h4 class="project-subhead">Global skills</h4>
+      <div class="row-list" data-folder-global-items></div>
+      <h4 class="project-subhead">Folder skills</h4>
+      <div class="row-list">
+        <div data-project-custom-items></div>
+        <details class="project-editor">
+          <summary data-new-label="Add folder skill" data-edit-label="Edit folder skill">Add folder skill</summary>
+          <form data-project-item-form>
+            <label>Name <input class="input" name="name" required></label>
+            <label>Description <input class="input" name="description" required></label>
+            <label>Instructions <textarea class="textarea" name="body" required></textarea></label>
+            <div class="row"><button class="btn btn--primary" type="submit">Save skill</button><button class="btn btn--subtle" type="button" data-folder-editor-cancel>Cancel</button></div>
+          </form>
+        </details>
+      </div>
+    </section>
+  </div>
+</dialog>
+
+<dialog class="dialog project-dialog" id="global-access" aria-labelledby="global-access-title" data-tabs>
+  <div class="dialog__head">
+    <h3 id="global-access-title">Settings</h3>
+    <form method="dialog"><button class="icon-btn" type="submit" aria-label="Close global access">{{icon:close}}</button></form>
+  </div>
+  <nav class="project-tabs" aria-label="Global settings sections">
+    <button class="btn btn--subtle is-active" type="button" data-tab="global-rules">Access</button>
+    <button class="btn btn--subtle" type="button" data-tab="global-approvals">Approvals</button>
+    <button class="btn btn--subtle" type="button" data-tab="global-mcp">MCP</button>
+    <button class="btn btn--subtle" type="button" data-tab="global-skills">Skills</button>
+  </nav>
+  <div class="dialog__body">
+    <div class="project-chain hint"><strong>Global</strong> → Folder → Agent</div>
+    <section data-pane="global-rules">
+      <div data-access-presets></div>
+      <div class="project-access"><label><input type="checkbox" data-project-allow-all> Allow all</label><p class="project-hint">Default for projects that inherit global access.</p></div>
+      <div data-project-rules>
+        <details class="row-list" open><summary>Chats and sessions</summary><label class="row-list__row"><span class="row-list__main">Read project chat transcripts</span><select class="input project-rule" data-access-rule="threads.read"><option>Ask</option><option>Allow</option><option>Block</option></select></label></details>
+      </div>
+    </section>
+    <section data-pane="global-approvals" hidden>
+      <details class="row-list" open>
+        <summary>Pending requests</summary>
+      </details>
+      <details class="row-list" open>
+        <summary>Active approvals</summary>
+        <div class="project-approval-category">Scripts</div>
+        <div class="row-list__row"><div class="row-list__main"><span>Register profile scripts</span><small>Codex · Global</small></div><button class="btn" type="button" data-approval-revoke>Revoke</button></div>
+      </details>
+      <details class="row-list">
+        <summary>History</summary>
+        <div class="project-approval-category">Chats and sessions</div>
+        <div class="row-list__row">
+          <div class="row-list__main"><span>Read chat transcript</span><small>Deleted chat · OpenCode</small><details class="approval-detail"><summary>Details</summary><p>Requested Dec 15 · Approved Dec 15 · Target deleted Dec 16</p></details></div>
+          <span class="badge badge--muted">Expired</span>
+        </div>
+      </details>
+    </section>
+    <section data-pane="global-mcp" hidden><div class="row-list" data-global-items></div></section>
+    <section data-pane="global-skills" hidden><div class="row-list" data-global-items></div></section>
+  </div>
+</dialog>
+
+<dialog class="dialog project-dialog" id="chat-access" aria-labelledby="chat-access-title" data-tabs>
+  <div class="dialog__head">
+    <div><h3 id="chat-access-title">Agent settings · Workspace review</h3><p data-agent-context>Codex · Akerflux</p></div>
+    <form method="dialog"><button class="icon-btn" type="submit" aria-label="Close agent settings">{{icon:close}}</button></form>
+  </div>
+  <form class="agent-create-fields" id="preview-create-agent" hidden>
+    <label>Name <input class="input" name="name" required></label>
+    <label>Folder <select class="input" name="folder"><option value="~/dev/projects/akerflux">Akerflux</option><option value="~/dev/projects/treadmill">Treadmill</option></select></label>
+    <label>Connector <select class="input" name="connector"><option>Codex</option><option>Claude Code</option><option>OpenCode</option></select></label>
+  </form>
+  <nav class="project-tabs" aria-label="Agent settings sections">
+    <button class="btn btn--subtle is-active" type="button" data-tab="agent-access">Access</button>
+    <button class="btn btn--subtle" type="button" data-tab="agent-mcp">MCP</button>
+    <button class="btn btn--subtle" type="button" data-tab="agent-skills">Skills</button>
+  </nav>
+  <div class="dialog__body" tabindex="0">
+    <div class="project-chain hint">Global → Folder → <strong>Agent</strong></div>
+    <section data-pane="agent-access">
+      <label class="project-source">Access rules <select class="input" data-project-source><option value="inherit">Inherit folder</option><option value="custom">Customize</option></select></label>
+      <p class="project-hint" data-project-inherited>Using Akerflux project rules.</p>
+      <div data-access-presets></div>
+      <fieldset disabled>
+        <div class="project-access"><label><input type="checkbox" data-project-allow-all> Allow all</label></div>
+        <div data-project-rules>
+          <details class="row-list" open><summary>Chats and sessions</summary><label class="row-list__row"><span class="row-list__main">Read project chat transcripts</span><select class="input project-rule" data-access-rule="threads.read"><option>Inherit</option><option>Ask</option><option>Allow</option><option>Block</option></select></label></details>
+          <details class="row-list" open><summary>Workspace and diff</summary><label class="row-list__row"><span class="row-list__main">Read workspace diffs</span><select class="input project-rule" data-access-rule="diff.get"><option>Inherit</option><option>Ask</option><option>Allow</option><option>Block</option></select></label></details>
+          <details class="row-list" open><summary>Queue and turns</summary><label class="row-list__row"><span class="row-list__main">Queue messages</span><select class="input project-rule" data-access-rule="queue.add"><option>Inherit</option><option>Ask</option><option>Allow</option><option>Block</option></select></label></details>
+          <details class="row-list" open><summary>Scripts</summary><label class="row-list__row"><span class="row-list__main">Run workspace scripts</span><select class="input project-rule" data-access-rule="scripts.run"><option>Inherit</option><option>Ask</option><option>Allow</option><option>Block</option></select></label></details>
+          <details class="row-list" open><summary>MCP connections</summary><label class="row-list__row"><span class="row-list__main">Discover profile connections</span><select class="input project-rule" data-access-rule="mcp.connections.search"><option>Inherit</option><option>Ask</option><option>Allow</option><option>Block</option></select></label></details>
+        </div>
+      </fieldset>
+    </section>
+    <section data-pane="agent-mcp" hidden>
+      <h4 class="project-subhead">Folder connections</h4>
+      <div class="row-list" data-agent-items></div>
+      <h4 class="project-subhead">Agent connections</h4>
+      <div class="row-list" data-agent-own-items></div>
+    </section>
+    <section data-pane="agent-skills" hidden>
+      <h4 class="project-subhead">Folder skills</h4>
+      <div class="row-list" data-agent-items></div>
+      <h4 class="project-subhead">Agent skills</h4>
+      <div class="row-list" data-agent-own-items></div>
+    </section>
+  </div>
+  <div class="dialog__foot" data-agent-create-footer hidden>
+    <button class="btn btn--primary" type="submit" form="preview-create-agent">Create agent</button>
+  </div>
+</dialog>
+
+<template id="access-presets">
+  <div class="row project-presets">
+    <select class="input" aria-label="Access preset" data-preset-name></select>
+    <button class="btn" type="button" data-preset-use>Apply</button>
+    <button class="btn btn--subtle" type="button" data-preset-create>Save as preset</button>
+    <form class="row" data-preset-form hidden><input class="input" aria-label="New preset name" placeholder="Preset name" maxlength="80" required><button class="btn btn--primary" type="submit">Save</button></form>
+  </div>
+</template>
+
+<script>
+  (() => {
+    const example = document.querySelector('[data-project-example]');
+    const dialog = document.getElementById('project-settings');
+    const agent = document.getElementById('chat-access');
+    const createAgent = document.getElementById('preview-create-agent');
+    const title = document.getElementById('project-settings-title');
+    const directory = dialog.querySelector('[data-project-directory]');
+    const fields = Array.from(dialog.querySelectorAll('[data-project-source], select.project-rule, fieldset input[type="checkbox"]:not([name])'));
+    const values = () => fields.map(field => field.type === 'checkbox' ? field.checked : field.selectedIndex);
+    const defaults = values();
+    const drafts = new Map();
+    const localItems = new Map();
+    const folderOverrides = new Map();
+    const editingItems = new Map();
+    const agentAccess = agent.querySelector('[data-pane="agent-access"]');
+    const agentFields = Array.from(agentAccess.querySelectorAll('input, select'));
+    const defaultAgentAccess = agentFields.map(field => field.type === 'checkbox' ? field.checked : field.selectedIndex);
+    const folders = Array.from(example.querySelectorAll('[data-project-open]'));
+    const initialAgent = { name: 'Workspace review', connector: 'Codex', folder: folders[0].dataset.projectPath, overrides: new Map(), items: {} };
+    const agents = new Map([['workspace-review', initialAgent]]);
+    let activeAgent = initialAgent;
+    let agentDraft;
+    const currentAgent = () => agentDraft || activeAgent;
+    const globalAll = document.querySelector('#global-access [data-project-allow-all]');
+    const folderAccess = dialog.querySelector('[data-pane="project-access"]');
+    const folderValue = field => (drafts.get(currentAgent().folder) || defaults)[fields.indexOf(field)];
+    let nextItem = 1;
+    let activePath;
+
+    const globalItems = {
+      mcp: [{ id: 'mcp.reference', name: 'Project reference', description: 'Browse reference material', enabled: true },
+            { id: 'mcp.index', name: 'Local index', description: 'Search the workspace index', enabled: false }],
+      skills: [{ id: 'skills.release', name: 'release-notes', description: 'Prepare a release summary', enabled: true },
+               { id: 'skills.review', name: 'code-review', description: 'Review a workspace diff', enabled: false }],
+    };
+    const itemKind = section => section.dataset.pane.split('-')[1];
+    const folderKey = (path, item) => path + ':' + item.id;
+    function setOverride(overrides, key, parent, enabled) {
+      if (enabled === parent) overrides.delete(key);
+      else overrides.set(key, enabled);
+    }
+
+    const folderAccessLocked = section => section === folderAccess && section.querySelector('[data-project-allow-all]').checked;
+    function explainAccessLock(control, locked) {
+      control.toggleAttribute('data-access-locked', locked);
+      if (locked) control.title = 'Allow all is enabled for this folder. Turn it off to change individual access rules or apply a preset.';
+      else control.removeAttribute('title');
+    }
+
+    function itemRow(item, source, switchLabel, update) {
+      const row = document.createElement('div');
+      row.className = 'row-list__row';
+      const content = document.createElement('span');
+      content.className = 'row-list__main';
+      const name = document.createElement('span');
+      name.textContent = item.name;
+      const description = document.createElement('small');
+      const refreshSource = () => { description.textContent = source() + ' · ' + item.description; };
+      refreshSource();
+      content.append(name, description);
+      const label = document.createElement('small');
+      label.className = 'hint';
+      const enabled = document.createElement('input');
+      enabled.type = 'checkbox';
+      enabled.setAttribute('role', 'switch');
+      enabled.setAttribute('aria-label', item.name + ' · ' + switchLabel);
+      enabled.checked = item.enabled;
+      const refreshSwitch = () => { label.textContent = enabled.checked ? 'On' : 'Off'; };
+      refreshSwitch();
+      enabled.addEventListener('change', () => {
+        update(enabled.checked);
+        refreshSource();
+        refreshSwitch();
+      });
+      row.append(content, label, enabled);
+      return row;
+    }
+
+    function closeItemEditor(form) {
+      editingItems.delete(form);
+      form.reset();
+      const editor = form.closest('details');
+      const summary = editor.querySelector('summary');
+      summary.textContent = summary.dataset.newLabel;
+      editor.open = false;
+    }
+
+    function editOwnItem(form, item) {
+      editingItems.set(form, item);
+      for (const field of form.querySelectorAll('[name]')) {
+        if (field.type === 'checkbox') field.checked = item.enabled;
+        else field.value = item[field.name] || '';
+      }
+      const editor = form.closest('details');
+      const summary = editor.querySelector('summary');
+      summary.textContent = summary.dataset.editLabel;
+      editor.open = true;
+      form.elements.namedItem('name').focus();
+    }
+
+    function rowAction(item, text, callback) {
+      const button = document.createElement('button');
+      button.className = 'btn btn--subtle';
+      button.type = 'button';
+      button.setAttribute('aria-label', text + ' ' + item.name);
+      button.textContent = text;
+      button.addEventListener('click', callback);
+      return button;
+    }
+
+    function renderOwnItems(section, container, items, scope, render) {
+      const form = section.querySelector('[data-project-item-form]');
+      container.replaceChildren(...items.map(item => {
+        const row = itemRow(item, () => scope, 'Enabled', value => { item.enabled = value; });
+        const edit = rowAction(item, 'Edit', () => editOwnItem(form, item));
+        const remove = rowAction(item, 'Delete', () => {
+          if (!window.confirm('Delete “' + item.name + '” from this ' + scope.toLowerCase() + '?')) return;
+          if (editingItems.get(form) === item) closeItemEditor(form);
+          items.splice(items.indexOf(item), 1);
+          render(section);
+        });
+        row.append(edit, remove);
+        return row;
+      }));
+    }
+
+    function renderFolderItems(section) {
+      const kind = itemKind(section);
+      const items = localItems.get(activePath)?.[kind] || [];
+      const switchLabel = 'Default for folder agents';
+      section.querySelector('[data-folder-global-items]').replaceChildren(...globalItems[kind].map(item => {
+        const key = folderKey(activePath, item);
+        const enabled = folderOverrides.get(key) ?? item.enabled;
+        return itemRow({ ...item, enabled }, () => folderOverrides.has(key) ? 'Folder override' : 'Global default',
+          switchLabel, value => setOverride(folderOverrides, key, item.enabled, value));
+      }));
+      renderOwnItems(section, section.querySelector('[data-project-custom-items]'), items, 'Folder', renderFolderItems);
+    }
+
+    function renderAgentItems(section) {
+      const kind = itemKind(section);
+      const { folder, overrides, items: own } = currentAgent();
+      const inherited = globalItems[kind].map(item => ({
+        ...item, enabled: folderOverrides.get(folderKey(folder, item)) ?? item.enabled
+      }));
+      const items = inherited.concat(localItems.get(folder)?.[kind] || []);
+      section.querySelector('[data-agent-items]').replaceChildren(...items.map(item => {
+        const key = folderKey(folder, item);
+        const enabled = overrides.get(key) ?? item.enabled;
+        return itemRow({ ...item, enabled }, () => overrides.has(key) ? 'Agent override' : 'Folder default',
+          'Enabled for this agent', value => setOverride(overrides, key, item.enabled, value));
+      }));
+      renderOwnItems(section, section.querySelector('[data-agent-own-items]'), own[kind] || [], 'Agent', renderAgentItems);
+    }
+
+    for (const section of agent.querySelectorAll('[data-pane="agent-mcp"], [data-pane="agent-skills"]')) {
+      const kind = itemKind(section);
+      const editor = dialog.querySelector('[data-pane="project-' + kind + '"] .project-editor').cloneNode(true);
+      const summary = editor.querySelector('summary');
+      summary.dataset.newLabel = summary.dataset.newLabel.replace('folder', 'agent');
+      summary.dataset.editLabel = summary.dataset.editLabel.replace('folder', 'agent');
+      summary.textContent = summary.dataset.newLabel;
+      const defaultEnabled = editor.querySelector('[name="default-enabled"]');
+      if (defaultEnabled) defaultEnabled.nextSibling.textContent = ' Enable for this agent';
+      section.querySelector('[data-agent-own-items]').after(editor);
+    }
+
+    for (const container of document.querySelectorAll('[data-global-items]')) {
+      const items = globalItems[itemKind(container.closest('[data-pane]'))];
+      container.replaceChildren(...items.map(item => itemRow(item, () => 'Global', 'Global default',
+        enabled => { item.enabled = enabled; })));
+    }
+
+    function syncRules(section) {
+      const all = section.querySelector('[data-project-allow-all]');
+      if (all) {
+        const rules = section.querySelector('[data-project-rules]');
+        rules.querySelectorAll('select').forEach(rule => { rule.disabled = all.checked; });
+        if (section === folderAccess) {
+          const locked = folderAccessLocked(section);
+          explainAccessLock(rules, locked);
+          rules.querySelectorAll('details').forEach(group => { group.inert = locked; });
+        }
+      }
+      const source = section.querySelector('[data-project-source]');
+      if (source) {
+        const inherited = source.value === 'inherit';
+        const fields = section.querySelector('fieldset');
+        fields.disabled = inherited;
+        fields.hidden = inherited && !agent.contains(section);
+        const hint = section.querySelector('[data-project-inherited]');
+        hint.hidden = !inherited;
+        if (all) {
+          const agentAccess = agent.contains(section);
+          const folderCustom = folderValue(dialog.querySelector('[data-pane="project-access"] [data-project-source]')) !== 0;
+          const allowAll = agentAccess && folderCustom ? folderValue(dialog.querySelector('[data-project-allow-all]')) : globalAll.checked;
+          hint.textContent = (agentAccess ? 'Using folder access rules' : 'Using global access rules')
+            + (allowAll ? ' · Allow all is on.' : '.');
+        }
+      }
+    }
+
+    for (const open of example.querySelectorAll('[data-project-open]')) {
+      open.addEventListener('click', () => {
+        activePath = open.dataset.projectPath;
+        title.textContent = open.dataset.projectOpen + ' settings';
+        directory.textContent = activePath;
+        fields.forEach((field, index) => {
+          const value = (drafts.get(activePath) || defaults)[index];
+          if (field.type === 'checkbox') field.checked = value;
+          else field.selectedIndex = value;
+        });
+        dialog.querySelectorAll('[data-pane="project-mcp"], [data-pane="project-skills"]').forEach(renderFolderItems);
+        dialog.querySelectorAll('[data-project-item-form]').forEach(closeItemEditor);
+        dialog.querySelector('[data-project-approvals]').hidden = open.dataset.projectOpen !== 'Akerflux';
+        dialog.querySelectorAll('[data-pane]').forEach(section => {
+          syncRules(section);
+          section.dispatchEvent(new Event('project-settings-loaded'));
+        });
+        dialog.querySelector('[data-tab="project-access"]').click();
+        dialog.showModal();
+      });
+    }
+    dialog.addEventListener('close', () => drafts.set(activePath, values()));
+    for (const form of document.querySelectorAll('[data-project-item-form]')) {
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        const section = form.closest('[data-pane]');
+        const kind = itemKind(section);
+        const belongsToAgent = agent.contains(section);
+        if (!belongsToAgent && !localItems.has(activePath)) localItems.set(activePath, {});
+        const owner = belongsToAgent ? currentAgent().items : localItems.get(activePath);
+        const items = owner[kind] ||= [];
+        const data = Object.fromEntries(new FormData(form));
+        const item = editingItems.get(form);
+        const enabled = kind === 'skills' ? item?.enabled ?? true : Boolean(data['default-enabled']);
+        if (item) Object.assign(item, data, { enabled });
+        else items.push({ ...data, id: 'item-' + nextItem++, enabled });
+        if (belongsToAgent) renderAgentItems(section);
+        else renderFolderItems(section);
+        closeItemEditor(form);
+      });
+      form.querySelector('[data-folder-editor-cancel]').addEventListener('click', () => closeItemEditor(form));
+    }
+    const folderName = path => folders.find(folder => folder.dataset.projectPath === path).dataset.projectOpen;
+    function showAgentSettings(creating) {
+      const current = currentAgent();
+      const heading = agent.querySelector('h3');
+      heading.textContent = creating ? 'New agent' : 'Agent settings · ' + current.name;
+      agent.querySelector('[data-agent-context]').textContent = current.connector + ' · ' + folderName(current.folder);
+      createAgent.hidden = !creating;
+      agent.querySelector('[data-agent-create-footer]').hidden = !creating;
+      const access = current.access || defaultAgentAccess;
+      agentFields.forEach((field, index) => {
+        if (field.type === 'checkbox') field.checked = access[index];
+        else field.selectedIndex = access[index];
+      });
+      agent.querySelectorAll('[data-project-item-form]').forEach(closeItemEditor);
+      agent.querySelectorAll('[data-pane="agent-mcp"], [data-pane="agent-skills"]').forEach(renderAgentItems);
+      agent.querySelector('[data-tab="agent-access"]').click();
+      syncRules(agentAccess);
+      agentAccess.dispatchEvent(new Event('project-settings-loaded'));
+      agent.showModal();
+    }
+    example.querySelector('[data-new-agent]').addEventListener('click', () => {
+      agentDraft = { folder: activeAgent.folder, connector: activeAgent.connector, overrides: new Map(), items: {} };
+      createAgent.reset();
+      createAgent.elements.namedItem('folder').value = agentDraft.folder;
+      createAgent.elements.namedItem('connector').value = agentDraft.connector;
+      showAgentSettings(true);
+    });
+    createAgent.addEventListener('change', () => {
+      const settings = new FormData(createAgent);
+      agentDraft.folder = settings.get('folder');
+      agentDraft.connector = settings.get('connector');
+      agent.querySelector('[data-agent-context]').textContent = agentDraft.connector + ' · ' + folderName(agentDraft.folder);
+      syncRules(agentAccess);
+      agent.querySelectorAll('[data-pane="agent-mcp"], [data-pane="agent-skills"]').forEach(renderAgentItems);
+    });
+    const agentAccessValues = () => agentFields.map(field => field.type === 'checkbox' ? field.checked : field.selectedIndex);
+    function selectAgent(row) {
+      activeAgent = agents.get(row.dataset.agentSelect);
+      example.querySelectorAll('[data-project-chat]').forEach(chat => chat.classList.toggle('is-selected', chat === row));
+      example.querySelector('[data-selected-agent]').textContent = activeAgent.name;
+    }
+    for (const row of example.querySelectorAll('[data-agent-select]')) row.addEventListener('click', () => selectAgent(row));
+    createAgent.addEventListener('submit', event => {
+      event.preventDefault();
+      const name = createAgent.elements.namedItem('name').value.trim();
+      if (!name) return;
+      const id = 'agent-' + nextItem++;
+      Object.assign(agentDraft, { name, access: agentAccessValues() });
+      agents.set(id, agentDraft);
+      const row = example.querySelector('[data-agent-select="workspace-review"]').cloneNode(true);
+      row.dataset.agentSelect = id;
+      row.dataset.recency = String(Date.now());
+      row.querySelector('.sb-row__title').textContent = name;
+      row.querySelector('.sb-row__meta').textContent = agentDraft.connector;
+      const settingsButton = folders.find(folder => folder.dataset.projectPath === agentDraft.folder);
+      settingsButton.closest('.project-row').nextElementSibling.prepend(row);
+      row.addEventListener('click', () => selectAgent(row));
+      selectAgent(row);
+      agent.close();
+    });
+    agent.addEventListener('close', () => {
+      if (!agentDraft) activeAgent.access = agentAccessValues();
+      agentDraft = undefined;
+    });
+    for (const button of example.querySelectorAll('[data-project-dialog-open]')) {
+      button.addEventListener('click', () => {
+        const target = document.getElementById(button.dataset.projectDialogOpen);
+        if (target === agent) showAgentSettings(false);
+        else target.showModal();
+      });
+    }
+    for (const control of document.querySelectorAll('[data-project-source], [data-project-allow-all]')) {
+      control.addEventListener('change', () => syncRules(control.closest('[data-pane]')));
+    }
+
+    const presets = new Map([
+      ['Read only', { rules: { 'threads.read': 'Allow', 'threads.delete': 'Block', 'diff.get': 'Allow', 'scripts.run': 'Block', 'project.settings': 'Block', 'project.mcp': 'Block', 'project.skills': 'Block' } }],
+      ['Ask before acting', { rules: { 'threads.read': 'Ask', 'threads.delete': 'Ask', 'diff.get': 'Ask', 'scripts.run': 'Ask', 'project.settings': 'Ask', 'project.mcp': 'Ask', 'project.skills': 'Ask' } }],
+    ]);
+    const presetHosts = Array.from(document.querySelectorAll('[data-access-presets]'));
+    function syncPresetHost(host) {
+      const section = host.closest('[data-pane]');
+      const inherited = section.querySelector('[data-project-source]')?.value === 'inherit';
+      const locked = folderAccessLocked(section);
+      const select = host.querySelector('select');
+      const form = host.querySelector('[data-preset-form]');
+      host.hidden = inherited;
+      explainAccessLock(host, locked && !inherited);
+      select.disabled = locked;
+      host.querySelector('[data-preset-use]').disabled = locked || !select.value;
+      host.querySelector('[data-preset-create]').disabled = locked;
+      if (inherited || locked) form.hidden = true;
+    }
+    function syncPresets() {
+      for (const host of presetHosts) {
+        const select = host.querySelector('select');
+        const value = select.value;
+        select.replaceChildren(new Option('Choose an Access preset', ''), ...Array.from(presets.keys(), name => new Option(name, name)));
+        select.value = presets.has(value) ? value : '';
+        syncPresetHost(host);
+      }
+    }
+    for (const host of presetHosts) {
+      host.append(document.getElementById('access-presets').content.cloneNode(true));
+      const section = host.closest('[data-pane]');
+      const select = host.querySelector('[data-preset-name]');
+      const form = host.querySelector('[data-preset-form]');
+      const create = host.querySelector('[data-preset-create]');
+      const source = section.querySelector('[data-project-source]');
+      const all = section.querySelector('[data-project-allow-all]');
+      const rules = Array.from(section.querySelectorAll('[data-access-rule]'));
+      const syncPresetEditor = () => syncPresetHost(host);
+      source?.addEventListener('change', syncPresetEditor);
+      all.addEventListener('change', syncPresetEditor);
+      select.addEventListener('change', syncPresets);
+      host.querySelector('[data-preset-use]').addEventListener('click', () => {
+        const preset = presets.get(select.value);
+        if (source) {
+          source.value = 'custom';
+          source.dispatchEvent(new Event('change'));
+        }
+        all.checked = Boolean(preset.allowAll);
+        for (const rule of rules) {
+          const value = preset.rules[rule.dataset.accessRule];
+          if (Array.from(rule.options).some(option => option.value === value)) rule.value = value;
+          else rule.selectedIndex = 0;
+        }
+        syncRules(section);
+        syncPresetEditor();
+      });
+      create.addEventListener('click', () => {
+        form.hidden = !form.hidden;
+        if (!form.hidden) form.querySelector('input').focus();
+      });
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        const name = form.querySelector('input').value.trim();
+        if (!name) return;
+        presets.set(name, { allowAll: all.checked, rules: Object.fromEntries(rules.map(rule => [rule.dataset.accessRule, rule.value])) });
+        syncPresets();
+        select.value = name;
+        syncPresetEditor();
+        form.reset();
+        form.hidden = true;
+      });
+      section.addEventListener('project-settings-loaded', syncPresetEditor);
+      syncPresetEditor();
+    }
+    syncPresets();
+    for (const entry of document.querySelectorAll('[data-approval-decision], [data-approval-revoke]')) {
+      entry.addEventListener('click', () => {
+        const row = entry.closest('.row-list__row');
+        row.querySelectorAll('button').forEach(button => button.remove());
+        const result = document.createElement('span');
+        result.className = 'hint';
+        result.textContent = entry.dataset.approvalDecision || 'Revoked';
+        row.append(result);
+      });
+    }
+    example.querySelector('[data-project-sort]').addEventListener('change', event => {
+      for (const group of example.querySelectorAll('.sb-children')) {
+        const rows = [...group.querySelectorAll('[data-project-chat]')];
+        rows.sort(event.target.value === 'name'
+          ? (left, right) => left.querySelector('.sb-row__title').textContent.localeCompare(right.querySelector('.sb-row__title').textContent)
+          : (left, right) => Number(right.dataset.recency) - Number(left.dataset.recency));
+        group.append(...rows);
+      }
+    });
+    example.querySelector('#project-thread-query').addEventListener('input', event => {
+      const query = event.target.value.trim().toLowerCase();
+      example.querySelectorAll('[data-project-chat]').forEach(chat => {
+        chat.hidden = !chat.textContent.toLowerCase().includes(query);
+      });
+    });
+  })();
+</script>

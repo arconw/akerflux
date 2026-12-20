@@ -2,7 +2,7 @@ use super::{
     AppWindow, DiffBrowserRow, DiffFile, GitPanelModel, Shared, ViewState, workspace_file,
 };
 use crate::domain::ThreadId;
-use crate::git_panel::Repository;
+use crate::git_panel::{ImagePreview, Repository, is_preview_image};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -11,6 +11,11 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 type Job<T> = Receiver<Result<T, String>>;
+
+enum SourcePreview {
+    Text(crate::git_diff::DiffFile),
+    Image(ImagePreview),
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct Context {
@@ -26,6 +31,8 @@ pub(super) struct DiffBrowser {
     reveal_token: Option<i32>,
     tree: bool,
     all: bool,
+    hidden: bool,
+    changed_images: HashSet<String>,
     dirs_default_open: bool,
     dirs: HashSet<String>,
     sources_default_open: bool,
@@ -36,7 +43,7 @@ pub(super) struct DiffBrowser {
     catalog_error: String,
     source_queue: VecDeque<String>,
     visible_sources: Rc<RefCell<HashSet<String>>>,
-    source_jobs: HashMap<String, Job<crate::git_diff::DiffFile>>,
+    source_jobs: HashMap<String, Job<SourcePreview>>,
     previews: HashMap<String, (DiffFile, SharedString)>,
     preview_order: VecDeque<String>,
     rows: Rc<VecModel<DiffBrowserRow>>,
@@ -104,7 +111,18 @@ impl DiffBrowser {
         if self.all {
             self.load_catalog();
         }
-        if self.tree || self.all {
+        let images = if git.get_diff_source() && !self.tree && !self.all {
+            HashSet::new()
+        } else {
+            base_files(ui, &git).iter().filter(|file| is_preview_image(&file.path))
+                .map(|file| file.path.to_string()).collect::<HashSet<_>>()
+        };
+        if self.changed_images != images {
+            self.changed_images = images;
+            self.dirty = true;
+        }
+        git.set_diff_image_browsing(!self.changed_images.is_empty());
+        if self.tree || self.all || !self.changed_images.is_empty() {
             let visible = std::mem::take(&mut *self.visible_sources.borrow_mut());
             for path in visible {
                 self.request_source(&path);
@@ -146,7 +164,7 @@ impl DiffBrowser {
         self.source_jobs.retain(|path, job| {
             let Some(result) = poll(job) else { return true };
             let (file, notice) = match result {
-                Ok(file) => {
+                Ok(SourcePreview::Text(file)) => {
                     let notice = if file.truncated {
                         "Source preview truncated"
                     } else if file.lines.is_empty() {
@@ -155,6 +173,11 @@ impl DiffBrowser {
                         ""
                     };
                     (workspace_file(&file), notice.into())
+                }
+                Ok(SourcePreview::Image(preview)) => {
+                    let mut file = DiffFile { path: path.into(), ..Default::default() };
+                    add_images(&mut file, preview);
+                    (file, "".into())
                 }
                 Err(error) => (
                     DiffFile {
@@ -185,10 +208,15 @@ impl DiffBrowser {
                 break;
             };
             let source = path.clone();
+            let changed = self.changed_images.contains(&path);
             let context = context.clone();
             match spawn_job("diff-file-source", move || {
-                Repository::open(&context.workspace)?
-                    .file_source(&source, context.commit.as_deref())
+                let repository = Repository::open(&context.workspace)?;
+                if is_preview_image(&source) {
+                    repository.image_preview(&source, context.commit.as_deref(), changed).map(SourcePreview::Image)
+                } else {
+                    repository.file_source(&source, context.commit.as_deref()).map(SourcePreview::Text)
+                }
             }) {
                 Ok(job) => {
                     self.source_jobs.insert(path, job);
@@ -207,7 +235,7 @@ impl DiffBrowser {
     }
 
     fn publish(&self, ui: &AppWindow, git: &GitPanelModel<'_>) {
-        if !self.tree && !self.all {
+        if !self.tree && !self.all && self.changed_images.is_empty() {
             if self.rows.row_count() != 0 {
                 self.rows.set_vec(Vec::new());
             }
@@ -227,6 +255,7 @@ impl DiffBrowser {
         let mut files: BTreeMap<String, (bool, Option<DiffFile>)> = if self.all {
             self.catalog
                 .iter()
+                .filter(|(path, changed)| **changed || self.hidden || !path.split('/').any(|part| part.starts_with('.')))
                 .map(|(path, changed)| (path.clone(), (*changed, None)))
                 .collect()
         } else {
@@ -294,8 +323,19 @@ impl DiffBrowser {
                 .filter(|file| file.path == path.as_str())
                 .cloned();
             let source = linked.is_some() || diff.is_none();
-            let (file, notice) = if let Some(file) = linked.or_else(|| diff.clone()) {
-                (file, SharedString::default())
+            let (file, notice) = if let Some(mut file) = linked.or_else(|| diff.clone()) {
+                if is_preview_image(path) && !file.has_image_after && !file.has_image_before {
+                    let notice = if let Some((preview, notice)) = self.previews.get(path) {
+                        file.image_before = preview.image_before.clone();
+                        file.image_after = preview.image_after.clone();
+                        file.has_image_before = preview.has_image_before;
+                        file.has_image_after = preview.has_image_after;
+                        notice.clone()
+                    } else { "Loading file…".into() };
+                    (file, notice)
+                } else {
+                    (file, SharedString::default())
+                }
             } else {
                 let (mut file, notice) = self.previews.get(path).cloned().unwrap_or_else(|| {
                     (
@@ -346,6 +386,10 @@ impl DiffBrowser {
             "all" => {
                 self.all = !self.all;
                 git.set_diff_all_files(self.all);
+            }
+            "hidden" => {
+                self.hidden = !self.hidden;
+                git.set_diff_hidden_files(self.hidden);
             }
             "expand-all" | "collapse-all" => {
                 let open = action == "expand-all";
@@ -409,8 +453,7 @@ impl DiffBrowser {
     }
 
     fn request_source(&mut self, path: &str) {
-        if self.all
-            && self.catalog.contains_key(path)
+        if (self.changed_images.contains(path) || self.all && self.catalog.contains_key(path))
             && !self.previews.contains_key(path)
             && !self.source_jobs.contains_key(path)
             && !self.source_queue.iter().any(|queued| queued == path)
@@ -420,6 +463,21 @@ impl DiffBrowser {
     }
 }
 
+pub(super) fn add_images(file: &mut DiffFile, preview: ImagePreview) {
+    let convert = |image: image::RgbaImage| {
+        let mut pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(image.width(), image.height());
+        pixels.make_mut_bytes().copy_from_slice(image.as_raw());
+        slint::Image::from_rgba8(pixels)
+    };
+    if let Some(image) = preview.before {
+        file.image_before = convert(image);
+        file.has_image_before = true;
+    }
+    if let Some(image) = preview.after {
+        file.image_after = convert(image);
+        file.has_image_after = true;
+    }
+}
 fn base_files(ui: &AppWindow, git: &GitPanelModel<'_>) -> ModelRc<DiffFile> {
     if git.get_diff_history() {
         git.get_diff_history_files()
@@ -491,6 +549,10 @@ pub(super) fn bind(ui: &AppWindow, view: &Shared<ViewState>) {
         let Ok(mut view) = state.try_borrow_mut() else {
             return;
         };
+        if super::diff_actions::handles(&action) {
+            super::diff_actions::action(&ui, &mut view, &action, &path);
+            return;
+        }
         view.diff_browser.action(&ui, &action, &path);
         view.sync_diff_browser(&ui);
     });

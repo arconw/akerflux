@@ -86,3 +86,9 @@
 
 .perm-row { display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 12px; border: 1px solid var(--c-border); border-radius: 8px; background: var(--c-panel); font-size: var(--fs-lg); font-weight: 600; cursor: pointer; }
 .perm-row svg { margin-left: auto; width: 14px; height: 14px; color: var(--c-faint); }
+.mcp-row-actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 8px;
+}

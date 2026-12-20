@@ -11,4 +11,4 @@ pub use controller::{
     LaunchProvider, PermissionId, PermissionView, ReconnectOutcome, SendRejection,
     SessionConfigState, WorkspaceProblem, WorkspaceTarget, login_hint,
 };
-pub(crate) use controller::{ImportCallerKey, ImportConnection, ImportListingError, ImportOwner};
+pub(crate) use controller::{ImportCallerKey, ImportConnection, ImportListingError, ImportOwner, SettingsScope};

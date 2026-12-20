@@ -293,7 +293,7 @@ fn host_cli_terminal_policy_controls_live_agents_and_persists() {
             .as_array()
             .is_some_and(Vec::is_empty)
     );
-    assert!(cli_json(&profile, Some(&token), &["plugins", "list"])["plugins"].is_array());
+    assert!(cli_json(&profile, Some(&token), &["mcp", "list"])["connections"].is_array());
     cli_json(
         &profile,
         Some(&token),
@@ -311,7 +311,7 @@ fn host_cli_terminal_policy_controls_live_agents_and_persists() {
         "workspace",
         "preferences",
         "agents",
-        "plugins",
+        "mcp",
     ] {
         assert!(
             policy_group(&policy, group)["total"].as_u64().unwrap_or(0) > 0,

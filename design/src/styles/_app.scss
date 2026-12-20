@@ -47,6 +47,7 @@
   &__name { font-size: var(--fs-md); font-weight: 600; }
   &__path { font-size: var(--fs-sm); color: var(--c-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
+.sb-project-settings { margin-inline-start: auto; flex: none; align-self: center; }
 .sb-row {
   position: relative;
   height: 52px;
@@ -133,14 +134,6 @@
   font-size: var(--font-chat);
   color: var(--c-muted);
   line-height: var(--text-spacing);
-  &__text {
-    margin-top: 6px;
-    display: -webkit-box;
-    -webkit-line-clamp: var(--thinking-lines);
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-  .expandable.is-open &__text { display: block; -webkit-line-clamp: unset; }
 }
 .tool {
   border: 1px solid var(--c-border);

@@ -32,8 +32,6 @@
   .preview-diff summary > svg:first-child { width: 11px; height: 11px; }
   .preview-diff details[open] > summary > svg:first-child { transform: rotate(90deg); }
   .preview-diff .is-context-target { background: var(--c-selected); }
-  [data-preview-context] { position: fixed; min-width: 172px; }
-  [data-preview-context] .menu-item:focus-visible { background: var(--c-hover); }
   .preview-diff__directory { border-bottom: 1px solid var(--c-border); }
   .preview-diff.is-tree .preview-diff__directory > .diff-file { margin-inline-start: 16px; }
   .preview-diff.is-tree .preview-diff__prefix { display: none; }
@@ -51,10 +49,10 @@
   .preview-diff__canvas img { max-width: 100%; max-height: 132px; object-fit: contain; }
 </style>
 
-<section class="diff-pane preview-diff is-tree is-showing-all" data-file-preview aria-label="File Diff">
+<section class="diff-pane preview-diff is-tree is-showing-all" data-file-preview data-file-context aria-label="File Diff">
   <div class="diff-pane-head">
     <span class="diff-pane-head__title" data-preview-title>All files</span>
-    <span class="diff-pane-head__meta" data-preview-count aria-live="polite">4 files</span>
+    <span class="diff-pane-head__meta" data-preview-count aria-live="polite">6 files</span>
     <span class="diff-pane-head__branch">main</span>
   </div>
   <div class="row preview-diff__toolbar">
@@ -66,17 +64,17 @@
   </div>
 
   <details class="preview-diff__directory" data-preview-directory open hidden>
-    <summary class="diff-file__head"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><span class="diff-file__name">.github</span></summary>
+    <summary class="diff-file__head" data-file-context-target="directory"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><span class="diff-file__name">.github</span></summary>
     <details class="diff-file is-open" data-preview-file data-preview-hidden>
-      <summary class="diff-file__head"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name"><span class="preview-diff__prefix">.github/</span>ci.yml</span></summary>
+      <summary class="diff-file__head" data-file-context-target="file"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name"><span class="preview-diff__prefix">.github/</span>ci.yml</span></summary>
       <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter">1</span><span class="dl__marker"></span><code class="dl__code"><span class="code-keyword">name</span>: <span class="code-string">Checks</span></code></div>
     </details>
   </details>
 
   <details class="preview-diff__directory" data-preview-directory open>
-    <summary class="diff-file__head" data-preview-folder><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><span class="diff-file__name">src</span></summary>
+    <summary class="diff-file__head" data-file-context-target="directory" data-preview-folder><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><span class="diff-file__name">src</span></summary>
     <details class="diff-file is-open" data-preview-file data-diff-changed open>
-      <summary class="diff-file__head">
+      <summary class="diff-file__head" data-file-context-target="file">
         <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name"><span class="preview-diff__prefix">src/</span>previews.rs</span>
         <span class="git-file__stat" style="color:var(--c-add-fg)">+1</span><span class="git-file__stat" style="color:var(--c-del-fg)">−1</span>
       </summary>
@@ -88,9 +86,9 @@
   </details>
 
   <details class="preview-diff__directory" data-preview-directory open>
-    <summary class="diff-file__head" data-preview-folder><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><span class="diff-file__name">ui/icons</span></summary>
+    <summary class="diff-file__head" data-file-context-target="directory" data-preview-folder><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><span class="diff-file__name">ui/icons</span></summary>
     <details class="diff-file is-open" data-preview-file data-diff-changed open>
-      <summary class="diff-file__head"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name"><span class="preview-diff__prefix">ui/icons/</span>akerflux.png</span><span class="badge badge--ok">Added</span></summary>
+      <summary class="diff-file__head" data-file-context-target="file"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name"><span class="preview-diff__prefix">ui/icons/</span>akerflux.png</span><span class="badge badge--ok">Added</span></summary>
       <figure class="preview-diff__image">
         <figcaption class="hint"><span>Working tree</span><span>1024 × 1024</span></figcaption>
         <div class="preview-diff__canvas"><img src="../assets/akerflux.png" alt="Akerflux app icon" width="132" height="132"></div>
@@ -99,27 +97,37 @@
   </details>
 
   <details class="diff-file is-open" data-preview-file data-diff-changed data-preview-hidden>
-    <summary class="diff-file__head"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name">.gitignore</span></summary>
+    <summary class="diff-file__head" data-file-context-target="file"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name">.gitignore</span></summary>
     <div class="dl dl--add"><span class="dl__gutter"></span><span class="dl__gutter">2</span><span class="dl__marker">+</span><code class="dl__code">/.tmp</code></div>
   </details>
 
-  <details class="diff-file is-open" data-preview-file="script">
-    <summary class="diff-file__head"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name">install.sh</span></summary>
+  <details class="diff-file is-open" data-preview-file="runnable">
+    <summary class="diff-file__head" data-file-context-target="runnable"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name">install.sh</span></summary>
     <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter">1</span><span class="dl__marker"></span><code class="dl__code"><span class="code-keyword">#!/bin/sh</span></code></div>
     <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter">2</span><span class="dl__marker"></span><code class="dl__code"><span class="code-keyword">set</span> -eu</code></div>
   </details>
-</section>
 
-<div class="menu" data-preview-context role="menu" aria-label="File actions" hidden>
-  <button class="menu-item" type="button" role="menuitem" data-preview-action="file">Open</button>
-  <button class="menu-item" type="button" role="menuitem" data-preview-action="file">Show in File Manager</button>
-  <div class="menu-sep" role="separator" data-preview-action="script"></div>
-  <button class="menu-item" type="button" role="menuitem" data-preview-action="script">Run in Akerflux Terminal</button>
-  <button class="menu-item" type="button" role="menuitem" data-preview-action="script">Run in External Terminal</button>
-  <button class="menu-item" type="button" role="menuitem" data-preview-action="directory">Open in File Manager</button>
-  <button class="menu-item" type="button" role="menuitem" data-preview-action="directory">Open in Akerflux Terminal</button>
-  <button class="menu-item" type="button" role="menuitem" data-preview-action="directory">Open in External Terminal</button>
+  <details class="diff-file is-open" data-preview-file="runnable">
+    <summary class="diff-file__head" data-file-context-target="runnable"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l4 4-4 4M12 17h7"/></svg><span class="diff-file__name">preview-tool</span></summary>
+    <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter"></span><span class="dl__marker"></span><span class="dl__code">Executable file</span></div>
+  </details>
+
+  <details class="diff-file is-open" data-preview-file="runnable">
+    <summary class="diff-file__head" data-file-context-target="runnable"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg><span class="diff-file__name">report.py</span></summary>
+    <div class="dl"><span class="dl__gutter"></span><span class="dl__gutter">1</span><span class="dl__marker"></span><code class="dl__code"><span class="code-keyword">print</span>(<span class="code-string">"Preview ready"</span>)</code></div>
+  </details>
+  <div class="menu diff-context-menu" data-file-context-menu role="menu" aria-label="File actions" hidden>
+  <button class="menu-item" type="button" role="menuitem" data-file-context-action="file">Open</button>
+  <button class="menu-item" type="button" role="menuitem" data-file-context-action="file">Show in File Manager</button>
+  <div class="menu-sep" role="separator" data-file-context-action="run"></div>
+  <button class="menu-item" type="button" role="menuitem" data-file-context-action="run">Run in Akerflux Terminal</button>
+  <button class="menu-item" type="button" role="menuitem" data-file-context-action="run">Run in External Terminal</button>
+  <button class="menu-item" type="button" role="menuitem" data-file-context-action="directory">Open in File Manager</button>
+  <button class="menu-item" type="button" role="menuitem" data-file-context-action="directory">Open in Akerflux Terminal</button>
+  <button class="menu-item" type="button" role="menuitem" data-file-context-action="directory">Open in External Terminal</button>
 </div>
+
+</section>
 
 <script>
   (() => {
@@ -162,64 +170,6 @@
     }
     sync();
 
-    const menu = document.querySelector('[data-preview-context]');
-    const entries = Array.from(menu.querySelectorAll('[data-preview-action]'));
-    const contextHeader = target => target.closest('[data-preview-file] > summary, [data-preview-directory] > summary');
-    let activeHeader;
-    let activeActions = [];
-    function closeMenu(restoreFocus = false) {
-      if (!activeHeader) return;
-      menu.hidden = true;
-      activeHeader.classList.remove('is-context-target');
-      if (restoreFocus) activeHeader.focus();
-      activeHeader = undefined;
-    }
-    function showMenu(event, header, x, y) {
-      event.preventDefault();
-      closeMenu();
-      activeHeader = header;
-      activeHeader.classList.add('is-context-target');
-      const directory = header.parentElement.hasAttribute('data-preview-directory');
-      const script = header.parentElement.dataset.previewFile === 'script';
-      menu.setAttribute('aria-label', directory ? 'Folder actions' : 'File actions');
-      for (const entry of entries) {
-        const type = entry.dataset.previewAction;
-        entry.hidden = directory ? type !== 'directory' : type !== 'file' && !(script && type === 'script');
-      }
-      activeActions = Array.from(menu.querySelectorAll('button:not([hidden])'));
-      menu.hidden = false;
-      menu.style.left = `${Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 4))}px`;
-      menu.style.top = `${Math.max(4, Math.min(y, innerHeight - menu.offsetHeight - 4))}px`;
-      activeActions[0].focus();
-    }
-    pane.addEventListener('contextmenu', event => {
-      const header = contextHeader(event.target);
-      if (header) showMenu(event, header, event.clientX, event.clientY);
-    });
-    pane.addEventListener('keydown', event => {
-      const header = contextHeader(event.target);
-      if (!header || (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10'))) return;
-      const rect = header.getBoundingClientRect();
-      showMenu(event, header, rect.left + 12, rect.bottom);
-    });
-    menu.addEventListener('keydown', event => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        closeMenu(true);
-      } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-        event.preventDefault();
-        const index = activeActions.indexOf(document.activeElement);
-        const step = event.key === 'ArrowDown' ? 1 : -1;
-        activeActions[(index + step + activeActions.length) % activeActions.length].focus();
-      } else if (event.key === 'Tab') {
-        closeMenu(true);
-      }
-    });
-    for (const action of menu.querySelectorAll('button')) action.addEventListener('click', () => closeMenu(true));
-    document.addEventListener('pointerdown', event => {
-      if (!menu.contains(event.target)) closeMenu();
-    });
-    window.addEventListener('resize', () => closeMenu());
   })();
 </script>
 

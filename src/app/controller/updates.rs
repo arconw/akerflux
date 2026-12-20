@@ -113,10 +113,14 @@ impl Controller {
                     }
                 }
                 if !replay.is_empty() {
-                    let entries = history_entries(replay);
+                    let mut notices = Vec::new();
+                    let entries = history_entries(replay, &mut notices);
                     let ChatState { threads, ids, .. } = &mut self.chat;
                     if let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) {
                         thread.insert_history(ids, entries);
+                    }
+                    for (kind, text) in notices {
+                        self.append_session_notice(thread_id, kind, text);
                     }
                 }
                 let state = config_state_from(config_options, modes, models);
@@ -244,7 +248,22 @@ impl Controller {
                 if !session_ok {
                     return false;
                 }
+                if ticket.is_none()
+                    && let SessionUpdate::AgentMessageChunk(chunk) = update.as_ref()
+                    && let acp::wire::ContentBlock::Text(chunk) = &chunk.content
+                    && let Some(warnings) = legacy_setup_warning_blocks(&chunk.text)
+                {
+                    let mut changed = false;
+                    for text in warnings {
+                        changed |= self.append_session_notice(thread_id, MessageKind::Notice, text.to_owned());
+                    }
+                    return changed;
+                }
                 match *update {
+                    SessionUpdate::Notice(notice) => {
+                        let (kind, text) = session_notice(notice);
+                        self.append_session_notice(thread_id, kind, text)
+                    }
                     SessionUpdate::ConfigOptionUpdate(update_update) => {
                         self.apply_config_update(thread_id, update_update)
                     }
@@ -584,6 +603,21 @@ impl Controller {
                 )
             }
         }
+    }
+
+    fn append_session_notice(&mut self, thread_id: ThreadId, kind: MessageKind, text: String) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if is_setup_warning(&text) && self.chat.thread(thread_id).is_some_and(|thread| {
+            thread.messages.iter().any(|message| {
+                message.kind == MessageKind::Notice && message.text.split("\n\n").any(|entry| entry == text)
+            })
+        }) {
+            return false;
+        }
+        self.push_notice(thread_id, kind, text);
+        true
     }
 
     pub(super) fn agent_turn(&self, thread_id: ThreadId) -> Option<TurnTicket> {
@@ -1600,7 +1634,57 @@ pub(super) fn close_reason(reason: &CloseReason) -> String {
     }
 }
 
-fn history_entries(updates: Vec<SessionNotification>) -> Vec<HistoryEntry> {
+fn session_notice(notice: acp::wire::Notice) -> (MessageKind, String) {
+    use acp::wire::NoticeSeverity;
+
+    let title = notice.title.trim();
+    let (kind, mut text) = match notice.severity {
+        NoticeSeverity::Warning => (MessageKind::Notice, format!("Warning: {title}")),
+        NoticeSeverity::Error => (MessageKind::Error, title.to_owned()),
+        _ => (MessageKind::Notice, title.to_owned()),
+    };
+    if let Some(description) = notice.description.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(description);
+    }
+    (kind, text)
+}
+
+fn is_setup_warning(text: &str) -> bool {
+    (text.starts_with("Warning: Loaded only ") && text.contains("project instruction budget"))
+        || (text.starts_with("Warning: Combined user instructions use ") && text.contains("project_doc_max_bytes"))
+        || (text.starts_with("Warning: This session was recorded with model ") && text.contains(" but is resuming with "))
+}
+
+fn legacy_setup_warning_blocks(text: &str) -> Option<Vec<&str>> {
+    let text = text.trim();
+    if !text.starts_with("Warning: ") {
+        return None;
+    }
+    let blocks: Vec<_> = text.split("\n\n").map(str::trim).filter(|block| !block.is_empty()).collect();
+    blocks.iter().all(|block| is_setup_warning(block)).then_some(blocks)
+}
+
+pub(super) fn normalize_legacy_setup_warnings(messages: &mut [Message]) {
+    // Keep message IDs and turn anchors even when a row contains only repeats.
+    let mut seen = std::collections::HashSet::new();
+    for message in messages {
+        if !matches!(message.kind, MessageKind::Agent | MessageKind::Notice)
+            || !message.screenshots.is_empty() || !message.attachments.is_empty()
+        {
+            continue;
+        }
+        if let Some(blocks) = legacy_setup_warning_blocks(&message.text) {
+            message.text = blocks.into_iter().filter(|block| seen.insert((*block).to_owned()))
+                .collect::<Vec<_>>().join("\n\n");
+            message.kind = MessageKind::Notice;
+        }
+    }
+}
+
+fn history_entries(updates: Vec<SessionNotification>, notices: &mut Vec<(MessageKind, String)>) -> Vec<HistoryEntry> {
     let mut entries = Vec::new();
     for notification in updates {
         match notification.update {
@@ -1627,13 +1711,18 @@ fn history_entries(updates: Vec<SessionNotification>) -> Vec<HistoryEntry> {
             }
             SessionUpdate::AgentMessageChunk(chunk) => {
                 if let Some(text) = content_text(&chunk.content) {
-                    entries.push(HistoryEntry::text(
-                        MessageKind::Agent,
-                        chunk.message_id.as_ref().map(ToString::to_string),
-                        text,
-                    ));
+                    if let Some(warnings) = legacy_setup_warning_blocks(&text) {
+                        notices.extend(warnings.into_iter().map(|text| (MessageKind::Notice, text.to_owned())));
+                    } else {
+                        entries.push(HistoryEntry::text(
+                            MessageKind::Agent,
+                            chunk.message_id.as_ref().map(ToString::to_string),
+                            text,
+                        ));
+                    }
                 }
             }
+            SessionUpdate::Notice(notice) => notices.push(session_notice(notice)),
             SessionUpdate::AgentThoughtChunk(chunk) => {
                 if let Some(text) = content_text(&chunk.content) {
                     entries.push(HistoryEntry::text(
@@ -1696,6 +1785,66 @@ fn history_entries(updates: Vec<SessionNotification>) -> Vec<HistoryEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SETUP_WARNING: &str = "Warning: This session was recorded with model old-model but is resuming with new-model.";
+
+    #[test]
+    fn setup_notices_deduplicate_without_starting_a_turn() {
+        use super::super::tests::{attach_worker, bound_segment};
+        use acp::wire::{ContentChunk, Notice, NoticeSeverity};
+
+        let mut controller = Controller::load(None, Arc::new(|_| Err(LaunchError::MissingCommand)));
+        let id = controller.create_thread(AgentId::Codex, env!("CARGO_MANIFEST_DIR"));
+        let segment = bound_segment(&mut controller, id);
+        let _worker = attach_worker(&mut controller, segment);
+        let event = |update| WorkerEvent {
+            worker: 1,
+            segment,
+            generation: 1,
+            kind: WorkerEventKind::Update {
+                session: SessionId::new("session-peer"),
+                ticket: None,
+                update: Box::new(update),
+            },
+        };
+        let legacy = || SessionUpdate::AgentMessageChunk(ContentChunk::new(SETUP_WARNING.into()));
+        let typed = || SessionUpdate::Notice(Notice::new(
+            NoticeSeverity::Warning,
+            SETUP_WARNING.strip_prefix("Warning: ").unwrap(),
+        ));
+        assert!(controller.apply(event(legacy())));
+        assert!(!controller.apply(event(typed())));
+        let thread = controller.thread(id).unwrap();
+        assert_eq!(thread.status, ThreadStatus::Idle);
+        assert!(thread.active_turn().is_none());
+        assert_eq!(thread.messages.len(), 1);
+        assert_eq!(thread.messages[0].kind, MessageKind::Notice);
+        assert_eq!(thread.messages[0].text, SETUP_WARNING);
+
+        assert!(controller.apply(event(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            "Warning: an ordinary assistant answer".into(),
+        )))));
+        assert!(controller.thread(id).unwrap().active_turn().is_some());
+    }
+
+    #[test]
+    fn saved_warning_messages_keep_their_ids_and_ordinary_text() {
+        let mixed = format!("{SETUP_WARNING}\n\nHere is the actual answer.");
+        let mut messages = vec![
+            Message::new(crate::domain::MessageId::new(1), None, MessageKind::Agent, format!("{SETUP_WARNING}\n\n{SETUP_WARNING}")),
+            Message::new(crate::domain::MessageId::new(2), None, MessageKind::Agent, SETUP_WARNING.into()),
+            Message::new(crate::domain::MessageId::new(3), None, MessageKind::Agent, mixed.clone()),
+        ];
+        let ids = messages.iter().map(|message| message.id).collect::<Vec<_>>();
+        normalize_legacy_setup_warnings(&mut messages);
+        assert_eq!(messages.iter().map(|message| message.id).collect::<Vec<_>>(), ids);
+        assert_eq!(messages[0].kind, MessageKind::Notice);
+        assert_eq!(messages[0].text, SETUP_WARNING);
+        assert_eq!(messages[1].kind, MessageKind::Notice);
+        assert!(messages[1].text.is_empty());
+        assert_eq!(messages[2].kind, MessageKind::Agent);
+        assert_eq!(messages[2].text, mixed);
+    }
 
     #[test]
     fn agent_stop_from_another_issuer_notifies_the_child_owner() {

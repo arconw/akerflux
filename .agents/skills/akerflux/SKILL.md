@@ -1,6 +1,6 @@
 ---
 name: akerflux
-description: Operate a running Akerflux desktop or headless host through the akerflux CLI. Use when a task needs Akerflux threads, transcripts, queues, workspace diffs, adapter sessions, agents, plugins, chat scripts, or scoped change events, especially when AKERFLUX_GRANT is present or the project contains .agents/skills/akerflux. Discover operation IDs from the live catalog instead of guessing them.
+description: Operate a running Akerflux desktop or headless host through the akerflux CLI. Use when a task needs Akerflux threads, transcripts, queues, workspace diffs, adapter sessions, agents, MCP connections, chat scripts, or scoped change events, especially when AKERFLUX_GRANT is present or the project contains .agents/skills/akerflux. Discover operation IDs from the live catalog instead of guessing them.
 ---
 
 # Akerflux
@@ -19,9 +19,14 @@ angle brackets around the destination, as in
 Use `akerflux --json mcp list` for MCP connections available to this chat.
 Use `akerflux --json mcp show ID` for a detailed description, or
 `akerflux --json mcp search QUERY` when asked to find another connection.
-Use `mcp add FILE`, `mcp edit ID FILE` and `mcp remove ID` for inactive shared
-entries when permitted. The owner manages active transport configuration and
-global activation.
+Use `mcp add FILE`, `mcp edit ID FILE` and `mcp remove ID` for shared entries.
+Global Allow all or an explicit shared MCP permission lets a chat manage active
+connections and change the global switch.
+
+Use the `projects` operation group for folder and chat configuration. The
+`akerflux projects mcp FILE` and `akerflux projects skills FILE` commands
+read JSON parameters with an absolute `workspace`, an `action` and an
+optional `thread`. Inspect the catalog and list entries before editing.
 
 ## Start with discovery
 
@@ -61,7 +66,7 @@ Do not scrape human-formatted output when the JSON form is available.
 - Keep `AKERFLUX_GRANT` private. Do not print it, write it to files or pass it
   to unrelated processes.
 - Never pass `--owner`, read `owner.token`, or start a competing host.
-- Grant issuance, approval resolution, plugin lifecycle and MCP policy require
+- Grant issuance, approval resolution and MCP policy require
   the owner. If one is requestable, approval records
   permission but does not let you execute it; the owner must run it separately.
 - `permissions.approve`, `permissions.deny` and `permissions.resolve` are
@@ -84,7 +89,6 @@ akerflux --json queue list 3
 akerflux --json workspace diff 3
 akerflux --json session options 3
 akerflux --json permissions list 3
-akerflux --json plugins list
 ```
 
 Profile skills are listed by name and description in your prompt when enabled.

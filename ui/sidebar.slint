@@ -278,6 +278,7 @@ export component Sidebar inherits Rectangle {
     callback edit(int);
     callback remove(int);
     callback group-collapsed(string, bool);
+    callback project-settings(string);
     callback new-thread;
     callback import-from(int);
     callback open-settings;
@@ -364,10 +365,9 @@ export component Sidebar inherits Rectangle {
             organize-button := IconButton {
                 y: (parent.height - self.height) / 2;
                 icon: @image-url("icons/more.svg");
-                active: organize-menu.is-open || Settings.thread-group-by != 0
-                    || Settings.thread-sort-by != 1 || Settings.thread-sort-ascending;
+                active: organize-menu.is-open || Settings.thread-sort-by != 1 || Settings.thread-sort-ascending;
                 accessible-role: button;
-                accessible-label: "Group and sort chats";
+                accessible-label: "Sort chats";
                 accessible-action-default => { organize-menu.show(); }
                 clicked => { organize-menu.show(); }
             }
@@ -401,7 +401,7 @@ export component Sidebar inherits Rectangle {
                         accessible-action-default => { root.group-collapsed(group.key, !group.collapsed); }
                         HorizontalLayout {
                             padding-left: 8px;
-                            padding-right: 6px;
+                            padding-right: 35px;
                             spacing: 6px;
                             Icon {
                                 y: (parent.height - self.height) / 2;
@@ -427,8 +427,17 @@ export component Sidebar inherits Rectangle {
                             }
                         }
                         group-ta := TouchArea {
+                            width: parent.width - 32px;
                             mouse-cursor: pointer;
                             clicked => { root.group-collapsed(group.key, !group.collapsed); }
+                        }
+                        IconButton {
+                            x: parent.width - self.width - 3px;
+                            y: (parent.height - self.height) / 2;
+                            icon: @image-url("icons/settings.svg");
+                            accessible-role: button;
+                            accessible-label: "Project settings for " + group.title;
+                            clicked => { root.project-settings(group.path); }
                         }
                     }
                     for index in (group.collapsed ? [] : group.rows): thread-family := VerticalLayout {
@@ -516,7 +525,7 @@ export component Sidebar inherits Rectangle {
         x: max(0px, root.width - self.width - 10px);
         y: 80px;
         width: 218px;
-        height: 228px;
+        height: 112px;
         close-policy: close-on-click-outside;
 
         Rectangle {
@@ -530,20 +539,6 @@ export component Sidebar inherits Rectangle {
                 padding-left: 8px;
                 padding-right: 8px;
                 alignment: start;
-                Text {
-                    height: 24px;
-                    text: "Group By";
-                    font-size: Theme.font-size-sm;
-                    font-weight: 700;
-                    color: Theme.faint;
-                    vertical-alignment: center;
-                }
-                for name[i] in ["None", "Folder", "Date", "Harness"]: ListOption {
-                    text: name;
-                    checked: Settings.thread-group-by == i;
-                    chosen => { Settings.thread-group-by = i; }
-                }
-                Divider { }
                 HorizontalLayout {
                     height: 35px;
                     Text {

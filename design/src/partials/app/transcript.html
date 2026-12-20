@@ -9,12 +9,12 @@
         <span class="msg-check check" role="checkbox" aria-checked="false" aria-label="Select message"></span>
         <div class="msg-row__body msg-agent"><p>One small button left of the right panel toggle. It opens a popup with <code>Stop</code> and <code>Stop all</code>.</p></div>
       </div>
+      <div class="msg-notice">Warning: The project instruction file exceeded the instruction budget.</div>
       <div class="msg-row">
         <span class="msg-check check" role="checkbox" aria-checked="false" aria-label="Select message"></span>
         <div class="msg-row__body expandable msg-thinking">
-          <button class="thinking__head" type="button" data-expand aria-expanded="false"><span class="chev-closed">{{icon:chevron-right}}</span><span class="chev-open">{{icon:chevron-down}}</span>{{icon:sparkle}}<span>Thinking</span></button>
+          <button class="thinking__head" type="button" data-expand aria-expanded="false"><span class="chev-closed">{{icon:chevron-right}}</span><span class="chev-open">{{icon:chevron-down}}</span>{{icon:sparkle}}<strong>Thinking</strong><span class="thinking__preview">— Compare the stop states of the parent and its children.</span></button>
           <div class="msg-thinking__text">Compare the stop states of the parent and its children. Stop cancels only the parent turn. Stop all stops running direct children and leaves their sessions resumable. Both need the same visual language as the header buttons, so the popup should reuse the menu styles from the components page.</div>
-          <button class="show-more" type="button" data-expand aria-expanded="false">Show 11 more lines{{icon:chevron-right}}</button>
         </div>
       </div>
       <div class="msg-row">

@@ -39,9 +39,6 @@ Each requestable capability declares the target and scope shapes it accepts (`bi
 | Thread | canonical thread ID | `thread` | thread, queue, diff and session-option routes; `subagents.create` (chat-bound) |
 | Profile | `profile` | `profile` | `terminal.set` and profile-wide reads, including `threads.list` |
 | Agent | connector or caller key | `agent` | `agents.*` connector routes, `sessions.list`, `grant.issue`; `subagents.create` (unbound) |
-| Plugin | plugin ID or source | `plugin` | `plugins.*` lifecycle |
-| Contribution | `plugin:contribution` | `contribution` | `plugins.invoke` |
-| View | view key | `view` | `plugins.view.*` |
 | Session | `connector:session_id` | lexical `workspace:` path | `sessions.resolve` |
 | Move | canonical thread ID | canonical `workspace:` path | `workspace.set` |
 | Create | `profile` when unbound, caller thread ID when chat-bound | canonical `workspace:` path | `threads.create` |
