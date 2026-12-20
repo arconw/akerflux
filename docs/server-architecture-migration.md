@@ -9,10 +9,8 @@ continue after the desktop closes. The CLI and other clients should be able
 to use the same host contract without opening the desktop.
 
 Akerflux already has a headless host and a local API used by the CLI and MCP
-bridge. The desktop still owns an in-process controller in local mode. The
-experimental remote branch adds an SSH relay and a desktop snapshot. The
-largest part of the migration is replacing direct controller access in the
-desktop while preserving its workflows.
+bridge. The desktop owns an in-process controller. The largest part of the
+migration is moving the desktop to the host API while preserving its workflows.
 
 ## Target architecture
 
@@ -40,10 +38,9 @@ an optional follow-up.
 | Submitted messages and attachments | Clipboard previews, long-paste conversion, microphone, transcription provider and credentials |
 
 Use explicit commands and queries keyed by chat or project ID. The client
-selects chats immediately and shows a loader for uncached data. Replace
-whole-profile snapshots with resource reads and revisioned updates that
-can resume after reconnecting. Preserve existing CLI and MCP operation
-names during the transition.
+selects chats immediately and shows a loader for uncached data. Use resource
+reads and revisioned updates that can resume after reconnecting. Preserve
+existing CLI and MCP operation names during the transition.
 
 On Send, pass the chat ID, the composed message, and any attachment IDs.
 A screenshot or a long paste converted to a text file stays in the client
