@@ -635,6 +635,7 @@ impl Drop for Responder {
 }
 
 struct Transport {
+    pid: u32,
     shared: Arc<Shared>,
     reader: Mutex<Option<JoinHandle<()>>>,
     stderr: Mutex<Option<JoinHandle<()>>>,
@@ -664,6 +665,7 @@ impl Transport {
         let mut child = command.spawn().map_err(|error| Error::Spawn {
             message: error.to_string(),
         })?;
+        let pid = child.id();
         let Some(stdin) = child.stdin.take() else {
             terminate_child(&mut child);
             return Err(Error::Spawn {
@@ -725,6 +727,7 @@ impl Transport {
         };
 
         Ok(Self {
+            pid,
             shared,
             reader: Mutex::new(Some(reader)),
             stderr: Mutex::new(Some(stderr_thread)),
@@ -1117,6 +1120,12 @@ impl Connection {
         Ok(Self {
             transport: Transport::spawn(launch)?,
         })
+    }
+
+    /// The adapter process ID.
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.transport.pid
     }
 
     /// Starts a raw JSON-RPC request. Its terminal [`Event::Response`] arrives

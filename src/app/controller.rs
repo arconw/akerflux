@@ -7,9 +7,12 @@
 
 mod connection;
 mod connectors;
+mod diff_view;
+mod idle;
 mod import;
 mod mcp_connections;
 mod import_batch;
+mod adapter_updates;
 mod managed_agents;
 mod notices;
 mod persistence;
@@ -59,6 +62,9 @@ use crate::domain::{
     SendOutcome, StopOutcome, StoppedBy, Thread, ThreadId, ThreadStatus, ToolStatus, ToolUpdate,
     TurnEffect, TurnOutcome, TurnTicket,
 };
+pub use adapter_updates::{
+    AdapterUpdate, AdapterUpdateView, CheckState, UpdatePhase, UpdateState,
+};
 use crate::managed::{
     self, InstallError, ManagedCheckStatus, ManagedInstall, ManagedSettings, ManagedStatus, Phase,
     Plan,
@@ -69,7 +75,7 @@ use crate::store::{
 };
 use crate::voice::{VoiceRoots, VoiceSettings};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -284,6 +290,9 @@ pub struct DiffSnapshot {
     /// Increments only when a new snapshot is applied, so a view can keep its
     /// expansion state while an explicit refresh is loading.
     pub revision: u64,
+    /// Only the file names are loaded.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub summary_only: bool,
 }
 
 /// Adapter commands relevant to the chat controls.
@@ -314,6 +323,7 @@ struct DiffRequest {
 struct DiffEvent {
     thread: ThreadId,
     request: DiffRequest,
+    contents: bool,
     result: crate::git_diff::WorkspaceDiff,
 }
 
@@ -457,6 +467,8 @@ struct ManagedJob {
     cancel: Arc<AtomicBool>,
     status: ManagedStatus,
     join: Option<JoinHandle<()>>,
+    /// The package an approved update replaces.
+    replaces: Option<ManagedInstall>,
 }
 
 struct ManagedOutcome {
@@ -549,6 +561,8 @@ enum WorkerEventKind {
         replay: Vec<SessionNotification>,
         supports_images: bool,
         supports_steering: bool,
+        pid: u32,
+        reopenable: bool,
     },
     PromptStarted {
         ticket: TurnTicket,
@@ -647,6 +661,10 @@ struct WorkerHandle {
     supports_images: bool,
     supports_steering: bool,
     join: Option<JoinHandle<()>>,
+    /// The adapter process, and whether it can open the same session again.
+    pid: u32,
+    reopenable: bool,
+    last_active: Instant,
 }
 
 struct PendingPermission {
@@ -721,6 +739,10 @@ pub struct Controller {
     applied_mcp: HashMap<ThreadId, Vec<crate::acp::wire::McpServer>>,
     mcp_revision: u64,
     workers: HashMap<SegmentId, WorkerHandle>,
+    worker_idle: Duration,
+    next_idle_check: Instant,
+    /// Segments whose adapter was stopped for being idle.
+    released: HashSet<SegmentId>,
     events_tx: Sender<WorkerEvent>,
     events_rx: Receiver<WorkerEvent>,
     imports_tx: Sender<ImportEvent>,
@@ -740,6 +762,7 @@ pub struct Controller {
     managed_tx: Sender<ManagedEvent>,
     managed_rx: Receiver<ManagedEvent>,
     next_managed: u64,
+    updates: adapter_updates::AdapterUpdates,
     permissions: Vec<PendingPermission>,
     resolved_permissions: HashSet<(ThreadId, PermissionId)>,
     pending_cli: HashMap<ThreadId, PendingCliChange>,
@@ -759,6 +782,7 @@ pub struct Controller {
     agent_turn_tails: HashMap<ThreadId, AgentTurnTail>,
     agent_turn_idle: Duration,
     diffs: HashMap<ThreadId, DiffSnapshot>,
+    diff_view: diff_view::DiffView,
     diff_requests: HashMap<ThreadId, DiffRequest>,
     transcript_revisions: HashMap<ThreadId, TranscriptRevisions>,
     transcript_revision_seq: u64,
@@ -867,6 +891,9 @@ impl Controller {
             applied_mcp: HashMap::new(),
             mcp_revision: 0,
             workers: HashMap::new(),
+            worker_idle: idle::WORKER_IDLE,
+            next_idle_check: Instant::now(),
+            released: HashSet::new(),
             events_tx,
             events_rx,
             imports_tx,
@@ -886,6 +913,7 @@ impl Controller {
             managed_tx,
             managed_rx,
             next_managed: 1,
+            updates: Default::default(),
             permissions: Vec::new(),
             resolved_permissions: HashSet::new(),
             pending_cli: HashMap::new(),
@@ -905,6 +933,7 @@ impl Controller {
             agent_turn_tails: HashMap::new(),
             agent_turn_idle: AGENT_TURN_IDLE,
             diffs: HashMap::new(),
+            diff_view: diff_view::DiffView::Full,
             diff_requests: HashMap::new(),
             transcript_revisions: HashMap::new(),
             transcript_revision_seq: 1,
@@ -1371,7 +1400,9 @@ impl Controller {
         {
             return Some("Send a message before compacting this chat.");
         }
-        if !worker.is_some_and(|worker| worker.state == RuntimeState::Alive) {
+        if !self.released.contains(&segment)
+            && !worker.is_some_and(|worker| worker.state == RuntimeState::Alive)
+        {
             return Some("The agent is not connected.");
         }
         if !self
@@ -1398,13 +1429,19 @@ impl Controller {
         let snapshot = self.diffs.entry(id).or_default();
         snapshot.loading = true;
         let tx = self.diff_tx.clone();
+        let contents = self.diff_view.wants(id);
         let spawn = thread::Builder::new()
             .name(format!("akerflux-diff-{}", id.get()))
             .spawn(move || {
-                let result = crate::git_diff::read(&workspace);
+                let result = if contents {
+                    crate::git_diff::read(&workspace)
+                } else {
+                    crate::git_diff::read_summary(&workspace)
+                };
                 let _ = tx.send(DiffEvent {
                     thread: id,
                     request,
+                    contents,
                     result,
                 });
             });
@@ -1721,6 +1758,8 @@ impl Controller {
         while let Ok(event) = self.managed_rx.try_recv() {
             changed |= self.apply_managed(event);
         }
+        changed |= self.poll_adapter_updates();
+        changed |= self.release_idle_workers();
         if !backlog {
             changed |= self.poll_agent_turns();
         }
@@ -1905,7 +1944,14 @@ impl Controller {
         if let (Some(thread), Some(prompt)) = (thread_id, initial.as_mut()) {
             prompt.mcp_hint = self.mcp_description_hint_for(thread, &mcp_servers);
         }
+        self.released.remove(&segment);
+        let restore = thread_id
+            .filter(|_| existing.is_some())
+            .and_then(|id| self.chat.thread(id)?.segment(segment))
+            .map(|segment| segment.settings.clone())
+            .unwrap_or_default();
         let setup = WorkerSetup {
+            restore,
             worker: worker_id,
             segment,
             agent,
@@ -1939,6 +1985,9 @@ impl Controller {
                         supports_images: false,
                         supports_steering: false,
                         join: Some(join),
+                        pid: 0,
+                        reopenable: false,
+                        last_active: Instant::now(),
                     },
                 );
                 Ok(())
@@ -1955,6 +2004,9 @@ impl Controller {
                         supports_images: false,
                         supports_steering: false,
                         join: None,
+                        pid: 0,
+                        reopenable: false,
+                        last_active: Instant::now(),
                     },
                 );
                 Err(format!("Could not start a worker: {error}"))
@@ -1984,6 +2036,11 @@ impl Controller {
         snapshot.truncated = event.result.truncated;
         snapshot.loading = false;
         snapshot.revision = snapshot.revision.wrapping_add(1);
+        snapshot.summary_only = !event.contents;
+        // The view can have closed while the contents were being read.
+        if !self.diff_view.wants(event.thread) {
+            diff_view::drop_contents(snapshot);
+        }
         true
     }
 

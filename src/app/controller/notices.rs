@@ -277,6 +277,8 @@ mod tests {
                 replay: Vec::new(),
                 supports_images: false,
                 supports_steering: false,
+                pid: 0,
+                reopenable: false,
             },
         }));
         assert_eq!(controller.connection_notice(id), None);
@@ -326,6 +328,8 @@ mod tests {
                 replay: Vec::new(),
                 supports_images: false,
                 supports_steering: false,
+                pid: 0,
+                reopenable: false,
             },
         }));
         assert_eq!(controller.connection_notice(id), None);
@@ -385,6 +389,8 @@ mod tests {
                     replay: Vec::new(),
                     supports_images: false,
                     supports_steering: false,
+                    pid: 0,
+                    reopenable: false,
                 },
             })
             .unwrap();

@@ -152,6 +152,7 @@ fn shutdown_joins_managed_workers() {
             cancel: Arc::new(AtomicBool::new(false)),
             status: ManagedStatus::idle(AgentId::Codex),
             join: Some(join),
+            replaces: None,
         },
     );
     let releaser = thread::spawn(move || {
@@ -245,6 +246,9 @@ pub(super) fn attach_worker(
             supports_images: false,
             supports_steering: false,
             join: None,
+            pid: 0,
+            reopenable: false,
+            last_active: std::time::Instant::now(),
         },
     );
     rx

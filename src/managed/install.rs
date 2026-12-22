@@ -3,6 +3,7 @@
 use super::archive::{self, MANAGED_LIMITS};
 use super::catalog::{Artifact, Target, entry};
 use super::download::{Digest, Source, fetch};
+use super::releases::Release;
 use super::state::ManagedInstall;
 use crate::agents::AgentId;
 use crate::api::grants::unix_now;
@@ -92,6 +93,22 @@ impl Plan {
             delay: None,
         };
         plan.set_launch(target);
+        Some(plan)
+    }
+
+    /// A plan for a release newer than the pinned catalog.
+    #[must_use]
+    pub fn from_release(release: &Release, target: Target, root: PathBuf) -> Option<Self> {
+        let mut plan = Self::new(release.agent, target, root)?;
+        plan.version.clone_from(&release.version);
+        plan.artifacts = release
+            .artifacts
+            .iter()
+            .map(|artifact| PlanArtifact {
+                artifact: *artifact,
+                source: Source::Remote(artifact.url.to_owned()),
+            })
+            .collect();
         Some(plan)
     }
 

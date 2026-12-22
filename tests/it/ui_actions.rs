@@ -2904,7 +2904,17 @@ fn selected_workspace_git_diff() {
             .next()
             .is_some()
     );
+    assert!(
+        ui.get_diff_files().iter().all(|file| file.lines.row_count() == 0),
+        "contents are not loaded while the Diff tab is closed"
+    );
     ui.set_right_tab(2);
+    pump_until(&bridge, &ui, |controller| {
+        controller
+            .diff_snapshot(thread)
+            .is_some_and(|snapshot| !snapshot.loading && !snapshot.summary_only)
+    });
+    bridge.pump(&ui);
     assert!(
         ElementHandle::find_by_element_type_name(&ui, "DiffPane")
             .next()
@@ -3278,6 +3288,13 @@ fn issue_12_git_rows_selection_discard_and_scroll() {
         .revision;
     panel.invoke_action("file".into(), key.clone());
     assert_eq!(ui.get_right_tab(), 2);
+    pump_until(&bridge, &ui, |controller| {
+        controller
+            .diff_snapshot(thread)
+            .is_some_and(|snapshot| !snapshot.loading && !snapshot.summary_only)
+    });
+    bridge.pump(&ui);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(32));
     let list = ElementHandle::find_by_element_id(&ui, "DiffPane::file-list")
         .next()
         .expect("File Diff list");

@@ -101,6 +101,7 @@ impl Host {
     fn start(dir: tempfile::TempDir) -> Self {
         let profile = dir.path().join("profile");
         std::fs::create_dir_all(&profile).expect("create profile");
+        crate::support::require_approvals(&profile);
         let log = dir.path().join("host.log");
         let mut host = Self {
             profile,
@@ -1136,6 +1137,12 @@ fn untargeted_permissions_list_respects_the_allowlist() {
             "permissions.status",
         ],
     );
+    crate::support::only_in_folders(&host.profile, host._dir.path(), &[
+            "threads.read",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ]);
     let (agent, _chat) = Agent::start(&host, "opencode", "reader", &layout.repo);
 
     // The allowlist omits permissions.list: the untargeted call is gated the
@@ -1162,6 +1169,13 @@ fn untargeted_permissions_list_respects_the_allowlist() {
             "permissions.status",
         ],
     );
+    crate::support::only_in_folders(&host.profile, host._dir.path(), &[
+            "threads.read",
+            "permissions.list",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ]);
     let allowed = agent.call("permissions list");
     assert_eq!(
         allowed.code,
@@ -1872,6 +1886,15 @@ fn session_approval_survives_other_chat_listing_and_import() {
             "permissions.status",
         ],
     );
+    crate::support::allow_in_folders(&host.profile, host._dir.path(), &[
+            "sessions.list",
+            "sessions.state",
+            "sessions.resolve",
+            "sessions.import",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ]);
 
     let marker_file = host.profile.join("approval-list.markers");
     let release_file = host.profile.join("release-approval-list");
@@ -2044,6 +2067,14 @@ fn caller_session_listings_are_isolated_and_import_ids_expire() {
             "permissions.status",
         ],
     );
+    crate::support::allow_in_folders(&host.profile, host._dir.path(), &[
+            "sessions.list",
+            "sessions.state",
+            "sessions.import",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ]);
 
     let _codex_listing = Agent::install_with_list_options(
         &host,
@@ -2547,6 +2578,14 @@ fn canonical_alias_import_reuses_chat_and_stores_new_import_canonically() {
             "permissions.status",
         ],
     );
+    crate::support::allow_in_folders(&host.profile, host._dir.path(), &[
+            "sessions.list",
+            "sessions.state",
+            "sessions.import",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ]);
     let agent = Agent::install_with_list_options(
         &host,
         "codex",
@@ -2793,6 +2832,12 @@ fn allowlist_gates_in_scope_controls() {
             "permissions.status",
         ],
     );
+    crate::support::only_in_folders(&host.profile, host._dir.path(), &[
+            "threads.list",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ]);
     let (agent, _chat) = Agent::start(&host, "opencode", "reader", &layout.repo);
     let target = host.create_thread("opencode", &layout.repo.join("child"));
 

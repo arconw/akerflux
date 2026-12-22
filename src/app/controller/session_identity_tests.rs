@@ -398,6 +398,8 @@ mod host_dispatch {
                     replay: Vec::new(),
                     supports_images: false,
                     supports_steering: false,
+                    pid: 0,
+                    reopenable: false,
                 },
             })
             .expect("queue the worker event");
@@ -792,6 +794,8 @@ fn deferred_replacement_keeps_identity_until_ready_then_ends_it_for_a_repeated_i
                 replay: Vec::new(),
                 supports_images: false,
                 supports_steering: false,
+                pid: 0,
+                reopenable: false,
             },
         })
         .expect("queue ready");

@@ -870,9 +870,9 @@ fn cli_requires_explicit_owner_and_agent_context_cannot_escalate() {
     let _host = Host::start(&profile);
 
     let no_credentials = cli_raw_bare(&profile, &["version"]);
-    assert_eq!(no_credentials.status.code(), Some(2));
-    let error: Value = serde_json::from_slice(&no_credentials.stdout).expect("machine error JSON");
-    assert_eq!(error["error"]["code"], "invalid_argument");
+    assert!(no_credentials.status.success());
+    let local: Value = serde_json::from_slice(&no_credentials.stdout).expect("version JSON");
+    assert_eq!(local["caller"]["kind"], "local");
 
     let (token, _) = issue_token(&profile, "agent-env", &["threads.list", "system.version"]);
     let agent_version = Command::new(BIN)
@@ -1914,7 +1914,9 @@ fn desktop_host_stop_releases_the_endpoint_and_profile() {
     let bridge = AppBridge::attach_with_api(&ui, controller, configs, Some(server));
 
     let stop_profile = profile_dir.clone();
-    let stopper = std::thread::spawn(move || cli_raw(&stop_profile, None, &["host", "stop"]));
+    let stopper = std::thread::spawn(move || {
+        crate::support::owner_call(&stop_profile, "host.stop", serde_json::json!({}))
+    });
     let deadline = Instant::now() + TIMEOUT;
     loop {
         bridge.pump(&ui);
@@ -1927,12 +1929,8 @@ fn desktop_host_stop_releases_the_endpoint_and_profile() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let stopped = stopper.join().expect("host stop thread");
-    assert!(
-        stopped.status.success(),
-        "host stop failed: {}",
-        String::from_utf8_lossy(&stopped.stderr)
-    );
+    let (code, reply) = stopper.join().expect("host stop thread");
+    assert_eq!(code, Some(0), "host stop failed: {reply}");
     assert!(
         !profile_dir.join("host.sock").exists(),
         "host.stop must stop accepting new callers"

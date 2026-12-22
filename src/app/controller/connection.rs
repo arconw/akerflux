@@ -47,6 +47,8 @@ impl From<&str> for SetupError {
 }
 
 pub(super) struct WorkerSetup {
+    /// Session settings chosen before an idle release.
+    pub(super) restore: BTreeMap<String, String>,
     pub(super) worker: u64,
     pub(super) segment: SegmentId,
     pub(super) agent: AgentId,
@@ -72,6 +74,8 @@ pub(super) enum SetupOutcome {
         session_capabilities: acp::wire::SessionCapabilities,
         supports_steering: bool,
         replay: Vec<SessionNotification>,
+        /// Whether the adapter advertises `session/load` or `session/resume`.
+        reopenable: bool,
         pending: Vec<WorkerCommand>,
     },
     Stopped {
@@ -212,6 +216,7 @@ pub(super) fn setup_connection(
         return Ok(SetupOutcome::Stopped { pending });
     }
     Ok(SetupOutcome::Ready {
+        reopenable: session_capabilities.resume.is_some() || initialized.agent_capabilities.load_session,
         connection,
         session: response.session_id,
         config_options: response.config_options.unwrap_or_default(),
@@ -263,6 +268,7 @@ fn resume_existing(
         return Ok(SetupOutcome::Stopped { pending });
     }
     Ok(SetupOutcome::Ready {
+        reopenable: true,
         connection,
         session: session_id.clone(),
         config_options: response.config_options.unwrap_or_default(),
@@ -335,6 +341,7 @@ fn load_existing(
                             return Ok(SetupOutcome::Stopped { pending });
                         }
                         return Ok(SetupOutcome::Ready {
+        reopenable: true,
                             connection,
                             session: session_id.clone(),
                             config_options: response.config_options.unwrap_or_default(),

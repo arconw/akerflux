@@ -209,6 +209,8 @@ export struct DiffFile {
     image-after: image,
     has-image-before: bool,
     has-image-after: bool,
+    // Only the name is loaded; the lines follow.
+    pending: bool,
 }
 
 export struct DiffBrowserRow {
@@ -394,6 +396,8 @@ export struct AgentConfig {
     install-progress: int,
     install-detail: string,
     install-can-cancel: bool,
+    // Newer release of the managed package, empty when current.
+    update-version: string,
 }
 
 export global Theme {

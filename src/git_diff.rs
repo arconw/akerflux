@@ -79,6 +79,16 @@ impl WorkspaceDiff {
 /// thread and discard stale results by workspace and request generation.
 #[must_use]
 pub fn read(workspace: &Path) -> WorkspaceDiff {
+    read_with(workspace, true)
+}
+
+/// Reads the branch and the names of changed files without their contents.
+#[must_use]
+pub fn read_summary(workspace: &Path) -> WorkspaceDiff {
+    read_with(workspace, false)
+}
+
+fn read_with(workspace: &Path, contents: bool) -> WorkspaceDiff {
     if !workspace.is_absolute() {
         return WorkspaceDiff::unavailable("Workspace must be an absolute path");
     }
@@ -122,6 +132,18 @@ pub fn read(workspace: &Path) -> WorkspaceDiff {
     let mut remaining_lines = MAX_LINES;
     let mut remaining_bytes = MAX_DIFF_BYTES;
     for entry in entries.into_iter().take(MAX_FILES) {
+        if !contents {
+            diff.files.push(DiffFile {
+                path: display_path(&entry.path),
+                added: 0,
+                removed: 0,
+                lines: Vec::new(),
+                body: String::new(),
+                binary: false,
+                truncated: false,
+            });
+            continue;
+        }
         let Some(file) = file_diff(&root, &entry, head, remaining_lines, remaining_bytes) else {
             continue;
         };

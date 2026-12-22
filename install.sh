@@ -26,6 +26,16 @@ esac
 # Voice input is optional at build time. Local whisper.cpp inference needs
 # cmake, a C++ compiler and libclang; microphone capture needs ALSA headers.
 # Missing pieces only drop those features, the install never fails on them.
+# Text rendering links these two; without them the build fails only at the end.
+if [ "$platform" = Linux ] &&
+    ! echo 'int main(void) { return 0; }' |
+        "${CC:-cc}" -xc - -o /dev/null -lfreetype -lfontconfig 2>/dev/null; then
+    printf 'Akerflux needs the FreeType and Fontconfig development files.\n' >&2
+    printf '  Fedora: sudo dnf install freetype-devel fontconfig-devel\n' >&2
+    printf '  Arch:   sudo pacman -S freetype2 fontconfig\n' >&2
+    exit 1
+fi
+
 features=
 if [ "$platform" = Linux ]; then
     voice_missing=

@@ -13,7 +13,7 @@ use super::message::{
 use super::{Attachment, attachment::expanded_text};
 use crate::agents::AgentId;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 /// The chat state machine from the architecture document.
@@ -55,6 +55,10 @@ pub struct Segment {
     /// Reopening the bound session leaves it unchanged.
     #[serde(default)]
     pub binding: u64,
+    /// The session settings the chat last used, by adapter option ID. A
+    /// reopened session starts from adapter defaults, so these are put back.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, String>,
     /// A new session was requested in place of the bound one. The bound session
     /// stays effective until the replacement is ready. Never persisted.
     #[serde(skip)]
@@ -83,6 +87,7 @@ impl Segment {
             imported: false,
             generation: 1,
             binding: 0,
+            settings: BTreeMap::new(),
             replacing: false,
         }
     }

@@ -176,10 +176,9 @@ impl Controller {
 
     fn access_decision(&self, id: ThreadId, action: &str) -> (PermissionRule, bool) {
         let [folder, agent] = self.scope_chain(&SettingsScope::Agent(id));
-        let global = self
-            .project_settings()
-            .ok()
-            .map(|settings| &settings.access);
+        // Unreadable settings give no global layer, so nothing is allowed by it.
+        let global = self.access_settings(&SettingsScope::Global).ok();
+        let global = global.as_ref();
         let layers = [agent.map(|s| &s.access), folder.map(|s| &s.access), global];
         let profile_allows_all = global.is_some_and(|layer| layer.allow_all == Some(true))
             && layers.iter().flatten().all(|layer| layer.allow_all != Some(false));
@@ -196,14 +195,43 @@ impl Controller {
         (PermissionRule::Default, false)
     }
 
+    /// Puts an unsaved test controller in manual approval mode.
+    #[cfg(test)]
+    pub(crate) fn require_approvals(&mut self) {
+        if let Ok(settings) = &mut self.project_settings {
+            settings.access.allow_all = Some(false);
+        }
+    }
+
     pub(crate) fn access_settings(&self, scope: &SettingsScope) -> Result<AccessSettings, String> {
         match scope {
-            SettingsScope::Global => Ok(self.project_settings()?.access.clone()),
+            SettingsScope::Global => {
+                let mut access = self.project_settings()?.access.clone();
+                // Allow all is on until the user turns it off. Global rules
+                // written without it stay in force.
+                access.allow_all = access.allow_all.or(Some(access.rules.is_empty()));
+                Ok(access)
+            }
             _ => Ok(self
                 .scoped_settings(scope)
                 .map(|s| s.access.clone())
                 .unwrap_or_default()),
         }
+    }
+
+    /// What a scope shows and follows before it has choices of its own: the
+    /// nearest customized level above it, ending at the global settings.
+    pub(crate) fn inherited_access(&self, scope: &SettingsScope) -> Result<AccessSettings, String> {
+        if let SettingsScope::Agent(id) = scope
+            && let Some(thread) = self.thread(*id)
+        {
+            let folder =
+                self.access_settings(&SettingsScope::Folder(thread.workspace.clone()))?;
+            if folder.allow_all.is_some() || !folder.rules.is_empty() {
+                return Ok(folder);
+            }
+        }
+        self.access_settings(&SettingsScope::Global)
     }
 
     pub(crate) fn mcp_for_scope(
@@ -284,6 +312,51 @@ mod tests {
     use crate::mcp::connections::{ConnectionConfig, ConnectionInput};
     use std::path::Path;
     use std::sync::Arc;
+
+    #[test]
+    fn allow_all_is_on_at_the_top_and_folders_inherit_it_until_changed() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let directory = tempfile::tempdir_in(scratch).unwrap();
+        let project_path = directory.path().join("project");
+        std::fs::create_dir(&project_path).unwrap();
+        let profile = crate::api::Profile::new(directory.path().join("profile"));
+        let launch: crate::app::LaunchProvider =
+            Arc::new(|_| Err(crate::agents::LaunchError::MissingCommand));
+        let mut controller = Controller::load(Some(profile.store()), launch);
+        let chat = controller.create_thread(AgentId::Codex, &project_path);
+        let folder = SettingsScope::Folder(project_path);
+
+        assert!(controller.allows_profile_operation(chat, "threads.delete"));
+        assert_eq!(controller.inherited_access(&folder).unwrap().allow_all, Some(true));
+        assert_eq!(controller.access_settings(&folder).unwrap().allow_all, None);
+
+        controller
+            .update_settings(&folder, |settings| {
+                settings.access.allow_all = Some(false);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!controller.allows_profile_operation(chat, "threads.delete"));
+        assert_eq!(
+            controller.inherited_access(&SettingsScope::Agent(chat)).unwrap().allow_all,
+            Some(false)
+        );
+
+        // Global rules saved without the switch are not overridden by it.
+        controller
+            .update_settings(&SettingsScope::Global, |settings| {
+                settings
+                    .access
+                    .rules
+                    .insert("threads.delete".into(), PermissionRule::Block);
+                Ok(())
+            })
+            .unwrap();
+        let global = controller.access_settings(&SettingsScope::Global).unwrap();
+        assert_eq!(global.allow_all, Some(false));
+        controller.shutdown();
+    }
 
     #[test]
     fn folder_switches_override_global_and_each_agent_can_override_independently() {

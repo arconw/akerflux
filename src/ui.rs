@@ -22,6 +22,7 @@ use std::{
 
 slint::include_modules!();
 
+mod adapter_updates;
 mod approvals;
 mod attachment_preview;
 mod chat_permissions;
@@ -626,6 +627,17 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     scripts::refresh(ui, controller, &mut view.scripts);
     refresh_import(ui, controller, view);
     refresh_workspace_problem(ui, controller, view);
+    adapter_updates::refresh(ui, controller);
+}
+
+/// Diff contents are loaded when the Diff tab opens. They stay while the right
+/// panel shows that chat, so switching tabs keeps the scroll position.
+fn sync_diff_contents(ui: &AppWindow, controller: &mut Controller) -> bool {
+    let shown = controller.selection().filter(|id| {
+        ui.get_right_visible()
+            && (ui.get_right_tab() == 2 || controller.shown_diff() == Some(*id))
+    });
+    controller.show_diff(shown)
 }
 
 fn refresh_diff_view(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
@@ -643,6 +655,7 @@ fn refresh_diff_view(ui: &AppWindow, controller: &Controller, view: &mut ViewSta
                     .map(|file| {
                         let mut row = workspace_file(file);
                         row.collapsed = collapsed.contains(&row.path);
+                        row.pending = snapshot.summary_only;
                         row
                     })
                     .collect()
@@ -1332,6 +1345,9 @@ pub fn run() -> Result<(), slint::PlatformError> {
         .borrow_mut()
         .set_mcp_servers(crate::mcp::acp_servers(&profile));
     controller.borrow_mut().refresh_selected_diff();
+    controller
+        .borrow_mut()
+        .enable_adapter_updates(crate::managed::releases::http_fetch());
     let initial_ui = controller.borrow().ui_settings().clone();
     let max_subagents = controller.borrow().max_subagents();
     apply_ui_settings(&ui, &initial_ui, max_subagents);
@@ -1649,6 +1665,21 @@ impl AppBridge {
                     }
                 }
                 refresh(&ui, &controller.borrow(), &mut view.borrow_mut());
+            });
+        }
+
+        {
+            let (weak, controller_ref, view, cfgs) = (
+                ui.as_weak(),
+                controller.clone(),
+                view.clone(),
+                agent_configs.clone(),
+            );
+            adapter_updates::bind(ui, &controller, move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let controller = controller_ref.borrow();
+                sync_configs(&ui, &cfgs, &controller);
+                refresh(&ui, &controller, &mut view.borrow_mut());
             });
         }
 
@@ -2650,7 +2681,8 @@ impl AppBridge {
                 let mut changed = {
                     let mut controller = controller.borrow_mut();
                     let mut view = view.borrow_mut();
-                    view.connect_selected(&mut controller)
+                    weak.upgrade().is_some_and(|ui| sync_diff_contents(&ui, &mut controller))
+                        | view.connect_selected(&mut controller)
                         | view.git.refresh_workspace(&mut controller)
                         | controller.poll()
                 };
@@ -2737,7 +2769,8 @@ impl AppBridge {
         let mut changed = {
             let mut controller = self.controller.borrow_mut();
             let mut view = self.view.borrow_mut();
-            view.connect_selected(&mut controller)
+            sync_diff_contents(ui, &mut controller)
+                | view.connect_selected(&mut controller)
                 | view.git.refresh_workspace(&mut controller)
                 | controller.poll()
         };

@@ -221,6 +221,7 @@ impl Host {
     fn start(dir: tempfile::TempDir) -> Self {
         let profile = dir.path().join("profile");
         std::fs::create_dir_all(&profile).expect("create profile");
+        crate::support::require_approvals(&profile);
         let log = dir.path().join("host.log");
         let mut host = Self {
             profile,
@@ -2631,6 +2632,12 @@ fn injected_manual_read_grant_without_profile_allow_requires_same_exact_read_for
     let dir_path = dir.path().to_path_buf();
     let host = Host::start(dir);
     host.set_policy(&[
+        "queue.list",
+        "permissions.request",
+        "permissions.requests",
+        "permissions.status",
+    ]);
+    crate::support::only_in_folders(&host.profile, host._dir.path(), &[
         "queue.list",
         "permissions.request",
         "permissions.requests",

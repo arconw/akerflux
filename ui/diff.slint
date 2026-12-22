@@ -178,7 +178,7 @@ component FileSection inherits Rectangle {
     changed source-visible => { if root.source-visible { root.request-source(); } }
 
     function maybe-reveal() {
-        if (root.reveal-request != 0
+        if (root.reveal-request != 0 && !root.file.pending
             && root.reveal-path != "" && root.file-path == root.reveal-path
             && root.height > 0px && (root.target-row < 0 || (root.expanded && body.row-height > 0px))) {
             root.revealed(root.target-y, root.reveal-request);
@@ -189,6 +189,8 @@ component FileSection inherits Rectangle {
         if root.source-visible { root.request-source(); }
     }
     changed reveal-request => { root.maybe-reveal(); }
+    property <bool> pending: root.file.pending;
+    changed pending => { root.maybe-reveal(); }
     changed file-path => { root.maybe-reveal(); }
     changed section-y => { root.maybe-reveal(); }
     changed height => { root.maybe-reveal(); }

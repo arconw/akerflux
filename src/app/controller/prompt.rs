@@ -977,6 +977,7 @@ impl Controller {
             skills_hint: self.skills_for_scope(&super::SettingsScope::Agent(thread_id)).agent_hint(),
             mcp_hint: self.mcp_description_hint(thread_id),
         };
+        self.remember_settings(thread_id);
         if let Some(worker) = self.workers.get(&ticket.segment)
             && worker.state == RuntimeState::Alive
             && worker

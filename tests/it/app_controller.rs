@@ -5676,3 +5676,85 @@ fn stop_with_queued_message_delivers_it_after_cancel() {
     );
     controller.shutdown();
 }
+
+#[test]
+fn idle_chat_releases_its_adapter_and_reopens_the_same_session_with_its_settings() {
+    let dir = temp_dir();
+    let marker = dir.path().join("release.marker");
+    let mut controller = Controller::load(
+        None,
+        fixture_with_marker("subagent-child", marker.clone()),
+    );
+    let chat = controller.create_thread(AgentId::Codex, workspace(&dir, "release"));
+    controller.connect(chat).expect("connect");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(chat).options.len() == 5
+    });
+    assert!(controller.configure_from_user(
+        chat,
+        "model",
+        ConfigSelection::Value("claude-sonnet".into()),
+    ));
+    assert!(controller.send(chat, "first"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        outcomes(controller, chat).len() == 1
+            && config_current(controller, chat, "model").as_deref() == Some("claude-sonnet")
+    });
+
+    controller.set_worker_idle(Duration::from_millis(1));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.agent_released(chat)
+    });
+    controller.set_worker_idle(Duration::from_secs(600));
+
+    assert!(controller.send(chat, "second"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        outcomes(controller, chat).len() == 2
+    });
+    assert!(!controller.agent_released(chat));
+    wait_for_marker(&marker, "session/resume", TIMEOUT);
+    assert_eq!(
+        config_current(&controller, chat, "model").as_deref(),
+        Some("claude-sonnet"),
+        "the reopened session keeps the chosen model"
+    );
+    controller.shutdown();
+}
+
+#[test]
+fn restarted_app_reopens_a_chat_with_its_chosen_model() {
+    let dir = temp_dir();
+    let marker = dir.path().join("restart.marker");
+    let store = Store::new(dir.path().join("state.json"));
+    let launch = fixture_with_marker("subagent-child", marker.clone());
+    let mut controller = Controller::load(Some(store.clone()), launch.clone());
+    let chat = controller.create_thread(AgentId::Codex, workspace(&dir, "restart"));
+    controller.connect(chat).expect("connect");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.session_config(chat).options.len() == 5
+    });
+    assert!(controller.configure_from_user(
+        chat,
+        "model",
+        ConfigSelection::Value("claude-sonnet".into()),
+    ));
+    assert!(controller.send(chat, "first"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        outcomes(controller, chat).len() == 1
+    });
+    assert!(controller.save().expect("save"));
+    controller.shutdown();
+
+    let mut controller = Controller::load(Some(store), launch);
+    assert!(controller.send(chat, "second"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        outcomes(controller, chat).len() == 2
+    });
+    wait_for_marker(&marker, "session/resume", TIMEOUT);
+    assert_eq!(
+        config_current(&controller, chat, "model").as_deref(),
+        Some("claude-sonnet"),
+        "the reopened session keeps the chosen model"
+    );
+    controller.shutdown();
+}

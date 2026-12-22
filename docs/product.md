@@ -69,7 +69,7 @@ cargo run
 The app stores threads and settings in `$XDG_CONFIG_HOME/akerflux/state.json`
 (`%APPDATA%` on Windows). Set `XDG_CONFIG_HOME` to a disposable directory for
 isolated runs. Tests: `cargo test --all-targets`; the Slint window callbacks run
-headlessly in `tests/ui_actions.rs`.
+headlessly in `tests/it/ui_actions.rs`.
 
 ## Connecting agents
 
@@ -88,15 +88,32 @@ The same operations are available as `akerflux agents catalog`,
 `akerflux agents install <agent> --wait`, `akerflux agents status <agent>` and
 `akerflux agents cancel <agent>`.
 
+The desktop app checks for newer releases of installed managed packages at
+startup, every 2 hours, and when Settings → Agents opens. It offers them in a
+window and downloads only on request. Connectors move to a new package after it
+passes the connection check.
+
 - **OpenCode:** `opencode` / `acp`. Verified with 1.19.6 for initialize,
   streaming, cancel, session configuration, import/restart, handoff and fork.
 - **Codex:** official `codex-acp` (verified with
   `@agentclientprotocol/codex-acp` 2.12.1 and Codex CLI 0.172.0). Verified for
   initialize, prompts, import/restart, OpenCode-to-Codex handoff and compaction.
-- **Claude Code:** never launched in this environment; only the ACP fixture
-  contract is covered.
+- **Claude Code:** used with the managed Claude ACP adapter. Automated tests
+  cover its contract with the ACP fixture.
+
+The window reads the contents of changed files when the Diff tab opens, for the
+selected chat, and releases them on a chat switch or when the right panel closes. `diff.get` always returns
+the contents.
+
+Agents of unused chats are stopped after ten minutes to free memory and start
+again with the same session on the next message. An agent that still runs a
+background command stays connected.
 
 ## Chat permissions, presets and the agent skill
+
+**Allow all** is on by default in the global rules. Folders inherit it and store
+nothing until customized; turn it off globally or for one folder to require
+approvals there.
 
 Open Permissions from a chat's Actions menu. Chat rules apply to the CLI and
 MCP using the same chat identity. A matching approval is reused for its target.
@@ -180,12 +197,12 @@ Live smoke tests are opt-in and must select one flow, because each test asserts
 that its own agent is enabled. For example:
 
 ```sh
-AKERFLUX_LIVE_ACP=opencode cargo test --test app_live opencode_reads_a_file_and_completes -- --ignored --test-threads=1
+AKERFLUX_LIVE_ACP=opencode cargo test --test it app_live::opencode_reads_a_file_and_completes -- --ignored --test-threads=1
 ```
 
-Run the whole target with `AKERFLUX_LIVE_ACP=all` only when both OpenCode and
+Run the whole `app_live::` module with `AKERFLUX_LIVE_ACP=all` only when both OpenCode and
 the pinned Codex adapter are installed. Filter by any test name from
-`tests/app_live.rs` (for example `codex_compacts` or `opencode_cancels`) and set
+`tests/it/app_live.rs` (for example `codex_compacts` or `opencode_cancels`) and set
 `AKERFLUX_LIVE_SCRATCH=<dir>` to redirect live workspaces.
 
 ## Status

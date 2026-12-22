@@ -5,6 +5,7 @@ pub mod archive;
 pub mod catalog;
 pub mod download;
 pub mod install;
+pub mod releases;
 pub mod state;
 
 pub use catalog::{ArchiveFormat, Artifact, CatalogEntry, Target};

@@ -52,6 +52,7 @@ fn config_for(controller: &Controller, id: AgentId) -> Option<AgentConfig> {
     detect_agent(&mut config);
     if config.can_install {
         apply_managed_status(&mut config, &controller.managed_status(id));
+        config.update_version = super::adapter_updates::update_version(controller, id).into();
     }
     Some(config)
 }
@@ -151,6 +152,8 @@ pub(super) fn sync_configs(ui: &AppWindow, cfgs: &VecModel<AgentConfig>, control
             }
             if row.can_install {
                 apply_managed_status(&mut row, &controller.managed_status(agent));
+                row.update_version =
+                    super::adapter_updates::update_version(controller, agent).into();
             }
             Some(row)
         })

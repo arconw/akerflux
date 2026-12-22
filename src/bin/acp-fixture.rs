@@ -408,7 +408,13 @@ fn main() {
                     .and_then(Value::as_str)
                     .unwrap_or("fixture-session")
                     .to_owned();
-                respond(&mut writer, id, json!({}));
+                // A real adapter reports its settings, back at their defaults.
+                let mut result = json!({});
+                if mode == "subagent-child" {
+                    result["configOptions"] =
+                        config_options("gpt-5", "low", false, "ask", "normal");
+                }
+                respond(&mut writer, id, result);
             }
             "session/set_title" => {
                 let title = message

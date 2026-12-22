@@ -3542,7 +3542,7 @@ impl ApiServer {
                 let id = thread_id(&params)?;
                 expect_thread(controller, id)?;
                 Ok(json!({
-                    "diff": controller.diff_snapshot(id).and_then(|diff| serde_json::to_value(diff).ok())
+                    "diff": controller.full_diff(id).and_then(|diff| serde_json::to_value(diff).ok())
                 }))
             }
             "diff.refresh" => {
@@ -6880,6 +6880,7 @@ mod tests {
             None,
             std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
         );
+        controller.require_approvals();
         server.apply_launch_environment(&mut controller);
         let parent = controller.create_thread(AgentId::OpenCode, &base);
         let target = controller.create_thread(AgentId::OpenCode, &nested);
@@ -6999,6 +7000,7 @@ mod tests {
             None,
             std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
         );
+        controller.require_approvals();
         server.apply_launch_environment(&mut controller);
         let parent = controller.create_thread(AgentId::OpenCode, &base);
         let target = controller.create_thread(AgentId::OpenCode, &nested);
@@ -7364,6 +7366,7 @@ mod tests {
             None,
             std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
         );
+        controller.require_approvals();
         server.apply_launch_environment(&mut controller);
         let parent = controller.create_thread(AgentId::OpenCode, &base);
         let target = controller.create_thread(AgentId::OpenCode, &nested);
@@ -7629,6 +7632,7 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         let mut server = ApiServer::start(&profile).unwrap();
         let mut controller = Controller::load(Some(profile.store()), std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)));
+        controller.require_approvals();
         let thread = controller.create_thread(AgentId::OpenCode, &workspace);
         let caller = chat_caller(&server, thread, AgentId::OpenCode);
         let operation = "projects.skills";
@@ -7663,6 +7667,7 @@ mod tests {
             Some(profile.store()),
             std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
         );
+        controller.require_approvals();
         let thread = controller.create_thread(AgentId::OpenCode, directory.path());
         let caller = chat_caller(&server, thread, AgentId::OpenCode);
         let folder = crate::app::SettingsScope::Folder(directory.path().into());
@@ -7748,6 +7753,7 @@ mod tests {
             None,
             std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
         );
+        controller.require_approvals();
         server.apply_launch_environment(&mut controller);
         let parent = controller.create_thread(AgentId::OpenCode, directory.path());
         let other = controller.create_thread(AgentId::OpenCode, directory.path());
@@ -8083,6 +8089,7 @@ mod tests {
             None,
             std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
         );
+        controller.require_approvals();
         server.apply_launch_environment(&mut controller);
         let root = controller.create_thread(AgentId::OpenCode, &base);
         let strict_child = controller.create_thread(AgentId::OpenCode, &descendant);
@@ -8649,6 +8656,7 @@ mod tests {
             None,
             std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
         );
+        controller.require_approvals();
         server.apply_launch_environment(&mut controller);
         let parent = controller.create_thread(AgentId::OpenCode, directory.path());
         controller.connect(parent).unwrap();
@@ -8800,6 +8808,7 @@ mod tests {
             None,
             std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
         );
+        controller.require_approvals();
         server.apply_launch_environment(&mut controller);
         let parent = controller.create_thread(AgentId::OpenCode, directory.path());
         controller.connect(parent).unwrap();
@@ -8913,6 +8922,7 @@ mod tests {
             None,
             std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
         );
+        controller.require_approvals();
         server.apply_launch_environment(&mut controller);
         let parent = controller.create_thread(AgentId::OpenCode, directory.path());
         controller.connect(parent).unwrap();

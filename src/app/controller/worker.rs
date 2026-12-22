@@ -527,6 +527,74 @@ fn select_subagent_option(
     Ok(())
 }
 
+/// Puts back the settings a released session had. A reopened adapter session
+/// may start from its defaults. A setting the adapter refuses stays as it is.
+fn restore_settings(
+    connection: &Connection,
+    session: &SessionId,
+    saved: &BTreeMap<String, String>,
+    options: &mut Vec<SessionConfigOption>,
+    modes: &mut Option<Box<SessionModeState>>,
+    models: &mut Option<Box<LegacySessionModelState>>,
+) {
+    let timeout = Duration::from_secs(8);
+    let state = |options: &[SessionConfigOption],
+                 modes: &Option<Box<SessionModeState>>,
+                 models: &Option<Box<LegacySessionModelState>>| {
+        super::session_config::config_state_from(
+            options.to_vec(),
+            modes.as_deref().cloned(),
+            models.as_deref().cloned(),
+        )
+    };
+    // The model goes first: other choices can depend on it.
+    let mut ids = state(options, modes, models).options;
+    ids.sort_by_key(|option| option.category != "model");
+    for id in ids.into_iter().map(|option| option.id) {
+        let Some(wanted) = saved.get(&id) else {
+            continue;
+        };
+        let current = state(options, modes, models);
+        let Some(option) = current.options.iter().find(|option| option.id == id) else {
+            continue;
+        };
+        let value = match &option.control {
+            ConfigControl::Select { current, choices }
+                if current != wanted && choices.iter().any(|choice| choice.value == *wanted) =>
+            {
+                if option.legacy_mode {
+                    if connection.set_session_mode(session, wanted.clone(), timeout).is_ok()
+                        && let Some(modes) = modes
+                    {
+                        modes.current_mode_id = wanted.clone().into();
+                    }
+                    continue;
+                }
+                if option.legacy_model {
+                    if connection
+                        .set_legacy_session_model(session, wanted, timeout)
+                        .is_ok()
+                        && let Some(models) = models
+                    {
+                        models.current_model_id = wanted.clone();
+                    }
+                    continue;
+                }
+                SessionConfigOptionValue::value_id(wanted.clone())
+            }
+            ConfigControl::Boolean { current } if current.to_string() != *wanted => {
+                SessionConfigOptionValue::boolean(wanted == "true")
+            }
+            _ => continue,
+        };
+        if let Ok(response) =
+            connection.set_session_config_option(session, option.id.clone(), value, timeout)
+        {
+            *options = response.config_options;
+        }
+    }
+}
+
 pub(super) fn worker_main(
     setup: WorkerSetup,
     launch: LaunchProvider,
@@ -546,6 +614,7 @@ pub(super) fn worker_main(
         mention_subagents,
         mcp_servers,
         stop,
+        restore,
     } = setup;
     let outcome = match setup_connection(
         agent,
@@ -576,12 +645,13 @@ pub(super) fn worker_main(
         connection,
         session,
         mut config_options,
-        modes,
+        mut modes,
         mut models,
         prompt_capabilities,
         session_capabilities,
         supports_steering,
         replay,
+        reopenable,
         mut pending,
     ) = match outcome {
         SetupOutcome::Ready {
@@ -594,6 +664,7 @@ pub(super) fn worker_main(
             session_capabilities,
             supports_steering,
             replay,
+            reopenable,
             pending,
         } => (
             connection,
@@ -605,6 +676,7 @@ pub(super) fn worker_main(
             session_capabilities,
             supports_steering,
             replay,
+            reopenable,
             pending,
         ),
         SetupOutcome::Stopped { pending } => {
@@ -660,6 +732,8 @@ pub(super) fn worker_main(
         );
         return;
     }
+    restore_settings(&connection, &session, &restore, &mut config_options, &mut modes, &mut models);
+    let pid = connection.pid();
     let mut worker = Worker {
         worker,
         segment,
@@ -707,6 +781,8 @@ pub(super) fn worker_main(
         replay,
         supports_images: worker.prompt_capabilities.image,
         supports_steering: worker.supports_steering,
+        pid,
+        reopenable,
     }) {
         return;
     }

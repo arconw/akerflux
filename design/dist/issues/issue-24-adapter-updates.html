@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adapter updates · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>Adapter updates</h1></header>
+    <style>
+  .updates { max-width: 520px; margin-bottom: 8px; }
+  .updates .row-list__row code { color: var(--c-muted); }
+  .updates__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .updates__note { max-width: 62ch; color: var(--c-muted); font-size: var(--fs-md); }
+</style>
+
+<p class="updates__note">Akerflux checks for new adapter releases in the background at startup, without blocking the app, and then every 2 hours. The window opens only when a managed adapter has a newer version. Nothing is downloaded until <strong>Download</strong> is pressed. Versions below are the latest releases on 2026-12-22.</p>
+
+<h2 class="updates__state">Updates available</h2>
+<div class="dialog updates">
+  <div class="dialog__head"><div><h3>Adapter updates</h3><p>New versions are available.</p></div></div>
+  <div class="dialog__body">
+    <div class="row-list">
+      <div class="row-list__row"><span class="row-list__main">Claude Code<code>0.113.0 → 0.119.2</code></span></div>
+      <div class="row-list__row"><span class="row-list__main">Codex<code>2.12.1 → 2.17.0</code></span></div>
+      <div class="row-list__row"><span class="row-list__main">OpenCode<code>1.19.6 → 2.6.7</code></span><span class="row-list__meta">Major update</span></div>
+    </div>
+  </div>
+  <div class="dialog__foot">
+    <button class="btn" type="button">Later</button>
+    <button class="btn btn--primary" type="button">Download</button>
+  </div>
+</div>
+<p class="updates__note"><strong>Later</strong> hides the window until a version newer than the listed ones appears. Settings keeps an <strong>Update</strong> button on each agent card.</p>
+
+<p class="updates__note">Connectors of the same agent (for example two Claude Code accounts) share one adapter: it is listed once, downloaded once, and every managed connector moves to the new version. Each connector keeps its own name and environment.</p>
+
+<h2 class="updates__state">Downloading</h2>
+<div class="dialog updates">
+  <div class="dialog__head"><div><h3>Adapter updates</h3><p>Running chats keep the current version.</p></div></div>
+  <div class="dialog__body">
+    <div class="row-list">
+      <div class="row-list__row"><span class="row-list__main">Claude Code<code>0.119.2</code></span><span class="row-list__meta">Installed</span></div>
+      <div class="row-list__row"><span class="row-list__main">Codex<code>2.17.0</code></span><span class="row-list__meta">Downloading…</span></div>
+      <div class="row-list__row"><span class="row-list__main">OpenCode<code>2.6.7</code></span><span class="row-list__meta">Waiting</span></div>
+    </div>
+  </div>
+  <div class="dialog__foot"><button class="btn" type="button">Cancel</button></div>
+</div>
+
+<h2 class="updates__state">One update failed</h2>
+<div class="dialog updates">
+  <div class="dialog__head"><div><h3>Adapter updates</h3><p>The previous version is still in use.</p></div></div>
+  <div class="dialog__body">
+    <div class="row-list">
+      <div class="row-list__row"><span class="row-list__main">Claude Code<code>0.119.2</code></span><span class="row-list__meta">Installed</span></div>
+      <div class="row-list__row"><span class="row-list__main">Codex<code>2.12.1 · connection check failed</code></span></div>
+    </div>
+  </div>
+  <div class="dialog__foot">
+    <button class="btn" type="button">Close</button>
+    <button class="btn btn--primary" type="button">Retry</button>
+  </div>
+</div>
+
+<h2 class="updates__state">Settings → Agents</h2>
+<p class="updates__note">Opening the tab checks again, at most once a minute. The line above the cards shows the result. An agent with a newer version gets an <strong>Update</strong> button, also after <strong>Later</strong>. A downloaded version is remembered across restarts.</p>
+<div class="updates">
+  <div class="toolbar"><span class="hint">Checking for updates…</span></div>
+  <div class="toolbar"><span class="hint">Updates checked just now</span></div>
+  <div class="toolbar"><span class="hint">Could not check for updates</span></div>
+  <div class="card">
+    <div class="card__head">
+      <span class="avatar" style="--c:var(--agent-claude)">C</span>
+      <span class="card__title">Claude Code</span>
+      <span class="badge badge--ok">Detected</span>
+      <div class="card__actions"><button class="btn btn--primary" type="button">Update</button><button class="btn btn--subtle" type="button">Test</button></div>
+    </div>
+    <div class="card__status">Claude Code 0.113.0 is installed by Akerflux. 0.119.2 is available.</div>
+  </div>
+</div>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

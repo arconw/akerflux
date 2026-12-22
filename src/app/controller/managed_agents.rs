@@ -78,13 +78,14 @@ impl Controller {
         let template = agent
             .builtin_template()
             .ok_or_else(|| "This connector has no managed package.".to_owned())?;
+        let pinned = managed::catalog::entry(template).version;
         let root = self
             .managed_root
             .as_ref()
             .ok_or_else(|| "managed installation needs an Akerflux profile".to_owned())?
             .join("agents")
             .join(agent.template_key())
-            .join(managed::catalog::entry(template).version);
+            .join(pinned);
         let target = crate::managed::Target::current().ok_or_else(|| {
             format!(
                 "{} has no managed package for this host ({}).",
@@ -99,6 +100,18 @@ impl Controller {
                 target
             )
         })?;
+        let mut plan = plan;
+        // Reinstall must not fall back from a downloaded update to the older
+        // pinned package.
+        if let Some(record) = self.managed.get(template.template_key())
+            && managed::releases::is_newer(&record.version, pinned)
+            && Path::new(&record.command).is_file()
+            && let Some(mut reuse) = Plan::new(template, target, PathBuf::from(&record.dir))
+        {
+            reuse.version.clone_from(&record.version);
+            reuse.artifacts.clear();
+            plan = reuse;
+        }
         self.start_managed_plan_for(agent, plan)
     }
 
@@ -109,7 +122,7 @@ impl Controller {
         self.start_managed_plan_for(plan.agent, plan)
     }
 
-    fn start_managed_plan_for(
+    pub(super) fn start_managed_plan_for(
         &mut self,
         agent: AgentId,
         plan: Plan,
@@ -222,6 +235,7 @@ impl Controller {
                 cancel,
                 status: status.clone(),
                 join: Some(join),
+                replaces: None,
             },
         );
         self.touch();
@@ -268,6 +282,20 @@ impl Controller {
                     job.status.progress = progress;
                     job.status.detail = detail;
                 }
+            }
+            ManagedEventKind::Finished { result } if job.replaces.is_some() => {
+                let cancelled = job.cancel.load(Ordering::SeqCst);
+                if let Some(join) = job.join.take() {
+                    let _ = join.join();
+                }
+                // A cancelled update was already dismissed; keep the old one.
+                if let Some(old) = job.replaces.take()
+                    && !cancelled
+                {
+                    self.finish_adapter_update(event.agent, &old, *result);
+                }
+                self.touch();
+                return true;
             }
             ManagedEventKind::Finished { result } => {
                 let cancelled = job.cancel.load(Ordering::SeqCst);

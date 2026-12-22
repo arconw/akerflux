@@ -1,0 +1,113 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Button } from "widgets.slint";
+
+export struct AdapterUpdateRow {
+    name: string,
+    version: string,
+    meta: string,
+}
+
+export global AdapterUpdatesModel {
+    in property <bool> open;
+    // "available" | "downloading" | "failed"
+    in property <string> phase;
+    in property <[AdapterUpdateRow]> rows;
+    // Result of the last release check, shown in Settings → Agents.
+    in property <string> check-status;
+    callback download();
+    callback update(string);
+    callback later();
+    callback cancel();
+    callback agents-opened();
+}
+
+export component AdapterUpdatesDialog inherits Rectangle {
+    background: Theme.scrim;
+    // Blocks the window behind without dismissing on an outside click.
+    TouchArea { }
+    FocusScope { }
+
+    Rectangle {
+        width: min(520px, parent.width - 30px);
+        height: min(content.preferred-height, parent.height - 30px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Theme.panel;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        clip: true;
+        TouchArea { }
+
+        content := VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            VerticalLayout {
+                spacing: 3px;
+                Text {
+                    text: "Adapter updates";
+                    color: Theme.text;
+                    font-weight: 700;
+                    font-size: Theme.font-size-lg;
+                }
+                Text {
+                    text: AdapterUpdatesModel.phase == "downloading" ? "Running chats keep the current version."
+                        : AdapterUpdatesModel.phase == "failed" ? "The previous version is still in use."
+                        : "New versions are available.";
+                    color: Theme.muted;
+                    font-size: Theme.font-size-md;
+                    wrap: word-wrap;
+                }
+            }
+            for row in AdapterUpdatesModel.rows: Rectangle {
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.bg;
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: row.name;
+                            color: Theme.text;
+                            font-size: Theme.font-size-md;
+                        }
+                        Text {
+                            text: row.version;
+                            color: Theme.muted;
+                            font-size: Theme.font-size-sm;
+                            wrap: word-wrap;
+                        }
+                    }
+                    if row.meta != "": Text {
+                        text: row.meta;
+                        color: Theme.faint;
+                        font-size: Theme.font-size-sm;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                if AdapterUpdatesModel.phase == "downloading": Button {
+                    text: "Cancel";
+                    clicked => { AdapterUpdatesModel.cancel(); }
+                }
+                if AdapterUpdatesModel.phase != "downloading": Button {
+                    text: AdapterUpdatesModel.phase == "failed" ? "Close" : "Later";
+                    clicked => { AdapterUpdatesModel.later(); }
+                }
+                if AdapterUpdatesModel.phase != "downloading": Button {
+                    text: AdapterUpdatesModel.phase == "failed" ? "Retry" : "Download";
+                    primary: true;
+                    clicked => { AdapterUpdatesModel.download(); }
+                }
+            }
+        }
+    }
+}

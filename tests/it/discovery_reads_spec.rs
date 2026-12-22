@@ -101,6 +101,7 @@ impl Host {
     fn start(dir: tempfile::TempDir) -> Self {
         let profile = dir.path().join("profile");
         std::fs::create_dir_all(&profile).expect("create profile");
+        crate::support::require_approvals(&profile);
         let log = dir.path().join("host.log");
         let mut host = Self {
             profile,
@@ -1089,6 +1090,14 @@ fn canonical_import_does_not_duplicate() {
             "permissions.status",
         ],
     );
+    crate::support::allow_in_folders(&host.profile, host._dir.path(), &[
+            "sessions.list",
+            "sessions.state",
+            "sessions.import",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ]);
     // The adapter reports a non-canonical path that resolves to the chat.
     let link = layout.repo.parent().expect("tree root").join("repo-link");
     std::os::unix::fs::symlink(&layout.repo, &link).expect("symlink");
@@ -1402,6 +1411,14 @@ fn canonical_import_stores_canonical_workspace() {
             "permissions.status",
         ],
     );
+    crate::support::allow_in_folders(&host.profile, host._dir.path(), &[
+            "sessions.list",
+            "sessions.state",
+            "sessions.import",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ]);
     let new_dir = layout.repo.join("newchild");
     std::fs::create_dir_all(&new_dir).expect("new workspace");
     let link = layout.repo.parent().expect("tree root").join("new-link");
@@ -1801,6 +1818,16 @@ fn approval_survives_another_callers_listing() {
             "permissions.status",
         ],
     );
+    crate::support::allow_in_folders(&host.profile, host._dir.path(), &[
+            "sessions.list",
+            "sessions.state",
+            "sessions.resolve",
+            "sessions.import",
+            "threads.list",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ]);
     let link = layout.repo.parent().expect("root").join("retarget-link");
     let dir_a = layout.other.clone();
     let dir_b = layout.other.join("next");
@@ -1989,6 +2016,15 @@ fn owner_listing_is_independent_of_chat_listings() {
             "permissions.status",
         ],
     );
+    crate::support::allow_in_folders(&host.profile, host._dir.path(), &[
+            "sessions.list",
+            "sessions.state",
+            "sessions.import",
+            "threads.list",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ]);
     let ca = std::fs::canonicalize(&layout.repo)
         .expect("ca")
         .display()
@@ -2236,6 +2272,15 @@ fn retired_view_on_prefix_change_conflicts_on_import() {
             "permissions.status",
         ],
     );
+    crate::support::allow_in_folders(&host.profile, host._dir.path(), &[
+            "sessions.list",
+            "sessions.state",
+            "sessions.import",
+            "threads.list",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ]);
     let repo = std::fs::canonicalize(&layout.repo).expect("repo");
     let a = Agent::install_with_args(
         &host,
@@ -2426,6 +2471,15 @@ fn listing_ids_are_fenced_across_callers_and_replays() {
             "permissions.status",
         ],
     );
+    crate::support::allow_in_folders(&host.profile, host._dir.path(), &[
+            "sessions.list",
+            "sessions.state",
+            "sessions.import",
+            "threads.list",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ]);
     let link = layout.repo.parent().expect("root").join("fence-link");
     let imported_workspace = layout.repo.join("imported");
     std::fs::create_dir(&imported_workspace).expect("import workspace");

@@ -5,8 +5,8 @@
 //! installs are opt-in with `--ignored`.
 
 use akerflux::acp::Launch;
-use akerflux::agents::AgentId;
-use akerflux::app::{Controller, LaunchProvider};
+use akerflux::agents::{AgentId, ConnectorTemplate};
+use akerflux::app::{CheckState, Controller, LaunchProvider, UpdatePhase, UpdateState};
 use akerflux::managed::catalog;
 use akerflux::managed::download::Source;
 use akerflux::managed::install::{Plan, PlanArtifact};
@@ -601,6 +601,7 @@ fn seed_reusable_opencode(profile: &Path) {
             artifacts: Vec::new(),
             installed_at: 1,
         }],
+        ..Default::default()
     };
     Store::new(profile.join("state.json"))
         .save(&state)
@@ -858,4 +859,134 @@ fn live_managed_opencode_and_codex_install_and_initialize() {
         assert_eq!(status.state, "installed", "{agent:?}: {status:?}");
         assert!(status.selected, "{agent:?}: {status:?}");
     }
+}
+
+/// Publishes `version` of the Claude package and serves it from `archive`.
+#[cfg(unix)]
+fn publish_claude_update(controller: &mut Controller, version: &str, archive: &Path) {
+    let target = akerflux::managed::Target::current().expect("target");
+    let name = catalog::entry(AgentId::ClaudeCode)
+        .artifacts(target)
+        .expect("package")[0]
+        .name;
+    let url = format!(
+        "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v{version}/{name}"
+    );
+    let digest = format!(
+        "sha256:{}",
+        hex(Sha256::digest(std::fs::read(archive).expect("archive")))
+    );
+    controller.set_update_mirror(url.clone(), archive);
+    let release = serde_json::json!({
+        "tag_name": format!("v{version}"),
+        "assets": [{ "name": name, "browser_download_url": url, "digest": digest }],
+    });
+    controller.enable_adapter_updates(Arc::new(move |_| Ok(release.clone())));
+    pump_controller(controller, TIMEOUT, |controller| {
+        controller.adapter_update_view().check != CheckState::Checking
+    });
+}
+
+/// Installs the pinned synthetic package and adds a second account connector.
+#[cfg(unix)]
+fn two_claude_connectors(scratch: &Path) -> (Controller, AgentId, PathBuf) {
+    let profile = scratch.join("p");
+    std::fs::create_dir_all(&profile).expect("profile");
+    let mut controller = Controller::load(None, fixture_launch());
+    controller.set_managed_root(profile.join("managed"));
+    let (archive, digest) = synthetic_claude_archive(scratch);
+    controller
+        .start_managed_plan(claude_plan(&profile, &archive, &digest))
+        .expect("install");
+    pump_controller(&mut controller, TIMEOUT, |controller| {
+        !managed_running(controller, AgentId::ClaudeCode)
+    });
+    let team = controller
+        .create_connector(ConnectorTemplate::from_key("claude-code").unwrap(), "Team".into())
+        .expect("connector");
+    let setting = controller.agent_setting(team).expect("team");
+    controller.upsert_agent_setting(AgentSetting {
+        env: "CLAUDE_CONFIG_DIR=/team".into(),
+        ..setting
+    });
+    (controller, team, archive)
+}
+
+#[cfg(unix)]
+fn updating(controller: &Controller) -> bool {
+    controller.adapter_update_view().phase == UpdatePhase::Downloading
+}
+
+#[cfg(unix)]
+#[test]
+fn an_approved_update_moves_every_connector_and_keeps_its_environment() {
+    let scratch = scratch();
+    let (mut controller, team, archive) = two_claude_connectors(scratch.path());
+    publish_claude_update(&mut controller, "9.0.0", &archive);
+
+    let view = controller.adapter_update_view();
+    assert!(view.open);
+    assert_eq!(view.rows.len(), 1);
+    assert!(view.rows[0].major);
+    let record = controller.managed_settings().get("claude-code").unwrap();
+    assert_eq!(record.version, catalog::CLAUDE_VERSION, "nothing without approval");
+
+    controller.download_adapter_updates();
+    pump_controller(&mut controller, TIMEOUT, |controller| !updating(controller));
+
+    assert!(!controller.adapter_update_view().open);
+    let record = controller.managed_settings().get("claude-code").unwrap().clone();
+    assert_eq!(record.version, "9.0.0");
+    for agent in [AgentId::ClaudeCode, team] {
+        assert_eq!(controller.agent_setting(agent).unwrap().command, record.command);
+    }
+    assert_eq!(
+        controller.agent_setting(team).unwrap().env,
+        "CLAUDE_CONFIG_DIR=/team"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_check_keeps_the_previous_package_and_later_stays_quiet() {
+    let scratch = scratch();
+    let (mut controller, team, _) = two_claude_connectors(scratch.path());
+    let previous = controller.agent_setting(team).unwrap().command;
+
+    let broken = scratch.path().join("broken.tar.gz");
+    let encoder = flate2::write::GzEncoder::new(
+        std::fs::File::create(&broken).unwrap(),
+        flate2::Compression::default(),
+    );
+    let mut builder = tar::Builder::new(encoder);
+    for name in ["claude-agent-acp", "claude"] {
+        let body = b"#!/bin/sh\nexit 1\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder.append_data(&mut header, name, body.as_slice()).unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap();
+    publish_claude_update(&mut controller, "9.0.0", &broken);
+
+    controller.download_adapter_updates();
+    pump_controller(&mut controller, TIMEOUT, |controller| !updating(controller));
+    let view = controller.adapter_update_view();
+    assert_eq!(view.phase, UpdatePhase::Failed);
+    assert_eq!(
+        view.rows[0].state,
+        UpdateState::Failed("connection check failed".into())
+    );
+    assert_eq!(controller.agent_setting(team).unwrap().command, previous);
+    let record = controller.managed_settings().get("claude-code").unwrap();
+    assert_eq!(record.version, catalog::CLAUDE_VERSION);
+
+    controller.dismiss_adapter_updates();
+    let view = controller.adapter_update_view();
+    assert!(!view.open);
+    assert_eq!(view.rows.len(), 1, "the card keeps its Update button");
+
+    publish_claude_update(&mut controller, "9.0.1", &broken);
+    assert!(controller.adapter_update_view().open, "a newer release asks again");
 }

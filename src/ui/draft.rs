@@ -69,7 +69,12 @@ pub(super) fn paste(
     ui: &AppWindow,
     paste_dir: Option<&Path>,
 ) -> Result<Vec<NewAttachment>, &'static str> {
-    if let Ok(mut clipboard) = arboard::Clipboard::new() {
+    use slint::winit_030::WinitWindowAccessor;
+
+    // Without a real window, as in tests, the system clipboard is not ours.
+    if ui.window().has_winit_window()
+        && let Ok(mut clipboard) = arboard::Clipboard::new()
+    {
         if let Ok(paths) = clipboard.get().file_list()
             && !paths.is_empty()
         {

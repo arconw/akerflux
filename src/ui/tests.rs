@@ -1198,6 +1198,7 @@ fn truncated_diffs_are_visible_with_files_and_without_them() {
         truncated: false,
     };
     let snapshot = DiffSnapshot {
+        summary_only: false,
         branch: "main".into(),
         files: vec![file],
         error: None,
@@ -1207,11 +1208,13 @@ fn truncated_diffs_are_visible_with_files_and_without_them() {
     };
     assert_eq!(diff_status(Some(&snapshot)), "Changes truncated");
     let snapshot = DiffSnapshot {
+        summary_only: false,
         truncated: false,
         ..snapshot
     };
     assert_eq!(diff_status(Some(&snapshot)), "");
     let snapshot = DiffSnapshot {
+        summary_only: false,
         files: Vec::new(),
         truncated: true,
         ..snapshot

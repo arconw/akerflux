@@ -194,6 +194,7 @@ impl Host {
     fn start(dir: tempfile::TempDir) -> Self {
         let profile = dir.path().join("profile");
         std::fs::create_dir_all(&profile).expect("create profile");
+        crate::support::require_approvals(&profile);
         let log = dir.path().join("host.log");
         let mut host = Self {
             profile,
@@ -1895,6 +1896,11 @@ fn standing_session_options_policy_recovers_after_revoked_exact_grant() {
         "permissions.requests",
         "permissions.status",
     ]);
+    crate::support::only_in_folders(&host.profile, host._dir.path(), &[
+        "permissions.request",
+        "permissions.requests",
+        "permissions.status",
+    ]);
     let marker = dir_path.join("standing-config.marker");
     install_config_fixture(&host, "codex", &dir_path, "standing-config", &marker);
     let (agent, _caller_chat) = Agent::start(&host, "opencode", "caller", &layout.repo);
@@ -1931,6 +1937,12 @@ fn standing_session_options_policy_recovers_after_revoked_exact_grant() {
     let thread_before = host.thread(target);
 
     host.set_policy(&[
+        "session.options",
+        "permissions.request",
+        "permissions.requests",
+        "permissions.status",
+    ]);
+    crate::support::only_in_folders(&host.profile, host._dir.path(), &[
         "session.options",
         "permissions.request",
         "permissions.requests",

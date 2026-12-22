@@ -68,3 +68,10 @@ qttypes = { version = "0.2.12", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[profile.dev]
+# File and line numbers in backtraces, without the memory cost of full debuginfo.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

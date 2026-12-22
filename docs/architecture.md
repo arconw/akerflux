@@ -62,6 +62,15 @@ Queue entries are either user messages or host notices (`host`, e.g. subagent up
 - A child thread's queue holds parent prompts, so a stop always pauses it until the parent sends again.
 - A repeat Stop while cancelling is a no-op that preserves the queue, pending intent, and dispatch state. It never sends a duplicate cancel.
 
+A connected adapter with its agent CLI and MCP servers holds hundreds of
+megabytes, so it is stopped after ten minutes without use. The next prompt
+reopens the same ACP session. Each segment stores the settings it last used,
+and every reopened session, also after a restart, gets them back. The adapter is
+kept while a turn, queued prompt or permission request is pending, when it
+cannot reopen sessions, and while its process tree has a shell or a process
+started after the session setup. On Windows the tree is not read and adapters
+are kept.
+
 ## Subagents
 
 A child thread carries `Subagent { parent, model, effort, stopped_by }`. `stopped_by: agent | user` records who cancelled its last turn, separately from lifecycle status. Legacy `parent` attribution is read as `agent`; legacy `stopped` lock values are ignored. The child keeps its session, transcript, and queue, and the attribution clears when the next turn starts. A parent chat can stop an in-scope subchat; `subagents.stop --all` targets its direct running children. Agent stops record `agent`; a user stop records `user` and notifies the owner to await instructions.

@@ -1,0 +1,31 @@
+//! All integration tests, linked into one binary.
+
+mod acp_live;
+mod acp_permission_spec;
+mod acp_transport;
+mod api_cli;
+mod app_controller;
+mod app_live;
+mod approval_bindings_spec;
+mod chat_authority_spec;
+mod content_authority_spec;
+mod discovery_reads_spec;
+mod domain_store;
+mod entry_points_spec;
+mod git_diff;
+mod git_panel;
+mod global_skills;
+mod grant_lifetime_spec;
+mod host_diagnostics_spec;
+mod import_batch_spec;
+mod managed_connections;
+mod mcp_connections;
+mod peer_send_spec;
+mod permissions_spec;
+mod stop_all_spec;
+mod stop_lock_spec;
+mod subagent_stop;
+mod support;
+mod terminal_skill;
+mod ui_actions;
+mod voice;

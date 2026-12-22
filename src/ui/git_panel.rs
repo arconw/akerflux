@@ -546,10 +546,13 @@ impl GitPanel {
         let location = line.map_or_else(|| link.path.clone(), |line| format!("{}:{line}", link.path));
         model.set_diff_link_location(location.into());
         let thread = self.context.as_ref().map(|context| context.thread);
+        // The lines are read now if the Diff tab has not loaded them.
         let diff_target = thread
-            .and_then(|thread| controller.diff_snapshot(thread))
-            .and_then(|snapshot| snapshot.files.iter().find(|file| file.path == link.path))
-            .and_then(|file| linked_row(file, line));
+            .and_then(|thread| controller.full_diff(thread))
+            .and_then(|snapshot| {
+                let file = snapshot.files.iter().find(|file| file.path == link.path)?;
+                linked_row(file, line)
+            });
         if let Some(row) = diff_target {
             expand_diff_file(&ui.get_diff_files(), &link.path);
             model.set_diff_source(false);

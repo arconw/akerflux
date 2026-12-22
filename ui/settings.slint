@@ -1,3 +1,4 @@
+import { AdapterUpdatesModel } from "adapter_updates.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Theme, Settings, AgentConfig, CommandCandidate, Logic, SkillRow, ApprovalRequestRow, ApprovalGrantRow, ApprovalAuditRow, VoiceProviderRow, VoiceModelRow } from "theme.slint";
 import { Icon, IconButton, Button, Badge, Dropdown, Segmented, Stepper, Switch, Field, TextArea, Divider, Check, PathPicker, NativePicker } from "widgets.slint";
@@ -402,6 +403,12 @@ component AgentCard inherits Rectangle {
                 enabled: !root.installing;
                 clicked => { root.test(); }
             }
+            if root.agent.update-version != "" && !root.installing: Button {
+                y: (parent.height - self.height) / 2;
+                primary: true;
+                text: "Update";
+                clicked => { AdapterUpdatesModel.update(root.agent.id); }
+            }
             if root.agent.can-install: Button {
                 y: (parent.height - self.height) / 2;
                 subtle: !root.installing;
@@ -434,6 +441,11 @@ component AgentCard inherits Rectangle {
                 label: "ACP";
                 path: root.agent.command-path;
                 missing: root.agent.command == "" ? "no command set" : root.agent.command + " not found in PATH or common locations";
+            }
+            if root.agent.update-version != "": Text {
+                text: root.agent.update-version + " is available.";
+                font-size: Theme.font-size-sm;
+                color: Theme.text;
             }
             if root.agent.detail != "": Text {
                 text: root.agent.detail;
@@ -539,12 +551,21 @@ component AgentsPage inherits VerticalLayout {
     property <[string]> template-names: ["Claude Code", "Codex", "OpenCode", "Custom ACP"];
     property <[string]> template-keys: ["claude-code", "codex", "opencode", "custom"];
 
+    init => { AdapterUpdatesModel.agents-opened(); }
+
     spacing: 10px;
 
     HorizontalLayout {
         padding-top: 14px;
         spacing: 10px;
-        Rectangle { horizontal-stretch: 1; }
+        Text {
+            text: AdapterUpdatesModel.check-status;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            overflow: elide;
+            font-size: Theme.font-size-sm;
+            color: Theme.faint;
+        }
         add-connector := Button {
             text: root.adding ? "Cancel" : "Add connector";
             clicked => { root.adding = !root.adding; }

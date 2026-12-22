@@ -32,6 +32,10 @@ impl Controller {
         let Some(segment) = thread.active_segment else {
             return false;
         };
+        // A change to a released chat reopens its session first.
+        if self.released.contains(&segment) && self.reconnect(id).is_err() {
+            return false;
+        }
         let Some(option) = self
             .configs
             .get(&id)
@@ -142,8 +146,36 @@ impl Controller {
             self.restore_authoritative(id, &option.id);
             return false;
         }
+        self.remember_settings(id);
         self.touch();
         true
+    }
+
+    /// Stores the settings in use with the chat, so that a session reopened
+    /// later, also after a restart, gets the same model and choices.
+    pub(super) fn remember_settings(&mut self, id: ThreadId) {
+        let Some(state) = self.configs.get(&id) else {
+            return;
+        };
+        let settings = state
+            .options
+            .iter()
+            .map(|option| (option.id.clone(), config_control_key(&option.control).1))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if settings.is_empty() {
+            return;
+        }
+        let Some(thread) = self.chat.thread_mut(id) else {
+            return;
+        };
+        let Some(segment) = thread.active_segment.and_then(|segment| thread.segment_mut(segment))
+        else {
+            return;
+        };
+        if segment.settings != settings {
+            segment.settings = settings;
+            self.touch();
+        }
     }
 
     /// Replaces one agent's launch fields. The production launch provider reads
@@ -366,6 +398,7 @@ impl Controller {
             return false;
         }
         self.restore_authoritative(thread_id, &pending.option_id);
+        self.remember_settings(thread_id);
         let label = self
             .configs
             .get(&thread_id)

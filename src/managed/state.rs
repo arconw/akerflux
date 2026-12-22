@@ -5,7 +5,7 @@
 //! which version is installed and reuse it without downloading again.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,6 +27,9 @@ pub struct ManagedInstall {
 #[serde(default)]
 pub struct ManagedSettings {
     pub installs: Vec<ManagedInstall>,
+    /// Release versions postponed with "Later", per agent.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub dismissed: BTreeMap<String, String>,
 }
 
 impl ManagedSettings {

@@ -54,6 +54,9 @@ impl Controller {
         if !generation_matches {
             return false;
         }
+        if let Some(worker) = self.workers.get_mut(&event.segment) {
+            worker.last_active = Instant::now();
+        }
         match event.kind {
             WorkerEventKind::Ready {
                 session,
@@ -63,6 +66,8 @@ impl Controller {
                 replay,
                 supports_images,
                 supports_steering,
+                pid,
+                reopenable,
             } => {
                 let Some(thread_id) = self.thread_for_segment(event.segment) else {
                     self.stop_worker(event.segment);
@@ -80,6 +85,8 @@ impl Controller {
                     worker.setting_up = false;
                     worker.supports_images = supports_images;
                     worker.supports_steering = supports_steering;
+                    worker.pid = pid;
+                    worker.reopenable = reopenable;
                 }
                 let loaded_agent = self
                     .chat
@@ -479,6 +486,10 @@ impl Controller {
                 true
             }
             WorkerEventKind::PromptFinished { ticket, result } => {
+                // The agent may have changed a setting during the turn.
+                if let Some(thread_id) = self.thread_for_segment(event.segment) {
+                    self.remember_settings(thread_id);
+                }
                 self.finish_prompt(event.segment, ticket, result)
             }
             WorkerEventKind::Notice { message } => {

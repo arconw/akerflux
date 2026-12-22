@@ -117,6 +117,7 @@ impl Host {
     fn start(dir: tempfile::TempDir) -> Self {
         let profile = dir.path().join("profile");
         std::fs::create_dir_all(&profile).expect("create profile");
+        crate::support::require_approvals(&profile);
         let log = dir.path().join("host.log");
         let mut host = Self {
             profile,
@@ -851,6 +852,14 @@ fn b1_policy_allowlist_exact_grant_and_revocation() {
             "permissions.status",
         ],
     );
+    crate::support::only_in_folders(&host.profile, host._dir.path(), &[
+            "threads.list",
+            "threads.resolve",
+            "queue.list",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ]);
     // Sender and recipient use distinct connector launchers so their injected
     // identities and request directories cannot cross-talk.
     let _recipient_agent = Agent::install(&host, "codex", "recipient", "cancel");
@@ -929,6 +938,15 @@ fn b1_policy_allowlist_exact_grant_and_revocation() {
             "permissions.status",
         ],
     );
+    crate::support::only_in_folders(&host.profile, host._dir.path(), &[
+            "threads.send",
+            "threads.list",
+            "threads.resolve",
+            "queue.list",
+            "permissions.request",
+            "permissions.requests",
+            "permissions.status",
+        ]);
     let revoked = send(&agent, target, "after revoke with automatic access");
     let denied_retry = send(&agent, other, "after deny with automatic access");
     assert_eq!(
@@ -1048,6 +1066,7 @@ fn b1_approval_retry_succeeds_and_grants_no_read_authority() {
     let layout = tree(dir.path());
     let host = Host::start(dir);
     base_allow(&host);
+    crate::support::only_in_folders(&host.profile, host._dir.path(), &["threads.send", "threads.resolve", "threads.list"]);
     let (agent, _chat) = Agent::start(&host, "opencode", "reader", &layout.repo);
     let target = host.create_thread("opencode", &layout.other);
     let pending = assert_pending(&send(&agent, target, "hello peer"), "pends");
@@ -1761,8 +1780,20 @@ impl DeleteConsistencyFault {
 }
 
 fn owner_profile_call(profile: &Path, args: &[&str]) -> (Option<i32>, Value) {
-    let output = cli_raw(profile, true, args);
-    (output.status.code(), parse_json(&output.stdout))
+    let thread = |id: &str| id.parse::<u64>().expect("thread id");
+    let (method, params) = match args {
+        ["threads", action @ ("delete" | "read"), id] => {
+            (format!("threads.{action}"), json!({ "thread": thread(id) }))
+        }
+        ["threads", "send", id, text] => (
+            "threads.send".to_owned(),
+            json!({ "thread": thread(id), "text": text }),
+        ),
+        ["grant", "list", "--approvals"] => ("grant.list".to_owned(), json!({ "approvals": true })),
+        ["permissions", "audit"] => ("permissions.audit".to_owned(), json!({})),
+        _ => panic!("unsupported owner call {args:?}"),
+    };
+    crate::support::owner_call(profile, &method, params)
 }
 
 fn seed_thread_grant(
@@ -1803,7 +1834,9 @@ fn seed_thread_grant(
 }
 
 fn cli_audit_events(profile: &Path) -> Vec<Value> {
-    owner_json(profile, &["permissions", "audit"])["events"]
+    let (code, json) = owner_profile_call(profile, &["permissions", "audit"]);
+    assert_eq!(code, Some(0), "owner audit: {json}");
+    json["events"]
         .as_array()
         .cloned()
         .unwrap_or_default()
@@ -1843,7 +1876,9 @@ fn assert_grants_active_and_usable(
         target_deleted.is_empty(),
         "failed deletion ({context}) records no target-deleted audit event: {target_deleted:?}"
     );
-    let listed = owner_json(profile, &["grant", "list", "--approvals"])["grants"]
+    let (code, reply) = owner_profile_call(profile, &["grant", "list", "--approvals"]);
+    assert_eq!(code, Some(0), "owner grant list: {reply}");
+    let listed = reply["grants"]
         .as_array()
         .cloned()
         .unwrap_or_default();
@@ -1905,17 +1940,15 @@ fn assert_queued_peer_state_intact(
     context: &str,
 ) {
     for target in live_targets {
-        let read = owner_json(profile, &["threads", "read", &target.get().to_string()]);
+        let (code, read) = owner_profile_call(profile, &["threads", "read", &target.get().to_string()]);
+        assert_eq!(code, Some(0), "owner read: {read}");
         assert_eq!(
             read["thread"]["id"].as_u64(),
             Some(target.get()),
             "target {target:?} remains live after {context}: {read}"
         );
     }
-    let recipient = owner_json(
-        profile,
-        &["threads", "read", &case.recipient.get().to_string()],
-    );
+    let recipient = owner_profile_call(profile, &["threads", "read", &case.recipient.get().to_string()]).1;
     let queue = recipient["thread"]["queue"]
         .as_array()
         .cloned()
@@ -1938,10 +1971,7 @@ fn assert_queued_peer_state_intact(
         queued_peer["origin"]["kind"], "agent",
         "queued peer origin remains after {context}: {queued_peer}"
     );
-    let sender = owner_json(
-        profile,
-        &["threads", "read", &case.sender.get().to_string()],
-    );
+    let sender = owner_profile_call(profile, &["threads", "read", &case.sender.get().to_string()]).1;
     let rows = peer_receipt_rows(&sender, &case.peer_id);
     assert_eq!(
         rows.len(),
@@ -2032,10 +2062,7 @@ fn assert_delete_committed(
         );
     }
     assert_persisted_sender_drop(&raw, case, "dropped", "deleted");
-    let sender = owner_json(
-        profile,
-        &["threads", "read", &case.sender.get().to_string()],
-    );
+    let sender = owner_profile_call(profile, &["threads", "read", &case.sender.get().to_string()]).1;
     let rows = peer_receipt_rows(&sender, &case.peer_id);
     assert_eq!(
         rows.len(),
@@ -2064,7 +2091,9 @@ fn assert_grants_invalidated_after_delete(
     let reloaded = ApprovalStore::load(approvals_path)
         .unwrap_or_else(|error| panic!("reload approvals after {context}: {error}"));
     let events = cli_audit_events(profile);
-    let listed = owner_json(profile, &["grant", "list", "--approvals"])["grants"]
+    let (code, reply) = owner_profile_call(profile, &["grant", "list", "--approvals"]);
+    assert_eq!(code, Some(0), "owner grant list: {reply}");
+    let listed = reply["grants"]
         .as_array()
         .cloned()
         .unwrap_or_default();
@@ -7004,7 +7033,7 @@ fn b2e_unsettled_deletion_exact_grants_fail_closed_across_authority_paths() {
         let sender = paths.sender.get().to_string();
 
         let raw_approvals_before = read_json_file(&paths.approvals_path);
-        let sender_before = owner_json(profile, &["threads", "read", &sender]);
+        let sender_before = owner_profile_call(profile, &["threads", "read", &sender]).1;
         let sender_messages_before = sender_before["thread"]["messages"]
             .as_array()
             .map_or(0, Vec::len);
@@ -7036,18 +7065,16 @@ fn b2e_unsettled_deletion_exact_grants_fail_closed_across_authority_paths() {
 
             // Generic exact-approval evaluator with a terminal credential whose
             // profile allowlist omits these operations.
-            let generic_select = grant_call(
-                profile,
-                &paths.terminal_token,
-                &["threads", "select", &removed],
-            );
-            check("unsettled generic threads.select", &generic_select);
-            let generic_queue =
-                grant_call(profile, &paths.terminal_token, &["queue", "list", &removed]);
+            let target = json!({ "thread": removed.parse::<u64>().expect("thread id") });
+            let generic = |method| {
+                crate::support::token_call(profile, &paths.terminal_token, method, target.clone())
+            };
+            check("unsettled generic threads.select", &generic("threads.select"));
+            let generic_queue = generic("queue.list");
             check("unsettled generic queue.list", &generic_queue);
         }
 
-        let sender_after = owner_json(profile, &["threads", "read", &sender]);
+        let sender_after = owner_profile_call(profile, &["threads", "read", &sender]).1;
         assert_eq!(
             sender_after["thread"]["messages"]
                 .as_array()

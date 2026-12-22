@@ -42,12 +42,15 @@ fn refresh(
     let owned = control.scoped_settings(scope);
     match target.get_tab() {
         0 => {
-            let access = control.access_settings(scope)?;
-            target.set_inherits(
-                !matches!(scope, SettingsScope::Global)
-                    && access.allow_all.is_none()
-                    && access.rules.is_empty(),
-            );
+            let mut access = control.access_settings(scope)?;
+            let inherits = !matches!(scope, SettingsScope::Global)
+                && access.allow_all.is_none()
+                && access.rules.is_empty();
+            target.set_inherits(inherits);
+            // Show the values from above without saving them here.
+            if inherits {
+                access = control.inherited_access(scope)?;
+            }
             target.set_allow_all(access.allow_all == Some(true));
             let expanded = target
                 .get_groups()
@@ -296,10 +299,16 @@ pub(super) fn bind(ui: &AppWindow, control: &Shared<Controller>) {
         let apply = handler();
         move |inherit| {
             apply(&|_, control, scope| {
+                // Customizing starts from the inherited values, so choosing it
+                // changes no permission by itself.
+                let above = control.inherited_access(scope)?;
                 control.update_settings(scope, |settings| {
-                    settings.access.allow_all = (!inherit).then_some(false);
                     if inherit {
+                        settings.access.allow_all = None;
                         settings.access.rules.clear();
+                    } else {
+                        settings.access.allow_all = Some(above.allow_all == Some(true));
+                        settings.access.rules = above.rules.clone();
                     }
                     Ok(())
                 })
