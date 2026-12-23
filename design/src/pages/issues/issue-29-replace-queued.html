@@ -1,0 +1,27 @@
+<!-- @title: Replace outdated queued messages -->
+<style>
+  .cli { max-width: 760px; margin: 8px 0 16px; white-space: pre-wrap; }
+  .cli__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .cli__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+  .cli__table { max-width: 760px; }
+</style>
+
+<p class="cli__note">An agent can send a newer instruction that cancels its own older messages still waiting in the recipient's queue. Replacing is always an explicit choice: a normal send keeps every queued message and runs them in order.</p>
+
+<h2 class="cli__state">To a subagent</h2>
+<div class="code-block cli">$ akerflux --json subagents send 12 "Review only src/store" --replace
+{"status":"queued","queue_entry":347,"replaced":[345,346],"thread":{…}}</div>
+
+<h2 class="cli__state">To another chat</h2>
+<div class="code-block cli">$ akerflux --json threads send 14 "Use the new branch" --replace
+{"status":"queued","queue_entry":351,"peer_message_id":"peer_…","replaced":[350],"thread":{"id":14}}</div>
+<p class="cli__note">The receipt of a replaced message in the sender's chat settles as <code>dropped</code> with the reason <code>replaced</code>. The send needs the same permission and counts toward the same limits as any other.</p>
+
+<h2 class="cli__state">Queue in the recipient chat</h2>
+<div class="row-list cli__table">
+  <div class="row-list__row"><span class="row-list__main">Review the whole repository</span><span class="row-list__meta">Removed, same sender</span></div>
+  <div class="row-list__row"><span class="row-list__main">Also check the tests</span><span class="row-list__meta">Removed, same sender</span></div>
+  <div class="row-list__row"><span class="row-list__main">Update the changelog</span><span class="row-list__meta">Stays, written by the user</span></div>
+  <div class="row-list__row"><span class="row-list__main">Review only src/store</span><span class="row-list__meta">New, last in the queue</span></div>
+</div>
+<p class="cli__note">Messages of the user, Akerflux and other agents always stay. So does a message that is already being delivered, by steering or by Send now. The running turn is not interrupted. If the new message cannot be accepted, the old ones stay.</p>

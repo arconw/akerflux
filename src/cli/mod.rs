@@ -493,13 +493,14 @@ fn command_threads(globals: &Globals, args: &[String]) -> Result<i32, CliError> 
         }
         "send" => {
             let thread = take_positional(&mut rest, "thread")?;
+            let replace = take_last_switch(&mut rest, "--replace");
             let text = take_text(&rest, "text")?;
             let id = parse_u64(&thread, "thread")?;
-            let value = call(
-                globals,
-                "threads.send",
-                json!({ "thread": id, "text": text }),
-            )?;
+            let mut params = json!({ "thread": id, "text": text });
+            if replace {
+                params["replace"] = json!(true);
+            }
+            let value = call(globals, "threads.send", params)?;
             print_value(globals, "threads.send", &value);
         }
         "stop" => {
@@ -694,9 +695,14 @@ fn command_subagents(globals: &Globals, args: &[String]) -> Result<i32, CliError
         }
         "send" => {
             let thread = parse_u64(&take_positional(&mut rest, "thread")?, "thread")?;
+            let replace = take_last_switch(&mut rest, "--replace");
             let text = take_positional(&mut rest, "prompt")?;
             ensure_positional(&rest, 0, "subagents send takes a thread and one prompt")?;
-            json!({"thread": thread, "text": text})
+            let mut params = json!({"thread": thread, "text": text});
+            if replace {
+                params["replace"] = json!(true);
+            }
+            params
         }
         "edit" => {
             let thread = parse_u64(&take_positional(&mut rest, "thread")?, "thread")?;
@@ -2402,6 +2408,16 @@ fn take_switch(args: &mut Vec<String>, flag: &str) -> bool {
     true
 }
 
+/// Takes a switch that follows free text, so the same word inside the text
+/// stays part of it.
+fn take_last_switch(args: &mut Vec<String>, flag: &str) -> bool {
+    if args.len() < 2 || args.last().is_none_or(|value| value != flag) {
+        return false;
+    }
+    args.pop();
+    true
+}
+
 fn take_positional(args: &mut Vec<String>, name: &str) -> Result<String, CliError> {
     if args.is_empty() {
         return Err(CliError::Usage(format!("missing {name}")));
@@ -2466,6 +2482,8 @@ Commands:
   threads list|resolve|create|select|read
                                     Thread metadata, transcript and control operations
   threads edit|rename|switch|fork|delete|send|stop|compact
+  threads send THREAD_ID TEXT [--replace]
+                                    Send a prompt; --replace drops your messages still queued there
   threads subscribe|unsubscribe THREAD_ID
                                     Receive or stop peer completion updates
   queue list|edit|remove|send-now   Queue operations
@@ -2478,6 +2496,8 @@ Commands:
                                     Manage this chat's Akerflux subagents
   subagents read THREAD_ID [--list [--type TYPE] | --message NUMBER]
                                     Read a child, its message index or one message
+  subagents send THREAD_ID TEXT [--replace]
+                                    Send a prompt; --replace drops your messages still queued there
   subagents edit THREAD_ID ENTRY TEXT
                                     Correct your message that still waits in a child's queue
   subagents stop THREAD_ID|--all  Stop one child, or all covered running subchats

@@ -1401,6 +1401,30 @@ impl Thread {
         Some(queued)
     }
 
+    /// Removes the messages of `sender` that still wait in the queue, for a
+    /// newer message that replaces them. A message already on its way into the
+    /// session, by steering or Send now, stays.
+    pub(crate) fn drop_queued_from(
+        &mut self,
+        sender: ThreadId,
+    ) -> Vec<(QueueEntryId, Option<PeerMessage>)> {
+        let waiting = self
+            .queue
+            .iter()
+            .filter(|queued| {
+                queued.steer.is_none()
+                    && self.pending_send_now != Some(queued.id)
+                    && self.queued_from(queued.id, sender)
+            })
+            .map(|queued| queued.id)
+            .collect::<Vec<_>>();
+        self.queue.retain(|queued| !waiting.contains(&queued.id));
+        waiting
+            .into_iter()
+            .map(|id| (id, self.queued_peer.remove(&id).and_then(|row| row.peer)))
+            .collect()
+    }
+
     /// Removes only undelivered peer work. Stop and delete use this before
     /// applying their existing handling to user and host entries.
     pub(crate) fn drop_peer_queue(&mut self) -> Vec<(QueueEntry, PeerMessage)> {

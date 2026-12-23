@@ -337,14 +337,15 @@ pub fn operations() -> Vec<OperationSpec> {
         spec(
             "threads.send",
             "threads",
-            "Send a prompt to a thread or append it to the thread queue. A chat caller gets a peer receipt with status, queue_entry, peer_message_id and thread.id; the receipt grants no transcript access.",
+            "Send a prompt to a thread or append it to the thread queue. A chat caller gets a peer receipt with status, queue_entry, peer_message_id and thread.id; the receipt grants no transcript access. With replace, the chat caller's own messages still queued there are dropped and listed in replaced.",
             params(
-                json!({ "thread": int(), "text": string() }),
+                json!({ "thread": int(), "text": string(), "replace": boolean() }),
                 &["thread", "text"],
             ),
             result(
                 json!({
                     "status": string(),
+                    "replaced": json!({ "type": "array" }),
                     "queue_entry": json!({ "type": ["integer", "null"] }),
                     "peer_message_id": json!({ "type": ["string", "null"] }),
                     "thread": object()
@@ -544,14 +545,15 @@ pub fn operations() -> Vec<OperationSpec> {
         spec(
             "subagents.send",
             "subagents",
-            "Send a prompt to a child chat or add it to the queue.",
+            "Send a prompt to a child chat or add it to the queue. With replace, your own messages still queued there are dropped and listed in replaced.",
             params(
-                json!({"thread": int(), "text": string()}),
+                json!({"thread": int(), "text": string(), "replace": boolean()}),
                 &["thread", "text"],
             ),
             result(
                 json!({
                     "status": string(),
+                    "replaced": json!({ "type": "array" }),
                     "queue_entry": int(),
                     "thread": object()
                 }),

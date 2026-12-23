@@ -68,11 +68,10 @@ impl Controller {
             .thread(id)
             .and_then(|thread| thread.subagent.as_ref().map(|child| child.parent))
             .ok_or(SendRejection::Rejected)?;
-        self.send_subagent_from(sender, id, text, None, Vec::new())
+        self.send_subagent_from(sender, id, text, None, Vec::new(), false)
             .map(|_| true)
     }
 
-    /// Returns the queue entry when the prompt waits behind other work.
     pub(crate) fn send_subagent_from(
         &mut self,
         sender: ThreadId,
@@ -80,14 +79,15 @@ impl Controller {
         text: String,
         peer_hops: Option<u8>,
         peer_chain: Vec<ThreadId>,
-    ) -> Result<Option<QueueEntryId>, SendRejection> {
+        replace: bool,
+    ) -> Result<ChildSendResult, SendRejection> {
         let origin = self.agent_origin(sender).ok_or(SendRejection::Rejected)?;
         let newest = |controller: &Self| {
             let queue = controller.chat.thread(id).map(|thread| &thread.queue);
             queue.and_then(|queue| queue.iter().map(|entry| entry.id).max())
         };
         let before = newest(self);
-        self.send_prompt_with_metadata(
+        let replaced = self.send_prompt_with_metadata(
             id,
             text,
             Vec::new(),
@@ -98,8 +98,12 @@ impl Controller {
             peer_hops,
             peer_chain,
             None,
+            replace.then_some(sender),
         )?;
-        Ok(newest(self).filter(|entry| Some(*entry) > before))
+        Ok(ChildSendResult {
+            queue_entry: newest(self).filter(|entry| Some(*entry) > before),
+            replaced,
+        })
     }
 
     pub(crate) fn send_peer_checked(
@@ -110,6 +114,7 @@ impl Controller {
         peer_message_id: String,
         peer_hops: u8,
         peer_chain: Vec<ThreadId>,
+        replace: bool,
     ) -> Result<PeerSendResult, SendRejection> {
         let origin = self.agent_origin(sender).ok_or(SendRejection::Rejected)?;
         let peer = PeerMessage {
@@ -128,7 +133,7 @@ impl Controller {
             turn: None,
             reason: None,
         };
-        self.send_prompt_with_metadata(
+        let replaced = self.send_prompt_with_metadata(
             recipient,
             text,
             Vec::new(),
@@ -139,6 +144,7 @@ impl Controller {
             Some(peer_hops),
             peer_chain,
             Some((sender, outgoing)),
+            replace.then_some(sender),
         )?;
         let queue_entry = self.chat.thread(recipient).and_then(|thread| {
             thread.queue.iter().find_map(|entry| {
@@ -159,6 +165,7 @@ impl Controller {
             status,
             queue_entry,
             peer_message_id,
+            replaced,
         })
     }
 
@@ -211,10 +218,13 @@ impl Controller {
             None,
             Vec::new(),
             None,
+            None,
         )
         .map(|_| true)
     }
 
+    /// Returns the queue entries dropped for `replaces`, the sender whose
+    /// waiting messages this prompt supersedes.
     #[allow(clippy::too_many_arguments)]
     fn send_prompt_with_metadata(
         &mut self,
@@ -228,7 +238,8 @@ impl Controller {
         peer_hops: Option<u8>,
         peer_chain: Vec<ThreadId>,
         outgoing_receipt: Option<(ThreadId, PeerMessage)>,
-    ) -> Result<SendOutcome, SendRejection> {
+        replaces: Option<ThreadId>,
+    ) -> Result<Vec<QueueEntryId>, SendRejection> {
         let from_parent = source == PromptSource::Parent;
         if (text.trim().is_empty() && screenshots.is_empty()) || self.pending_cli.contains_key(&id)
         {
@@ -284,7 +295,25 @@ impl Controller {
         if !admits_peer {
             self.finish_agent_turn(id);
         }
-        let checkpoint = (admits_peer || self.has_queued_peer(id)).then(|| self.chat.clone());
+        let checkpoint = (admits_peer || replaces.is_some() || self.has_queued_peer(id))
+            .then(|| self.chat.clone());
+        let mut replaced = Vec::new();
+        if let Some(sender) = replaces
+            && let Some(thread) = self.chat.thread_mut(id)
+        {
+            for (entry, peer) in thread.drop_queued_from(sender) {
+                replaced.push(entry);
+                if let Some(peer) = peer {
+                    self.settle_peer_receipt(
+                        &peer.id,
+                        id,
+                        PeerStatus::Dropped,
+                        None,
+                        Some("replaced"),
+                    );
+                }
+            }
+        }
         let Some(outcome) = self.chat.send_prompt_with_provenance(
             id,
             text.clone(),
@@ -296,6 +325,7 @@ impl Controller {
             peer_chain,
             resume_paused_idle_queue,
         ) else {
+            self.restore_checkpoint(checkpoint);
             return Err(SendRejection::Rejected);
         };
         if let Some((sender, receipt)) = outgoing_receipt
@@ -331,7 +361,7 @@ impl Controller {
             self.dispatch(effect.clone());
         }
         self.touch();
-        Ok(outcome)
+        Ok(replaced)
     }
 
     fn restore_checkpoint(&mut self, checkpoint: Option<ChatState>) {

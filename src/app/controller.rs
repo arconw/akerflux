@@ -138,6 +138,15 @@ pub(crate) struct PeerSendResult {
     pub status: &'static str,
     pub queue_entry: Option<QueueEntryId>,
     pub peer_message_id: String,
+    pub replaced: Vec<QueueEntryId>,
+}
+
+/// How a message from a parent chat was accepted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChildSendResult {
+    /// The queue entry when the prompt waits behind other work.
+    pub queue_entry: Option<QueueEntryId>,
+    pub replaced: Vec<QueueEntryId>,
 }
 
 impl std::fmt::Display for SendRejection {

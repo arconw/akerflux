@@ -153,7 +153,8 @@ retry the command explicitly. An accepted peer result contains `status`
 (`started` or `queued`), `queue_entry`, `peer_message_id`, and only
 `thread.id`. It grants no transcript access. Read the outgoing receipt through
 your own authorized `threads read`; the recipient transcript stays behind its
-separate read gate. Busy recipients receive the message in FIFO order. Stop
+separate read gate. Busy recipients receive the message in FIFO order. Add `--replace` after the
+text to drop your own messages still queued there; `replaced` lists them. Stop
 drops undelivered peer entries and preserves the existing user-message
 handoff; deletion drops remaining entries. Receipts settle as delivered or
 dropped, and host notices are transcript records that never start turns.

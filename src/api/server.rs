@@ -1713,6 +1713,7 @@ impl ApiServer {
         sender: ThreadId,
         recipient: ThreadId,
         text: &str,
+        replace: bool,
         controller: &mut Controller,
     ) -> Result<Value, ApiError> {
         if text.trim().is_empty() {
@@ -1766,15 +1767,20 @@ impl ApiServer {
                 peer_message_id,
                 next_hops,
                 chain,
+                replace,
             )
             .map_err(send_rejection_error)?;
         self.peer_send_admissions.record(pair, now);
-        Ok(json!({
+        let mut sent = json!({
             "status": result.status,
             "queue_entry": result.queue_entry.map(|id| id.get()),
             "peer_message_id": result.peer_message_id,
             "thread": { "id": recipient.get() }
-        }))
+        });
+        if replace {
+            sent["replaced"] = json!(result.replaced);
+        }
+        Ok(sent)
     }
 
     fn chat_target_authorized(
@@ -3160,6 +3166,7 @@ impl ApiServer {
             };
             let recipient = thread_id(&params)?;
             let text = params.required_str("text")?;
+            let replace = params.optional_bool("replace")?.unwrap_or(false);
             let target = expect_thread(controller, recipient)?;
             let is_direct_child = target
                 .subagent
@@ -3186,19 +3193,29 @@ impl ApiServer {
                     } else {
                         (None, Vec::new())
                     };
-                let entry = controller
-                    .send_subagent_from(*sender, recipient, text.to_owned(), peer_hops, chain)
+                let result = controller
+                    .send_subagent_from(
+                        *sender,
+                        recipient,
+                        text.to_owned(),
+                        peer_hops,
+                        chain,
+                        replace,
+                    )
                     .map_err(send_rejection_error)?;
                 let mut sent = json!({
-                    "status": if entry.is_some() { "queued" } else { "started" },
+                    "status": if result.queue_entry.is_some() { "queued" } else { "started" },
                     "thread": thread_summary(controller, expect_thread(controller, recipient)?)
                 });
-                if let Some(entry) = entry {
+                if let Some(entry) = result.queue_entry {
                     sent["queue_entry"] = json!(entry.get());
+                }
+                if replace {
+                    sent["replaced"] = json!(result.replaced);
                 }
                 return Ok(sent);
             }
-            return self.peer_send(*sender, recipient, text, controller);
+            return self.peer_send(*sender, recipient, text, replace, controller);
         }
         if spec.group == "subagents" {
             let Caller::Parent { thread, .. } = caller else {
@@ -3413,8 +3430,14 @@ impl ApiServer {
             "threads.send" => {
                 let id = thread_id(&params)?;
                 let text = params.required_str("text")?;
+                let replace = params.optional_bool("replace")?.unwrap_or(false);
                 if let Caller::Parent { thread: sender, .. } = caller {
-                    return self.peer_send(*sender, id, text, controller);
+                    return self.peer_send(*sender, id, text, replace, controller);
+                }
+                if replace {
+                    return Err(ApiError::invalid_params(
+                        "replace requires a caller bound to a chat",
+                    ));
                 }
                 let was_idle =
                     expect_thread(controller, id)?.status == crate::domain::ThreadStatus::Idle;

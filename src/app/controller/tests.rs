@@ -317,7 +317,78 @@ pub(super) fn admit_peer(
         peer_id.to_owned(),
         1,
         vec![sender, recipient],
+        false,
     )
+}
+
+fn queue_texts(controller: &Controller, thread: ThreadId) -> Vec<&str> {
+    let queue = &controller.thread(thread).expect("thread").queue;
+    queue.iter().map(|entry| entry.text.as_str()).collect()
+}
+
+#[test]
+fn replacing_drops_only_the_senders_waiting_messages() {
+    let (dir, store, state_dir) = peer_scratch();
+    let mut controller =
+        Controller::load(Some(store), Arc::new(|_| Err(LaunchError::MissingCommand)));
+    let sender = controller.create_thread(AgentId::Codex, dir.path());
+    let other = controller.create_thread(AgentId::Codex, dir.path());
+    let recipient = controller.create_thread(AgentId::OpenCode, dir.path());
+    controller.test_mark_running(recipient);
+    admit_peer(&mut controller, sender, recipient, "peer-old", "old").expect("old");
+    admit_peer(&mut controller, other, recipient, "peer-other", "other").expect("other");
+    assert!(controller.send_checked(recipient, "mine").expect("user send"));
+    let replace = |controller: &mut Controller, id: &str, text: &str| {
+        let chain = vec![sender, recipient];
+        controller.send_peer_checked(sender, recipient, text.into(), id.into(), 1, chain, true)
+    };
+
+    break_store(&state_dir);
+    assert!(replace(&mut controller, "peer-lost", "lost").is_err());
+    assert_eq!(queue_texts(&controller, recipient), ["old", "other", "mine"]);
+    assert_eq!(peer_receipts(&controller, sender, "peer-old"), [PeerStatus::Queued]);
+
+    heal_store(&state_dir);
+    let sent = replace(&mut controller, "peer-new", "new").expect("replacement");
+    assert_eq!(sent.status, "queued");
+    assert_eq!(sent.replaced.len(), 1);
+    assert_eq!(queue_texts(&controller, recipient), ["other", "mine", "new"]);
+    assert_eq!(peer_receipts(&controller, sender, "peer-old"), [PeerStatus::Dropped]);
+    assert_eq!(peer_receipts(&controller, sender, "peer-new"), [PeerStatus::Queued]);
+    controller.shutdown();
+}
+
+#[test]
+fn a_replacement_resumes_a_stopped_child_without_its_old_queue() {
+    let mut controller = Controller::load(None, Arc::new(|_| Err(LaunchError::MissingCommand)));
+    let parent = controller.create_thread(AgentId::OpenCode, std::env::temp_dir());
+    let connector = controller
+        .create_connector(crate::agents::ConnectorTemplate::Codex, "Fixture".into())
+        .expect("connector");
+    let child = controller
+        .create_subagent(parent, connector, "Child", None, None)
+        .expect("child");
+    let segment = bound_segment(&mut controller, child);
+    let commands = attach_worker(&mut controller, segment);
+    let mut send = |controller: &mut Controller, text: &str, replace| {
+        controller
+            .send_subagent_from(parent, child, text.into(), None, Vec::new(), replace)
+            .expect("send")
+    };
+    assert_eq!(send(&mut controller, "first", false).queue_entry, None);
+    let outdated = send(&mut controller, "outdated", false).queue_entry.expect("queued");
+    assert!(controller.stop_subagent(child, parent).expect("stop"));
+    let ticket = controller.thread(child).expect("child").active_ticket().expect("turn");
+    assert!(controller.finish_prompt(segment, ticket, Ok(StopReason::Cancelled)));
+
+    let sent = send(&mut controller, "newer", true);
+    assert_eq!(sent.replaced, [outdated]);
+    assert_eq!(sent.queue_entry, None, "the replacement starts at once");
+    let prompts = adapter_commands(&commands);
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[1].contains("newer"), "{prompts:?}");
+    assert!(queue_texts(&controller, child).is_empty());
+    controller.shutdown();
 }
 
 /// Opens a compaction turn exactly as `compact` does. Its effect is not
