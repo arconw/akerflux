@@ -1374,6 +1374,16 @@ impl Thread {
         true
     }
 
+    /// Whether a queued entry was sent by the agent of `sender`.
+    pub(crate) fn queued_from(&self, entry: QueueEntryId, sender: ThreadId) -> bool {
+        self.queued_peer.get(&entry).is_some_and(|metadata| {
+            matches!(
+                metadata.origin,
+                Some(MessageOrigin::Agent { thread, .. }) if thread == sender
+            )
+        })
+    }
+
     pub fn remove_queue(&mut self, entry: QueueEntryId) -> Option<QueueEntry> {
         if self
             .queued_peer

@@ -69,8 +69,10 @@ impl Controller {
             .and_then(|thread| thread.subagent.as_ref().map(|child| child.parent))
             .ok_or(SendRejection::Rejected)?;
         self.send_subagent_from(sender, id, text, None, Vec::new())
+            .map(|_| true)
     }
 
+    /// Returns the queue entry when the prompt waits behind other work.
     pub(crate) fn send_subagent_from(
         &mut self,
         sender: ThreadId,
@@ -78,8 +80,13 @@ impl Controller {
         text: String,
         peer_hops: Option<u8>,
         peer_chain: Vec<ThreadId>,
-    ) -> Result<bool, SendRejection> {
+    ) -> Result<Option<QueueEntryId>, SendRejection> {
         let origin = self.agent_origin(sender).ok_or(SendRejection::Rejected)?;
+        let newest = |controller: &Self| {
+            let queue = controller.chat.thread(id).map(|thread| &thread.queue);
+            queue.and_then(|queue| queue.iter().map(|entry| entry.id).max())
+        };
+        let before = newest(self);
         self.send_prompt_with_metadata(
             id,
             text,
@@ -91,8 +98,8 @@ impl Controller {
             peer_hops,
             peer_chain,
             None,
-        )
-        .map(|_| true)
+        )?;
+        Ok(newest(self).filter(|entry| Some(*entry) > before))
     }
 
     pub(crate) fn send_peer_checked(
@@ -731,6 +738,27 @@ impl Controller {
         }
         self.touch();
         true
+    }
+
+    /// Replaces the text of a queued message that `sender` sent to its child.
+    pub(crate) fn edit_child_message(
+        &mut self,
+        sender: ThreadId,
+        child: ThreadId,
+        entry: QueueEntryId,
+        text: &str,
+    ) -> Result<(), &'static str> {
+        let thread = self.chat.thread(child).ok_or("the child chat is unavailable")?;
+        if !thread.queue.iter().any(|queued| queued.id == entry) {
+            return Err("the message is not waiting in the queue; it was already delivered or removed");
+        }
+        if !thread.queued_from(entry, sender) {
+            return Err("only a message this chat sent can be edited");
+        }
+        if !self.edit_queue(child, entry, text) {
+            return Err("the message is being delivered into the running turn");
+        }
+        Ok(())
     }
 
     pub fn remove_queue(&mut self, id: ThreadId, entry: QueueEntryId) -> bool {

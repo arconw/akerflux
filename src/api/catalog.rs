@@ -549,8 +549,30 @@ pub fn operations() -> Vec<OperationSpec> {
                 json!({"thread": int(), "text": string()}),
                 &["thread", "text"],
             ),
-            result(json!({"thread": object()}), &["thread"]),
+            result(
+                json!({
+                    "status": string(),
+                    "queue_entry": int(),
+                    "thread": object()
+                }),
+                &["status", "thread"],
+            ),
             true,
+            false,
+        ),
+        spec(
+            "subagents.edit",
+            "subagents",
+            "Replace the text of a message you sent to your own child chat while it still waits in the queue. entry is the queue_entry returned by subagents.send.",
+            params(
+                json!({"thread": int(), "entry": int(), "text": string()}),
+                &["thread", "entry", "text"],
+            ),
+            result(
+                json!({"queue_entry": int(), "thread": object()}),
+                &["queue_entry", "thread"],
+            ),
+            false,
             false,
         ),
         spec(
@@ -1388,7 +1410,7 @@ pub fn chat_authority_capability(id: &str) -> Option<&'static str> {
         | "permissions.list" | "threads.subscribe" => id,
         "subagents.create" => id,
         "subagents.read" => "threads.read",
-        "subagents.send" => "threads.send",
+        "subagents.send" | "subagents.edit" => "threads.send",
         "subagents.stop" => "threads.stop",
         "subagents.delete" => "threads.delete",
         "events.subscribe" => "events.subscribe",
@@ -1593,6 +1615,7 @@ pub(crate) fn in_scope_auto_allowed(operation: &str) -> bool {
             | "subagents.connectors"
             | "subagents.read"
             | "subagents.send"
+            | "subagents.edit"
             | "subagents.stop"
             | "session.options"
             | "session.configure"
@@ -1745,6 +1768,7 @@ mod tests {
         for (alias, canonical) in [
             ("subagents.read", "threads.read"),
             ("subagents.send", "threads.send"),
+            ("subagents.edit", "threads.send"),
             ("subagents.stop", "threads.stop"),
             ("subagents.delete", "threads.delete"),
         ] {

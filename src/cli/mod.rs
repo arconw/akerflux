@@ -625,7 +625,7 @@ fn command_workspace(globals: &Globals, args: &[String]) -> Result<i32, CliError
 fn command_subagents(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     let Some(action) = args.first().map(String::as_str) else {
         return Err(CliError::Usage(
-            "subagents requires connectors, list, create, read, send, stop, watch, wait or delete"
+            "subagents requires connectors, list, create, read, send, edit, stop, watch, wait or delete"
                 .into(),
         ));
     };
@@ -697,6 +697,13 @@ fn command_subagents(globals: &Globals, args: &[String]) -> Result<i32, CliError
             let text = take_positional(&mut rest, "prompt")?;
             ensure_positional(&rest, 0, "subagents send takes a thread and one prompt")?;
             json!({"thread": thread, "text": text})
+        }
+        "edit" => {
+            let thread = parse_u64(&take_positional(&mut rest, "thread")?, "thread")?;
+            let entry = parse_u64(&take_positional(&mut rest, "queue entry")?, "queue entry")?;
+            let text = take_positional(&mut rest, "prompt")?;
+            ensure_positional(&rest, 0, "subagents edit takes a thread, a queue entry and one prompt")?;
+            json!({"thread": thread, "entry": entry, "text": text})
         }
         "watch" => {
             let thread = parse_u64(&take_positional(&mut rest, "thread")?, "thread")?;
@@ -2467,10 +2474,12 @@ Commands:
                                     Adapter session import and reconnect
   sessions import INDEX... --listing-id ID
                                     Import one or more rows from the listing that issued them
-  subagents connectors|list|create|read|send|stop|watch|wait|delete
+  subagents connectors|list|create|read|send|edit|stop|watch|wait|delete
                                     Manage this chat's Akerflux subagents
   subagents read THREAD_ID [--list [--type TYPE] | --message NUMBER]
                                     Read a child, its message index or one message
+  subagents edit THREAD_ID ENTRY TEXT
+                                    Correct your message that still waits in a child's queue
   subagents stop THREAD_ID|--all  Stop one child, or all covered running subchats
   subagents wait THREAD_ID... [--timeout SECONDS]
                                     Block until listed subagents stop running

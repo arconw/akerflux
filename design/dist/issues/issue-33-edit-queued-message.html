@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edit a message waiting in a subagent's queue · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>Edit a message waiting in a subagent's queue</h1></header>
+    <style>
+  .cli { max-width: 760px; margin: 8px 0 16px; white-space: pre-wrap; }
+  .cli__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .cli__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+  .cli__table { max-width: 760px; }
+</style>
+
+<p class="cli__note">A parent agent can correct a message it sent to its own subagent while that message still waits in the subagent's queue.</p>
+
+<h2 class="cli__state">Send returns the queue entry</h2>
+<div class="code-block cli">$ akerflux --json subagents send 12 "Use the staging database"
+{"status":"queued","queue_entry":345,"thread":{…}}</div>
+<p class="cli__note"><code>status</code> is <code>started</code>, without <code>queue_entry</code>, when the subagent was idle.</p>
+
+<h2 class="cli__state">Edit it</h2>
+<div class="code-block cli">$ akerflux --json subagents edit 12 345 "Use the local database"
+{"queue_entry":345,"thread":{…}}</div>
+<p class="cli__note">The message keeps its place in the queue. The subagent chat shows the new text in the same queue row. The parent needs only the permission it already has to send to this subagent.</p>
+
+<h2 class="cli__state">What cannot be edited</h2>
+<div class="row-list cli__table">
+  <div class="row-list__row"><span class="row-list__main">A message the subagent already received</span><span class="row-list__meta">Error: not waiting in the queue</span></div>
+  <div class="row-list__row"><span class="row-list__main">A message from the user, Akerflux or another agent</span><span class="row-list__meta">Error: not sent by this chat</span></div>
+  <div class="row-list__row"><span class="row-list__main">A message in the queue of a chat that is not your subagent</span><span class="row-list__meta">Error: not your subagent</span></div>
+</div>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

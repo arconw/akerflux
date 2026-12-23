@@ -3087,17 +3087,27 @@ impl ApiServer {
             } else if spec.id == "permissions.list" && params.get("thread").is_none() {
                 // Untargeted listings use the requesting chat's rules.
                 self.require_chat_target_authority(caller, *caller_thread, spec.id, controller)?;
-            } else if matches!(spec.id, "threads.send" | "subagents.send") {
+            } else if matches!(spec.id, "threads.send" | "subagents.send" | "subagents.edit") {
                 let target = thread_id(&params)?;
-                let direct_subagent = spec.id == "subagents.send"
+                let direct_subagent = spec.id != "threads.send"
                     && controller
                         .thread(target)
                         .and_then(|thread| thread.subagent.as_ref())
                         .is_some_and(|child| child.parent == *caller_thread);
                 if direct_subagent {
                     // Keeps the standing subagents.send profile allow while the
-                    // approval capability stays threads.send.
-                    self.require_chat_target_authority(caller, target, spec.id, controller)?;
+                    // approval capability stays threads.send. Correcting a sent
+                    // message needs no more than sending it.
+                    self.require_chat_target_authority(
+                        caller,
+                        target,
+                        "subagents.send",
+                        controller,
+                    )?;
+                } else if spec.id == "subagents.edit" {
+                    return Err(ApiError::invalid_state(
+                        "subagents.edit requires one of your own child chats",
+                    ));
                 } else {
                     self.require_peer_send_authority(caller, target, spec.id, controller)?;
                 }
@@ -3176,17 +3186,17 @@ impl ApiServer {
                     } else {
                         (None, Vec::new())
                     };
-                if !controller
+                let entry = controller
                     .send_subagent_from(*sender, recipient, text.to_owned(), peer_hops, chain)
-                    .map_err(send_rejection_error)?
-                {
-                    return Err(ApiError::invalid_state(
-                        "the child chat cannot accept a prompt",
-                    ));
-                }
-                return Ok(json!({
+                    .map_err(send_rejection_error)?;
+                let mut sent = json!({
+                    "status": if entry.is_some() { "queued" } else { "started" },
                     "thread": thread_summary(controller, expect_thread(controller, recipient)?)
-                }));
+                });
+                if let Some(entry) = entry {
+                    sent["queue_entry"] = json!(entry.get());
+                }
+                return Ok(sent);
             }
             return self.peer_send(*sender, recipient, text, controller);
         }
@@ -7889,6 +7899,28 @@ mod tests {
                 )
                 .is_ok()
         );
+        let sent = server
+            .dispatch(
+                &caller,
+                "subagents.send",
+                json!({"thread":child.get(), "text":"draft"}),
+                &mut controller,
+            )
+            .unwrap();
+        assert_eq!(sent["status"], "queued");
+        let edit = json!({"thread":child.get(), "entry":sent["queue_entry"], "text":"final"});
+        assert_eq!(
+            server
+                .dispatch(&outsider, "subagents.edit", edit.clone(), &mut controller)
+                .unwrap_err()
+                .machine,
+            "invalid_state",
+            "only the owning parent edits, without an approval path"
+        );
+        server
+            .dispatch(&caller, "subagents.edit", edit, &mut controller)
+            .unwrap();
+        assert_eq!(controller.thread(child).unwrap().queue.last().unwrap().text, "final");
         assert!(
             server
                 .dispatch(&owner, "threads.delete", id, &mut controller)

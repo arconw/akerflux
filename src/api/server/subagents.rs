@@ -170,30 +170,21 @@ pub(super) fn dispatch(
             }
             Ok(value)
         }
-        "subagents.send" => {
+        "subagents.edit" => {
             let id = thread_id(params)?;
             subagent_thread(controller, id)?;
-            let text = params.required_str("text")?.to_owned();
-            let (peer_hops, chain) =
-                if let Some((hops, mut chain)) = controller.peer_lineage(parent) {
-                    let next_hops = hops.saturating_add(1);
-                    if chain.last().copied() != Some(parent) {
-                        chain.push(parent);
-                    }
-                    chain.push(id);
-                    (Some(next_hops), chain)
-                } else {
-                    (None, Vec::new())
-                };
-            if !controller
-                .send_subagent_from(parent, id, text, peer_hops, chain)
-                .map_err(|error| ApiError::invalid_state(error.to_string()))?
-            {
-                return Err(ApiError::invalid_state(
-                    "the child chat cannot accept a prompt",
-                ));
+            let entry = params.required_u64("entry")?;
+            let text = params.required_str("text")?;
+            if text.trim().is_empty() {
+                return Err(ApiError::invalid_params("text must not be empty"));
             }
-            Ok(json!({"thread": thread_summary(controller, expect_thread(controller, id)?)}))
+            controller
+                .edit_child_message(parent, id, QueueEntryId::new(entry), text)
+                .map_err(ApiError::invalid_state)?;
+            Ok(json!({
+                "queue_entry": entry,
+                "thread": thread_summary(controller, expect_thread(controller, id)?)
+            }))
         }
         "subagents.stop" => {
             let all = params.optional_bool("all")?.unwrap_or(false);
@@ -375,6 +366,46 @@ mod tests {
             let error = call(&mut controller, parent, "subagents.read", params).expect_err("rejected");
             assert_eq!(error.machine, code);
         }
+        controller.shutdown();
+    }
+
+    #[test]
+    fn a_parent_edits_only_its_own_waiting_message() {
+        let directory = tempfile::tempdir().expect("directory");
+        let (mut controller, parent, child) = family(directory.path());
+        controller.test_mark_running(child);
+        let mut send = |text: &str| {
+            controller
+                .send_subagent_from(parent, child, text.into(), None, Vec::new())
+                .expect("send")
+                .expect("queued")
+                .get()
+        };
+        let (first, second) = (send("Use staging"), send("Then report"));
+        assert!(controller.send_child_from_user(child, "User note").expect("user send"));
+        let user = controller.thread(child).expect("child").queue[2].id.get();
+        let mut edit = |entry: u64, text: &str| {
+            call(
+                &mut controller,
+                parent,
+                "subagents.edit",
+                json!({"thread": child.get(), "entry": entry, "text": text}),
+            )
+        };
+
+        assert_eq!(edit(first, "Use local").expect("edit")["queue_entry"], first);
+        for (entry, text, reason) in [
+            (first, " ", "must not be empty"),
+            (user, "Mine now", "this chat sent"),
+            (user + 100, "Late", "already delivered"),
+        ] {
+            let error = edit(entry, text).expect_err("rejected");
+            assert!(error.message.contains(reason), "{}", error.message);
+        }
+        let queue = &controller.thread(child).expect("child").queue;
+        let texts = queue.iter().map(|entry| entry.text.as_str()).collect::<Vec<_>>();
+        assert_eq!(texts, ["Use local", "Then report", "User note"]);
+        assert_eq!(queue[1].id.get(), second);
         controller.shutdown();
     }
 
