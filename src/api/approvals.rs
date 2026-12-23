@@ -212,6 +212,12 @@ fn validate_binding(attempt: &ApprovalAttempt, inspect: bool) -> Result<(), Appr
                 ))
             }
         }
+        BindingShape::Team => match team_members(target) {
+            Some(_) => Ok(()),
+            None => Err(ApprovalError::Invalid(
+                "target must list at least two thread IDs in ascending order, such as 12,13".into(),
+            )),
+        },
         BindingShape::Agent => {
             if valid_resource_key(target) {
                 Ok(())
@@ -315,6 +321,21 @@ fn validate_thread_target(target: &str) -> Result<(), ApprovalError> {
         ));
     }
     Ok(())
+}
+
+/// The members a team target names.
+pub(crate) fn team_members(target: &str) -> Option<Vec<ThreadId>> {
+    if !valid_resource_key(target) {
+        return None;
+    }
+    let members = target
+        .split(',')
+        .map(|id| {
+            validate_thread_target(id).ok()?;
+            id.parse().ok().map(ThreadId::new)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (members.len() > 1 && members.windows(2).all(|pair| pair[0] < pair[1])).then_some(members)
 }
 
 fn valid_resource_key(target: &str) -> bool {

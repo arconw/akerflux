@@ -92,6 +92,54 @@ fn add_processes(result: &mut Value, processes: &[crate::app::StartedProcess]) {
     }
 }
 
+fn team(controller: &Controller, parent: ThreadId, params: &Params) -> Result<Vec<ThreadId>, ApiError> {
+    let mut members = params
+        .get("threads")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|id| id.as_u64().map(ThreadId::new))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| ApiError::invalid_params("threads must be thread IDs"))?;
+    members.sort_unstable();
+    members.dedup();
+    if members.len() < 2 {
+        return Err(ApiError::invalid_params("a team needs at least two child chats"));
+    }
+    let own = |id: &ThreadId| {
+        let child = controller.thread(*id).and_then(|chat| chat.subagent.as_ref());
+        child.is_some_and(|child| child.parent == parent)
+    };
+    if !members.iter().all(own) {
+        return Err(ApiError::invalid_state(
+            "a team can contain only your own child chats",
+        ));
+    }
+    Ok(members)
+}
+
+/// The approval target and reason for the team a parent asks for.
+pub(super) fn team_request(
+    controller: &Controller,
+    parent: ThreadId,
+    params: &Params,
+) -> Result<(String, String), ApiError> {
+    let members = team(controller, parent, params)?;
+    let ids = members.iter().map(|id| id.get().to_string()).collect::<Vec<_>>();
+    let names = members
+        .iter()
+        .filter_map(|id| controller.thread(*id))
+        .map(|chat| format!("#{} \"{}\"", chat.id.get(), chat.title))
+        .collect::<Vec<_>>();
+    Ok((
+        ids.join(","),
+        format!(
+            "Let these subagents message each other without further approval: {}.",
+            names.join(", ")
+        ),
+    ))
+}
+
 pub(super) fn dispatch(
     controller: &mut Controller,
     parent: ThreadId,
@@ -195,6 +243,10 @@ pub(super) fn dispatch(
                 "thread": thread_summary(controller, expect_thread(controller, id)?)
             }))
         }
+        "subagents.team" => Ok(json!({
+            "team": team(controller, parent, params)?,
+            "status": "active"
+        })),
         "subagents.stop" => {
             let all = params.optional_bool("all")?.unwrap_or(false);
             if all {

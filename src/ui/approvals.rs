@@ -174,6 +174,13 @@ fn target_text(capability: &str, target: &str) -> String {
                 canonical_thread_target(target).unwrap_or(raw)
             }
         }
+        Some(BindingShape::Team) => match crate::api::approvals::team_members(target) {
+            Some(members) => {
+                let ids = members.iter().map(|id| format!("#{}", id.get()));
+                format!("Chats {}", ids.collect::<Vec<_>>().join(", "))
+            }
+            None => raw,
+        },
         Some(BindingShape::Agent) => format!("Agent {raw}"),
         Some(BindingShape::Session) => format!("Session {raw}"),
         _ => raw,

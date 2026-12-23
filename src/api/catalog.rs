@@ -578,6 +578,21 @@ pub fn operations() -> Vec<OperationSpec> {
             false,
         ),
         spec(
+            "subagents.team",
+            "subagents",
+            "Ask the user once to let the listed child chats message each other. After approval, messages between two members need no further approval. It grants no transcript access.",
+            params(
+                json!({"threads": { "type": "array", "items": int() }}),
+                &["threads"],
+            ),
+            result(
+                json!({"team": json!({ "type": "array" }), "status": string()}),
+                &["team", "status"],
+            ),
+            false,
+            false,
+        ),
+        spec(
             "subagents.stop",
             "subagents",
             "Stop one child turn and the processes that child started, or with all, every running subchat your workspace policy or an exact approval already covers. Bulk Stop skips other chats without a request. Children stay alive and can be resumed with a later prompt.",
@@ -1411,7 +1426,7 @@ pub fn chat_authority_capability(id: &str) -> Option<&'static str> {
         | "queue.edit" | "queue.remove" | "queue.send_now" | "workspace.set" | "diff.get"
         | "diff.refresh" | "session.options" | "session.configure" | "sessions.reconnect"
         | "permissions.list" | "threads.subscribe" => id,
-        "subagents.create" => id,
+        "subagents.create" | "subagents.team" => id,
         "subagents.read" => "threads.read",
         "subagents.send" | "subagents.edit" => "threads.send",
         "subagents.stop" => "threads.stop",
@@ -1459,6 +1474,8 @@ pub enum BindingShape {
     ProfileScript,
     /// A named script or script listing with an exact workspace scope.
     WorkspaceScript,
+    /// Two or more ascending thread IDs, joined by commas, with scope `team`.
+    Team,
     /// A connector or caller key with scope `agent`.
     Agent,
     /// An ACP `connector:session_id` key with a lexical workspace scope.
@@ -1479,6 +1496,7 @@ impl BindingShape {
             Self::Thread => "thread",
             Self::Profile | Self::Skill | Self::ProfileScript => "profile",
             Self::Agent => "agent",
+            Self::Team => "team",
             Self::Session | Self::MoveThread | Self::CreateInWorkspace | Self::WorkspaceScript => "workspace",
         }
     }
@@ -1490,7 +1508,7 @@ impl BindingShape {
 #[must_use]
 pub fn binding_shapes(capability: &str) -> &'static [BindingShape] {
     use BindingShape::{
-        Agent, CreateInWorkspace, MoveThread, Profile, ProfileScript, Session, Skill, Thread,
+        Agent, CreateInWorkspace, MoveThread, Profile, ProfileScript, Session, Skill, Team, Thread,
         WorkspaceScript,
     };
     match capability {
@@ -1509,6 +1527,7 @@ pub fn binding_shapes(capability: &str) -> &'static [BindingShape] {
         | "mcp.connections.add" | "mcp.connections.edit" | "mcp.connections.remove" => &[Profile],
         "events.subscribe" | "permissions.list" => &[Thread, Profile],
         "subagents.create" => &[Thread, Agent],
+        "subagents.team" => &[Team],
         "threads.resolve" | "threads.select" | "threads.read" | "threads.rename"
         | "threads.edit" | "threads.switch" | "threads.fork" | "threads.delete"
         | "threads.send" | "threads.stop" | "threads.compact" | "queue.list" | "queue.edit"

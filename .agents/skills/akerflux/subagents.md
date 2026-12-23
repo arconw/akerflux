@@ -26,7 +26,12 @@ return `permission_request_pending`; wait for the owner and retry the same
 message explicitly after approval. Approval allows that exact send only and
 does not grant transcript access. Read your outgoing receipt through your own
 authorized transcript, and do not infer a peer reply or forward one
-automatically. For a child you directly own, keep using `subagents send` as
+automatically. When several of your children need to talk to
+each other, run `akerflux --json subagents team THREAD_ID THREAD_ID...` right
+after you create them. The user approves the named team once; members then use
+`threads send` with each other's IDs without further requests. Tell each child
+the IDs of the others. The team gives no access to transcripts, and a changed
+team needs a new approval. For a child you directly own, keep using `subagents send` as
 the existing orchestration and resume path.
 
 ## Completion updates

@@ -626,7 +626,7 @@ fn command_workspace(globals: &Globals, args: &[String]) -> Result<i32, CliError
 fn command_subagents(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     let Some(action) = args.first().map(String::as_str) else {
         return Err(CliError::Usage(
-            "subagents requires connectors, list, create, read, send, edit, stop, watch, wait or delete"
+            "subagents requires connectors, list, create, read, send, edit, team, stop, watch, wait or delete"
                 .into(),
         ));
     };
@@ -716,6 +716,18 @@ fn command_subagents(globals: &Globals, args: &[String]) -> Result<i32, CliError
             let text = take_positional(&mut rest, "prompt")?;
             ensure_positional(&rest, 0, "subagents edit takes a thread, a queue entry and one prompt")?;
             json!({"thread": thread, "entry": entry, "text": text})
+        }
+        "team" => {
+            let threads = rest
+                .iter()
+                .map(|thread| parse_u64(thread, "thread"))
+                .collect::<Result<Vec<_>, _>>()?;
+            if threads.len() < 2 {
+                return Err(CliError::Usage(
+                    "subagents team takes at least two thread IDs".into(),
+                ));
+            }
+            json!({"threads": threads})
         }
         "watch" => {
             let thread = parse_u64(&take_positional(&mut rest, "thread")?, "thread")?;
@@ -2498,7 +2510,7 @@ Commands:
                                     Adapter session import and reconnect
   sessions import INDEX... --listing-id ID
                                     Import one or more rows from the listing that issued them
-  subagents connectors|list|create|read|send|edit|stop|watch|wait|delete
+  subagents connectors|list|create|read|send|edit|team|stop|watch|wait|delete
                                     Manage this chat's Akerflux subagents
   subagents read THREAD_ID [--list [--type TYPE] | --message NUMBER]
                                     Read a child, its message index or one message
@@ -2507,6 +2519,8 @@ Commands:
                                     --urgent delivers into the running turn
   subagents edit THREAD_ID ENTRY TEXT
                                     Correct your message that still waits in a child's queue
+  subagents team THREAD_ID THREAD_ID...
+                                    Ask once to let these children message each other
   subagents stop THREAD_ID|--all  Stop one child, or all covered running subchats
   subagents wait THREAD_ID... [--timeout SECONDS]
                                     Block until listed subagents stop running

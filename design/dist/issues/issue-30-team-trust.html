@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trust a team of subagents once · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>Trust a team of subagents once</h1></header>
+    <style>
+  .cli { max-width: 760px; margin: 8px 0 16px; white-space: pre-wrap; }
+  .cli__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .cli__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+  .cli__table { max-width: 760px; }
+</style>
+
+<p class="cli__note">A parent agent names the subagents that may message each other, right after it creates them. The user approves the team once. Messages inside the team then need no further approval.</p>
+
+<h2 class="cli__state">Ask for a team</h2>
+<div class="code-block cli">$ akerflux --json subagents team 12 13 14
+{"error":{"code":"permission_request_pending","message":"…","request_id":"approval-…"}}</div>
+<p class="cli__note">After approval the same command returns:</p>
+<div class="code-block cli">{"team":[12,13,14],"status":"active"}</div>
+
+<h2 class="cli__state">What the user approves</h2>
+<div class="row-list cli__table">
+  <div class="row-list__row"><span class="row-list__main">Action</span><span class="row-list__meta">subagents.team</span></div>
+  <div class="row-list__row"><span class="row-list__main">Target</span><span class="row-list__meta">Chats #12, #13, #14</span></div>
+  <div class="row-list__row"><span class="row-list__main">Reason</span><span class="row-list__meta">Let these subagents message each other without further approval: #12 "Backend", #13 "Frontend", #14 "Tests".</span></div>
+</div>
+<p class="cli__note">The request uses the existing approval dialog. The grant is listed with the other approvals of the parent chat and can be revoked there.</p>
+
+<h2 class="cli__state">What the approval covers</h2>
+<div class="row-list cli__table">
+  <div class="row-list__row"><span class="row-list__main">A message between two members, in either direction</span><span class="row-list__meta">Sent</span></div>
+  <div class="row-list__row"><span class="row-list__main">A message to or from any other chat</span><span class="row-list__meta">Usual approval</span></div>
+  <div class="row-list__row"><span class="row-list__main">Reading a member's chat</span><span class="row-list__meta">Usual approval</span></div>
+  <div class="row-list__row"><span class="row-list__main">A new subagent, or another set of members</span><span class="row-list__meta">New team, new approval</span></div>
+  <div class="row-list__row"><span class="row-list__main">The sender's connector denies peer messages, or its chat blocks them</span><span class="row-list__meta">Refused</span></div>
+  <div class="row-list__row"><span class="row-list__main">The user denied or revoked this exact pair</span><span class="row-list__meta">Refused</span></div>
+</div>
+<p class="cli__note">The limits of five messages a minute for each pair and four hops in a chain still apply.</p>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

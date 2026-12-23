@@ -1672,7 +1672,14 @@ impl ApiServer {
             && in_scope
             && !self.chat_requires_approval(controller, *sender, operation)
             && in_scope_auto_allowed("threads.send");
-        if auto_allowed {
+        // The user already approved messages inside a team. Limits set for the
+        // sender itself still win.
+        let team_allowed = policy != crate::store::PeerSendPolicy::Deny
+            && [operation, "threads.send"].iter().all(|action| {
+                self.chat_rule(controller, *sender, action) != PermissionRule::Block
+            })
+            && self.share_approved_team(*sender, target, controller);
+        if auto_allowed || team_allowed {
             return Ok(());
         }
 
@@ -1706,6 +1713,36 @@ impl ApiServer {
             may_auto,
             controller,
         )
+    }
+
+    /// Whether an active team approval of their common parent names both chats.
+    fn share_approved_team(
+        &self,
+        first: ThreadId,
+        second: ThreadId,
+        controller: &Controller,
+    ) -> bool {
+        let parent = |id| {
+            let chat: &Thread = controller.thread(id)?;
+            chat.subagent.as_ref().map(|child| child.parent)
+        };
+        let Some(owner) = parent(first).filter(|owner| parent(second) == Some(*owner)) else {
+            return false;
+        };
+        self.approvals.requests().into_iter().any(|request| {
+            request.owning_thread == Some(owner)
+                && request.capability == "subagents.team"
+                && super::approvals::team_members(&request.target)
+                    .is_some_and(|team| team.contains(&first) && team.contains(&second))
+                && self.approvals.allows(&ApprovalAttempt {
+                    owning_thread: request.owning_thread,
+                    requester: request.requester,
+                    capability: request.capability,
+                    target: request.target,
+                    scope: request.scope,
+                    reason: request.reason,
+                })
+        })
     }
 
     fn peer_send(
@@ -3090,6 +3127,19 @@ impl ApiServer {
             } else if spec.id == "subagents.stop" && params.optional_bool("all")?.unwrap_or(false) {
                 // Bulk Stop never requests approval. Dispatch selects the
                 // covered running subchats and skips the rest.
+            } else if spec.id == "subagents.team" {
+                let (target, reason) =
+                    subagents::team_request(controller, *caller_thread, &params)?;
+                self.require_scoped_chat_authority(
+                    caller,
+                    spec.id,
+                    spec.id,
+                    target,
+                    "team",
+                    reason,
+                    false,
+                    controller,
+                )?;
             } else if spec.id == "permissions.list" && params.get("thread").is_none() {
                 // Untargeted listings use the requesting chat's rules.
                 self.require_chat_target_authority(caller, *caller_thread, spec.id, controller)?;
@@ -6113,6 +6163,99 @@ mod tests {
             .require_peer_send_authority(&caller, recipient, "threads.send", &mut controller)
             .expect_err("revocation must stop the exact send");
         assert_eq!(error.machine, "grant_revoked");
+    }
+
+    #[test]
+    fn an_approved_team_messages_inside_itself_only() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("subagent-team-")
+            .tempdir_in(root)
+            .unwrap();
+        let mut server = ApiServer::start(&Profile::new(directory.path().join("profile"))).unwrap();
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::MissingCommand)),
+        );
+        let parent = controller.create_thread(AgentId::OpenCode, directory.path());
+        let stranger = controller.create_thread(AgentId::OpenCode, directory.path());
+        let connector = controller
+            .create_connector(agents::ConnectorTemplate::Codex, "Worker".into())
+            .unwrap();
+        let [first, second, third] = ["First", "Second", "Third"].map(|title| {
+            controller
+                .create_subagent(parent, connector, title, None, None)
+                .unwrap()
+        });
+        let caller = |server: &ApiServer, thread, agent| {
+            let token = server.parent_grants.token(thread, agent, None).unwrap();
+            let (thread, grant) = server.parent_grants.authenticate(&token).unwrap();
+            Caller::Parent {
+                thread,
+                grant: grant.id,
+            }
+        };
+        let owner = caller(&server, parent, AgentId::OpenCode);
+        let member = caller(&server, first, connector);
+        let mut team = |server: &mut ApiServer, controller: &mut Controller, ids: &[ThreadId]| {
+            server.dispatch(&owner, "subagents.team", json!({ "threads": ids }), controller)
+        };
+        for (ids, code) in [
+            (&[first, first][..], "invalid_argument"),
+            (&[first, stranger][..], "invalid_state"),
+        ] {
+            let error = team(&mut server, &mut controller, ids).unwrap_err();
+            assert_eq!(error.machine, code);
+        }
+        assert!(server.approvals.requests().is_empty(), "a refused team asks nothing");
+
+        let pending = team(&mut server, &mut controller, &[second, first]).unwrap_err();
+        assert_eq!(pending.machine, "permission_request_pending");
+        let send = |server: &ApiServer, controller: &mut Controller, target| {
+            server
+                .require_peer_send_authority(&member, target, "threads.send", controller)
+                .map_err(|error| error.machine)
+        };
+        let waiting = Err("permission_request_pending");
+        assert_eq!(send(&server, &mut controller, second), waiting, "not approved yet");
+        let request = pending.details["request_id"].as_str().unwrap();
+        let (request, grant) = server
+            .approvals
+            .decide(request, "team", true, "test-owner")
+            .unwrap();
+        assert_eq!(request.target, format!("{},{}", first.get(), second.get()));
+        assert!(request.reason.contains("\"First\""), "{}", request.reason);
+        assert_eq!(
+            team(&mut server, &mut controller, &[first, second]).unwrap(),
+            json!({ "team": [first, second], "status": "active" })
+        );
+
+        assert_eq!(send(&server, &mut controller, second), Ok(()));
+        assert_eq!(send(&server, &mut controller, third), waiting, "not a member");
+        let mut setting = controller.agent_setting(connector).unwrap().clone();
+        setting.peer_send = crate::store::PeerSendPolicy::Deny;
+        controller.upsert_agent_setting(setting.clone());
+        assert_eq!(send(&server, &mut controller, second), Err("permission_request_pending"));
+        setting.peer_send = crate::store::PeerSendPolicy::Approval;
+        controller.upsert_agent_setting(setting);
+        assert_eq!(send(&server, &mut controller, second), Ok(()));
+        let read = server
+            .dispatch(
+                &member,
+                "threads.read",
+                json!({ "thread": second.get() }),
+                &mut controller,
+            )
+            .unwrap_err();
+        assert_eq!(read.machine, "permission_request_pending", "no transcript access");
+
+        server
+            .approvals
+            .revoke(&grant.unwrap().id, "test-owner")
+            .unwrap();
+        assert_eq!(send(&server, &mut controller, second), waiting, "revoked");
+        controller.shutdown();
     }
 
     #[test]
