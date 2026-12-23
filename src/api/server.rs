@@ -11,7 +11,7 @@ use super::grants::{GrantStore, ParentGrants, random_token, set_owner_token, uni
 use super::profile::Profile;
 use crate::agents::{self, AgentId};
 use crate::app::{
-    ConfigControl, ConfigSelection, Controller, ImportCallerKey, ImportListingError, ImportOwner,
+    ChildSendOptions, ConfigControl, ConfigSelection, Controller, ImportCallerKey, ImportListingError, ImportOwner,
     ImportSession, PermissionView, SendRejection,
 };
 use crate::domain::{QueueEntryId, Thread, ThreadId, TurnId};
@@ -3167,6 +3167,7 @@ impl ApiServer {
             let recipient = thread_id(&params)?;
             let text = params.required_str("text")?;
             let replace = params.optional_bool("replace")?.unwrap_or(false);
+            let urgent = params.optional_bool("urgent")?.unwrap_or(false);
             let target = expect_thread(controller, recipient)?;
             let is_direct_child = target
                 .subagent
@@ -3200,11 +3201,15 @@ impl ApiServer {
                         text.to_owned(),
                         peer_hops,
                         chain,
-                        replace,
+                        ChildSendOptions { replace, urgent },
                     )
                     .map_err(send_rejection_error)?;
                 let mut sent = json!({
-                    "status": if result.queue_entry.is_some() { "queued" } else { "started" },
+                    "status": match result.queue_entry {
+                        Some(_) if result.steering => "steering",
+                        Some(_) => "queued",
+                        None => "started",
+                    },
                     "thread": thread_summary(controller, expect_thread(controller, recipient)?)
                 });
                 if let Some(entry) = result.queue_entry {
@@ -3214,6 +3219,11 @@ impl ApiServer {
                     sent["replaced"] = json!(result.replaced);
                 }
                 return Ok(sent);
+            }
+            if urgent {
+                return Err(ApiError::invalid_state(
+                    "an urgent message requires one of your own child chats",
+                ));
             }
             return self.peer_send(*sender, recipient, text, replace, controller);
         }
@@ -3443,20 +3453,8 @@ impl ApiServer {
                     expect_thread(controller, id)?.status == crate::domain::ThreadStatus::Idle;
                 match controller.send_checked(id, text) {
                     Ok(true) => {}
-                    Ok(false) | Err(SendRejection::Rejected) => {
-                        return Err(ApiError::invalid_state(
-                            "the thread cannot accept a prompt now",
-                        ));
-                    }
-                    Err(SendRejection::ScreenshotUnavailable(message)) => {
-                        return Err(ApiError::invalid_state(message));
-                    }
-                    Err(error @ SendRejection::MissingConnector) => {
-                        return Err(ApiError::invalid_state(error.to_string()));
-                    }
-                    Err(SendRejection::StoreFailed(message)) => {
-                        return Err(ApiError::store(message));
-                    }
+                    Ok(false) => return Err(send_rejection_error(SendRejection::Rejected)),
+                    Err(error) => return Err(send_rejection_error(error)),
                 }
                 let thread = expect_thread(controller, id)?;
                 let queue_entry = thread.queue.last().map(|entry| entry.id.get());
@@ -5290,6 +5288,11 @@ fn queue_json(thread: &Thread) -> Vec<Value> {
             if entry.host {
                 row["host"] = json!(true);
             }
+            if entry.steer.is_some() {
+                row["delivery"] = json!("steering");
+            } else if entry.steer_error.is_some() {
+                row["delivery"] = json!("unclear");
+            }
             if let Some(metadata) = thread.queued_peer.get(&entry.id) {
                 if let Some(origin) = &metadata.origin {
                     row["origin"] = json!(origin);
@@ -5324,6 +5327,11 @@ fn queue_metadata_json(thread: &Thread) -> Vec<Value> {
             if entry.host {
                 row["host"] = json!(true);
             }
+            if entry.steer.is_some() {
+                row["delivery"] = json!("steering");
+            } else if entry.steer_error.is_some() {
+                row["delivery"] = json!("unclear");
+            }
             if let Some(metadata) = thread.queued_peer.get(&entry.id) {
                 if let Some(origin) = &metadata.origin {
                     row["origin"] = json!(origin);
@@ -5349,7 +5357,9 @@ fn send_rejection_error(error: SendRejection) -> ApiError {
     match error {
         SendRejection::Rejected => ApiError::invalid_state("the thread cannot accept a prompt now"),
         SendRejection::ScreenshotUnavailable(message) => ApiError::invalid_state(message),
-        error @ SendRejection::MissingConnector => ApiError::invalid_state(error.to_string()),
+        error @ (SendRejection::MissingConnector | SendRejection::SteeringUnavailable(_)) => {
+            ApiError::invalid_state(error.to_string())
+        }
         SendRejection::StoreFailed(message) => ApiError::store(message),
     }
 }

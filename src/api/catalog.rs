@@ -545,9 +545,9 @@ pub fn operations() -> Vec<OperationSpec> {
         spec(
             "subagents.send",
             "subagents",
-            "Send a prompt to a child chat or add it to the queue. With replace, your own messages still queued there are dropped and listed in replaced.",
+            "Send a prompt to a child chat or add it to the queue. With replace, your own messages still queued there are dropped and listed in replaced. With urgent, the message goes into the running turn of your own child when its connector allows steering, or is refused without queueing it; an idle child starts with it.",
             params(
-                json!({"thread": int(), "text": string(), "replace": boolean()}),
+                json!({"thread": int(), "text": string(), "replace": boolean(), "urgent": boolean()}),
                 &["thread", "text"],
             ),
             result(

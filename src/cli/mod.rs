@@ -695,12 +695,18 @@ fn command_subagents(globals: &Globals, args: &[String]) -> Result<i32, CliError
         }
         "send" => {
             let thread = parse_u64(&take_positional(&mut rest, "thread")?, "thread")?;
-            let replace = take_last_switch(&mut rest, "--replace");
+            let mut options = Vec::new();
+            while let Some(option) = ["replace", "urgent"]
+                .into_iter()
+                .find(|option| take_last_switch(&mut rest, &format!("--{option}")))
+            {
+                options.push(option);
+            }
             let text = take_positional(&mut rest, "prompt")?;
             ensure_positional(&rest, 0, "subagents send takes a thread and one prompt")?;
             let mut params = json!({"thread": thread, "text": text});
-            if replace {
-                params["replace"] = json!(true);
+            for option in options {
+                params[option] = json!(true);
             }
             params
         }
@@ -2496,8 +2502,9 @@ Commands:
                                     Manage this chat's Akerflux subagents
   subagents read THREAD_ID [--list [--type TYPE] | --message NUMBER]
                                     Read a child, its message index or one message
-  subagents send THREAD_ID TEXT [--replace]
-                                    Send a prompt; --replace drops your messages still queued there
+  subagents send THREAD_ID TEXT [--replace] [--urgent]
+                                    Send a prompt; --replace drops your messages still queued there,
+                                    --urgent delivers into the running turn
   subagents edit THREAD_ID ENTRY TEXT
                                     Correct your message that still waits in a child's queue
   subagents stop THREAD_ID|--all  Stop one child, or all covered running subchats

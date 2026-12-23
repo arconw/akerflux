@@ -376,7 +376,7 @@ mod tests {
         controller.test_mark_running(child);
         let mut send = |text: &str| {
             controller
-                .send_subagent_from(parent, child, text.into(), None, Vec::new(), false)
+                .send_subagent_from(parent, child, text.into(), None, Vec::new(), ChildSendOptions::default())
                 .expect("send")
                 .queue_entry
                 .expect("queued")

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Urgent message into a running subagent turn · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>Urgent message into a running subagent turn</h1></header>
+    <style>
+  .cli { max-width: 760px; margin: 8px 0 16px; white-space: pre-wrap; }
+  .cli__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .cli__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+  .cli__table { max-width: 760px; }
+</style>
+
+<p class="cli__note">A parent agent can deliver a message into the turn its subagent is running now, without stopping it. This uses the same steering as the Steer button in the queue.</p>
+
+<h2 class="cli__state">Deliver now</h2>
+<div class="code-block cli">$ akerflux --json subagents send 12 "Skip the migration tests" --urgent
+{"status":"steering","queue_entry":345,"thread":{…}}</div>
+<div class="row-list cli__table">
+  <div class="row-list__row"><span class="row-list__main">The adapter takes the message</span><span class="row-list__meta">It appears in the running turn</span></div>
+  <div class="row-list__row"><span class="row-list__main">The turn ends first</span><span class="row-list__meta">It runs next, before other queued messages</span></div>
+  <div class="row-list__row"><span class="row-list__main">The subagent is idle or being stopped</span><span class="row-list__meta">It starts the next turn, before other queued messages</span></div>
+  <div class="row-list__row"><span class="row-list__main">The adapter gives an unclear answer</span><span class="row-list__meta">The queue pauses and the parent gets an update</span></div>
+</div>
+
+<h2 class="cli__state">Steering is not available</h2>
+<div class="code-block cli">$ akerflux --json subagents send 12 "Skip the migration tests" --urgent
+{"error":{"code":"invalid_state","message":"The urgent message was not sent: steering is off for this connector. The user can turn on \"Steer running turns\" in the connector settings. Send without --urgent to queue it."}}</div>
+<p class="cli__note">Nothing is queued in this case. The connector option stays off by default and only the user can change it. OpenCode and adapters without the steering extension report their own reason.</p>
+
+<h2 class="cli__state">Unclear delivery</h2>
+<div class="code-block cli">[Akerflux] Subagent update:
+- #12 "Review" (codex): it is unclear whether your urgent message arrived. Read the child. If it did not, send it again with --replace. The child's queue is paused until then.</div>
+
+<h2 class="cli__state">In the subagent chat</h2>
+<p class="cli__note">Queued messages of a subagent show the same <strong>Steer</strong> button as in other chats when the connector option is on. While an urgent message is on its way, its row reads <strong>Steering…</strong>.</p>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

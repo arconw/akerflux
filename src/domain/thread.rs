@@ -936,6 +936,7 @@ impl Thread {
             None,
             None,
             Vec::new(),
+            false,
         )
     }
 
@@ -950,11 +951,14 @@ impl Thread {
         peer: Option<PeerMessage>,
         peer_hops: Option<u8>,
         peer_chain: Vec<ThreadId>,
+        urgent: bool,
     ) -> SendOutcome {
         self.updated_at = Some(chrono::Utc::now());
         // A confirmed user send resumes a stopped child with the new message.
         // Preserve the held prompts in their existing order behind it.
-        let resumes_child = self.subagent.is_some()
+        // An urgent message goes ahead of them in the same way.
+        let resumes_child = urgent && self.queue.iter().all(|queued| queued.steer.is_none())
+            || self.subagent.is_some()
             && self.dispatch_paused
             && matches!(origin, Some(MessageOrigin::User))
             && self
@@ -976,7 +980,7 @@ impl Thread {
             ));
         }
         let id = ids.queue_entry();
-        self.queue.push(QueueEntry {
+        let entry = QueueEntry {
             id,
             text,
             screenshots,
@@ -984,7 +988,9 @@ impl Thread {
             host: false,
             steer: None,
             steer_error: None,
-        });
+        };
+        let index = if urgent { 0 } else { self.queue.len() };
+        self.queue.insert(index, entry);
         let stores_provenance = peer.is_some()
             || peer_hops.is_some()
             || matches!(origin.as_ref(), Some(MessageOrigin::Agent { .. }));
@@ -1476,7 +1482,6 @@ impl Thread {
     /// The entry stays queued until the adapter confirms `injected`.
     pub fn begin_steer(&mut self, entry: QueueEntryId, session: String) -> Option<SteerRequest> {
         if self.status != ThreadStatus::Running
-            || self.subagent.is_some()
             || self
                 .queued_peer
                 .get(&entry)
@@ -1561,6 +1566,11 @@ impl Thread {
         let mut message = Message::user(id, ticket.turn, queued.text);
         message.screenshots = queued.screenshots;
         message.attachments = queued.attachments;
+        if let Some(metadata) = self.queued_peer.remove(&entry) {
+            message.origin = metadata.origin;
+            message.peer_hops = metadata.peer_hops;
+            message.peer_chain = metadata.peer_chain;
+        }
         self.messages.push(message);
         Some(id)
     }
@@ -2530,6 +2540,7 @@ mod queue_tests {
                     None,
                     None,
                     Vec::new(),
+                    false,
                 ),
                 SendOutcome::Queued(_)
             ));

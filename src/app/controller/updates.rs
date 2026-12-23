@@ -1346,17 +1346,49 @@ impl Controller {
         {
             line.push_str(&reply);
         }
+        self.deliver_subagent_update(parent_id, &line);
+    }
+
+    /// Tells the owner of a child that its own queued message may or may not
+    /// have reached the running turn. The child's queue waits for the owner.
+    pub(super) fn notify_parent_unclear_delivery(&mut self, child: ThreadId, entry: QueueEntryId) {
+        let Some(thread) = self.chat.thread(child) else {
+            return;
+        };
+        let Some(parent_id) = thread.subagent.as_ref().map(|subagent| subagent.parent) else {
+            return;
+        };
+        if !thread.queued_from(entry, parent_id)
+            || self
+                .chat
+                .thread(parent_id)
+                .is_none_or(|parent| self.agents.is_missing(parent.agent))
+        {
+            return;
+        }
+        let line = format!(
+            "- #{} \"{}\" ({}): it is unclear whether your urgent message arrived. Read the child. If it did not, send it again with --replace. The child's queue is paused until then.",
+            child.get(),
+            child_title(thread),
+            thread.agent.as_str(),
+        );
+        self.deliver_subagent_update(parent_id, &line);
+    }
+
+    /// Adds a line to the owner's pending subagent update, or wakes the owner
+    /// with a new one.
+    fn deliver_subagent_update(&mut self, parent_id: ThreadId, line: &str) {
         const FOOTER: &str = "Read more with `\"$AKERFLUX_CLI\" --json subagents read THREAD_ID --list` or `--message NUMBER`. If you already handled this result, continue without repeating work.";
         let text = format!("[Akerflux] Subagent update:\n{line}\n{FOOTER}");
-        let start_now = parent.status == ThreadStatus::Idle
-            && !parent.dispatch_paused
-            && !self.pending_cli.contains_key(&parent_id);
+        let held = self.pending_cli.contains_key(&parent_id);
         let delivered = {
             let ChatState { threads, ids, .. } = &mut self.chat;
             let Some(parent) = threads.iter_mut().find(|thread| thread.id == parent_id) else {
                 return;
             };
-            parent.deliver_host_prompt(ids, text, &line, FOOTER, start_now)
+            let start_now =
+                parent.status == ThreadStatus::Idle && !parent.dispatch_paused && !held;
+            parent.deliver_host_prompt(ids, text, line, FOOTER, start_now)
         };
         if let HostPromptOutcome::Started(effect) = delivered {
             self.dispatch(effect);

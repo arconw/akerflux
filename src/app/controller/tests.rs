@@ -358,21 +358,94 @@ fn replacing_drops_only_the_senders_waiting_messages() {
     controller.shutdown();
 }
 
-#[test]
-fn a_replacement_resumes_a_stopped_child_without_its_old_queue() {
-    let mut controller = Controller::load(None, Arc::new(|_| Err(LaunchError::MissingCommand)));
-    let parent = controller.create_thread(AgentId::OpenCode, std::env::temp_dir());
+/// A child of `parent` whose adapter is replaced by the returned receiver.
+fn attached_child(
+    controller: &mut Controller,
+    parent: ThreadId,
+) -> (ThreadId, SegmentId, Receiver<WorkerCommand>) {
     let connector = controller
         .create_connector(crate::agents::ConnectorTemplate::Codex, "Fixture".into())
         .expect("connector");
     let child = controller
         .create_subagent(parent, connector, "Child", None, None)
         .expect("child");
-    let segment = bound_segment(&mut controller, child);
-    let commands = attach_worker(&mut controller, segment);
-    let mut send = |controller: &mut Controller, text: &str, replace| {
+    let segment = bound_segment(controller, child);
+    let commands = attach_worker(controller, segment);
+    (child, segment, commands)
+}
+
+#[test]
+fn an_urgent_message_is_steered_or_refused_without_queueing() {
+    let mut controller = Controller::load(None, Arc::new(|_| Err(LaunchError::MissingCommand)));
+    let parent = controller.create_thread(AgentId::OpenCode, std::env::temp_dir());
+    controller.chat.thread_mut(parent).expect("parent").dispatch_paused = true;
+    let (child, segment, commands) = attached_child(&mut controller, parent);
+    let send = |controller: &mut Controller, text: &str, urgent| {
+        let options = ChildSendOptions {
+            urgent,
+            ..ChildSendOptions::default()
+        };
+        controller.send_subagent_from(parent, child, text.into(), None, Vec::new(), options)
+    };
+    send(&mut controller, "task", true).expect("an idle child starts");
+    send(&mut controller, "later", false).expect("queued");
+    let refused = send(&mut controller, "now", true).expect_err("steering is off");
+    assert!(refused.to_string().contains("Steer running turns"), "{refused}");
+    assert_eq!(queue_texts(&controller, child), ["later"]);
+
+    let agent = controller.thread(child).expect("child").agent;
+    let mut setting = controller.agents.get(agent).expect("setting").clone();
+    setting.steering = true;
+    controller.upsert_agent_setting(setting);
+    let refused = send(&mut controller, "now", true).expect_err("not advertised");
+    assert!(refused.to_string().contains("adapter does not support"), "{refused}");
+    controller.workers.get_mut(&segment).expect("worker").supports_steering = true;
+
+    let ticket = controller.thread(child).expect("child").active_ticket().expect("turn");
+    let session = || SessionId::new("session-peer");
+    let steered = |controller: &mut Controller, text: &str, result| {
+        let sent = send(controller, text, true).expect("steered");
+        assert!(sent.steering);
+        assert_eq!(queue_texts(controller, child), [text, "later"], "ahead of the queue");
+        let entry = sent.queue_entry.expect("entry");
+        assert!(commands.try_iter().any(
+            |command| matches!(command, WorkerCommand::Steer(steer) if steer.entry == entry)
+        ));
+        assert!(controller.finish_steer(segment, ticket, entry, session(), result));
+    };
+    steered(&mut controller, "now", SteerResult::Injected);
+    let thread = controller.thread(child).expect("child");
+    let injected = thread.messages.last().expect("message");
+    assert_eq!((injected.text.as_str(), injected.turn), ("now", Some(ticket.turn)));
+    assert!(matches!(injected.origin, Some(MessageOrigin::Agent { thread, .. }) if thread == parent));
+    assert_eq!(queue_texts(&controller, child), ["later"]);
+    assert!(controller.thread(parent).expect("parent").queue.is_empty());
+
+    steered(&mut controller, "unclear", SteerResult::Uncertain("lost".into()));
+    let update = queue_texts(&controller, parent).join("\n");
+    assert!(update.contains("unclear whether your urgent message arrived"), "{update}");
+    assert!(controller.thread(child).expect("child").dispatch_paused);
+    controller.shutdown();
+}
+
+#[test]
+fn a_replacement_resumes_a_stopped_child_without_its_old_queue() {
+    let mut controller = Controller::load(None, Arc::new(|_| Err(LaunchError::MissingCommand)));
+    let parent = controller.create_thread(AgentId::OpenCode, std::env::temp_dir());
+    let (child, segment, commands) = attached_child(&mut controller, parent);
+    let send = |controller: &mut Controller, text: &str, replace| {
         controller
-            .send_subagent_from(parent, child, text.into(), None, Vec::new(), replace)
+            .send_subagent_from(
+                parent,
+                child,
+                text.into(),
+                None,
+                Vec::new(),
+                ChildSendOptions {
+                    replace,
+                    ..ChildSendOptions::default()
+                },
+            )
             .expect("send")
     };
     assert_eq!(send(&mut controller, "first", false).queue_entry, None);

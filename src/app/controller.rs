@@ -129,6 +129,8 @@ pub enum SendRejection {
     Rejected,
     MissingConnector,
     ScreenshotUnavailable(&'static str),
+    /// An urgent message cannot reach the running turn. Nothing was queued.
+    SteeringUnavailable(&'static str),
     /// A peer admission could not be committed. The state was rolled back.
     StoreFailed(String),
 }
@@ -141,11 +143,22 @@ pub(crate) struct PeerSendResult {
     pub replaced: Vec<QueueEntryId>,
 }
 
+/// How a parent wants its message to a child delivered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChildSendOptions {
+    /// Drop the parent's own messages that still wait in the child's queue.
+    pub replace: bool,
+    /// Deliver into the running turn, or first when no turn runs.
+    pub urgent: bool,
+}
+
 /// How a message from a parent chat was accepted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChildSendResult {
     /// The queue entry when the prompt waits behind other work.
     pub queue_entry: Option<QueueEntryId>,
+    /// The queued message is on its way into the running turn.
+    pub steering: bool,
     pub replaced: Vec<QueueEntryId>,
 }
 
@@ -155,6 +168,10 @@ impl std::fmt::Display for SendRejection {
             Self::Rejected => formatter.write_str("The thread cannot accept a prompt now"),
             Self::MissingConnector => LaunchError::MissingConnector.fmt(formatter),
             Self::ScreenshotUnavailable(message) => formatter.write_str(message),
+            Self::SteeringUnavailable(reason) => write!(
+                formatter,
+                "The urgent message was not sent: {reason}. Send without --urgent to queue it."
+            ),
             Self::StoreFailed(message) => formatter.write_str(message),
         }
     }

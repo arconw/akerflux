@@ -68,7 +68,7 @@ impl Controller {
             .thread(id)
             .and_then(|thread| thread.subagent.as_ref().map(|child| child.parent))
             .ok_or(SendRejection::Rejected)?;
-        self.send_subagent_from(sender, id, text, None, Vec::new(), false)
+        self.send_subagent_from(sender, id, text, None, Vec::new(), ChildSendOptions::default())
             .map(|_| true)
     }
 
@@ -79,9 +79,21 @@ impl Controller {
         text: String,
         peer_hops: Option<u8>,
         peer_chain: Vec<ThreadId>,
-        replace: bool,
+        options: ChildSendOptions,
     ) -> Result<ChildSendResult, SendRejection> {
         let origin = self.agent_origin(sender).ok_or(SendRejection::Rejected)?;
+        // A send closes an adapter-initiated turn, so only a prompted turn is
+        // steered. A failed steer restores the chat as it was.
+        let steer = options.urgent
+            && self.agent_turn(id).is_none()
+            && self
+                .chat
+                .thread(id)
+                .is_some_and(|thread| thread.status == ThreadStatus::Running);
+        if steer && let Some(reason) = self.steering_blocker(id) {
+            return Err(SendRejection::SteeringUnavailable(reason));
+        }
+        let saved = steer.then(|| self.chat.clone());
         let newest = |controller: &Self| {
             let queue = controller.chat.thread(id).map(|thread| &thread.queue);
             queue.and_then(|queue| queue.iter().map(|entry| entry.id).max())
@@ -98,10 +110,22 @@ impl Controller {
             peer_hops,
             peer_chain,
             None,
-            replace.then_some(sender),
+            options.replace.then_some(sender),
+            options.urgent,
         )?;
+        let queue_entry = newest(self).filter(|entry| Some(*entry) > before);
+        if let Some(saved) = saved
+            && !queue_entry.is_some_and(|entry| self.steer(id, entry))
+        {
+            self.chat = saved;
+            self.touch();
+            return Err(SendRejection::SteeringUnavailable(
+                "the message could not be handed to the agent",
+            ));
+        }
         Ok(ChildSendResult {
-            queue_entry: newest(self).filter(|entry| Some(*entry) > before),
+            queue_entry,
+            steering: steer,
             replaced,
         })
     }
@@ -145,6 +169,7 @@ impl Controller {
             peer_chain,
             Some((sender, outgoing)),
             replace.then_some(sender),
+            false,
         )?;
         let queue_entry = self.chat.thread(recipient).and_then(|thread| {
             thread.queue.iter().find_map(|entry| {
@@ -219,6 +244,7 @@ impl Controller {
             Vec::new(),
             None,
             None,
+            false,
         )
         .map(|_| true)
     }
@@ -239,6 +265,7 @@ impl Controller {
         peer_chain: Vec<ThreadId>,
         outgoing_receipt: Option<(ThreadId, PeerMessage)>,
         replaces: Option<ThreadId>,
+        urgent: bool,
     ) -> Result<Vec<QueueEntryId>, SendRejection> {
         let from_parent = source == PromptSource::Parent;
         if (text.trim().is_empty() && screenshots.is_empty()) || self.pending_cli.contains_key(&id)
@@ -324,6 +351,7 @@ impl Controller {
             peer_hops,
             peer_chain,
             resume_paused_idle_queue,
+            urgent,
         ) else {
             self.restore_checkpoint(checkpoint);
             return Err(SendRejection::Rejected);
@@ -806,36 +834,66 @@ impl Controller {
         true
     }
 
-    /// Whether a queued row can be steered into the running turn right now.
-    /// Requires connector opt-in, an advertised extension, a live worker, and
-    /// an active host-owned turn. OpenCode remains ordinary queue only.
-    #[must_use]
-    pub fn can_steer(&self, id: ThreadId, entry: QueueEntryId) -> bool {
+    /// Why the running turn of a chat cannot take a message right now. Requires
+    /// connector opt-in, an advertised extension, a live worker, and an active
+    /// host-owned turn. OpenCode remains ordinary queue only.
+    fn steering_blocker(&self, id: ThreadId) -> Option<&'static str> {
+        const NO_TURN: &str = "no prompted turn is running";
+        const NOT_READY: &str = "the agent session is still starting";
         let Some(thread) = self.chat.thread(id) else {
-            return false;
+            return Some(NO_TURN);
         };
-        if thread.subagent.is_some()
-            || thread.status != ThreadStatus::Running
-            || self.compactions.contains_key(&id)
-        {
-            return false;
+        if self.compactions.contains_key(&id) {
+            return Some("the agent is compacting its context");
         }
         let Some(active) = thread.active_turn() else {
-            return false;
+            return Some(NO_TURN);
         };
-        if active.agent_initiated || thread.active_segment != Some(active.segment) {
-            return false;
+        if thread.status != ThreadStatus::Running
+            || active.agent_initiated
+            || thread.active_segment != Some(active.segment)
+        {
+            return Some(NO_TURN);
         }
         if !thread.agent.allows_steering_extension() {
-            return false;
+            return Some("this agent does not support steering");
         }
         if !self
             .agents
             .get(thread.agent)
             .is_some_and(|setting| setting.is_enabled() && setting.steering)
         {
+            return Some(
+                "steering is off for this connector. The user can turn on \"Steer running turns\" in the connector settings",
+            );
+        }
+        if thread
+            .segment(active.segment)
+            .is_none_or(|segment| segment.session_id.is_none())
+        {
+            return Some(NOT_READY);
+        }
+        match self.workers.get(&active.segment) {
+            Some(worker) if worker.state != RuntimeState::Alive || worker.setting_up => {
+                Some(NOT_READY)
+            }
+            Some(worker) if !worker.supports_steering => {
+                Some("this agent's adapter does not support steering")
+            }
+            Some(_) => None,
+            None => Some(NOT_READY),
+        }
+    }
+
+    /// Whether a queued row can be steered into the running turn right now.
+    #[must_use]
+    pub fn can_steer(&self, id: ThreadId, entry: QueueEntryId) -> bool {
+        if self.steering_blocker(id).is_some() {
             return false;
         }
+        let Some(thread) = self.chat.thread(id) else {
+            return false;
+        };
         let Some(queued) = thread.queue.iter().find(|queued| queued.id == entry) else {
             return false;
         };
@@ -849,21 +907,13 @@ impl Controller {
         {
             return false;
         }
-        let Some(segment) = thread.segment(active.segment) else {
-            return false;
-        };
-        if segment.session_id.is_none() {
-            return false;
-        }
-        let Some(worker) = self.workers.get(&active.segment) else {
-            return false;
-        };
-        if worker.state != RuntimeState::Alive || worker.setting_up || !worker.supports_steering {
-            return false;
-        }
         let has_images = !queued.screenshots.is_empty()
             || queued.attachments.iter().any(|item| item.image().is_some());
-        !has_images || worker.supports_images
+        !has_images
+            || thread
+                .active_segment
+                .and_then(|segment| self.workers.get(&segment))
+                .is_some_and(|worker| worker.supports_images)
     }
 
     /// Requests host-owned steering for one queued prompt. The queue entry is
@@ -953,10 +1003,16 @@ impl Controller {
                 .chat
                 .thread_mut(thread_id)
                 .is_some_and(|thread| thread.clear_steer_unconsumed(entry, ticket, &session)),
-            SteerResult::Uncertain(message) => self
-                .chat
-                .thread_mut(thread_id)
-                .is_some_and(|thread| thread.fail_steer(entry, ticket, &session, message)),
+            SteerResult::Uncertain(message) => {
+                let failed = self
+                    .chat
+                    .thread_mut(thread_id)
+                    .is_some_and(|thread| thread.fail_steer(entry, ticket, &session, message));
+                if failed {
+                    self.notify_parent_unclear_delivery(thread_id, entry);
+                }
+                failed
+            }
         };
         if changed {
             self.dispatch_next_queued(thread_id);

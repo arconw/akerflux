@@ -122,6 +122,7 @@ impl ChatState {
         peer_hops: Option<u8>,
         peer_chain: Vec<ThreadId>,
         resume_paused_idle_queue: bool,
+        urgent: bool,
     ) -> Option<SendOutcome> {
         let index = self.index_of(id)?;
         Some(self.threads[index].send_prompt_with_provenance(
@@ -134,6 +135,7 @@ impl ChatState {
             peer,
             peer_hops,
             peer_chain,
+            urgent,
         ))
     }
 
