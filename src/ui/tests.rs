@@ -1,6 +1,6 @@
 use super::connectors::login_status;
 use super::transcript::{
-    TRANSCRIPT_CACHE_LIMIT, chat_item, markdown_blocks, styled_text, table_columns,
+    SegmentOptions, TRANSCRIPT_CACHE_LIMIT, chat_item, markdown_blocks, styled_text, table_columns,
     user_styled_text,
 };
 use super::*;
@@ -3432,4 +3432,127 @@ fn desktop_delete_store_failure_keeps_selection_and_retry_clears_notice() {
     assert_eq!(saved.threads[0].id, keep);
     assert_eq!(saved.selection, Some(keep));
     controller.borrow_mut().shutdown();
+}
+
+#[test]
+fn a_chat_with_a_large_end_shows_the_loader_before_its_messages() {
+    use i_slint_backend_testing::ElementHandle;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let controller = transcript_controller();
+    let [short, large] = [(); 2].map(|()| {
+        controller.borrow_mut().create_thread(AgentId::OpenCode, transcript_workspace())
+    });
+    {
+        let mut controller = controller.borrow_mut();
+        controller.test_seed_transcript(
+            short,
+            vec![transcript_message(1, MessageKind::Agent, "Short chat.")],
+        );
+        controller.test_seed_transcript(
+            large,
+            vec![
+                transcript_message(2, MessageKind::Agent, "Earlier reply."),
+                transcript_message(3, MessageKind::Agent, "A long line of text.\n".repeat(4000)),
+            ],
+        );
+        controller.select(short);
+    }
+    let ui = AppWindow::new().unwrap();
+    let bridge = AppBridge::attach(&ui, controller.clone(), Rc::new(VecModel::default()));
+    ui.set_right_visible(false);
+    ui.show().unwrap();
+    let transcript = bridge.view.borrow().transcript.clone();
+    let select = |id| {
+        let index = bridge.view.borrow().ids.iter().position(|row| *row == id).unwrap();
+        ui.invoke_select_thread(index as i32);
+        assert_eq!(ui.get_current_thread(), index as i32);
+    };
+    let state = || {
+        let loader = ElementHandle::find_by_accessible_label(&ui, "Loading messages…").next();
+        (loader.is_some(), transcript.row_count() > 0)
+    };
+    let due = |after| bridge.view.borrow_mut().pending_transcript = Some(Instant::now() + after);
+    let (loading, loaded) = ((true, false), (false, true));
+    assert_eq!(state(), loaded);
+
+    select(large);
+    assert_eq!(state(), loading);
+    // A refresh before the delay ends must not lay the messages out early.
+    due(Duration::from_secs(60));
+    bridge.refresh(&ui);
+    bridge.pump(&ui);
+    assert_eq!(state(), loading);
+    due(Duration::ZERO);
+    bridge.pump(&ui);
+    assert_eq!(state(), loaded);
+
+    select(short);
+    assert_eq!(state(), loaded, "a small chat needs no loader");
+    // Leaving a chat that still loads drops the pending load.
+    select(large);
+    select(short);
+    assert_eq!(state(), loaded);
+    assert!(bridge.view.borrow().pending_transcript.is_none());
+}
+
+#[test]
+fn only_text_shown_at_the_end_of_a_chat_makes_it_open_slowly() {
+    let controller = transcript_controller();
+    let id = controller.borrow_mut().create_thread(AgentId::OpenCode, transcript_workspace());
+    let model = TranscriptModel::new(&controller);
+    let options = |tool_expanded| SegmentOptions { thinking_expanded: false, tool_expanded };
+    let slow = |messages, tool_expanded| {
+        controller.borrow_mut().test_seed_transcript(id, messages);
+        model.opens_slowly(controller.borrow().thread(id).unwrap(), options(tool_expanded))
+    };
+    let large = "word ".repeat(20_000);
+
+    let tool = || vec![transcript_message(1, MessageKind::Tool, large.clone())];
+    assert!(!slow(tool(), false), "collapsed output is not laid out");
+    assert!(slow(tool(), true));
+    let mut covered = vec![transcript_message(1, MessageKind::Agent, large.clone())];
+    covered.extend((2..60).map(|id| transcript_message(id, MessageKind::Agent, "Reply.")));
+    assert!(!slow(covered, false), "newer messages fill the window");
+}
+
+#[test]
+fn diff_lines_appear_before_their_colors_and_keep_them() {
+    use crate::git_diff::{DiffLine as Line, LineKind};
+
+    let line = |number, text: &str| Line {
+        kind: LineKind::Added,
+        old_no: None,
+        new_no: Some(number),
+        text: text.into(),
+    };
+    let file = |lines: Vec<Line>| crate::git_diff::DiffFile {
+        path: "sample.rs".into(),
+        added: lines.len(),
+        removed: 0,
+        body: lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n"),
+        lines,
+        binary: false,
+        truncated: false,
+    };
+    let source = file(vec![line(1, "const NAME: &str = \"name\";")]);
+    let model = VecModel::default();
+    update_diff_files(&model, vec![diff_file(&source, Vec::new())]);
+    let lines = model.row_data(0).unwrap().lines;
+    assert_eq!(lines.row_data(0).unwrap().tokens.row_count(), 0);
+
+    let mut job = diff_syntax::Job::start(vec![(source.clone(), lines.clone())]).unwrap();
+    assert!(job.waits_for(&lines));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while job.waits_for(&lines) && std::time::Instant::now() < deadline {
+        job.apply();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(lines.row_data(0).unwrap().tokens.iter().any(|token| token.kind == 2));
+
+    update_diff_files(&model, vec![diff_file(&source, Vec::new())]);
+    assert!(model.row_data(0).unwrap().lines == lines, "an unchanged file keeps its colors");
+    let changed = file(vec![line(1, "const NAME: &str = \"other\";")]);
+    update_diff_files(&model, vec![diff_file(&changed, Vec::new())]);
+    assert!(model.row_data(0).unwrap().lines != lines);
 }

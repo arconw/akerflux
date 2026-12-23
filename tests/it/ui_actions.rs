@@ -252,8 +252,13 @@ fn file_diff_previews_images_and_highlights_source() {
     pump_until(&bridge, &ui, |_| panel.get_diff_browser_rows().iter().any(|row| {
         row.path == "icon.png" && row.file.has_image_before && row.file.has_image_after
     }));
-    let file = ui.get_diff_files().iter().find(|file| file.path == "sample.rs").unwrap();
-    let line = file.lines.iter().find(|line| line.kind == 1).unwrap();
+    let added = || {
+        let file = ui.get_diff_files().iter().find(|file| file.path == "sample.rs").unwrap();
+        file.lines.iter().find(|line| line.kind == 1).unwrap()
+    };
+    // The colors arrive from a background thread after the lines.
+    pump_until(&bridge, &ui, |_| added().tokens.row_count() > 0);
+    let line = added();
     assert!(line.tokens.iter().any(|token| token.kind == 2));
     assert_eq!(line.tokens.iter().map(|token| token.text.to_string()).collect::<String>(), line.text.as_str());
 }

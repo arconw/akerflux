@@ -54,11 +54,15 @@ mod voice;
 pub(crate) mod wheel;
 
 const CHAT_CONNECTION_DELAY: Duration = Duration::from_millis(120);
+/// Leaves time to paint the new selection and the loader before a slow layout.
+const TRANSCRIPT_LOAD_DELAY: Duration = Duration::from_millis(50);
 
 pub struct ViewState {
     ids: Vec<ThreadId>,
     current: Option<ThreadId>,
     pending_connection: Option<(ThreadId, Instant)>,
+    /// When to lay out the messages of a just selected chat that opens slowly.
+    pending_transcript: Option<Instant>,
     child_confirm: Option<PendingChildSend>,
     permission: Option<PermissionId>,
     // Last permission model contents, so a poll that changes nothing visible
@@ -81,6 +85,7 @@ pub struct ViewState {
     fork_connectors: Vec<AgentId>,
     diff_key: Option<(ThreadId, u64)>,
     diff_files: Rc<VecModel<DiffFile>>,
+    diff_syntax: Option<diff_syntax::Job>,
     diff_browser: diff_browser::DiffBrowser,
     mcp_connections: mcp_connections::View,
     git: git_panel::GitPanel,
@@ -123,7 +128,14 @@ impl ViewState {
         true
     }
 
+    fn transcript_due(&self) -> bool {
+        self.pending_transcript.is_some_and(|due| Instant::now() >= due)
+    }
+
     pub(super) fn sync_diff_browser(&mut self, ui: &AppWindow) {
+        if let Some(job) = &mut self.diff_syntax {
+            job.apply();
+        }
         let revision = self.diff_key.map_or(0, |(_, revision)| revision);
         self.diff_browser.sync(ui, self.workspace.as_ref(), revision);
     }
@@ -133,6 +145,7 @@ impl ViewState {
             ids: Vec::new(),
             current: None,
             pending_connection: None,
+            pending_transcript: None,
             child_confirm: None,
             permission: None,
             shown_permission: None,
@@ -153,6 +166,7 @@ impl ViewState {
             fork_connectors: Vec::new(),
             diff_key: None,
             diff_files: Rc::new(VecModel::default()),
+            diff_syntax: None,
             diff_browser: diff_browser::DiffBrowser::default(),
             mcp_connections: mcp_connections::View::default(),
             git: git_panel::GitPanel::default(),
@@ -212,7 +226,11 @@ fn thread_row(
 }
 
 fn workspace_file(file: &crate::git_diff::DiffFile) -> DiffFile {
-    let mut syntax = diff_syntax::highlight(file).into_iter();
+    diff_file(file, diff_syntax::highlight(file))
+}
+
+fn diff_file(file: &crate::git_diff::DiffFile, syntax: Vec<Vec<DiffToken>>) -> DiffFile {
+    let mut syntax = syntax.into_iter();
     let lines = file
         .lines
         .iter()
@@ -253,7 +271,7 @@ fn update_diff_files(model: &VecModel<DiffFile>, files: Vec<DiffFile>) {
     // Resetting the model discards the sections while the scroll extent is live.
     for (index, mut file) in files.into_iter().enumerate() {
         if let Some(previous) = model.row_data(index) {
-            if file.path == previous.path && file.lines.iter().eq(previous.lines.iter()) {
+            if file.path == previous.path && same_lines(&file.lines, &previous.lines) {
                 file.lines = previous.lines.clone();
             }
             if file != previous {
@@ -266,6 +284,18 @@ fn update_diff_files(model: &VecModel<DiffFile>, files: Vec<DiffFile>) {
     while model.row_count() > file_count {
         model.remove(model.row_count() - 1);
     }
+}
+
+/// Compares the diff itself. Token models differ by identity, so equal lines
+/// keep the colors they already have.
+fn same_lines(left: &ModelRc<DiffLine>, right: &ModelRc<DiffLine>) -> bool {
+    left.row_count() == right.row_count()
+        && left.iter().zip(right.iter()).all(|(left, right)| {
+            left.kind == right.kind
+                && left.old_no == right.old_no
+                && left.new_no == right.new_no
+                && left.text == right.text
+        })
 }
 
 fn diff_status(snapshot: Option<&DiffSnapshot>) -> String {
@@ -654,7 +684,7 @@ fn refresh_diff_view(ui: &AppWindow, controller: &Controller, view: &mut ViewSta
                     .files
                     .iter()
                     .map(|file| {
-                        let mut row = workspace_file(file);
+                        let mut row = diff_file(file, Vec::new());
                         row.collapsed = collapsed.contains(&row.path);
                         row.pending = snapshot.summary_only;
                         row
@@ -662,7 +692,18 @@ fn refresh_diff_view(ui: &AppWindow, controller: &Controller, view: &mut ViewSta
                     .collect()
             })
             .unwrap_or_default();
+        let shown = view.diff_files.iter().map(|file| file.lines).collect::<Vec<_>>();
         update_diff_files(&view.diff_files, files);
+        let uncolored = diff.into_iter().flat_map(|snapshot| &snapshot.files)
+            .zip(view.diff_files.iter())
+            .filter(|(file, row)| {
+                !file.lines.is_empty()
+                    && (!shown.contains(&row.lines)
+                        || view.diff_syntax.as_ref().is_some_and(|job| job.waits_for(&row.lines)))
+            })
+            .map(|(file, row)| (file.clone(), row.lines))
+            .collect();
+        view.diff_syntax = diff_syntax::Job::start(uncolored);
         view.diff_key = Some(diff_key);
     }
     ui.set_branch(
@@ -679,7 +720,20 @@ fn refresh_selected_chat(ui: &AppWindow, controller: &Controller, view: &mut Vie
     approvals::sync_chat(ui, controller, &mut view.approvals);
     sync_child_confirm(ui, controller, view);
     let selected = controller.selection();
-    ui.set_transcript_loading(selected.is_some_and(|id| {
+    if view.shown_thread != selected {
+        view.pending_transcript = selected
+            .and_then(|id| controller.thread(id))
+            .filter(|thread| view.transcript.opens_slowly(thread, transcript::SegmentOptions {
+                thinking_expanded: ui.global::<Settings>().get_thinking_expanded(),
+                tool_expanded: ui.global::<Settings>().get_tool_expanded(),
+            }))
+            .map(|_| Instant::now() + TRANSCRIPT_LOAD_DELAY);
+    }
+    let transcript_loaded = view.transcript_due();
+    if transcript_loaded {
+        view.pending_transcript = None;
+    }
+    ui.set_transcript_loading(view.pending_transcript.is_some() || selected.is_some_and(|id| {
         controller.transcript_loading(id)
             || (view.pending_connection.is_some_and(|(pending, _)| pending == id)
                 && controller.transcript_needs_history(id))
@@ -772,7 +826,7 @@ fn refresh_selected_chat(ui: &AppWindow, controller: &Controller, view: &mut Vie
         return;
     };
     let switched = view.shown_thread != Some(id);
-    view.transcript.reconcile(controller, Some(id));
+    view.transcript.reconcile(controller, view.pending_transcript.is_none().then_some(id));
     ui.set_queue_paused(thread.dispatch_paused);
     let queue_rows = thread
         .queue
@@ -796,6 +850,7 @@ fn refresh_selected_chat(ui: &AppWindow, controller: &Controller, view: &mut Vie
     }
     if workspace_changed {
         view.diff_key = None;
+        view.diff_syntax = None;
         view.diff_files.set_vec(Vec::new());
         ui.set_branch("".into());
         ui.set_diff_status("Loading changes…".into());
@@ -842,7 +897,7 @@ fn refresh_selected_chat(ui: &AppWindow, controller: &Controller, view: &mut Vie
     }
     ui.set_permission_open(permission.is_some());
     refresh_edit_dialog(ui, controller, view);
-    if switched {
+    if switched || transcript_loaded {
         ui.invoke_open_transcript_tail();
     }
 }
@@ -2686,6 +2741,7 @@ impl AppBridge {
                     let mut view = view.borrow_mut();
                     weak.upgrade().is_some_and(|ui| sync_diff_contents(&ui, &mut controller))
                         | view.connect_selected(&mut controller)
+                        | view.transcript_due()
                         | view.git.refresh_workspace(&mut controller)
                         | controller.poll()
                 };
@@ -2774,6 +2830,7 @@ impl AppBridge {
             let mut view = self.view.borrow_mut();
             sync_diff_contents(ui, &mut controller)
                 | view.connect_selected(&mut controller)
+                | view.transcript_due()
                 | view.git.refresh_workspace(&mut controller)
                 | controller.poll()
         };
