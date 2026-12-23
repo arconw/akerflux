@@ -405,6 +405,41 @@ impl TranscriptModel {
         })
     }
 
+    /// Whether the messages at the end of the chat, where it opens, hold enough
+    /// text or image data to block the window while they are laid out.
+    pub(super) fn opens_slowly(
+        &self,
+        thread: &crate::domain::Thread,
+        options: SegmentOptions,
+    ) -> bool {
+        // Text that fills any window; earlier messages are not laid out.
+        const VISIBLE: usize = 16 * 1024;
+        const ROW: usize = 512;
+        const SLOW: usize = 64 * 1024;
+        let expansions = self.expansions.borrow();
+        let mut size = 0;
+        for message in thread.messages.iter().rev() {
+            let expansion = expansions.get(&(thread.id, message.id)).copied().unwrap_or_default();
+            size += ROW + match message.kind {
+                MessageKind::Thinking if !expansion.thinking.unwrap_or(options.thinking_expanded) => 0,
+                MessageKind::Tool if !expansion.tool.unwrap_or(options.tool_expanded) => 0,
+                _ => message.text.len() + message.tool.as_ref().map_or(0, |tool| {
+                    tool.raw_input.as_ref().map_or(0, String::len)
+                        + tool.raw_output.as_ref().map_or(0, String::len)
+                }),
+            };
+            // Decoding an image takes about as long as text of a twentieth of its size.
+            size += message.images().map(|image| image.base64().len() / 20).sum::<usize>();
+            if size >= SLOW {
+                return true;
+            }
+            if size >= VISIBLE {
+                return false;
+            }
+        }
+        false
+    }
+
     /// Reconciles the lightweight index with the selected thread. A thread
     /// switch resets the model once; same-thread updates emit exact row
     /// notifications without rebuilding offscreen content.

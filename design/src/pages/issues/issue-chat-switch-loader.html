@@ -1,0 +1,37 @@
+<!-- @title: Switch chats without a freeze -->
+<style>
+  .switch__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .switch__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+  .switch__app { height: 340px; max-width: 860px; }
+  .switch__app .app__sidebar { width: 230px; flex: none; }
+  .switch__loader { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--c-muted); font-size: var(--fs-md); }
+  .switch__table { max-width: 860px; }
+</style>
+
+<p class="switch__note">Selecting a chat always moves the selection, the header and the composer right away. A chat with a lot of text at its end shows the existing loader in the message area first, and its messages replace it as soon as they are laid out.</p>
+
+<h2 class="switch__state">While the messages load</h2>
+<div class="app switch__app">
+  <aside class="app__sidebar" aria-label="Threads">
+    <div class="sb-scroll">
+      <div class="sb-row"><span class="avatar" style="--c:var(--agent-codex)">C</span><div class="sb-row__body"><div class="sb-row__title">Short chat</div><div class="sb-row__meta">Codex</div></div></div>
+      <div class="sb-row is-selected"><span class="avatar" style="--c:var(--agent-claude)">C</span><div class="sb-row__body"><div class="sb-row__title">Long chat</div><div class="sb-row__meta">Claude Code</div></div></div>
+    </div>
+  </aside>
+  <section class="app__main" aria-label="Chat">
+    <header class="chat-head"><span class="chat-head__title">Long chat</span><span class="badge badge--agent" style="--c:var(--agent-claude)">Claude Code</span></header>
+    <div class="switch__loader" role="status"><span class="dot-loader" style="--tint:var(--c-accent)">{{cells:4}}</span>Loading messages…</div>
+    <div class="composer-area"><div class="composer"><div class="composer__input">Message Claude Code</div></div></div>
+  </section>
+</div>
+<p class="switch__note">This is the loader that <code>ChatPane</code> already shows while an agent sends the history of a reopened chat. The chat opens at its last message, as before.</p>
+
+<h2 class="switch__state">What appears when</h2>
+<div class="row-list switch__table">
+  <div class="row-list__row"><span class="row-list__main">Selection, title, draft, queue</span><span class="row-list__meta">At once</span></div>
+  <div class="row-list__row"><span class="row-list__main">Messages of an ordinary chat</span><span class="row-list__meta">At once, no loader</span></div>
+  <div class="row-list__row"><span class="row-list__main">Messages of a chat with a large end</span><span class="row-list__meta">Loader, then messages</span></div>
+  <div class="row-list__row"><span class="row-list__main">File Diff lines</span><span class="row-list__meta">When Git returns them, in plain colors</span></div>
+  <div class="row-list__row"><span class="row-list__main">File Diff syntax colors</span><span class="row-list__meta">File by file, from a background thread</span></div>
+</div>
+<p class="switch__note">Coloring a large diff was the work that froze the window. Added and removed lines keep their background from the start, and the line positions do not move when the syntax colors arrive.</p>

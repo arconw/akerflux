@@ -1,6 +1,8 @@
 use crate::git_diff::{DiffFile, LineKind};
+use slint::{Model, ModelRc, VecModel};
 use std::path::Path;
 use std::sync::LazyLock;
+use std::sync::mpsc::{self, Receiver};
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
@@ -20,7 +22,55 @@ static SCOPES: LazyLock<Vec<(Scope, i32)>> = LazyLock::new(|| {
     .collect()
 });
 
-pub(super) fn highlight(file: &DiffFile) -> Vec<Vec<super::DiffToken>> {
+type Tokens = Vec<Vec<super::DiffToken>>;
+
+/// Colors shown lines from a worker thread. A large diff can take a
+/// second to highlight, so its lines appear first and get their colors as files
+/// finish.
+pub(super) struct Job {
+    waiting: Vec<Option<ModelRc<super::DiffLine>>>,
+    results: Receiver<(usize, Tokens)>,
+}
+
+impl Job {
+    pub(super) fn start(files: Vec<(DiffFile, ModelRc<super::DiffLine>)>) -> Option<Self> {
+        if files.is_empty() {
+            return None;
+        }
+        let (files, waiting): (Vec<_>, Vec<_>) =
+            files.into_iter().map(|(file, lines)| (file, Some(lines))).unzip();
+        let (send, results) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("akerflux-diff-syntax".into())
+            .spawn(move || {
+                for (index, file) in files.iter().enumerate() {
+                    if send.send((index, highlight(file))).is_err() {
+                        return;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { waiting, results })
+    }
+
+    pub(super) fn waits_for(&self, lines: &ModelRc<super::DiffLine>) -> bool {
+        self.waiting.iter().flatten().any(|waiting| waiting == lines)
+    }
+
+    pub(super) fn apply(&mut self) {
+        while let Ok((index, tokens)) = self.results.try_recv() {
+            let Some(lines) = self.waiting[index].take() else { continue };
+            for (row, tokens) in tokens.into_iter().enumerate() {
+                if !tokens.is_empty() && let Some(mut line) = lines.row_data(row) {
+                    line.tokens = ModelRc::new(VecModel::from(tokens));
+                    lines.set_row_data(row, line);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn highlight(file: &DiffFile) -> Tokens {
     let path = Path::new(&file.path);
     let syntax = path
         .file_name()
