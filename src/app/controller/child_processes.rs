@@ -338,6 +338,11 @@ mod tests {
         assert!(!plain.wait().expect("plain exits").success());
         assert!(!ignoring.wait().expect("ignoring is killed").success());
         assert!(unrelated.try_wait().expect("other child").is_none());
+        // The killed loop can leave its last short sleep behind for a moment.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !controller.started_processes(child).is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
         assert!(controller.started_processes(child).is_empty());
         let notes = &controller.thread(child).expect("child").messages;
         assert!(notes.iter().any(|note| {
