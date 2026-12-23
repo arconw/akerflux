@@ -221,6 +221,19 @@ impl HistoryEntry {
     }
 }
 
+/// Starts every line of a subagent reply inside a host notice, so the reply
+/// can neither imitate a host line nor fill the owner's transcript.
+pub(crate) const REPLY_QUOTE: &str = "  > ";
+
+/// A host notice as the chat shows it, without the quoted replies. They stay
+/// readable in their own chats.
+pub(crate) fn host_notice_text(text: &str) -> String {
+    text.split('\n')
+        .filter(|line| !line.starts_with(REPLY_QUOTE.trim_end()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl Message {
     pub(crate) fn images(&self) -> impl Iterator<Item = &Screenshot> {
         self.attachments

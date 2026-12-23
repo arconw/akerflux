@@ -6,7 +6,7 @@ use crate::store::{PermissionRule, PermissionRules, validate_rules};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -392,6 +392,17 @@ impl GrantStore {
         } else {
             PermissionRule::Default
         }
+    }
+
+    /// Chats whose stored rules ask about or block one of `actions`.
+    pub(crate) fn chats_limiting(&self, actions: &[&str]) -> HashSet<ThreadId> {
+        self.policy
+            .chat_asks
+            .iter()
+            .chain(&self.policy.chat_blocks)
+            .filter(|(_, limited)| actions.iter().any(|action| limited.contains(*action)))
+            .map(|(id, _)| ThreadId::new(*id))
+            .collect()
     }
 
     pub(crate) fn chat_rules(&self, thread: ThreadId) -> PermissionRules {

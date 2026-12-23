@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Final reply in subagent updates · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>Final reply in subagent updates</h1></header>
+    <style>
+  .cli { max-width: 760px; margin: 8px 0 16px; white-space: pre-wrap; }
+  .cli__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .cli__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+  .cli__chat { max-width: 760px; margin: 8px 0 16px; padding: 14px; border: 1px solid var(--c-border); border-radius: 8px; }
+</style>
+
+<p class="cli__note">When a subagent finishes a turn, its last reply now comes with the <code>[Akerflux] Subagent update</code> prompt. The parent agent does not have to read the child chat to get the result.</p>
+
+<h2 class="cli__state">What the parent agent receives</h2>
+<div class="code-block cli">[Akerflux] Subagent update:
+- #12 "Review" (codex): turn completed
+  Reply (message 345):
+  > Two problems found in src/store/mod.rs.
+  >
+  > 1. The temporary file is not synced before the rename.
+- #13 "Tests" (claude): turn failed: the adapter exited
+Read more with `"$AKERFLUX_CLI" --json subagents read THREAD_ID --list` or `--message NUMBER`. If you already handled this result, continue without repeating work.</div>
+<p class="cli__note">Every reply line is quoted, so text written by a subagent cannot look like an Akerflux line. Results of several subagents still share one update.</p>
+
+<h2 class="cli__state">Long reply</h2>
+<div class="code-block cli">- #12 "Review" (codex): turn completed
+  Reply (message 345):
+  > …first 4000 characters…
+  Truncated to 4000 of 18250 characters. Full reply: `subagents read 12 --message 345`</div>
+<p class="cli__note">When undelivered updates of a paused parent grow past 40,000 bytes, further replies are named with their length and read command only.</p>
+
+<h2 class="cli__state">No reply is attached</h2>
+<p class="cli__note">The line stays as it is today when the turn has no agent text, or when the parent chat's permissions set reading chats (<code>threads.read</code> or <code>subagents.read</code>) to Ask or Block, or when the user denied or revoked reading that child.</p>
+
+<h2 class="cli__state">In the parent chat</h2>
+<div class="cli__chat"><div class="msg-notice">[Akerflux] Subagent update:<br>- #12 "Review" (codex): turn completed<br>Reply (message 345):<br>Read more with …</div></div>
+<p class="cli__note">The chat shows the status lines only. The reply itself stays in the subagent chat, one click away in the sidebar.</p>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

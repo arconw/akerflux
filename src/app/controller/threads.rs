@@ -1,7 +1,11 @@
 //! Thread selection, bindings, titles, and forks.
 
 use super::*;
-use crate::api::approvals::LiveSessionState;
+use crate::api::approvals::{ApprovalGrantStatus, ApprovalStatus, LiveSessionState};
+use crate::store::PermissionRule;
+
+/// The operations that let a parent read a child's transcript.
+pub(crate) const READ_ACTIONS: [&str; 2] = ["threads.read", "subagents.read"];
 
 impl Controller {
     /// A display state that combines the turn status with the live connection.
@@ -61,6 +65,46 @@ impl Controller {
         }
         let _ = self.settle_session_identities();
         self.refresh_approval_pins();
+    }
+
+    pub(crate) fn set_limited_readers(&mut self, chats: HashSet<ThreadId>) {
+        self.limited_readers = chats;
+    }
+
+    /// Whether a completion update may carry the child's reply. It is part of
+    /// the delegation, so only an explicit limit on reading withholds it: an
+    /// Ask or Block rule of the parent, or a denied or revoked read request.
+    pub(super) fn may_receive_reply(&self, parent: ThreadId, child: ThreadId) -> bool {
+        let configured = self
+            .chat
+            .thread(parent)
+            .is_some_and(|chat| chat.scoped_settings.access.configured);
+        if !configured && self.limited_readers.contains(&parent) {
+            return false;
+        }
+        if READ_ACTIONS.iter().any(|action| {
+            matches!(
+                self.inherited_access_rule(parent, action),
+                PermissionRule::Ask | PermissionRule::Block
+            )
+        }) {
+            return false;
+        }
+        let target = child.get().to_string();
+        !self.approval_store.as_ref().is_some_and(|approvals| {
+            approvals
+                .requests()
+                .iter()
+                .rfind(|request| {
+                    request.owning_thread == Some(parent)
+                        && request.capability == "threads.read"
+                        && request.target == target
+                })
+                .is_some_and(|request| {
+                    request.status == ApprovalStatus::Denied
+                        || request.grant_status == Some(ApprovalGrantStatus::Revoked)
+                })
+        })
     }
 
     /// The chat's effective session for a live-session target.

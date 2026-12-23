@@ -1960,6 +1960,7 @@ impl ApiServer {
     pub fn apply_launch_environment(&self, controller: &mut Controller) {
         controller.set_parent_grants(self.parent_grants.clone());
         controller.set_approval_store(self.approvals.clone());
+        controller.set_limited_readers(self.grants.chats_limiting(&crate::app::READ_ACTIONS));
         controller.set_default_agent_launch_env(vec![
             (
                 "AKERFLUX_CLI".to_owned(),

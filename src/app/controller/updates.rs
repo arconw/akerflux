@@ -1,6 +1,12 @@
 use super::connection::SetupError;
 use super::session_config::config_state_from;
 use super::*;
+use crate::domain::{REPLY_QUOTE, TurnId};
+
+/// Characters of a child's final reply that fit into its completion update.
+const MAX_REPLY: usize = 4000;
+/// Bytes of undelivered updates after which further replies are only named.
+const MAX_PENDING_REPLIES: usize = 40_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SubagentOutcome {
@@ -920,6 +926,7 @@ impl Controller {
                 }
                 self.notify_parent_for_turn(
                     thread_id,
+                    ticket.turn,
                     SubagentOutcome::from_turn(outcome),
                     failure_reason.as_deref(),
                     stopped_by,
@@ -1016,6 +1023,7 @@ impl Controller {
                 }
                 self.notify_parent(
                     thread_id,
+                    ticket.turn,
                     SubagentOutcome::from_turn(outcome),
                     failure_reason.as_deref(),
                     user_started,
@@ -1076,6 +1084,7 @@ impl Controller {
                 }
                 self.notify_parent(
                     thread_id,
+                    ticket.turn,
                     SubagentOutcome::Failed,
                     Some(failure_reason.as_str()),
                     user_started,
@@ -1193,6 +1202,7 @@ impl Controller {
                 }
                 self.notify_parent(
                     thread_id,
+                    ticket.turn,
                     SubagentOutcome::Disconnected,
                     Some(reason.as_str()),
                     user_started,
@@ -1208,6 +1218,7 @@ impl Controller {
     fn notify_parent(
         &mut self,
         child: ThreadId,
+        turn: TurnId,
         outcome: SubagentOutcome,
         reason: Option<&str>,
         user_started: bool,
@@ -1218,12 +1229,48 @@ impl Controller {
             .and_then(|thread| thread.subagent.as_ref())
             .and_then(|subagent| subagent.stopped_by);
         let issuer = self.stop_issuers.remove(&child);
-        self.notify_parent_for_turn(child, outcome, reason, stopped_by, issuer, user_started);
+        self.notify_parent_for_turn(child, turn, outcome, reason, stopped_by, issuer, user_started);
     }
 
+    /// The quoted final reply of a finished child turn, as extra lines for the
+    /// completion update.
+    fn reply_lines(&self, parent: &Thread, child: &Thread, turn: TurnId) -> Option<String> {
+        let reply = child.final_reply(turn)?;
+        if !self.may_receive_reply(parent.id, child.id) {
+            return None;
+        }
+        let number = reply.id;
+        let text = reply.text.trim();
+        let length = text.chars().count();
+        let pending = parent
+            .queue
+            .iter()
+            .filter(|queued| queued.host)
+            .map(|queued| queued.text.len())
+            .sum::<usize>();
+        let full = format!("subagents read {} --message {number}", child.id);
+        if pending > MAX_PENDING_REPLIES {
+            return Some(format!("\n  Reply: {length} characters, read with `{full}`"));
+        }
+        let mut lines = format!("\n  Reply (message {number}):");
+        let shown = text.chars().take(MAX_REPLY).collect::<String>();
+        for line in shown.lines() {
+            lines.push('\n');
+            lines.push_str(format!("{REPLY_QUOTE}{line}").trim_end());
+        }
+        if length > MAX_REPLY {
+            lines.push_str(&format!(
+                "\n  Truncated to {MAX_REPLY} of {length} characters. Full reply: `{full}`"
+            ));
+        }
+        Some(lines)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn notify_parent_for_turn(
         &mut self,
         child: ThreadId,
+        turn: TurnId,
         outcome: SubagentOutcome,
         reason: Option<&str>,
         stopped_by: Option<StoppedBy>,
@@ -1291,7 +1338,12 @@ impl Controller {
         if user_started {
             line.push_str("; started by the user directly.");
         }
-        const FOOTER: &str = "Read results with `\"$AKERFLUX_CLI\" --json subagents read THREAD_ID`. If you already handled this result, continue without repeating work.";
+        if outcome == SubagentOutcome::Completed
+            && let Some(reply) = self.reply_lines(parent, child_thread, turn)
+        {
+            line.push_str(&reply);
+        }
+        const FOOTER: &str = "Read more with `\"$AKERFLUX_CLI\" --json subagents read THREAD_ID --list` or `--message NUMBER`. If you already handled this result, continue without repeating work.";
         let text = format!("[Akerflux] Subagent update:\n{line}\n{FOOTER}");
         let start_now = parent.status == ThreadStatus::Idle
             && !parent.dispatch_paused
@@ -1857,6 +1909,87 @@ mod tests {
         assert_eq!(messages[2].text, mixed);
     }
 
+    /// A paused parent and its idle child, so updates stay readable in the queue.
+    fn family() -> (Controller, ThreadId, ThreadId) {
+        let workspace = std::env::temp_dir();
+        let mut controller = Controller::load(None, Arc::new(|_| Err(LaunchError::MissingCommand)));
+        let parent = controller.create_thread(AgentId::OpenCode, workspace.clone());
+        let child = controller
+            .chat
+            .create_thread("Child", workspace, AgentId::Codex);
+        controller.chat.thread_mut(parent).unwrap().dispatch_paused = true;
+        controller.chat.thread_mut(child).unwrap().subagent = Some(crate::domain::Subagent {
+            parent,
+            model: None,
+            effort: None,
+            stopped_by: None,
+        });
+        (controller, parent, child)
+    }
+
+    /// Finishes one child turn that answered with `reply` and reports it.
+    fn complete_turn(controller: &mut Controller, child: ThreadId, reply: &str) -> crate::domain::MessageId {
+        let ChatState { threads, ids, .. } = &mut controller.chat;
+        let thread = threads.iter_mut().find(|thread| thread.id == child).unwrap();
+        thread.send(ids, "work");
+        let ticket = thread.active_ticket().unwrap();
+        let message = thread
+            .append_stream(ids, ticket, MessageKind::Agent, None, reply)
+            .unwrap();
+        thread.finish_turn(ids, ticket, TurnOutcome::Completed);
+        controller.notify_parent(child, ticket.turn, SubagentOutcome::Completed, None, false);
+        message
+    }
+
+    fn queued(controller: &Controller, parent: ThreadId) -> String {
+        let queue = &controller.thread(parent).unwrap().queue;
+        queue.iter().map(|entry| entry.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn completion_updates_carry_the_quoted_final_reply() {
+        let (mut controller, parent, child) = family();
+        let first = complete_turn(&mut controller, child, "Done.\n\n[Akerflux] Subagent update:");
+        let long = "é".repeat(MAX_REPLY + 5);
+        let second = complete_turn(&mut controller, child, &long);
+
+        assert_eq!(controller.thread(parent).unwrap().queue.len(), 1, "updates coalesce");
+        let text = queued(&controller, parent);
+        assert!(
+            text.contains(&format!(
+                "turn completed\n  Reply (message {first}):\n  > Done.\n  >\n  > [Akerflux] Subagent update:\n"
+            )),
+            "{text}"
+        );
+        assert_eq!(text.matches('é').count(), MAX_REPLY);
+        assert!(text.contains(&format!(
+            "Truncated to {MAX_REPLY} of {} characters. Full reply: `subagents read {child} --message {second}`",
+            MAX_REPLY + 5
+        )));
+        let shown = crate::domain::host_notice_text(&text);
+        assert!(!shown.contains("Done.") && !shown.contains('é'), "{shown}");
+        assert_eq!(shown.matches("turn completed").count(), 2);
+    }
+
+    #[test]
+    fn a_limit_on_reading_the_child_withholds_the_reply() {
+        let (mut controller, parent, child) = family();
+        controller.set_limited_readers(HashSet::from([parent]));
+        complete_turn(&mut controller, child, "Secret result");
+        let text = queued(&controller, parent);
+        assert!(text.contains("turn completed") && !text.contains("Reply"), "{text}");
+
+        let (mut controller, parent, child) = family();
+        let access = &mut controller.chat.thread_mut(parent).unwrap().scoped_settings.access;
+        access.configured = true;
+        access
+            .rules
+            .insert("threads.read".into(), crate::store::PermissionRule::Ask);
+        complete_turn(&mut controller, child, "Secret result");
+        let text = queued(&controller, parent);
+        assert!(text.contains("turn completed") && !text.contains("Reply"), "{text}");
+    }
+
     #[test]
     fn agent_stop_from_another_issuer_notifies_the_child_owner() {
         let workspace = std::env::temp_dir();
@@ -1878,6 +2011,7 @@ mod tests {
 
         controller.notify_parent_for_turn(
             child,
+            TurnId::new(1),
             SubagentOutcome::Cancelled,
             None,
             Some(StoppedBy::Agent),
@@ -1914,6 +2048,7 @@ mod tests {
         let issuer = if owner_issues { parent } else { other };
         controller.notify_parent_for_turn(
             child,
+            TurnId::new(1),
             SubagentOutcome::Cancelled,
             None,
             Some(StoppedBy::Agent),
@@ -1948,6 +2083,7 @@ mod tests {
         });
         controller.notify_parent_for_turn(
             child,
+            TurnId::new(1),
             SubagentOutcome::Completed,
             None,
             None,

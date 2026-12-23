@@ -1,6 +1,8 @@
 use super::{ChatItem, ItemKind, MarkdownBlock, MarkdownCell, MarkdownRow, Shared, screenshots};
 use crate::app::Controller;
-use crate::domain::{Message, MessageId, MessageKind, MessageOrigin, ThreadId, ToolStatus};
+use crate::domain::{
+    Message, MessageId, MessageKind, MessageOrigin, ThreadId, ToolStatus, host_notice_text,
+};
 use i_slint_core::styled_text::get_raw_text;
 use slint::{Model, ModelNotify, ModelRc, ModelTracker, SharedString, VecModel};
 use std::{
@@ -135,7 +137,11 @@ pub(super) fn chat_item(message: &Message) -> ChatItem {
     ChatItem {
         id: message.id.to_string().into(),
         kind,
-        text: message.text.clone().into(),
+        text: if message.host && message.peer.is_none() {
+            host_notice_text(&message.text).into()
+        } else {
+            message.text.clone().into()
+        },
         user_text: if kind == ItemKind::User {
             user_styled_text(&message.text, &markers)
         } else {

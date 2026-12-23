@@ -206,6 +206,7 @@ pub struct ForkAnchor {
     pub label: String,
 }
 
+pub(crate) use threads::READ_ACTIONS;
 pub use import_batch::{ImportBatchOutcome, ImportRowMark};
 pub(crate) use import_batch::ImportConnection;
 
@@ -735,6 +736,8 @@ pub struct Controller {
     launch_env: HashMap<AgentId, Vec<(OsString, OsString)>>,
     parent_grants: Option<crate::api::grants::ParentGrants>,
     approval_store: Option<crate::api::approvals::ApprovalStore>,
+    /// Chats whose rules from the older grant store limit transcript reads.
+    limited_readers: HashSet<ThreadId>,
     mcp_servers: Vec<crate::acp::wire::McpServer>,
     applied_mcp: HashMap<ThreadId, Vec<crate::acp::wire::McpServer>>,
     mcp_revision: u64,
@@ -887,6 +890,7 @@ impl Controller {
             launch_env: HashMap::new(),
             parent_grants: None,
             approval_store: None,
+            limited_readers: HashSet::new(),
             mcp_servers: Vec::new(),
             applied_mcp: HashMap::new(),
             mcp_revision: 0,

@@ -1174,8 +1174,9 @@ fn finished_child_turn_wakes_an_idle_parent_with_a_host_notice() {
                             && message["text"].as_str().is_some_and(|text| {
                                 text.contains("[Akerflux] Subagent update:")
                                     && text.contains("turn completed")
+                                    && text.contains("  > launch-auth:caller=agent")
                                     && text.contains(
-                                        "Read results with `\"$AKERFLUX_CLI\" --json subagents read THREAD_ID`",
+                                        "Read more with `\"$AKERFLUX_CLI\" --json subagents read THREAD_ID --list`",
                                     )
                             })
                     })

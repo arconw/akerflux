@@ -1703,6 +1703,16 @@ impl Thread {
         Some(id)
     }
 
+    /// The last message with text the agent wrote in a turn.
+    #[must_use]
+    pub fn final_reply(&self, turn: TurnId) -> Option<&Message> {
+        self.messages.iter().rev().find(|message| {
+            message.turn == Some(turn)
+                && message.kind == MessageKind::Agent
+                && !message.text.trim().is_empty()
+        })
+    }
+
     /// Creates or updates a tool entry by its adapter tool-call ID. Updates are
     /// merged even when they arrive before the create notification.
     pub fn apply_tool(

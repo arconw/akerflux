@@ -15,6 +15,7 @@ pub use message::{
     HistoryEntry, Message, MessageKind, MessageOrigin, PeerDirection, PeerMessage, PeerNotice,
     PeerStatus, Screenshot, ToolState, ToolStatus, ToolUpdate,
 };
+pub(crate) use message::{REPLY_QUOTE, host_notice_text};
 pub use state::ChatState;
 pub use thread::{
     ActiveTurn, Branch, CompletedTurn, ContextHandoff, FinishOutcome, FinishedTurn,
