@@ -48,6 +48,7 @@ mod skills;
 mod terminal;
 mod thread_list;
 mod transcript;
+mod transcript_scroll;
 pub use transcript::TranscriptModel;
 mod voice;
 pub(crate) mod wheel;
@@ -2463,6 +2464,8 @@ impl AppBridge {
                 }
             });
         }
+
+        transcript_scroll::attach(ui, view.borrow().transcript.clone());
 
         {
             let view = view.clone();

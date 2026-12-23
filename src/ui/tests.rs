@@ -2853,6 +2853,43 @@ fn scroll_to_bottom_button_follows_the_transcript_tail() {
     );
 }
 
+#[test]
+fn one_long_row_does_not_distort_the_transcript_scrollbar() {
+    use std::time::Duration;
+
+    let pause = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    ensure_testing_backend();
+    let ui = AppWindow::new().unwrap();
+    let controller = transcript_controller();
+    {
+        let mut controller = controller.borrow_mut();
+        let chat = controller.create_thread(AgentId::OpenCode, "transcript-scroll");
+        let messages = (1..=60)
+            .map(|id| {
+                let text = if id == 50 { "output\n".repeat(400) } else { "short".into() };
+                transcript_message(id, MessageKind::Notice, text)
+            })
+            .collect();
+        controller.test_seed_transcript(chat, messages);
+    }
+    let _bridge = AppBridge::attach(&ui, controller, Rc::new(VecModel::default()));
+    ui.set_right_visible(false);
+    ui.window().set_size(slint::LogicalSize::new(900.0, 600.0));
+    ui.show().unwrap();
+    for _ in 0..10 {
+        pause();
+    }
+    // Walk up through the history so that the rows are measured.
+    for _ in 0..80 {
+        ui.invoke_scroll_chat_wheel(500.0, 300.0, 200.0);
+        pause();
+    }
+    let metrics = ui.global::<crate::ui::TranscriptScroll>();
+    let total = metrics.get_total();
+    // Sixty short rows and one of 400 lines: far less than sixty tall rows.
+    assert!(total > 6000.0 && total < 16000.0, "estimated height {total}");
+}
+
 fn model_select_option() -> ConfigOption {
     let choice = |value: &str, label: &str, group: &str| crate::app::ConfigChoice {
         value: value.into(),

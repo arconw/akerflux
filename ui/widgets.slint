@@ -595,9 +595,18 @@ export component VerticalScrollbar inherits Rectangle {
     out property <length> minimum-offset: min(0px, root.height - root.content-height);
     out property <bool> dragging: track.pressed;
     callback scrolled;
+    // With `external`, `offset` is an estimate owned by the parent, which
+    // moves the content itself.
+    in property <bool> external;
+    callback seek-to(length);
+    callback move-by(length);
 
     public function scroll-by(delta: length) {
-        root.offset = clamp(root.offset + delta, root.minimum-offset, 0px);
+        if root.external {
+            root.move-by(delta);
+        } else {
+            root.offset = clamp(root.offset + delta, root.minimum-offset, 0px);
+        }
         root.scrolled();
     }
 
@@ -631,7 +640,11 @@ export component VerticalScrollbar inherits Rectangle {
     track := TouchArea {
         function seek() {
             root.drag-position = clamp((self.mouse-y - root.grab-offset) / max(1px, root.height - root.drag-height), 0, 1);
-            root.offset = root.drag-position * root.minimum-offset;
+            if root.external {
+                root.seek-to(root.drag-position * root.minimum-offset);
+            } else {
+                root.offset = root.drag-position * root.minimum-offset;
+            }
             root.scrolled();
         }
 

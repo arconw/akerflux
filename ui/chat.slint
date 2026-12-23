@@ -4,10 +4,10 @@ import { Icon, IconButton, Button, Dropdown, Badge, Divider, Switch, VerticalScr
 import { AgentColors } from "sidebar.slint";
 import { ApprovalPrompt, ApprovalError, ChatPermissionsModel } from "approvals.slint";
 import { QueueRow } from "chat_queue.slint";
-import { TranscriptRow, TranscriptText, MarkdownSelection, SelectionSpan, TranscriptSelection } from "chat_transcript.slint";
+import { TranscriptRow, TranscriptText, MarkdownSelection, SelectionSpan, TranscriptSelection, TranscriptScroll } from "chat_transcript.slint";
 import { ScriptSquareButton, ScriptRunPopup } from "scripts.slint";
 
-export { MarkdownSelection, SelectionSpan, TranscriptSelection }
+export { MarkdownSelection, SelectionSpan, TranscriptSelection, TranscriptScroll }
 
 component ConfigToggle inherits Rectangle {
     in property <ConfigOption> option;
@@ -292,6 +292,39 @@ export component ChatPane inherits Rectangle {
         if cursor < 0 { return false; }
         root.select-draft(cursor, cursor);
         return true;
+    }
+
+    function move-transcript(delta: length) {
+        transcript.content-y = clamp(transcript.content-y + delta,
+            min(0px, transcript.visible-height - transcript.content-height), 0px);
+    }
+    property <length> seek-position;
+    function seek-transcript(target: length) {
+        let delta = target - transcript-scrollbar.offset;
+        if TranscriptScroll.total <= 0px {
+            root.move-transcript(delta);
+        } else if target >= 0px {
+            transcript.content-y = 0px;
+        } else if target <= transcript-scrollbar.minimum-offset + 0.5px {
+            transcript.ensure-row-visible(root.item-count - 1, ScrollBehavior.instant);
+            root.scroll-to-bottom();
+        } else if abs(delta / 1px) <= transcript.visible-height / 1px {
+            root.move-transcript(delta);
+        } else {
+            root.seek-position = -target;
+            TranscriptScroll.seek(-target);
+            transcript.ensure-row-visible(TranscriptScroll.target-row, ScrollBehavior.instant);
+            seek-settle.restart();
+        }
+    }
+    // Moves within the sought row once the list has laid it out.
+    seek-settle := Timer {
+        interval: 30ms;
+        running: false;
+        triggered => {
+            self.stop();
+            root.move-transcript(TranscriptScroll.before - root.seek-position);
+        }
     }
 
     function scroll-to-bottom() {
@@ -804,6 +837,19 @@ export component ChatPane inherits Rectangle {
                     for it[index] in root.items: TranscriptRow {
                         item: it;
                         index: index;
+                        property <bool> live;
+                        init => { self.live = true; }
+                        property <length> report-height: self.live ? self.height : -1px;
+                        changed report-height => {
+                            if self.report-height > 0px { TranscriptScroll.measured(index, self.report-height); }
+                        }
+                        // How far this row is scrolled past the top, when it is the first visible one.
+                        property <length> past-top: (transcript.absolute-position.y - self.absolute-position.y) / Settings.content-zoom;
+                        property <length> report-top: self.live && self.past-top >= 0px && self.past-top < self.height
+                            ? self.past-top : -1px;
+                        changed report-top => {
+                            if self.report-top >= 0px { TranscriptScroll.top(index, self.report-top); }
+                        }
                         last: index == root.items.length - 1;
                         streaming: self.last && root.running && root.activity == "";
                         last-padding: root.thread.running && root.activity == "" ? 30px : 22px;
@@ -865,10 +911,19 @@ export component ChatPane inherits Rectangle {
                 x: parent.width - self.width - 2px;
                 y: transcript.y;
                 height: transcript.visible-height;
-                content-height: transcript.content-height;
-                thumb-extent: root.scrollbar-extent > self.height
-                    ? root.scrollbar-extent : self.content-height;
-                offset <=> transcript.content-y;
+                // Until a row is measured, the list view's own estimate is shown.
+                property <bool> measured: TranscriptScroll.total > 0px;
+                external: true;
+                content-height: self.measured ? max(TranscriptScroll.total, self.height) : transcript.content-height;
+                thumb-extent: self.measured ? self.content-height
+                    : root.scrollbar-extent > self.height ? root.scrollbar-extent : self.content-height;
+                // The ends are known exactly; between them the estimate is used.
+                offset: !self.measured ? transcript.content-y
+                    : root.at-bottom() ? self.minimum-offset
+                    : transcript.content-y >= 0px ? 0px
+                    : clamp(-TranscriptScroll.before, self.minimum-offset, 0px);
+                move-by(delta) => { root.move-transcript(delta); }
+                seek-to(target) => { root.seek-transcript(target); }
                 scrolled => {
                     follow-after-scroll.stop();
                     root.follow-bottom = root.at-bottom();

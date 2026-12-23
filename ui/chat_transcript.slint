@@ -24,6 +24,19 @@ export global MarkdownSelection {
 
 // Whole-message select mode. Checked ids live in Rust so virtualized rows can
 // be recreated without losing the choice.
+// Scroll metrics from remembered row heights. The host fills them in from the
+// rows' reports; `total` stays zero until a row has been measured.
+export global TranscriptScroll {
+    in-out property <length> total;
+    in-out property <length> before;
+    in-out property <int> target-row;
+    // Reports: a row's height, the first visible row with the distance it is
+    // scrolled past the top, and a position to find the row of.
+    callback measured(int, length);
+    callback top(int, length);
+    callback seek(length);
+}
+
 export global TranscriptSelection {
     in-out property <bool> active: false;
     // Bumped by Rust whenever the checked set changes.

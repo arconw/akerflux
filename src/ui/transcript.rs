@@ -374,6 +374,8 @@ pub struct TranscriptModel {
     rows: RefCell<Vec<TranscriptRow>>,
     cache: RefCell<TranscriptCache>,
     expansions: RefCell<HashMap<(ThreadId, MessageId), TranscriptExpansion>>,
+    /// Last measured row heights, kept after a row leaves the screen.
+    heights: RefCell<HashMap<(ThreadId, MessageId), f32>>,
     #[cfg(test)]
     materializations: std::cell::Cell<u64>,
 }
@@ -387,6 +389,7 @@ impl TranscriptModel {
             rows: RefCell::new(Vec::new()),
             cache: RefCell::new(TranscriptCache::default()),
             expansions: RefCell::new(HashMap::new()),
+            heights: RefCell::new(HashMap::new()),
             #[cfg(test)]
             materializations: std::cell::Cell::new(0),
         }
@@ -566,6 +569,30 @@ impl TranscriptModel {
         self.cache.borrow_mut().remove(id);
         self.notify.row_changed(row);
         true
+    }
+
+    pub(super) fn set_row_height(&self, row: usize, height: f32) {
+        let thread = *self.thread.borrow();
+        let id = self.rows.borrow().get(row).map(|row| row.id);
+        if let (Some(thread), Some(id)) = (thread, id)
+            && height > 0.0
+        {
+            self.heights.borrow_mut().insert((thread, id), height);
+        }
+    }
+
+    /// The height of every row of the shown chat, measured or estimated.
+    pub(super) fn row_heights(&self) -> Vec<f32> {
+        let Some(thread) = *self.thread.borrow() else {
+            return Vec::new();
+        };
+        let heights = self.heights.borrow();
+        super::transcript_scroll::filled(
+            self.rows
+                .borrow()
+                .iter()
+                .map(|row| heights.get(&(thread, row.id)).copied()),
+        )
     }
 
     #[cfg(test)]
