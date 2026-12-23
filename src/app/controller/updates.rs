@@ -1239,7 +1239,7 @@ impl Controller {
         if !self.may_receive_reply(parent.id, child.id) {
             return None;
         }
-        let number = reply.id;
+        let number = reply.id.get();
         let text = reply.text.trim();
         let length = text.chars().count();
         let pending = parent
@@ -1248,7 +1248,7 @@ impl Controller {
             .filter(|queued| queued.host)
             .map(|queued| queued.text.len())
             .sum::<usize>();
-        let full = format!("subagents read {} --message {number}", child.id);
+        let full = format!("subagents read {} --message {number}", child.id.get());
         if pending > MAX_PENDING_REPLIES {
             return Some(format!("\n  Reply: {length} characters, read with `{full}`"));
         }
@@ -1301,6 +1301,9 @@ impl Controller {
             parent.agent_created && !user_started && outcome != SubagentOutcome::StoppedByAgent;
         if parent.subagent.is_some() || agent_created_blocks || self.agents.is_missing(parent.agent)
         {
+            return;
+        }
+        if outcome == SubagentOutcome::Completed && !child_thread.has_result(turn) {
             return;
         }
         let title = child_title(child_thread);
@@ -1359,6 +1362,29 @@ impl Controller {
             self.dispatch(effect);
         }
         self.touch();
+    }
+
+    /// Withdraws queued completion updates that `reader` no longer needs,
+    /// because it has just read the child chat or the reply `message`.
+    pub(crate) fn note_child_read(
+        &mut self,
+        reader: ThreadId,
+        child: ThreadId,
+        message: Option<crate::domain::MessageId>,
+    ) {
+        let is_parent = self
+            .chat
+            .thread(child)
+            .and_then(|thread| thread.subagent.as_ref())
+            .is_some_and(|subagent| subagent.parent == reader);
+        if is_parent
+            && self
+                .chat
+                .thread_mut(reader)
+                .is_some_and(|thread| thread.withdraw_host_update(child, message))
+        {
+            self.touch();
+        }
     }
 
     pub(crate) fn can_deliver_peer_update(&self, thread_id: ThreadId) -> bool {
@@ -1957,18 +1983,44 @@ mod tests {
         let text = queued(&controller, parent);
         assert!(
             text.contains(&format!(
-                "turn completed\n  Reply (message {first}):\n  > Done.\n  >\n  > [Akerflux] Subagent update:\n"
+                "turn completed\n  Reply (message {}):\n  > Done.\n  >\n  > [Akerflux] Subagent update:\n",
+                first.get()
             )),
             "{text}"
         );
         assert_eq!(text.matches('é').count(), MAX_REPLY);
         assert!(text.contains(&format!(
-            "Truncated to {MAX_REPLY} of {} characters. Full reply: `subagents read {child} --message {second}`",
-            MAX_REPLY + 5
+            "Truncated to {MAX_REPLY} of {} characters. Full reply: `subagents read {} --message {}`",
+            MAX_REPLY + 5,
+            child.get(),
+            second.get()
         )));
         let shown = crate::domain::host_notice_text(&text);
         assert!(!shown.contains("Done.") && !shown.contains('é'), "{shown}");
         assert_eq!(shown.matches("turn completed").count(), 2);
+    }
+
+    #[test]
+    fn only_unread_results_stay_in_the_update() {
+        let (mut controller, parent, child) = family();
+        complete_turn(&mut controller, child, " ");
+        assert!(controller.thread(parent).unwrap().queue.is_empty(), "no reply, no update");
+
+        let first = complete_turn(&mut controller, child, "First");
+        let second = complete_turn(&mut controller, child, "Second (message 1)");
+        controller.note_child_read(child, child, None);
+        assert_eq!(queued(&controller, parent).matches("turn completed").count(), 2);
+        controller.note_child_read(parent, child, Some(first));
+        let text = queued(&controller, parent);
+        assert!(!text.contains("First") && text.contains("  > Second"), "{text}");
+        assert!(text.starts_with("[Akerflux] Subagent update:\n- #"), "{text}");
+        assert!(text.contains("\nRead more with"), "{text}");
+        controller.note_child_read(parent, child, Some(second));
+        assert!(controller.thread(parent).unwrap().queue.is_empty());
+
+        complete_turn(&mut controller, child, "Third");
+        controller.note_child_read(parent, child, None);
+        assert!(controller.thread(parent).unwrap().queue.is_empty());
     }
 
     #[test]

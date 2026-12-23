@@ -3317,7 +3317,11 @@ impl ApiServer {
             }
             "threads.read" => {
                 let id = thread_id(&params)?;
-                thread_read(controller, id)
+                let value = thread_read(controller, id)?;
+                if let Caller::Parent { thread, .. } = caller {
+                    controller.note_child_read(*thread, id, None);
+                }
+                Ok(value)
             }
             "threads.rename" => {
                 let id = thread_id(&params)?;

@@ -1,0 +1,26 @@
+<!-- @title: Subagent updates only for new messages -->
+<style>
+  .cli { max-width: 760px; margin: 8px 0 16px; white-space: pre-wrap; }
+  .cli__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .cli__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+  .cli__table { max-width: 760px; }
+</style>
+
+<p class="cli__note">A parent agent gets a subagent update only when the child chat has something new to read.</p>
+
+<h2 class="cli__state">When an update is sent</h2>
+<div class="row-list cli__table">
+  <div class="row-list__row"><span class="row-list__main">Turn completed with a new reply, tool work or notice</span><span class="row-list__meta">Update</span></div>
+  <div class="row-list__row"><span class="row-list__main">Turn failed, disconnected or stopped by someone else</span><span class="row-list__meta">Update</span></div>
+  <div class="row-list__row"><span class="row-list__main">Turn completed with nothing to read, for example a context compaction</span><span class="row-list__meta">No update</span></div>
+  <div class="row-list__row"><span class="row-list__main">The parent read the result before the queued update was delivered</span><span class="row-list__meta">Update withdrawn</span></div>
+</div>
+
+<h2 class="cli__state">Withdrawn update</h2>
+<div class="code-block cli">$ akerflux --json subagents wait 12          # the parent turn is still running
+$ akerflux --json subagents read 12 --message 345   # the final reply</div>
+<p class="cli__note">The update for #12 is still in the parent's queue at this point. Reading the reply removes its line. When no other subagent has a line in that update, the whole queue entry is removed and the parent is not woken.</p>
+<p class="cli__note">What counts as reading: the full transcript, or the reply that the update names. <code>--list</code> does not count, because it shows first lines only. A turn that finishes after the read is reported as usual.</p>
+
+<h2 class="cli__state">Peer updates</h2>
+<p class="cli__note"><code>[Akerflux] Peer update</code> for a subscribed chat follows the same rule: a completed turn with nothing to read is not reported.</p>

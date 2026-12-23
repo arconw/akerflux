@@ -107,6 +107,11 @@ impl ApiServer {
                 {
                     continue;
                 }
+                if turn.outcome == crate::domain::TurnOutcome::Completed
+                    && !source.has_result(turn.id)
+                {
+                    continue;
+                }
                 let title = source
                     .title
                     .split_whitespace()
@@ -174,6 +179,18 @@ impl ApiServer {
 mod tests {
     use super::*;
 
+    fn finish_with_reply(controller: &mut Controller, thread: ThreadId) {
+        let turn = controller.thread(thread).unwrap().active_ticket().unwrap().turn;
+        let reply = crate::domain::Message::new(
+            crate::domain::MessageId::new(10_000 + turn.get()),
+            Some(turn),
+            crate::domain::MessageKind::Agent,
+            "Done".to_owned(),
+        );
+        controller.test_insert_transcript(thread, usize::MAX, vec![reply]);
+        controller.test_finish_running(thread);
+    }
+
     #[test]
     fn peer_completions_are_coalesced_and_unsubscribe_or_delete_stops_delivery() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp");
@@ -208,9 +225,16 @@ mod tests {
             )
             .unwrap();
 
-        controller.stop(subscriber);
         controller.test_mark_running(source);
         controller.test_finish_running(source);
+        assert!(
+            !server.poll(&mut controller),
+            "a turn without a reply is not reported"
+        );
+
+        controller.stop(subscriber);
+        controller.test_mark_running(source);
+        finish_with_reply(&mut controller, source);
         assert!(
             !server.poll(&mut controller),
             "stopped subscriber is not woken"
@@ -218,7 +242,7 @@ mod tests {
 
         controller.test_mark_running(subscriber);
         controller.test_mark_running(source);
-        controller.test_finish_running(source);
+        finish_with_reply(&mut controller, source);
         assert!(!server.poll(&mut controller), "busy subscriber waits");
         controller.test_finish_running(subscriber);
         assert!(server.poll(&mut controller));
@@ -251,7 +275,7 @@ mod tests {
             )
             .unwrap();
         controller.test_mark_running(source);
-        controller.test_finish_running(source);
+        finish_with_reply(&mut controller, source);
         assert!(!server.poll(&mut controller));
         server
             .dispatch(&caller, "threads.subscribe", subscription, &mut controller)

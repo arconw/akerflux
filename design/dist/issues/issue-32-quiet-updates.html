@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subagent updates only for new messages · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>Subagent updates only for new messages</h1></header>
+    <style>
+  .cli { max-width: 760px; margin: 8px 0 16px; white-space: pre-wrap; }
+  .cli__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .cli__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+  .cli__table { max-width: 760px; }
+</style>
+
+<p class="cli__note">A parent agent gets a subagent update only when the child chat has something new to read.</p>
+
+<h2 class="cli__state">When an update is sent</h2>
+<div class="row-list cli__table">
+  <div class="row-list__row"><span class="row-list__main">Turn completed with a new reply, tool work or notice</span><span class="row-list__meta">Update</span></div>
+  <div class="row-list__row"><span class="row-list__main">Turn failed, disconnected or stopped by someone else</span><span class="row-list__meta">Update</span></div>
+  <div class="row-list__row"><span class="row-list__main">Turn completed with nothing to read, for example a context compaction</span><span class="row-list__meta">No update</span></div>
+  <div class="row-list__row"><span class="row-list__main">The parent read the result before the queued update was delivered</span><span class="row-list__meta">Update withdrawn</span></div>
+</div>
+
+<h2 class="cli__state">Withdrawn update</h2>
+<div class="code-block cli">$ akerflux --json subagents wait 12          # the parent turn is still running
+$ akerflux --json subagents read 12 --message 345   # the final reply</div>
+<p class="cli__note">The update for #12 is still in the parent's queue at this point. Reading the reply removes its line. When no other subagent has a line in that update, the whole queue entry is removed and the parent is not woken.</p>
+<p class="cli__note">What counts as reading: the full transcript, or the reply that the update names. <code>--list</code> does not count, because it shows first lines only. A turn that finishes after the read is reported as usual.</p>
+
+<h2 class="cli__state">Peer updates</h2>
+<p class="cli__note"><code>[Akerflux] Peer update</code> for a subscribed chat follows the same rule: a completed turn with nothing to read is not reported.</p>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

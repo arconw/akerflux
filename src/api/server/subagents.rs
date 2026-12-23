@@ -161,9 +161,12 @@ pub(super) fn dispatch(
                     .iter()
                     .find(|message| message.id.get() == number)
                     .ok_or_else(|| ApiError::not_found("message does not exist"))?;
+                let read = message.id;
                 value["message"] = message_json(message);
+                controller.note_child_read(parent, id, Some(read));
             } else {
-                return thread_read(controller, id);
+                value = thread_read(controller, id)?;
+                controller.note_child_read(parent, id, None);
             }
             Ok(value)
         }

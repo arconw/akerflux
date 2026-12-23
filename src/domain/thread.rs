@@ -7,8 +7,8 @@
 
 use super::ids::{IdGenerator, MessageId, QueueEntryId, SegmentId, ThreadId, TurnId};
 use super::message::{
-    HistoryEntry, Message, MessageKind, MessageOrigin, PeerMessage, PeerStatus, Screenshot,
-    ToolState, ToolStatus, ToolUpdate,
+    HistoryEntry, Message, MessageKind, MessageOrigin, PeerMessage, PeerStatus, REPLY_QUOTE,
+    Screenshot, ToolState, ToolStatus, ToolUpdate,
 };
 use super::{Attachment, attachment::expanded_text};
 use crate::agents::AgentId;
@@ -1061,6 +1061,56 @@ impl Thread {
         HostPromptOutcome::Queued(id)
     }
 
+    /// Removes what a queued completion update says about one subagent: all of
+    /// its blocks, or only the one that names `message`. A block is a `- #ID`
+    /// line with the indented lines after it. An update without any block left
+    /// is dropped, so it does not wake the chat.
+    pub(crate) fn withdraw_host_update(
+        &mut self,
+        child: ThreadId,
+        message: Option<MessageId>,
+    ) -> bool {
+        let start = format!("- #{} ", child.get());
+        let mut changed = false;
+        self.queue.retain_mut(|queued| {
+            if !queued.host {
+                return true;
+            }
+            let mut blocks: Vec<Vec<&str>> = vec![Vec::new()];
+            for line in queued.text.split('\n') {
+                let continues = line.starts_with("  ") || blocks.len() == 1;
+                if line.starts_with("- #") || !continues {
+                    blocks.push(Vec::new());
+                }
+                blocks.last_mut().expect("a block is open").push(line);
+            }
+            let before = blocks.len();
+            blocks.retain(|block| {
+                let names_message = |id: MessageId| {
+                    let id = id.get();
+                    let (reply, command) = (format!("(message {id})"), format!("--message {id}`"));
+                    block.iter().any(|line| {
+                        !line.starts_with(REPLY_QUOTE.trim_end())
+                            && (line.contains(&reply) || line.contains(&command))
+                    })
+                };
+                !block.first().is_some_and(|line| line.starts_with(&start))
+                    || message.is_some_and(|id| !names_message(id))
+            });
+            if blocks.len() == before {
+                return true;
+            }
+            changed = true;
+            let others = blocks
+                .iter()
+                .any(|block| block.first().is_some_and(|line| line.starts_with("- #")));
+            let text = blocks.concat().join("\n");
+            queued.text = text;
+            others
+        });
+        changed
+    }
+
     /// Starts a queued host notification once its thread is idle and unpaused.
     /// The normal queue is drained by turn completion; this only covers a
     /// notification held while a CLI change was prepared.
@@ -1710,6 +1760,19 @@ impl Thread {
             message.turn == Some(turn)
                 && message.kind == MessageKind::Agent
                 && !message.text.trim().is_empty()
+        })
+    }
+
+    /// Whether a turn left something to read besides its prompt. Thinking, plans
+    /// and a compaction marker are not a result.
+    pub(crate) fn has_result(&self, turn: TurnId) -> bool {
+        self.messages.iter().any(|message| {
+            message.turn == Some(turn)
+                && match message.kind {
+                    MessageKind::Agent => !message.text.trim().is_empty(),
+                    MessageKind::Tool | MessageKind::Error | MessageKind::Notice => true,
+                    _ => false,
+                }
         })
     }
 
