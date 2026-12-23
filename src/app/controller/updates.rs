@@ -295,6 +295,14 @@ impl Controller {
                     }),
                     SessionUpdate::CompactionSummaryChunk(_) => false,
                     update => {
+                        if matches!(
+                            update,
+                            SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_)
+                        ) {
+                            self.first_tools
+                                .entry(event.segment)
+                                .or_insert_with(Instant::now);
+                        }
                         let transcript = transcript_update(&update);
                         let ticketless = ticket.is_none();
                         let (ticket, started) = if let Some(ticket) = ticket {
@@ -915,6 +923,10 @@ impl Controller {
                     .and_then(|thread| thread.subagent.as_ref())
                     .and_then(|subagent| subagent.stopped_by);
                 let issuer = self.stop_issuers.remove(&thread_id);
+                if outcome == TurnOutcome::Cancelled && stopped_by.is_some() {
+                    // The agent may have started more while it was stopping.
+                    self.stop_started_processes(thread_id);
+                }
                 if let Some(effect) = finished.next {
                     self.dispatch_queued(checkpoint, ticket, outcome, effect);
                 }
@@ -1373,6 +1385,27 @@ impl Controller {
             thread.agent.as_str(),
         );
         self.deliver_subagent_update(parent_id, &line);
+    }
+
+    pub(super) fn notify_parent_processes_left(&mut self, child: ThreadId, names: &str) {
+        let Some(thread) = self.chat.thread(child) else {
+            return;
+        };
+        let Some(parent) = thread
+            .subagent
+            .as_ref()
+            .and_then(|subagent| self.chat.thread(subagent.parent))
+            .filter(|parent| !self.agents.is_missing(parent.agent))
+        else {
+            return;
+        };
+        let line = format!(
+            "- #{} \"{}\" ({}): processes it started are still running after Stop: {names}.",
+            child.get(),
+            child_title(thread),
+            thread.agent.as_str(),
+        );
+        self.deliver_subagent_update(parent.id, &line);
     }
 
     /// Adds a line to the owner's pending subagent update, or wakes the owner

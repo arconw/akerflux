@@ -450,7 +450,7 @@ fn a_replacement_resumes_a_stopped_child_without_its_old_queue() {
     };
     assert_eq!(send(&mut controller, "first", false).queue_entry, None);
     let outdated = send(&mut controller, "outdated", false).queue_entry.expect("queued");
-    assert!(controller.stop_subagent(child, parent).expect("stop"));
+    assert!(controller.stop_subagent(child, parent).expect("stop").0);
     let ticket = controller.thread(child).expect("child").active_ticket().expect("turn");
     assert!(controller.finish_prompt(segment, ticket, Ok(StopReason::Cancelled)));
 

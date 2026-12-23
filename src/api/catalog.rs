@@ -580,7 +580,7 @@ pub fn operations() -> Vec<OperationSpec> {
         spec(
             "subagents.stop",
             "subagents",
-            "Stop one child turn, or with all, every running subchat your workspace policy or an exact approval already covers. Bulk Stop skips other chats without a request. Children stay alive and can be resumed with a later prompt.",
+            "Stop one child turn and the processes that child started, or with all, every running subchat your workspace policy or an exact approval already covers. Bulk Stop skips other chats without a request. Children stay alive and can be resumed with a later prompt.",
             params(json!({ "thread": int(), "all": boolean() }), &[]),
             result(
                 json!({
@@ -595,7 +595,8 @@ pub fn operations() -> Vec<OperationSpec> {
                                 "thread": int(),
                                 "title": string(),
                                 "status_before": string(),
-                                "status_after": string()
+                                "status_after": string(),
+                                "processes": { "type": "array" }
                             },
                             "required": ["thread", "title", "status_before", "status_after"],
                             "additionalProperties": false

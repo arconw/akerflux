@@ -77,6 +77,19 @@ A child thread carries `Subagent { parent, model, effort, stopped_by }`. `stoppe
 
 Stopping a parent cancels only its current turn. Its children keep running, and their coalesced host notices stay in the parent's paused queue until an explicit send resumes dispatch. An agent stop does not notify the owner that issued it. `subagents wait` blocks inside the parent's turn instead and returns as soon as the child stops.
 
+Stop and delete also end the processes a subagent started (`controller/child_processes.rs`). Its adapter gets an `AKERFLUX_CHAT` environment marker, unique per host run and chat, that its commands inherit.
+
+```mermaid
+flowchart LR
+    S[Stop or delete] --> F[Find work: under the adapter after its first tool call, or marked elsewhere]
+    F --> T[SIGTERM]
+    T -->|2 s| K[SIGKILL what is left]
+    K -->|still running| N[Notice in the chat and update to the parent]
+    S --> C[Turn settles] --> F
+```
+
+The adapter, its agent CLI and MCP servers started before the first tool call stay. Only Linux exposes the marker, so on macOS a command that detached from the adapter is not found. Processes of an earlier host run are not found either.
+
 ## Peer send
 
 Chat callers send through `threads.send`; the host applies #17 workspace authority and the exact `threads.send` approval before it looks up or queues the recipient. A pending attempt stores no message text, and approval grants send authority only, never transcript access. Accepted messages keep host-snapshotted origin and a sender receipt; a busy recipient receives the message in its normal FIFO queue, while Stop and delete settle queued receipts as dropped and add transcript-only notices that never schedule turns.

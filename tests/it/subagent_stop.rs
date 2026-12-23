@@ -132,3 +132,69 @@ fn user_stop_keeps_the_child_and_notifies_the_parent_once() {
         "one update per user stop"
     );
 }
+
+/// The launcher stands in for the agent CLI: a helper it starts with the
+/// session, and a detached command it runs after the first tool call.
+#[cfg(target_os = "linux")]
+#[test]
+fn stopping_an_idle_child_ends_only_the_command_it_left_running() {
+    let root = tempfile::Builder::new()
+        .prefix("akerflux-subagent-processes-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("temporary directory");
+    let dir = root.path().to_path_buf();
+    let script = dir.join("adapter.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "cd '{}'\nsleep 60 & echo $! > helper\n\
+             ( for i in $(seq 200); do [ -f go ] && break; sleep 0.05; done; setsid sleep 60 & echo $! > command ) &\n\
+             '{FIXTURE}' --mode chat\n",
+            dir.display()
+        ),
+    )
+    .expect("launcher");
+    let launch: LaunchProvider = Arc::new(move |agent| {
+        Ok(if matches!(agent, AgentId::OpenCode) {
+            Launch::new(FIXTURE).args(["--mode", "basic"])
+        } else {
+            Launch::new("sh").args([script.as_os_str()])
+        })
+    });
+    let mut controller = Controller::load(None, launch);
+    let parent = controller.create_thread(AgentId::OpenCode, &dir);
+    let agent = controller
+        .create_connector(ConnectorTemplate::Codex, "Images".into())
+        .expect("connector");
+    let child = controller
+        .create_subagent(parent, agent, "Images", None, None)
+        .expect("child");
+    let running = |file: &str| {
+        let pid = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+        !pid.trim().is_empty() && stat.is_ok_and(|stat| !stat.contains(") Z "))
+    };
+    pump_until(&mut controller, |_| running("helper"));
+    // The helper must be clearly older than the first tool call.
+    std::thread::sleep(Duration::from_millis(2200));
+    assert!(controller.send_subagent(child, "Generate".into()).unwrap());
+    pump_until(&mut controller, |controller| {
+        let thread = controller.thread(child).expect("child");
+        !thread.completed_turns.is_empty() && thread.messages.iter().any(|row| row.tool.is_some())
+    });
+    std::fs::write(dir.join("go"), "").expect("signal the command");
+    pump_until(&mut controller, |_| running("command"));
+
+    controller.stop(child);
+    pump_until(&mut controller, |_| !running("command"));
+    assert!(running("helper"), "the session's own helper keeps running");
+    assert!(
+        controller
+            .thread(child)
+            .expect("child")
+            .messages
+            .iter()
+            .any(|row| row.text.starts_with("Stopped processes this subagent started:"))
+    );
+    controller.shutdown();
+}

@@ -13,11 +13,12 @@ const CHECK_EVERY: Duration = Duration::from_secs(30);
 /// started, not a part of the session's own setup.
 const SETUP_WINDOW: Duration = Duration::from_secs(60);
 
-struct Process {
-    pid: u32,
-    parent: u32,
-    age: Duration,
-    name: String,
+#[derive(Clone)]
+pub(super) struct Process {
+    pub pid: u32,
+    pub parent: u32,
+    pub age: Duration,
+    pub name: String,
 }
 
 /// Parses `ps` elapsed time, `[[days-]hours:]minutes:seconds`.
@@ -32,15 +33,22 @@ fn elapsed(text: &str) -> Option<Duration> {
     Some(Duration::from_secs(days * 86_400 + seconds))
 }
 
-fn parse_processes(listing: &str) -> Vec<Process> {
+/// Reads the `ps` listing without processes that already exited.
+pub(super) fn parse_processes(listing: &str) -> Vec<Process> {
     listing
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let parent = fields.next()?.parse().ok()?;
+            let age = elapsed(fields.next()?)?;
+            if fields.next()?.starts_with('Z') {
+                return None;
+            }
             Some(Process {
-                pid: fields.next()?.parse().ok()?,
-                parent: fields.next()?.parse().ok()?,
-                age: elapsed(fields.next()?)?,
+                pid,
+                parent,
+                age,
                 name: fields.next()?.rsplit('/').next()?.to_owned(),
             })
         })
@@ -67,12 +75,12 @@ fn runs_background_work(processes: &[Process], adapter: u32) -> bool {
 }
 
 /// `None` where the process tree cannot be read; the adapter is then kept.
-fn processes() -> Option<Vec<Process>> {
+pub(super) fn processes() -> Option<Vec<Process>> {
     if !cfg!(unix) {
         return None;
     }
     let output = Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid=,etime=,comm="])
+        .args(["-A", "-o", "pid=,ppid=,etime=,stat=,comm="])
         .output()
         .ok()
         .filter(|output| output.status.success())?;
@@ -167,12 +175,12 @@ mod tests {
     fn shells_and_late_processes_keep_the_adapter() {
         let tree = |extra: &str| {
             parse_processes(&format!(
-                "10 1 20:00 claude-agent-acp\n11 10 19:59 claude\n12 11 19:58 akerflux\n{extra}"
+                "10 1 20:00 Ssl claude-agent-acp\n11 10 19:59 S claude\n12 11 19:58 S akerflux\n{extra}"
             ))
         };
         assert!(!runs_background_work(&tree(""), 10));
-        assert!(runs_background_work(&tree("13 11 19:58 /bin/bash\n"), 10));
-        assert!(runs_background_work(&tree("13 11 05:00 node\n"), 10));
-        assert!(!runs_background_work(&tree("13 1 05:00 node\n"), 10));
+        assert!(runs_background_work(&tree("13 11 19:58 S /bin/bash\n"), 10));
+        assert!(runs_background_work(&tree("13 11 05:00 S node\n"), 10));
+        assert!(!runs_background_work(&tree("13 1 05:00 S node\n"), 10));
     }
 }

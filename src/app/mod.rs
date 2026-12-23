@@ -12,4 +12,4 @@ pub use controller::{
     LaunchProvider, PermissionId, PermissionView, ReconnectOutcome, SendRejection,
     SessionConfigState, WorkspaceProblem, WorkspaceTarget, login_hint,
 };
-pub(crate) use controller::{ChildSendOptions, READ_ACTIONS, ImportCallerKey, ImportConnection, ImportListingError, ImportOwner, SettingsScope};
+pub(crate) use controller::{ChildSendOptions, READ_ACTIONS, StartedProcess, ImportCallerKey, ImportConnection, ImportListingError, ImportOwner, SettingsScope};

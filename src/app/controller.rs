@@ -5,6 +5,7 @@
 //! thread by [`Controller::poll`], so a Slint bridge can refresh its models in
 //! one place. Stale workers, stale tickets and mismatched sessions are dropped.
 
+mod child_processes;
 mod connection;
 mod connectors;
 mod diff_view;
@@ -232,6 +233,7 @@ pub struct ForkAnchor {
     pub label: String,
 }
 
+pub(crate) use child_processes::StartedProcess;
 pub(crate) use threads::READ_ACTIONS;
 pub use import_batch::{ImportBatchOutcome, ImportRowMark};
 pub(crate) use import_batch::ImportConnection;
@@ -808,6 +810,14 @@ pub struct Controller {
     compactions: HashMap<ThreadId, CompactRun>,
     agent_turns: HashMap<ThreadId, AgentTurnWatch>,
     stop_issuers: HashMap<ThreadId, ThreadId>,
+    /// Marks the processes of this controller's subagents.
+    process_token: u64,
+    /// When each connected adapter first reported a tool call.
+    first_tools: HashMap<SegmentId, Instant>,
+    /// Processes of each stopped subagent already noted in its transcript.
+    stopped_processes: HashMap<ThreadId, Vec<child_processes::StartedProcess>>,
+    processes_tx: Sender<child_processes::ProcessesLeft>,
+    processes_rx: Receiver<child_processes::ProcessesLeft>,
     agent_turn_tails: HashMap<ThreadId, AgentTurnTail>,
     agent_turn_idle: Duration,
     diffs: HashMap<ThreadId, DiffSnapshot>,
@@ -860,6 +870,7 @@ impl Controller {
         let (imports_tx, imports_rx) = mpsc::channel();
         let (diff_tx, diff_rx) = mpsc::channel();
         let (managed_tx, managed_rx) = mpsc::channel();
+        let (processes_tx, processes_rx) = mpsc::channel();
         let ui = state.ui.clone();
         state.restore_legacy_connectors();
         let agents = state.agents.clone();
@@ -960,6 +971,11 @@ impl Controller {
             compactions: HashMap::new(),
             agent_turns: HashMap::new(),
             stop_issuers: HashMap::new(),
+            process_token: getrandom::u64().unwrap_or_default(),
+            first_tools: HashMap::new(),
+            stopped_processes: HashMap::new(),
+            processes_tx,
+            processes_rx,
             agent_turn_tails: HashMap::new(),
             agent_turn_idle: AGENT_TURN_IDLE,
             diffs: HashMap::new(),
@@ -1788,6 +1804,9 @@ impl Controller {
         while let Ok(event) = self.managed_rx.try_recv() {
             changed |= self.apply_managed(event);
         }
+        while let Ok(left) = self.processes_rx.try_recv() {
+            changed |= self.report_processes_left(&left);
+        }
         changed |= self.poll_adapter_updates();
         changed |= self.release_idle_workers();
         if !backlog {
@@ -1954,6 +1973,11 @@ impl Controller {
             }
         }
         let subagent = thread.and_then(|thread| thread.subagent.clone());
+        if let Some(child) = thread_id.filter(|_| subagent.is_some()) {
+            let marker = self.chat_marker(child);
+            extra_env.push((child_processes::CHAT_MARKER.into(), marker.into()));
+        }
+        self.first_tools.remove(&segment);
         if let Some(previous) = self.workers.remove(&segment) {
             previous.stop.store(true, Ordering::SeqCst);
             let _ = previous.tx.send(WorkerCommand::Shutdown);

@@ -471,13 +471,21 @@ impl Controller {
     /// Like `stop`, but a store failure is reported and leaves the turn, queue
     /// and peer receipts unchanged.
     pub(crate) fn stop_checked(&mut self, id: ThreadId) -> Result<bool, String> {
-        self.stop_turn(id, StoppedBy::User, None)
+        let stopped = self.stop_turn(id, StoppedBy::User, None)?;
+        self.stop_started_processes(id);
+        Ok(stopped)
     }
 
-    /// Cancels one child's turn at the parent's request. The child stays alive
-    /// and the parent is not notified.
-    pub(crate) fn stop_subagent(&mut self, id: ThreadId, issuer: ThreadId) -> Result<bool, String> {
-        self.stop_turn(id, StoppedBy::Agent, Some(issuer))
+    /// Cancels one child's turn at the parent's request and stops the processes
+    /// the child started, also when it is idle. The child stays alive and the
+    /// parent is not notified.
+    pub(crate) fn stop_subagent(
+        &mut self,
+        id: ThreadId,
+        issuer: ThreadId,
+    ) -> Result<(bool, Vec<StartedProcess>), String> {
+        let stopped = self.stop_turn(id, StoppedBy::Agent, Some(issuer))?;
+        Ok((stopped, self.stop_started_processes(id)))
     }
 
     /// An agent-issued stop through `threads.stop`. The issuing chat, when the
@@ -488,7 +496,9 @@ impl Controller {
         id: ThreadId,
         issuer: Option<ThreadId>,
     ) -> Result<bool, String> {
-        self.stop_turn(id, StoppedBy::Agent, issuer)
+        let stopped = self.stop_turn(id, StoppedBy::Agent, issuer)?;
+        self.stop_started_processes(id);
+        Ok(stopped)
     }
 
     fn stop_turn(
@@ -1039,6 +1049,7 @@ impl Controller {
         {
             child.stopped_by = None;
         }
+        self.stopped_processes.remove(&thread_id);
         self.agent_turn_tails.remove(&thread_id);
         let Some((agent, workspace, session_id, transcript_known, (screenshots, attachments))) =
             self.chat.thread(thread_id).and_then(|thread| {

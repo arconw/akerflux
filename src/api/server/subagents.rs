@@ -83,6 +83,15 @@ fn message_index_json(message: &Message) -> Value {
     })
 }
 
+fn add_processes(result: &mut Value, processes: &[crate::app::StartedProcess]) {
+    if !processes.is_empty() {
+        result["processes"] = processes
+            .iter()
+            .map(|process| json!({"pid": process.pid, "name": process.name}))
+            .collect();
+    }
+}
+
 pub(super) fn dispatch(
     controller: &mut Controller,
     parent: ThreadId,
@@ -217,7 +226,10 @@ pub(super) fn dispatch(
                         "status_after": controller.thread_state(id)
                     });
                     match stopped {
-                        Ok(stopped) => stopped_count += usize::from(stopped),
+                        Ok((stopped, processes)) => {
+                            stopped_count += usize::from(stopped);
+                            add_processes(&mut result, &processes);
+                        }
                         Err(error) => {
                             let error = ApiError::store(error);
                             result["error"] = error.to_json();
@@ -236,19 +248,21 @@ pub(super) fn dispatch(
                 let title = subagent_thread(controller, id)?.title.clone();
                 let before = expect_thread(controller, id)?.status;
                 let status_before = controller.thread_state(id);
-                let stopped = controller
+                let (stopped, processes) = controller
                     .stop_subagent(id, parent)
                     .map_err(ApiError::store)?;
+                let mut result = json!({
+                    "thread": id.get(),
+                    "title": title,
+                    "status_before": status_before,
+                    "status_after": controller.thread_state(id)
+                });
+                add_processes(&mut result, &processes);
                 Ok(json!({
                     "thread": id.get(),
                     "status": stop_status(stopped, before),
                     "stopped": usize::from(stopped),
-                    "results": [{
-                        "thread": id.get(),
-                        "title": title,
-                        "status_before": status_before,
-                        "status_after": controller.thread_state(id)
-                    }]
+                    "results": [result]
                 }))
             }
         }

@@ -731,6 +731,10 @@ impl Controller {
         if cut == DeleteCut::AfterPrepare {
             return Ok(DeleteOutcome::Interrupted);
         }
+        let started = subtree
+            .iter()
+            .map(|thread| (*thread, self.started_processes(*thread)))
+            .collect::<Vec<_>>();
         let saved = self.chat.clone();
         for thread in &subtree {
             self.drop_undelivered_peer_entries(*thread, "deleted", false, None);
@@ -755,6 +759,10 @@ impl Controller {
         }
         for (id, removed) in removed {
             self.release_deleted_thread(id, removed);
+        }
+        for (id, processes) in started {
+            self.stop_processes(id, processes);
+            self.stopped_processes.remove(&id);
         }
         if let Some(selected) = self.chat.selection {
             self.refresh_diff(selected);
