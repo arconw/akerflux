@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Read single subagent messages · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>Read single subagent messages</h1></header>
+    <style>
+  .cli { max-width: 760px; margin: 8px 0 16px; }
+  .cli__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .cli__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+</style>
+
+<p class="cli__note">A parent agent scans a short index of a child chat and then fetches only the messages it needs. Both commands use the existing <code>subagents.read</code> operation, so the same transcript permission applies. <code>subagents read THREAD</code> without options is unchanged.</p>
+
+<h2 class="cli__state">Index</h2>
+<div class="code-block cli">$ akerflux subagents read 12 --list
+340  user      agent #7 "Release"  Review the storage changes.
+341  thinking  agent               Check the write order first.
+342  tool      agent               cargo test storage
+345  agent     agent               Two problems found in src/store/mod.rs.
+346  notice    akerflux            Stopped by user</div>
+<p class="cli__note">Columns: message number, type, author, first line. The number is the stable message ID. The first line is cut at 120 characters. A tool row shows the tool title.</p>
+
+<h2 class="cli__state">Only one type</h2>
+<div class="code-block cli">$ akerflux subagents read 12 --list --type agent
+345  agent     agent               Two problems found in src/store/mod.rs.</div>
+<p class="cli__note">Types: <code>user</code>, <code>agent</code>, <code>thinking</code>, <code>plan</code>, <code>tool</code>, <code>compacted</code>, <code>error</code>, <code>notice</code>. Another value is a usage error that lists them.</p>
+
+<h2 class="cli__state">One message in full</h2>
+<div class="code-block cli">$ akerflux subagents read 12 --message 345
+Two problems found in src/store/mod.rs.
+
+1. The temporary file is not synced before the rename.
+2. A failed rename leaves the temporary file behind.</div>
+<p class="cli__note">An unknown number returns <code>not_found</code>.</p>
+
+<h2 class="cli__state">JSON</h2>
+<div class="code-block cli">$ akerflux --json subagents read 12 --list --type agent
+{"thread":{"id":12,"title":"Review"},"state":"idle","messages":[
+  {"message":345,"turn":339,"type":"agent","author":"agent",
+   "first_line":"Two problems found in src/store/mod.rs.","chars":171}]}
+
+$ akerflux --json subagents read 12 --message 345
+{"thread":{"id":12,"title":"Review"},"state":"idle","message":{"id":345,"turn":339,"kind":"agent","text":"…"}}</div>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

@@ -5438,6 +5438,22 @@ fn linked_session_thread(
     Value::Null
 }
 
+/// One transcript message without its attachment payloads.
+fn message_json(message: &crate::domain::Message) -> Value {
+    let mut bare = message.clone();
+    bare.screenshots.clear();
+    bare.attachments.clear();
+    let mut row = json!(bare);
+    let images = message.images().count();
+    if images > 0 {
+        row["screenshot_count"] = json!(images);
+    }
+    if !message.attachments.is_empty() {
+        row["attachment_count"] = json!(message.attachments.len());
+    }
+    row
+}
+
 fn thread_read(controller: &Controller, id: ThreadId) -> Result<Value, ApiError> {
     let thread = expect_thread(controller, id)?;
     let anchors = controller.fork_anchors(id);
@@ -5458,22 +5474,7 @@ fn thread_read(controller: &Controller, id: ThreadId) -> Result<Value, ApiError>
             .iter()
             .any(|entry| !entry.screenshots.is_empty() || !entry.attachments.is_empty())
     {
-        for message in &mut metadata.messages {
-            message.screenshots.clear();
-            message.attachments.clear();
-        }
-        thread_data["messages"] = json!(metadata.messages);
-        if let Some(messages) = thread_data["messages"].as_array_mut() {
-            for (row, message) in messages.iter_mut().zip(&thread.messages) {
-                let images = message.images().count();
-                if images > 0 {
-                    row["screenshot_count"] = json!(images);
-                }
-                if !message.attachments.is_empty() {
-                    row["attachment_count"] = json!(message.attachments.len());
-                }
-            }
-        }
+        thread_data["messages"] = thread.messages.iter().map(message_json).collect();
     }
     Ok(json!({
         "thread": thread_data,

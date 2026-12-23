@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::{Message, MessageKind, MessageOrigin};
 
 pub(super) fn parent_operation(spec: &OperationSpec) -> bool {
     spec.group == "subagents"
@@ -17,6 +18,69 @@ fn subagent_thread(controller: &Controller, id: ThreadId) -> Result<&Thread, Api
         .thread(id)
         .filter(|thread| thread.subagent.is_some())
         .ok_or_else(ApiError::permission_denied)
+}
+
+const MESSAGE_KINDS: [(&str, MessageKind); 8] = [
+    ("user", MessageKind::User),
+    ("agent", MessageKind::Agent),
+    ("thinking", MessageKind::Thinking),
+    ("plan", MessageKind::Plan),
+    ("tool", MessageKind::Tool),
+    ("compacted", MessageKind::Compacted),
+    ("error", MessageKind::Error),
+    ("notice", MessageKind::Notice),
+];
+const MAX_INDEX_LINE: usize = 120;
+
+fn message_kind(name: &str) -> Result<MessageKind, ApiError> {
+    MESSAGE_KINDS
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, kind)| *kind)
+        .ok_or_else(|| {
+            let known = MESSAGE_KINDS.map(|(known, _)| known).join(", ");
+            ApiError::invalid_params(format!("type must be one of {known}"))
+        })
+}
+
+fn message_author(message: &Message) -> String {
+    match (&message.origin, message.kind) {
+        (Some(MessageOrigin::Agent { thread, title, .. }), _) => {
+            format!("agent #{} \"{title}\"", thread.get())
+        }
+        (
+            _,
+            MessageKind::Agent | MessageKind::Thinking | MessageKind::Plan | MessageKind::Tool,
+        ) => "agent".into(),
+        (Some(MessageOrigin::User) | None, MessageKind::User) if !message.host => "user".into(),
+        _ => "akerflux".into(),
+    }
+}
+
+/// One row of the message index. It carries only the first line, so a caller
+/// can scan a long chat without loading tool output.
+fn message_index_json(message: &Message) -> Value {
+    let text = match &message.tool {
+        Some(tool) => tool.title.as_str(),
+        None => message.text.as_str(),
+    };
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let mut first_line = line.chars().take(MAX_INDEX_LINE).collect::<String>();
+    if first_line.len() < line.len() {
+        first_line.push('…');
+    }
+    json!({
+        "message": message.id,
+        "turn": message.turn,
+        "type": message.kind,
+        "author": message_author(message),
+        "first_line": first_line,
+        "chars": message.text.chars().count()
+    })
 }
 
 pub(super) fn dispatch(
@@ -71,8 +135,37 @@ pub(super) fn dispatch(
         }
         "subagents.read" => {
             let id = thread_id(params)?;
-            subagent_thread(controller, id)?;
-            thread_read(controller, id)
+            let thread = subagent_thread(controller, id)?;
+            let list = params.optional_bool("list")?.unwrap_or(false);
+            let kind = params.optional_str("type")?.map(message_kind).transpose()?;
+            let message = params.optional_u64("message")?;
+            if (list && message.is_some()) || (kind.is_some() && !list) {
+                return Err(ApiError::invalid_params(
+                    "subagents.read accepts either list, with an optional type, or message",
+                ));
+            }
+            let mut value = json!({
+                "thread": { "id": id.get(), "title": thread.title },
+                "state": controller.thread_state(id)
+            });
+            if list {
+                value["messages"] = thread
+                    .messages
+                    .iter()
+                    .filter(|message| kind.is_none_or(|kind| message.kind == kind))
+                    .map(message_index_json)
+                    .collect();
+            } else if let Some(number) = message {
+                let message = thread
+                    .messages
+                    .iter()
+                    .find(|message| message.id.get() == number)
+                    .ok_or_else(|| ApiError::not_found("message does not exist"))?;
+                value["message"] = message_json(message);
+            } else {
+                return thread_read(controller, id);
+            }
+            Ok(value)
         }
         "subagents.send" => {
             let id = thread_id(params)?;
@@ -179,7 +272,108 @@ pub(super) fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{MessageId, ToolState, ToolStatus};
     use crate::store::Store;
+
+    /// A child chat owned by a fresh parent, without a running adapter.
+    fn family(directory: &Path) -> (Controller, ThreadId, ThreadId) {
+        let mut controller = Controller::load(
+            None,
+            std::sync::Arc::new(|_| Err(agents::LaunchError::Disabled)),
+        );
+        let parent = controller.create_thread(AgentId::OpenCode, directory);
+        let connector = controller
+            .create_connector(agents::ConnectorTemplate::Codex, "Fixture".into())
+            .expect("enabled connector");
+        let child = controller
+            .create_subagent(parent, connector, "Review", None, None)
+            .expect("create child");
+        (controller, parent, child)
+    }
+
+    fn call(
+        controller: &mut Controller,
+        parent: ThreadId,
+        operation: &str,
+        params: Value,
+    ) -> Result<Value, ApiError> {
+        let params = Params::new(params).expect("params");
+        dispatch(controller, parent, operation, &params, None)
+    }
+
+    #[test]
+    fn read_lists_an_index_and_returns_one_message() {
+        let directory = tempfile::tempdir().expect("directory");
+        let (mut controller, parent, child) = family(directory.path());
+        let turn = Some(TurnId::new(900));
+        let row = |id, kind, text: &str| {
+            Message::new(MessageId::new(id), turn, kind, text.to_owned())
+        };
+        let mut prompt = row(901, MessageKind::User, "Review the storage");
+        prompt.origin = Some(MessageOrigin::Agent {
+            thread: parent,
+            title: "Release".into(),
+            role: None,
+            agent: "opencode".into(),
+        });
+        let mut tool = row(902, MessageKind::Tool, "long tool output");
+        tool.tool = Some(ToolState {
+            title: "cargo test".into(),
+            status: ToolStatus::Completed,
+            raw_input: None,
+            raw_output: None,
+        });
+        let long = "x".repeat(MAX_INDEX_LINE + 1);
+        controller.test_seed_transcript(
+            child,
+            vec![
+                prompt,
+                tool,
+                row(903, MessageKind::Agent, "\n  Two problems.\nDetails"),
+                row(904, MessageKind::Agent, &long),
+            ],
+        );
+        let id = child.get();
+
+        let all = call(&mut controller, parent, "subagents.read", json!({"thread": id, "list": true}))
+            .expect("index");
+        let rows = all["messages"].as_array().expect("rows");
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["author"], format!("agent #{} \"Release\"", parent.get()));
+        assert_eq!(rows[1]["first_line"], "cargo test");
+        assert!(!all.to_string().contains("long tool output"));
+
+        let replies = call(
+            &mut controller,
+            parent,
+            "subagents.read",
+            json!({"thread": id, "list": true, "type": "agent"}),
+        )
+        .expect("agent index");
+        let rows = replies["messages"].as_array().expect("rows");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["message"], 903);
+        assert_eq!(rows[0]["first_line"], "Two problems.");
+        assert_eq!(
+            rows[1]["first_line"].as_str().expect("line").chars().count(),
+            MAX_INDEX_LINE + 1,
+            "a cut line ends with an ellipsis"
+        );
+
+        let one = call(&mut controller, parent, "subagents.read", json!({"thread": id, "message": 903}))
+            .expect("one message");
+        assert_eq!(one["message"]["text"], "\n  Two problems.\nDetails");
+        for (params, code) in [
+            (json!({"thread": id, "message": 999}), "not_found"),
+            (json!({"thread": id, "list": true, "type": "reply"}), "invalid_argument"),
+            (json!({"thread": id, "type": "agent"}), "invalid_argument"),
+            (json!({"thread": id, "list": true, "message": 903}), "invalid_argument"),
+        ] {
+            let error = call(&mut controller, parent, "subagents.read", params).expect_err("rejected");
+            assert_eq!(error.machine, code);
+        }
+        controller.shutdown();
+    }
 
     #[test]
     fn bulk_stop_reports_every_child_when_the_chat_store_cannot_save() {

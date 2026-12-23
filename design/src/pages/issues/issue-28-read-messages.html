@@ -1,0 +1,39 @@
+<!-- @title: Read single subagent messages -->
+<style>
+  .cli { max-width: 760px; margin: 8px 0 16px; }
+  .cli__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .cli__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+</style>
+
+<p class="cli__note">A parent agent scans a short index of a child chat and then fetches only the messages it needs. Both commands use the existing <code>subagents.read</code> operation, so the same transcript permission applies. <code>subagents read THREAD</code> without options is unchanged.</p>
+
+<h2 class="cli__state">Index</h2>
+<div class="code-block cli">$ akerflux subagents read 12 --list
+340  user      agent #7 "Release"  Review the storage changes.
+341  thinking  agent               Check the write order first.
+342  tool      agent               cargo test storage
+345  agent     agent               Two problems found in src/store/mod.rs.
+346  notice    akerflux            Stopped by user</div>
+<p class="cli__note">Columns: message number, type, author, first line. The number is the stable message ID. The first line is cut at 120 characters. A tool row shows the tool title.</p>
+
+<h2 class="cli__state">Only one type</h2>
+<div class="code-block cli">$ akerflux subagents read 12 --list --type agent
+345  agent     agent               Two problems found in src/store/mod.rs.</div>
+<p class="cli__note">Types: <code>user</code>, <code>agent</code>, <code>thinking</code>, <code>plan</code>, <code>tool</code>, <code>compacted</code>, <code>error</code>, <code>notice</code>. Another value is a usage error that lists them.</p>
+
+<h2 class="cli__state">One message in full</h2>
+<div class="code-block cli">$ akerflux subagents read 12 --message 345
+Two problems found in src/store/mod.rs.
+
+1. The temporary file is not synced before the rename.
+2. A failed rename leaves the temporary file behind.</div>
+<p class="cli__note">An unknown number returns <code>not_found</code>.</p>
+
+<h2 class="cli__state">JSON</h2>
+<div class="code-block cli">$ akerflux --json subagents read 12 --list --type agent
+{"thread":{"id":12,"title":"Review"},"state":"idle","messages":[
+  {"message":345,"turn":339,"type":"agent","author":"agent",
+   "first_line":"Two problems found in src/store/mod.rs.","chars":171}]}
+
+$ akerflux --json subagents read 12 --message 345
+{"thread":{"id":12,"title":"Review"},"state":"idle","message":{"id":345,"turn":339,"kind":"agent","text":"…"}}</div>

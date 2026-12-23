@@ -525,9 +525,19 @@ pub fn operations() -> Vec<OperationSpec> {
         spec(
             "subagents.read",
             "subagents",
-            "Read a child chat's transcript and advertised session options.",
-            params(json!({"thread": int()}), &["thread"]),
-            result(json!({"thread": object()}), &["thread"]),
+            "Read a child chat's transcript and advertised session options. With list, return a message index (number, type, author, first line), optionally of one type. With message, return only that message.",
+            params(
+                json!({"thread": int(), "list": boolean(), "type": string(), "message": int()}),
+                &["thread"],
+            ),
+            result(
+                json!({
+                    "thread": object(),
+                    "messages": json!({ "type": "array" }),
+                    "message": object()
+                }),
+                &["thread"],
+            ),
             false,
             false,
         ),

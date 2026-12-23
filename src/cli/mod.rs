@@ -658,7 +658,25 @@ fn command_subagents(globals: &Globals, args: &[String]) -> Result<i32, CliError
             }
             params
         }
-        "read" | "delete" => {
+        "read" => {
+            let list = take_switch(&mut rest, "--list");
+            let kind = take_value(&mut rest, "--type")?;
+            let message = take_value(&mut rest, "--message")?;
+            let thread = parse_u64(&take_positional(&mut rest, "thread")?, "thread")?;
+            ensure_positional(&rest, 0, "unexpected subagent arguments")?;
+            let mut params = json!({"thread": thread});
+            if list {
+                params["list"] = json!(true);
+            }
+            if let Some(kind) = kind {
+                params["type"] = json!(kind);
+            }
+            if let Some(message) = message {
+                params["message"] = json!(parse_u64(&message, "message")?);
+            }
+            params
+        }
+        "delete" => {
             let thread = parse_u64(&take_positional(&mut rest, "thread")?, "thread")?;
             ensure_positional(&rest, 0, "unexpected subagent arguments")?;
             json!({"thread": thread})
@@ -1978,6 +1996,16 @@ fn print_value(globals: &Globals, command: &str, value: &Value) {
         "catalog" => print_catalog(value),
         "threads.list" => print_threads(value),
         "threads.read" => print_thread(value),
+        "subagents.read" if value.get("messages").is_some() => print_message_index(value),
+        "subagents.read" if value.get("message").is_some() => {
+            println!(
+                "{}",
+                value
+                    .pointer("/message/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            );
+        }
         "queue.list" | "queue.edit" | "queue.remove" | "queue.send_now" => print_queue(value),
         "agents.list" => print_agents(value),
         "agents.catalog" => print_agents_catalog(value),
@@ -2100,6 +2128,20 @@ fn print_threads(value: &Value) {
             thread.get("title").and_then(Value::as_str).unwrap_or(""),
             thread.get("agent").and_then(Value::as_str).unwrap_or(""),
             thread.get("state").and_then(Value::as_str).unwrap_or("")
+        );
+    }
+}
+
+fn print_message_index(value: &Value) {
+    let messages = value.get("messages").and_then(Value::as_array);
+    for message in messages.into_iter().flatten() {
+        let text = |key: &str| message.get(key).and_then(Value::as_str).unwrap_or("");
+        println!(
+            "{}\t{}\t{}\t{}",
+            message.get("message").and_then(Value::as_u64).unwrap_or(0),
+            text("type"),
+            text("author"),
+            text("first_line")
         );
     }
 }
@@ -2427,6 +2469,8 @@ Commands:
                                     Import one or more rows from the listing that issued them
   subagents connectors|list|create|read|send|stop|watch|wait|delete
                                     Manage this chat's Akerflux subagents
+  subagents read THREAD_ID [--list [--type TYPE] | --message NUMBER]
+                                    Read a child, its message index or one message
   subagents stop THREAD_ID|--all  Stop one child, or all covered running subchats
   subagents wait THREAD_ID... [--timeout SECONDS]
                                     Block until listed subagents stop running
