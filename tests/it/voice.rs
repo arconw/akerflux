@@ -2,7 +2,7 @@
 //! never appear in `state.json`; only the Secret Service or key-file reference.
 
 use akerflux::store::{PersistedState, Store, UiSettings};
-use akerflux::voice::{self, VoiceProvider, VoiceProviderKind, VoiceRoots, VoiceSettings};
+use akerflux::voice::{self, DefaultTranscriber, Transcriber, VoiceProvider, VoiceProviderKind, VoiceRoots, VoiceSettings};
 use std::path::PathBuf;
 
 fn scratch() -> tempfile::TempDir {
@@ -65,6 +65,32 @@ fn voice_settings_round_trip_without_the_api_key_in_state_json() {
     let loaded = store.load().expect("load voice settings");
     assert_eq!(loaded.voice, settings);
     assert_eq!(loaded.voice.default.as_deref(), Some("voice-2"));
+}
+
+#[test]
+fn a_missing_referenced_key_file_stops_the_transcription() {
+    let dir = scratch();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let missing = dir.path().join("openai");
+    let provider = VoiceProvider {
+        id: "voice-2".into(),
+        name: "OpenAI-compatible".into(),
+        kind: VoiceProviderKind::Api {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            model: "whisper-1".into(),
+            key_file: Some(format!("{{file:{}}}", missing.display())),
+            keyring: false,
+        },
+    };
+    let error = DefaultTranscriber
+        .transcribe(&provider, VoiceRoots::default(), None, &[0.0; 160])
+        .unwrap_err();
+    assert_eq!(
+        error,
+        format!("Voice API key file not found: {}", missing.display())
+    );
+    assert!(listener.accept().is_err(), "no request without the key");
 }
 
 #[test]

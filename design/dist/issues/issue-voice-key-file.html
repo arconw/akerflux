@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Read the voice API key from a file · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>Read the voice API key from a file</h1></header>
+    <style>
+  .vkey__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .vkey__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+  .vkey__card { max-width: 760px; }
+  .vkey__message { max-width: 760px; margin: 0 0 8px; font-size: var(--fs-sm); }
+  .vkey__toast { max-width: 760px; margin-bottom: 8px; }
+  .vkey__table { max-width: 860px; }
+</style>
+
+<p class="vkey__note">The API key field of an OpenAI-compatible provider accepts the key itself or a reference to a file that holds the key: <code>{file:PATH}</code>. A hint under the field names both forms. The field stays masked for both.</p>
+
+<h2 class="vkey__state">No key yet</h2>
+<div class="card vkey__card">
+  <div class="row" style="flex-wrap:nowrap">
+    <input class="input" type="password" placeholder="Paste an API key (optional for local servers)" aria-label="API key">
+    <button class="btn" type="button" disabled>Save key</button>
+  </div>
+  <span class="hint">Enter the key itself or a file reference {file:PATH}, for example {file:~/key/openai}.</span>
+  <span class="hint">No API key saved. Local servers may not need one.</span>
+</div>
+
+<h2 class="vkey__state">Reference saved</h2>
+<p class="vkey__message" style="color:var(--c-success)">API key file reference saved. The file is read when you dictate.</p>
+<div class="card vkey__card">
+  <div class="row" style="flex-wrap:nowrap">
+    <input class="input" type="password" placeholder="Paste an API key (optional for local servers)" aria-label="API key">
+    <button class="btn" type="button" disabled>Save key</button>
+  </div>
+  <span class="hint">Enter the key itself or a file reference {file:PATH}, for example {file:~/key/openai}.</span>
+  <span class="hint">Key: read from {file:~/key/openai} when you dictate.</span>
+</div>
+<p class="vkey__note">The last line shows the reference, never the key. The green message is the existing notice at the top of the Voice input page. A literal key keeps its current messages.</p>
+
+<h2 class="vkey__state">Reference rejected on save</h2>
+<p class="vkey__message" style="color:var(--c-danger)">Use an absolute path or a path that starts with ~/ in {file:PATH}, for example {file:~/key/openai}.</p>
+<p class="vkey__note">Relative paths, an empty path and <code>~user/</code> are rejected, because a desktop app has no meaningful current folder. The previously saved key stays in use. The message is the existing error line at the top of the page and does not repeat the typed text.</p>
+
+<h2 class="vkey__state">File problem while dictating</h2>
+<div class="voice-error vkey__toast">Voice API key file not found: ~/key/openai</div>
+<div class="voice-error vkey__toast">Voice API key file is empty: ~/key/openai</div>
+<div class="voice-error vkey__toast">Could not read the voice API key file ~/key/openai: Permission denied (os error 13)</div>
+<div class="voice-error vkey__toast">The voice API key has characters that cannot be sent. The key must be a single line.</div>
+<p class="vkey__note">These use the existing error line over the composer. The request is not sent, and no other key is tried.</p>
+
+<h2 class="vkey__state">Rules</h2>
+<div class="row-list vkey__table">
+  <div class="row-list__row"><span class="row-list__main">Exactly {file:PATH}, spaces around it allowed</span><span class="row-list__meta">File reference</span></div>
+  <div class="row-list__row"><span class="row-list__main">Anything else, also with a missing brace</span><span class="row-list__meta">Literal key, stored as before</span></div>
+  <div class="row-list__row"><span class="row-list__main">~/ at the start of PATH</span><span class="row-list__meta">Home folder</span></div>
+  <div class="row-list__row"><span class="row-list__main">Stored in the settings</span><span class="row-list__meta">The reference, with ~/ unexpanded</span></div>
+  <div class="row-list__row"><span class="row-list__main">File read</span><span class="row-list__meta">For each dictation, so a changed key works at once</span></div>
+  <div class="row-list__row"><span class="row-list__main">Spaces and line breaks around the key in the file</span><span class="row-list__meta">Removed</span></div>
+  <div class="row-list__row"><span class="row-list__main">The key file</span><span class="row-list__meta">Never changed or deleted by Akerflux</span></div>
+  <div class="row-list__row"><span class="row-list__main">A key saved earlier for this provider</span><span class="row-list__meta">Deleted from the Secret Service or the profile</span></div>
+</div>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

@@ -1,6 +1,9 @@
 //! API key storage. The Secret Service is preferred; when it is unavailable,
 //! the key is written to a private file outside the repository. Settings only
 //! ever store the file reference, never the key itself.
+//!
+//! Instead of a key the user can enter `{file:PATH}`. That text is stored as
+//! is, and the user's file is read each time the key is needed.
 
 use super::settings::VOICE_KEY_SERVICE;
 use std::fs::{self, OpenOptions};
@@ -40,11 +43,61 @@ pub fn key_file_path(root: &Path, provider_id: &str) -> PathBuf {
     root.join(format!("{}.key", safe_id(provider_id)))
 }
 
+/// Returns the path inside a `{file:PATH}` reference. Any other text is a
+/// literal key.
+#[must_use]
+pub fn file_reference(value: &str) -> Option<&str> {
+    value
+        .trim()
+        .strip_prefix("{file:")?
+        .strip_suffix('}')
+        .map(str::trim)
+}
+
+/// The error does not repeat the path: it may be a key typed by mistake.
+fn resolve_reference(path: &str, home: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(rest) = path.strip_prefix("~/") {
+        return home
+            .map(|home| home.join(rest.trim_start_matches('/')))
+            .ok_or_else(|| {
+                "Could not find the home folder for ~/ in the voice API key file path.".into()
+            });
+    }
+    if Path::new(path).is_absolute() {
+        return Ok(PathBuf::from(path));
+    }
+    Err(
+        "Use an absolute path or a path that starts with ~/ in {file:PATH}, for example {file:~/key/openai}."
+            .into(),
+    )
+}
+
+fn read_reference(path: &str, home: Option<&Path>) -> Result<String, String> {
+    let file = resolve_reference(path, home)?;
+    let secret = fs::read_to_string(file).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => format!("Voice API key file not found: {path}"),
+        _ => format!("Could not read the voice API key file {path}: {error}"),
+    })?;
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return Err(format!("Voice API key file is empty: {path}"));
+    }
+    Ok(secret.to_owned())
+}
+
 /// Stores a key. Returns `keyring: true` on Secret Service success, otherwise
-/// a 0600 file reference. Errors never include the secret.
+/// a 0600 file reference. A `{file:PATH}` reference is only checked and
+/// returned, without reading the file. Errors never include the secret.
 pub fn save(provider_id: &str, secret: &str, key_root: Option<&Path>) -> Result<SavedKey, String> {
     if secret.is_empty() {
         return Err("the API key is empty".into());
+    }
+    if let Some(path) = file_reference(secret) {
+        resolve_reference(path, std::env::home_dir().as_deref())?;
+        return Ok(SavedKey {
+            keyring: false,
+            key_file: Some(PathBuf::from(secret.trim())),
+        });
     }
     let entry = keyring::Entry::new(VOICE_KEY_SERVICE, provider_id);
     let keyring_error = match entry {
@@ -132,6 +185,9 @@ pub fn load(
     key_file: Option<&str>,
     keyring: bool,
 ) -> Result<Option<String>, String> {
+    if let Some(path) = key_file.and_then(file_reference) {
+        return read_reference(path, std::env::home_dir().as_deref()).map(Some);
+    }
     if let Some(path) = key_file {
         let path = Path::new(path);
         let secret = fs::read_to_string(path)
@@ -212,6 +268,91 @@ mod tests {
 
         delete("voice-1", Some(root.path()));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn only_the_exact_form_is_a_file_reference() {
+        assert_eq!(file_reference("{file:~/key/openai}"), Some("~/key/openai"));
+        assert_eq!(file_reference("  {file: /key/a b }\n"), Some("/key/a b"));
+        assert_eq!(file_reference("{file:}"), Some(""));
+        for literal in [
+            "sk-test-secret",
+            "{file:~/key",
+            "file:~/key}",
+            "{~/key}",
+            "{ file:~/key}",
+            "{FILE:~/key}",
+            "sk-{file:~/key}",
+            "{file:~/key} x",
+            "",
+        ] {
+            assert_eq!(file_reference(literal), None, "{literal:?}");
+        }
+    }
+
+    #[test]
+    fn reference_paths_expand_home_and_reject_relative_paths() {
+        let home = Path::new("/home/user");
+        assert_eq!(
+            resolve_reference("~/key/openai", Some(home)).unwrap(),
+            Path::new("/home/user/key/openai")
+        );
+        assert_eq!(
+            resolve_reference("~//key", Some(home)).unwrap(),
+            Path::new("/home/user/key")
+        );
+        assert_eq!(
+            resolve_reference("/key/~/openai", None).unwrap(),
+            Path::new("/key/~/openai")
+        );
+        assert!(resolve_reference("~/key", None).is_err());
+        for path in ["", "sk-typed-by-mistake", "./key", "../key", "~", "~user/key"] {
+            let error = resolve_reference(path, Some(home)).unwrap_err();
+            assert!(error.contains("absolute path"), "{path:?}: {error}");
+            assert!(!error.contains("sk-typed-by-mistake"), "{error}");
+        }
+    }
+
+    #[test]
+    fn references_are_saved_as_text_and_read_at_use_time() {
+        let root = scratch();
+        let file = root.path().join("openai");
+        let reference = format!("{{file:{}}}", file.display());
+
+        let saved = save("voice-1", &format!(" {reference} "), Some(root.path())).unwrap();
+        assert!(!saved.keyring);
+        assert_eq!(saved.key_file_string().as_deref(), Some(reference.as_str()));
+        assert_eq!(
+            fs::read_dir(root.path()).unwrap().count(),
+            0,
+            "nothing is written for a reference"
+        );
+        assert!(save("voice-1", "{file:key/openai}", Some(root.path())).is_err());
+
+        // `keyring: true` must not matter: a reference has no fallback.
+        let error = load("voice-1", Some(&reference), true).unwrap_err();
+        assert!(error.contains("not found"), "{error}");
+
+        fs::write(&file, " \n\n").unwrap();
+        let error = load("voice-1", Some(&reference), true).unwrap_err();
+        assert!(error.contains("is empty"), "{error}");
+
+        for secret in ["sk-first", "sk-second"] {
+            fs::write(&file, format!("  {secret} \r\n")).unwrap();
+            assert_eq!(
+                load("voice-1", Some(&reference), true).unwrap().as_deref(),
+                Some(secret)
+            );
+        }
+        assert_eq!(
+            read_reference("~/openai", Some(root.path())).unwrap(),
+            "sk-second"
+        );
+
+        fs::write(&file, b"sk-secret\xff").unwrap();
+        let error = load("voice-1", Some(&reference), true).unwrap_err();
+        assert!(error.contains("Could not read"), "{error}");
+        assert!(!error.contains("sk-secret"), "{error}");
     }
 
     #[test]

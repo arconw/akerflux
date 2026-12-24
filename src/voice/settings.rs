@@ -19,7 +19,8 @@ pub enum VoiceProviderKind {
     Api {
         base_url: String,
         model: String,
-        /// Fallback key file, used when the Secret Service is unavailable.
+        /// Fallback key file, used when the Secret Service is unavailable, or
+        /// a `{file:PATH}` reference to the user's own key file, as typed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key_file: Option<String>,
         /// True when the key is stored in the platform Secret Service.

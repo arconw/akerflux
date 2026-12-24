@@ -1022,6 +1022,12 @@ component VoiceProviderCard inherits Rectangle {
                 }
             }
             Text {
+                text: "Enter the key itself or a file reference {file:PATH}, for example {file:~/key/openai}.";
+                font-size: Theme.font-size-xs;
+                color: Theme.faint;
+                wrap: word-wrap;
+            }
+            Text {
                 text: root.provider.key-hint;
                 font-size: Theme.font-size-xs;
                 color: Theme.faint;

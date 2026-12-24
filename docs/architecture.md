@@ -162,7 +162,7 @@ flowchart TD
 
 ## Voice input
 
-Dictation is optional and stays outside the transcript until the user accepts it. Settings persist provider metadata, but API keys never enter `state.json`: the Secret Service is tried first, then a private 0600 key file outside the repository. Pinned GGML models install under `<profile>/managed/voice/` after SHA-256 verification.
+Dictation is optional and stays outside the transcript until the user accepts it. Settings persist provider metadata, but API keys never enter `state.json`: the Secret Service is tried first, then a private 0600 key file outside the repository. A `{file:PATH}` reference is stored as typed, and the user's file is read for each transcription. Pinned GGML models install under `<profile>/managed/voice/` after SHA-256 verification.
 
 ```mermaid
 flowchart LR

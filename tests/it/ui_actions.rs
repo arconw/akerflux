@@ -1568,6 +1568,25 @@ fn voice_input_layout_and_shortcut() {
         Some("dictated text"),
         "cancel keeps the existing draft"
     );
+
+    // A file reference is stored as typed; a relative path is rejected and
+    // keeps the saved one. Neither contacts the Secret Service.
+    let key_file = || match &bridge.controller.borrow().voice_settings().providers[0].kind {
+        VoiceProviderKind::Api { key_file, .. } => key_file.clone(),
+        _ => None,
+    };
+    ui.invoke_voice_save_key("voice-1".into(), " {file:/missing/openai} ".into());
+    assert_eq!(key_file().as_deref(), Some("{file:/missing/openai}"));
+    assert_eq!(ui.get_voice_settings_error().as_str(), "");
+    assert!(ui.get_voice_notice().contains("reference saved"));
+    assert_eq!(
+        ui.get_voice_providers().row_data(0).unwrap().key_hint,
+        "Key: read from {file:/missing/openai} when you dictate."
+    );
+    ui.invoke_voice_save_key("voice-1".into(), "{file:openai}".into());
+    assert_eq!(key_file().as_deref(), Some("{file:/missing/openai}"));
+    assert_eq!(ui.get_voice_notice().as_str(), "");
+    assert!(ui.get_voice_settings_error().contains("absolute path"));
 }
 
 fn working_badge_overlays_transcript() {

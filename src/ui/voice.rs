@@ -672,6 +672,11 @@ impl VoiceUi {
                         model.clone(),
                         if *keyring {
                             "Key: stored in the Secret Service.".to_owned()
+                        } else if let Some(reference) = key_file
+                            .as_deref()
+                            .filter(|value| key::file_reference(value).is_some())
+                        {
+                            format!("Key: read from {reference} when you dictate.")
                         } else if let Some(path) = key_file {
                             format!("Key: private file {path} (0600, outside the app state).")
                         } else {
@@ -1006,8 +1011,19 @@ fn bind_settings(ui: &AppWindow, controller: Shared<Controller>, view: &Shared<V
             else {
                 return;
             };
+            {
+                let mut state = view.borrow_mut();
+                state.voice.notice.clear();
+                state.voice.settings_error.clear();
+            }
             match key::save(&id, secret.as_str(), roots.keys.as_deref()) {
                 Ok(saved) => {
+                    let is_reference = key::file_reference(secret.as_str()).is_some();
+                    let replaces_stored_key = is_reference
+                        && (*keyring
+                            || key_file
+                                .as_deref()
+                                .is_some_and(|value| key::file_reference(value).is_none()));
                     *keyring = saved.keyring;
                     *key_file = saved.key_file_string();
                     if let Err(error) = settings.validate() {
@@ -1017,8 +1033,13 @@ fn bind_settings(ui: &AppWindow, controller: Shared<Controller>, view: &Shared<V
                         return;
                     }
                     controller.borrow_mut().set_voice_settings(settings.clone());
+                    if replaces_stored_key {
+                        key::delete(&id, roots.keys.as_deref());
+                    }
                     let mut state = view.borrow_mut();
-                    state.voice.notice = if saved.keyring {
+                    state.voice.notice = if is_reference {
+                        "API key file reference saved. The file is read when you dictate.".into()
+                    } else if saved.keyring {
                         "API key stored in the Secret Service.".into()
                     } else {
                         "API key stored in a private 0600 key file.".into()

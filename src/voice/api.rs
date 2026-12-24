@@ -78,6 +78,11 @@ pub fn transcribe(config: &ApiConfig, samples: &[f32]) -> Result<String, String>
                 response.status_text()
             )
         }
+        // The original message quotes the header, which contains the key.
+        other if other.kind() == ureq::ErrorKind::BadHeader => {
+            "The voice API key has characters that cannot be sent. The key must be a single line."
+                .into()
+        }
         other => format!("Transcription request failed: {other}"),
     })?;
     let mut text = String::new();
@@ -165,6 +170,19 @@ mod tests {
             body.extend_from_slice(&chunk[..read]);
         }
         (headers, body)
+    }
+
+    #[test]
+    fn a_key_that_is_not_a_valid_header_never_appears_in_the_error() {
+        let config = ApiConfig {
+            base_url: "http://127.0.0.1:9".into(),
+            model: "whisper-test".into(),
+            key: Some("sk-first\nsk-second".into()),
+            language: None,
+        };
+        let error = transcribe(&config, &[0.0; 160]).unwrap_err();
+        assert!(error.contains("single line"), "{error}");
+        assert!(!error.contains("sk-"), "{error}");
     }
 
     #[test]
