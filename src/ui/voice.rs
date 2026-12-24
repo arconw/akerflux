@@ -195,6 +195,18 @@ impl VoiceUi {
             self.state = State::Error;
             return;
         }
+        // A key file problem must not cost the user a finished recording. The
+        // key itself is read again for the request.
+        if let VoiceProviderKind::Api {
+            key_file: Some(key_file),
+            ..
+        } = &provider.kind
+            && let Err(error) = key::load(&provider.id, Some(key_file), false)
+        {
+            self.error = error;
+            self.state = State::Error;
+            return;
+        }
         if self.test.is_some() {
             self.test_started = Some(Instant::now());
             self.recording = None;

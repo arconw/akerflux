@@ -59,12 +59,16 @@
 <p class="vkey__message" style="color:var(--c-danger)">Use an absolute path or a path that starts with ~/ in {file:PATH}, for example {file:~/key/openai}.</p>
 <p class="vkey__note">Relative paths, an empty path and <code>~user/</code> are rejected, because a desktop app has no meaningful current folder. The previously saved key stays in use. The message is the existing error line at the top of the page and does not repeat the typed text.</p>
 
-<h2 class="vkey__state">File problem while dictating</h2>
+<h2 class="vkey__state">File problem when dictation starts</h2>
 <div class="voice-error vkey__toast">Voice API key file not found: ~/key/openai</div>
 <div class="voice-error vkey__toast">Voice API key file is empty: ~/key/openai</div>
 <div class="voice-error vkey__toast">Could not read the voice API key file ~/key/openai: Permission denied (os error 13)</div>
+<div class="voice-error vkey__toast">Voice API key file is not a regular file: ~/key</div>
+<p class="vkey__note">The file is checked when you start dictation. On a problem the recording does not start, and the existing error line over the composer shows the reason. No other key is tried. The same messages appear after the recording if the file changes in the meantime.</p>
+
+<h2 class="vkey__state">Key that cannot be sent</h2>
 <div class="voice-error vkey__toast">The voice API key has characters that cannot be sent. The key must be a single line.</div>
-<p class="vkey__note">These use the existing error line over the composer. The request is not sent, and no other key is tried.</p>
+<p class="vkey__note">Shown after the recording, also for a literal key. The request is not sent.</p>
 
 <h2 class="vkey__state">Rules</h2>
 <div class="row-list vkey__table">
@@ -72,7 +76,7 @@
   <div class="row-list__row"><span class="row-list__main">Anything else, also with a missing brace</span><span class="row-list__meta">Literal key, stored as before</span></div>
   <div class="row-list__row"><span class="row-list__main">~/ at the start of PATH</span><span class="row-list__meta">Home folder</span></div>
   <div class="row-list__row"><span class="row-list__main">Stored in the settings</span><span class="row-list__meta">The reference, with ~/ unexpanded</span></div>
-  <div class="row-list__row"><span class="row-list__main">File read</span><span class="row-list__meta">For each dictation, so a changed key works at once</span></div>
+  <div class="row-list__row"><span class="row-list__main">File read</span><span class="row-list__meta">When dictation starts and again for the request, so a changed key works at once</span></div>
   <div class="row-list__row"><span class="row-list__main">Spaces and line breaks around the key in the file</span><span class="row-list__meta">Removed</span></div>
   <div class="row-list__row"><span class="row-list__main">The key file</span><span class="row-list__meta">Never changed or deleted by Akerflux</span></div>
   <div class="row-list__row"><span class="row-list__main">A key saved earlier for this provider</span><span class="row-list__meta">Deleted from the Secret Service or the profile</span></div>

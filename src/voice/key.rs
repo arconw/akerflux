@@ -74,10 +74,15 @@ fn resolve_reference(path: &str, home: Option<&Path>) -> Result<PathBuf, String>
 
 fn read_reference(path: &str, home: Option<&Path>) -> Result<String, String> {
     let file = resolve_reference(path, home)?;
-    let secret = fs::read_to_string(file).map_err(|error| match error.kind() {
+    let describe = |error: io::Error| match error.kind() {
         io::ErrorKind::NotFound => format!("Voice API key file not found: {path}"),
         _ => format!("Could not read the voice API key file {path}: {error}"),
-    })?;
+    };
+    // Reading a pipe or a device could block the window.
+    if !fs::metadata(&file).map_err(describe)?.is_file() {
+        return Err(format!("Voice API key file is not a regular file: {path}"));
+    }
+    let secret = fs::read_to_string(file).map_err(describe)?;
     let secret = secret.trim();
     if secret.is_empty() {
         return Err(format!("Voice API key file is empty: {path}"));
@@ -352,6 +357,10 @@ mod tests {
             read_reference("~/openai", Some(root.path())).unwrap(),
             "sk-second"
         );
+
+        let directory = format!("{{file:{}}}", root.path().display());
+        let error = load(TEST_ID, Some(&directory), true).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
 
         fs::write(&file, b"sk-secret\xff").unwrap();
         let error = load(TEST_ID, Some(&reference), true).unwrap_err();

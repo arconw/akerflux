@@ -1587,6 +1587,24 @@ fn voice_input_layout_and_shortcut() {
     assert_eq!(key_file().as_deref(), Some("{file:/missing/openai}"));
     assert_eq!(ui.get_voice_notice().as_str(), "");
     assert!(ui.get_voice_settings_error().contains("absolute path"));
+
+    // A key file problem is reported before the recording starts.
+    ui.invoke_voice_shortcut();
+    assert_eq!(ui.get_voice_state().as_str(), "error");
+    assert_eq!(
+        ui.get_voice_error().as_str(),
+        "Voice API key file not found: /missing/openai"
+    );
+    let key = dir.path().join("openai");
+    std::fs::write(&key, "sk-fixture\n").unwrap();
+    ui.invoke_voice_save_key(
+        "voice-1".into(),
+        format!("{{file:{}}}", key.display()).into(),
+    );
+    ui.invoke_voice_shortcut();
+    assert_eq!(ui.get_voice_state().as_str(), "recording");
+    assert_eq!(ui.get_voice_error().as_str(), "");
+    ui.invoke_voice_cancel();
 }
 
 fn working_badge_overlays_transcript() {
