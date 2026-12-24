@@ -329,6 +329,8 @@ export component DiffPane inherits Rectangle {
     in property <[DiffFile]> files;
     in property <string> branch;
     in property <string> status;
+    // When the working tree was read.
+    in property <string> checked;
     in property <bool> history-active;
     in property <string> history-short;
     in property <string> history-title;
@@ -475,15 +477,18 @@ export component DiffPane inherits Rectangle {
                 padding-left: 14px;
                 padding-right: 8px;
                 spacing: 8px;
-                Text {
+                // The narrowest panel has room for the title or the age of the diff.
+                if root.width >= 220px || root.checked == "": Text {
                     text: root.all-files ? "All files" : root.source-preview && !root.browsing ? "File preview" : "Changes";
                     font-size: Theme.font-size-lg;
                     font-weight: 700;
                     color: Theme.text;
                     vertical-alignment: center;
                 }
-                if root.width >= 220px && (!root.source-preview || root.browsing): Text {
-                    text: root.file-count + (root.file-count == 1 ? " file" : " files");
+                if (root.width >= 220px || root.checked != "") && (!root.source-preview || root.browsing): Text {
+                    property <string> count: root.file-count + (root.file-count == 1 ? " file" : " files");
+                    text: root.checked == "" ? self.count
+                        : root.width >= 300px ? self.count + " · " + root.checked : root.checked;
                     font-size: Theme.font-size-sm;
                     color: Theme.faint;
                     vertical-alignment: center;

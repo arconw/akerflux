@@ -933,9 +933,7 @@ impl Controller {
                 if outcome == TurnOutcome::Completed {
                     self.request_adapter_title(thread_id, segment);
                 }
-                if self.chat.selection == Some(thread_id) {
-                    self.refresh_diff(thread_id);
-                }
+                self.note_workspace_change(thread_id);
                 self.notify_parent_for_turn(
                     thread_id,
                     ticket.turn,
@@ -1030,9 +1028,7 @@ impl Controller {
                 if let Some(effect) = finished.next {
                     self.dispatch_queued(checkpoint, ticket, outcome, effect);
                 }
-                if self.chat.selection == Some(thread_id) {
-                    self.refresh_diff(thread_id);
-                }
+                self.note_workspace_change(thread_id);
                 self.notify_parent(
                     thread_id,
                     ticket.turn,
@@ -1091,9 +1087,7 @@ impl Controller {
                 if let Some(effect) = finished.next {
                     self.dispatch(effect);
                 }
-                if self.chat.selection == Some(thread_id) {
-                    self.refresh_diff(thread_id);
-                }
+                self.note_workspace_change(thread_id);
                 self.notify_parent(
                     thread_id,
                     ticket.turn,

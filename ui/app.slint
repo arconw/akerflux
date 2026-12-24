@@ -590,6 +590,8 @@ export component AppWindow inherits Window {
                                 ? GitPanelModel.diff-history-branch : root.branch;
                             status: GitPanelModel.diff-history ? ""
                                 : GitPanelModel.diff-source ? GitPanelModel.diff-source-status : root.diff-status;
+                            checked: GitPanelModel.diff-history || GitPanelModel.diff-source
+                                ? "" : GitPanelModel.diff-checked;
                             history-active: GitPanelModel.diff-history;
                             history-short: GitPanelModel.diff-history-short;
                             history-title: GitPanelModel.diff-history-title;

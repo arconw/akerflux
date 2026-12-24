@@ -1,12 +1,11 @@
 use super::{
     AppWindow, DiffBrowserRow, DiffFile, GitPanelModel, Shared, ViewState, workspace_file,
 };
-use crate::domain::ThreadId;
 use crate::git_panel::{ImagePreview, Repository, is_preview_image};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -19,7 +18,6 @@ enum SourcePreview {
 
 #[derive(Clone, PartialEq, Eq)]
 struct Context {
-    thread: ThreadId,
     workspace: PathBuf,
     commit: Option<String>,
 }
@@ -78,13 +76,12 @@ impl DiffBrowser {
     pub(super) fn sync(
         &mut self,
         ui: &AppWindow,
-        workspace: Option<&(ThreadId, PathBuf)>,
+        workspace: Option<&Path>,
         revision: u64,
     ) {
         let git = ui.global::<GitPanelModel>();
-        let context = workspace.map(|(thread, workspace)| Context {
-            thread: *thread,
-            workspace: workspace.clone(),
+        let context = workspace.map(|workspace| Context {
+            workspace: workspace.to_owned(),
             commit: git
                 .get_diff_history()
                 .then(|| git.get_diff_history_commit().to_string()),

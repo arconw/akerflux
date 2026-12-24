@@ -1199,6 +1199,7 @@ fn truncated_diffs_are_visible_with_files_and_without_them() {
     };
     let snapshot = DiffSnapshot {
         summary_only: false,
+        read_at: None,
         branch: "main".into(),
         files: vec![file],
         error: None,
@@ -3555,4 +3556,107 @@ fn diff_lines_appear_before_their_colors_and_keep_them() {
     let changed = file(vec![line(1, "const NAME: &str = \"other\";")]);
     update_diff_files(&model, vec![diff_file(&changed, Vec::new())]);
     assert!(model.row_data(0).unwrap().lines != lines);
+}
+
+#[test]
+fn chats_of_one_folder_keep_the_diff_and_git_state_on_screen() {
+    i_slint_backend_testing::init_no_event_loop();
+    let root = transcript_workspace().join(".tmp");
+    std::fs::create_dir_all(&root).unwrap();
+    let directory = tempfile::tempdir_in(root).unwrap();
+    let folder = directory.path().join("work");
+    let elsewhere = directory.path().join("elsewhere");
+    for folder in [&folder, &elsewhere] {
+        std::fs::create_dir_all(folder).unwrap();
+        let git = std::process::Command::new("git")
+            .arg("-C").arg(folder).args(["init", "-q"]).output().unwrap();
+        assert!(git.status.success());
+        std::fs::write(folder.join("new.rs"), "let one = 1;\n").unwrap();
+    }
+    let controller = transcript_controller();
+    let [other, second, first] = [&elsewhere, &folder, &folder].map(|folder| {
+        controller.borrow_mut().create_thread(AgentId::OpenCode, folder)
+    });
+    let ui = AppWindow::new().unwrap();
+    let bridge = AppBridge::attach(&ui, controller.clone(), Rc::new(VecModel::default()));
+    ui.set_right_visible(true);
+    let panel = ui.global::<GitPanelModel>();
+    let settle = |ready: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            bridge.pump(&ui);
+            if ready() { break; }
+            assert!(Instant::now() < deadline, "the folder state did not load");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let select = |id| {
+        let index = bridge.view.borrow().ids.iter().position(|row| *row == id).unwrap();
+        ui.invoke_select_thread(index as i32);
+    };
+    let revision = |id| controller.borrow().diff_snapshot(id).unwrap().revision;
+    let loaded = || {
+        ui.get_diff_files().row_data(0).is_some_and(|file| file.lines.row_count() > 0)
+            && panel.get_diff_checked().starts_with("checked ")
+    };
+    ui.set_right_tab(1);
+    settle(&|| panel.get_available() && !panel.get_loading());
+    assert!(panel.get_checked().starts_with("checked "));
+    ui.set_right_tab(2);
+    settle(&loaded);
+    ui.set_right_tab(1);
+    settle(&|| !panel.get_loading() && !bridge.view.borrow().git.is_reading());
+
+    let lines = ui.get_diff_files().row_data(0).unwrap().lines;
+    let (diff, staged) = (revision(first), panel.get_unstaged().row_count());
+    select(second);
+    assert!(panel.get_available() && !panel.get_loading(), "the Git tab keeps its state");
+    assert_eq!(panel.get_unstaged().row_count(), staged);
+    bridge.pump(&ui);
+    assert!(!panel.get_loading() && !bridge.view.borrow().git.is_reading());
+    assert!(ui.get_diff_files().row_data(0).unwrap().lines == lines);
+    assert!(loaded());
+    assert_eq!(revision(second), diff);
+
+    // An unwatched shell or an inactive window makes the next switch read.
+    bridge.view.borrow().watch_outside_changes(&mut controller.borrow_mut(), true);
+    select(first);
+    assert!(!controller.borrow().diff_snapshot(first).unwrap().loading);
+    bridge.view.borrow().watch_outside_changes(&mut controller.borrow_mut(), false);
+    select(second);
+    assert_eq!(panel.get_diff_checked(), "updating…");
+    settle(&|| revision(second) > diff && loaded() && !panel.get_loading());
+
+    #[cfg(unix)]
+    {
+        bridge.view.borrow_mut().terminal.run_script_command(&ui, &folder, "true").unwrap();
+        bridge.view.borrow().watch_outside_changes(&mut controller.borrow_mut(), true);
+        select(first);
+        assert!(controller.borrow().diff_snapshot(first).unwrap().loading);
+        settle(&|| loaded() && !panel.get_loading());
+    }
+
+    select(other);
+    assert_eq!(ui.get_diff_files().row_count(), 0, "nothing of the old folder stays");
+    assert_eq!(ui.get_diff_status(), "Loading changes…");
+    assert_eq!(panel.get_diff_checked(), "");
+    assert!(!panel.get_available() && panel.get_checked().is_empty());
+    settle(&|| panel.get_available());
+    let diff = revision(other);
+    panel.invoke_action("refresh".into(), "".into());
+    settle(&|| revision(other) > diff && !panel.get_loading());
+    controller.borrow_mut().shutdown();
+}
+
+#[test]
+fn the_diff_age_names_the_day_only_for_an_older_read() {
+    use chrono::TimeZone;
+    let time = |day, hour| chrono::Local.with_ymd_and_hms(2026, 12, day, hour, 5, 0).unwrap();
+    let snapshot = |loading, read_at| DiffSnapshot { loading, read_at, ..Default::default() };
+    let age = |snapshot: &DiffSnapshot| diff_age(Some(snapshot), time(24, 12));
+    assert_eq!(age(&snapshot(false, Some(time(24, 9)))), "checked 09:05");
+    assert_eq!(age(&snapshot(false, Some(time(3, 18)))), "checked Dec 3 18:05");
+    assert_eq!(age(&snapshot(true, Some(time(24, 9)))), "updating…");
+    assert_eq!(age(&snapshot(true, None)), "");
+    assert_eq!(diff_status(Some(&snapshot(true, None))), "Loading changes…");
 }

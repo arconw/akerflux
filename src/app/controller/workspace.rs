@@ -60,8 +60,6 @@ impl Controller {
                         thread.relocated_from = Some(thread.workspace.clone());
                     }
                     thread.set_workspace(workspace)?;
-                    self.diffs.remove(&id);
-                    self.diff_requests.remove(&id);
                     self.refresh_diff(id);
                     self.touch();
                 }

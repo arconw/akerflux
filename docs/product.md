@@ -101,9 +101,13 @@ passes the connection check.
 - **Claude Code:** used with the managed Claude ACP adapter. Automated tests
   cover its contract with the ACP fixture.
 
-The window reads the contents of changed files when the Diff tab opens, for the
-selected chat, and releases them on a chat switch or when the right panel closes. `diff.get` always returns
-the contents.
+Chats of one folder share its diff and Git state. A switch between them keeps the state on screen, unless a turn
+is running in the repository, a shell is open for it, or the window was inactive since the last read. A finished
+turn, a Git action and Refresh read it again at once, and a switch to another folder always does. File Diff and the
+Git tab show when their state was read.
+
+The window reads the contents of changed files when the Diff tab opens, for the selected chat's folder, and releases
+them when another folder is selected or the right panel closes. `diff.get` always returns the contents.
 
 Agents of unused chats are stopped after ten minutes to free memory and start
 again with the same session on the next message. An agent that still runs a

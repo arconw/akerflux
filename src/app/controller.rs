@@ -322,6 +322,9 @@ pub struct DiffSnapshot {
     /// Only the file names are loaded.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub summary_only: bool,
+    /// When the shown state was read. `None` until a read is applied.
+    #[serde(skip)]
+    pub read_at: Option<chrono::DateTime<chrono::Local>>,
 }
 
 /// Adapter commands relevant to the chat controls.
@@ -346,13 +349,12 @@ struct AgentTurnWatch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DiffRequest {
     generation: u64,
-    workspace: PathBuf,
+    contents: bool,
 }
 
 struct DiffEvent {
-    thread: ThreadId,
+    folder: PathBuf,
     request: DiffRequest,
-    contents: bool,
     result: crate::git_diff::WorkspaceDiff,
 }
 
@@ -820,9 +822,16 @@ pub struct Controller {
     processes_rx: Receiver<child_processes::ProcessesLeft>,
     agent_turn_tails: HashMap<ThreadId, AgentTurnTail>,
     agent_turn_idle: Duration,
-    diffs: HashMap<ThreadId, DiffSnapshot>,
+    /// Diffs by canonical workspace folder, shared by the chats of a folder.
+    diffs: HashMap<PathBuf, DiffSnapshot>,
+    /// The folder each chat's diff was opened for.
+    diff_folders: HashMap<ThreadId, PathBuf>,
+    /// The folder of the chat selected last.
+    open_diff: Option<PathBuf>,
+    /// Something Akerflux does not track may have changed files since the read.
+    diff_outside_changes: bool,
     diff_view: diff_view::DiffView,
-    diff_requests: HashMap<ThreadId, DiffRequest>,
+    diff_requests: HashMap<PathBuf, DiffRequest>,
     transcript_revisions: HashMap<ThreadId, TranscriptRevisions>,
     transcript_revision_seq: u64,
     diff_tx: Sender<DiffEvent>,
@@ -979,6 +988,9 @@ impl Controller {
             agent_turn_tails: HashMap::new(),
             agent_turn_idle: AGENT_TURN_IDLE,
             diffs: HashMap::new(),
+            diff_folders: HashMap::new(),
+            open_diff: None,
+            diff_outside_changes: false,
             diff_view: diff_view::DiffView::Full,
             diff_requests: HashMap::new(),
             transcript_revisions: HashMap::new(),
@@ -1461,45 +1473,6 @@ impl Controller {
         None
     }
 
-    /// Starts a background read of the selected thread's workspace.
-    pub fn refresh_diff(&mut self, id: ThreadId) -> bool {
-        let Some(workspace) = self.chat.thread(id).map(|thread| thread.workspace.clone()) else {
-            return false;
-        };
-        let request = DiffRequest {
-            generation: self.next_diff,
-            workspace: workspace.clone(),
-        };
-        self.next_diff = self.next_diff.wrapping_add(1);
-        self.diff_requests.insert(id, request.clone());
-        let snapshot = self.diffs.entry(id).or_default();
-        snapshot.loading = true;
-        let tx = self.diff_tx.clone();
-        let contents = self.diff_view.wants(id);
-        let spawn = thread::Builder::new()
-            .name(format!("akerflux-diff-{}", id.get()))
-            .spawn(move || {
-                let result = if contents {
-                    crate::git_diff::read(&workspace)
-                } else {
-                    crate::git_diff::read_summary(&workspace)
-                };
-                let _ = tx.send(DiffEvent {
-                    thread: id,
-                    request,
-                    contents,
-                    result,
-                });
-            });
-        if let Err(error) = spawn {
-            let snapshot = self.diffs.entry(id).or_default();
-            snapshot.loading = false;
-            snapshot.error = Some(format!("Could not start the diff job: {error}"));
-            return false;
-        }
-        true
-    }
-
     /// Refreshes the selected thread after startup or an external selection
     /// change.
     pub fn refresh_selected_diff(&mut self) -> bool {
@@ -1507,12 +1480,6 @@ impl Controller {
             return false;
         };
         self.refresh_diff(id)
-    }
-
-    /// The latest diff for a thread, including whether it is loading.
-    #[must_use]
-    pub fn diff_snapshot(&self, id: ThreadId) -> Option<&DiffSnapshot> {
-        self.diffs.get(&id)
     }
 
     pub(crate) fn agent_launch_provider(&self) -> LaunchProvider {
@@ -1540,8 +1507,6 @@ impl Controller {
             return Err("workspace can only change before the first message".into());
         }
         thread.set_workspace(workspace)?;
-        self.diffs.remove(&id);
-        self.diff_requests.remove(&id);
         self.refresh_diff(id);
         self.touch();
         Ok(())
@@ -2066,36 +2031,6 @@ impl Controller {
                 Err(format!("Could not start a worker: {error}"))
             }
         }
-    }
-
-    fn apply_diff(&mut self, event: DiffEvent) -> bool {
-        if self
-            .diff_requests
-            .get(&event.thread)
-            .is_none_or(|request| request != &event.request)
-        {
-            return false;
-        }
-        let workspace_matches = self
-            .chat
-            .thread(event.thread)
-            .is_some_and(|thread| thread.workspace == event.request.workspace);
-        if !workspace_matches {
-            return false;
-        }
-        let snapshot = self.diffs.entry(event.thread).or_default();
-        snapshot.branch = event.result.branch;
-        snapshot.files = event.result.files;
-        snapshot.error = event.result.error;
-        snapshot.truncated = event.result.truncated;
-        snapshot.loading = false;
-        snapshot.revision = snapshot.revision.wrapping_add(1);
-        snapshot.summary_only = !event.contents;
-        // The view can have closed while the contents were being read.
-        if !self.diff_view.wants(event.thread) {
-            diff_view::drop_contents(snapshot);
-        }
-        true
     }
 
     fn push_notice(&mut self, thread_id: ThreadId, kind: MessageKind, text: impl Into<String>) {

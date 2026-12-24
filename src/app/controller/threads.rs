@@ -46,7 +46,7 @@ impl Controller {
             .chat
             .create_thread(Thread::DEFAULT_TITLE, workspace, agent);
         self.chat.select(id);
-        self.refresh_diff(id);
+        self.open_diff(id);
         self.touch();
         id
     }
@@ -220,7 +220,7 @@ impl Controller {
 
     pub fn select(&mut self, id: ThreadId) -> bool {
         if self.chat.select(id) {
-            self.refresh_diff(id);
+            self.open_diff(id);
             self.touch();
             true
         } else {
@@ -661,7 +661,7 @@ impl Controller {
             .ok_or_else(|| "the selected turn is not available for forking".to_owned())?;
         threads.insert(0, thread);
         self.chat.selection = Some(id);
-        self.refresh_diff(id);
+        self.open_diff(id);
         self.touch();
         Ok(id)
     }
@@ -820,8 +820,7 @@ impl Controller {
         self.pending_config.retain(|(thread, _), _| *thread != id);
         self.commands.retain(|(thread, _), _| *thread != id);
         self.compactions.remove(&id);
-        self.diffs.remove(&id);
-        self.diff_requests.remove(&id);
+        self.close_diff(id);
         self.transcript_revisions.remove(&id);
     }
 }

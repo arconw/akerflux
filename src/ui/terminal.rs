@@ -1188,6 +1188,13 @@ impl TerminalUi {
         self.slots.retain(|path, _| workspaces.contains(path));
     }
 
+    /// Workspaces with a shell that has not reported its exit.
+    pub(crate) fn open_folders(&self) -> impl Iterator<Item = &Path> {
+        self.slots.iter()
+            .filter(|(_, slot)| slot.session.is_some() && !slot.exited)
+            .map(|(path, _)| path.as_path())
+    }
+
     /// Selects the terminal for the active chat's workspace and starts its
     /// shell when needed.
     pub(crate) fn sync(&mut self, ui: &AppWindow, controller: &crate::app::Controller) {

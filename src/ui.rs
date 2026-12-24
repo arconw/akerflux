@@ -83,7 +83,7 @@ pub struct ViewState {
     fork_parent: Option<ThreadId>,
     fork_anchor_ids: Vec<TurnId>,
     fork_connectors: Vec<AgentId>,
-    diff_key: Option<(ThreadId, u64)>,
+    diff_key: Option<(std::path::PathBuf, u64)>,
     diff_files: Rc<VecModel<DiffFile>>,
     diff_syntax: Option<diff_syntax::Job>,
     diff_browser: diff_browser::DiffBrowser,
@@ -128,6 +128,16 @@ impl ViewState {
         true
     }
 
+    /// A diff is not reused when the user left the window or has a shell open,
+    /// because files may change there without a turn or a Git action.
+    fn watch_outside_changes(&self, controller: &mut Controller, window_active: bool) {
+        if !window_active
+            || self.terminal.open_folders().any(|folder| controller.selected_diff_covers(folder))
+        {
+            controller.expect_outside_changes();
+        }
+    }
+
     fn transcript_due(&self) -> bool {
         self.pending_transcript.is_some_and(|due| Instant::now() >= due)
     }
@@ -136,8 +146,9 @@ impl ViewState {
         if let Some(job) = &mut self.diff_syntax {
             job.apply();
         }
-        let revision = self.diff_key.map_or(0, |(_, revision)| revision);
-        self.diff_browser.sync(ui, self.workspace.as_ref(), revision);
+        let revision = self.diff_key.as_ref().map_or(0, |(_, revision)| *revision);
+        let workspace = self.workspace.as_ref().map(|(_, path)| path.as_path());
+        self.diff_browser.sync(ui, workspace, revision);
     }
 
     fn new(controller: &Shared<Controller>) -> Self {
@@ -305,7 +316,7 @@ fn diff_status(snapshot: Option<&DiffSnapshot>) -> String {
     if let Some(error) = &snapshot.error {
         return error.clone();
     }
-    if snapshot.loading && snapshot.revision == 0 {
+    if snapshot.loading && snapshot.read_at.is_none() {
         return "Loading changes…".to_owned();
     }
     if snapshot.files.is_empty() {
@@ -321,6 +332,20 @@ fn diff_status(snapshot: Option<&DiffSnapshot>) -> String {
     } else {
         String::new()
     }
+}
+
+/// How old the shown diff is, so a reused one never passes for a new one.
+fn diff_age(snapshot: Option<&DiffSnapshot>, now: chrono::DateTime<chrono::Local>) -> String {
+    match snapshot.and_then(|snapshot| snapshot.read_at.map(|at| (at, snapshot.loading))) {
+        Some((_, true)) => "updating…".to_owned(),
+        Some((at, false)) => checked_at(at, now),
+        None => String::new(),
+    }
+}
+
+fn checked_at(at: chrono::DateTime<chrono::Local>, now: chrono::DateTime<chrono::Local>) -> String {
+    let format = if at.date_naive() == now.date_naive() { "checked %H:%M" } else { "checked %b %-d %H:%M" };
+    at.format(format).to_string()
 }
 
 fn import_age(
@@ -662,11 +687,14 @@ fn refresh(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
 }
 
 /// Diff contents are loaded when the Diff tab opens. They stay while the right
-/// panel shows that chat, so switching tabs keeps the scroll position.
+/// panel shows a chat of that folder, so switching tabs keeps the scroll position.
 fn sync_diff_contents(ui: &AppWindow, controller: &mut Controller) -> bool {
     let shown = controller.selection().filter(|id| {
         ui.get_right_visible()
-            && (ui.get_right_tab() == 2 || controller.shown_diff() == Some(*id))
+            && (ui.get_right_tab() == 2
+                || controller.shown_diff().is_some_and(|shown| {
+                    controller.diff_folder(shown) == controller.diff_folder(*id)
+                }))
     });
     controller.show_diff(shown)
 }
@@ -674,8 +702,10 @@ fn sync_diff_contents(ui: &AppWindow, controller: &mut Controller) -> bool {
 fn refresh_diff_view(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
     let Some(id) = controller.selection() else { return };
     let diff = controller.diff_snapshot(id);
-    let diff_key = (id, diff.map_or(0, |snapshot| snapshot.revision));
-    if view.diff_key != Some(diff_key) {
+    let diff_key = controller.diff_folder(id).map(|folder| {
+        (folder.to_owned(), diff.map_or(0, |snapshot| snapshot.revision))
+    });
+    if diff_key.is_none() || view.diff_key != diff_key {
         let collapsed: HashSet<_> = view.diff_files.iter().filter(|file| file.collapsed)
             .map(|file| file.path).collect();
         let files: Vec<DiffFile> = diff
@@ -704,7 +734,7 @@ fn refresh_diff_view(ui: &AppWindow, controller: &Controller, view: &mut ViewSta
             .map(|(file, row)| (file.clone(), row.lines))
             .collect();
         view.diff_syntax = diff_syntax::Job::start(uncolored);
-        view.diff_key = Some(diff_key);
+        view.diff_key = diff_key;
     }
     ui.set_branch(
         diff.map(|snapshot| snapshot.branch.clone())
@@ -712,6 +742,7 @@ fn refresh_diff_view(ui: &AppWindow, controller: &Controller, view: &mut ViewSta
             .into(),
     );
     ui.set_diff_status(diff_status(diff).into());
+    ui.global::<GitPanelModel>().set_diff_checked(diff_age(diff, chrono::Local::now()).into());
 }
 
 fn refresh_selected_chat(ui: &AppWindow, controller: &Controller, view: &mut ViewState) {
@@ -840,15 +871,14 @@ fn refresh_selected_chat(ui: &AppWindow, controller: &Controller, view: &mut Vie
     if switched || !queue_matches(&view.queue, &queue_rows) {
         view.queue.set_vec(queue_rows);
     }
+    // Chats of one folder share its diff, so it stays on screen between them.
     let workspace_changed = view
         .workspace
         .as_ref()
-        .is_none_or(|(thread_id, path)| *thread_id != id || *path != thread.workspace);
+        .is_none_or(|(_, path)| *path != thread.workspace);
+    view.workspace = Some((id, thread.workspace.clone()));
     if workspace_changed {
-        view.workspace = Some((id, thread.workspace.clone()));
         ui.set_workspace(thread.workspace.display().to_string().into());
-    }
-    if workspace_changed {
         view.diff_key = None;
         view.diff_syntax = None;
         view.diff_files.set_vec(Vec::new());
@@ -1761,6 +1791,7 @@ impl AppBridge {
                 refresh_selected_chat(&ui, &controller, &mut view);
                 scripts::select_chat(&ui, &controller, &mut view.scripts);
                 view.git.sync(&ui, &controller);
+                refresh_diff_view(&ui, &controller, &mut view);
                 view.sync_diff_browser(&ui);
             });
         }
@@ -2735,6 +2766,8 @@ impl AppBridge {
                     let mut controller = controller.borrow_mut();
                     let selected = controller.selection();
                     controller.set_notice_view(selected, focused, std::time::Instant::now());
+                    let active = i_slint_core::window::WindowInner::from_pub(ui.window()).active();
+                    view.borrow().watch_outside_changes(&mut controller, active);
                 }
                 let mut changed = {
                     let mut controller = controller.borrow_mut();
