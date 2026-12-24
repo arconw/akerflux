@@ -321,11 +321,15 @@ mod tests {
         let mut ignoring = spawn(child, stubborn);
         let mut unrelated = spawn(other, "sleep 300 & wait");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while controller.started_processes(child).len() < 4 && Instant::now() < deadline {
-            // Settles the failed connection attempt of the fixture connector.
+        // A chat reports no processes until its failed connection attempt settles.
+        while (controller.started_processes(child).len() < 4
+            || controller.started_processes(other).len() < 2)
+            && Instant::now() < deadline
+        {
             controller.poll();
             thread::sleep(Duration::from_millis(20));
         }
+        assert_eq!(controller.started_processes(other).len(), 2);
 
         let started = Instant::now();
         let (stopped, processes) = controller.stop_subagent(child, parent).expect("stop");
