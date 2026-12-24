@@ -234,6 +234,10 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// `delete` reaches the real Secret Service. The app only creates
+    /// `voice-<number>` ids, so this one never names a user's key.
+    const TEST_ID: &str = "akerflux-unit-test-only";
+
     fn scratch() -> tempfile::TempDir {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp/voice/unit");
         fs::create_dir_all(&root).expect("voice test root");
@@ -246,7 +250,7 @@ mod tests {
     #[test]
     fn fallback_key_files_are_private_and_never_returned_by_settings() {
         let root = scratch();
-        let saved = write_private(root.path(), "voice-1", "sk-test-secret").unwrap();
+        let saved = write_private(root.path(), TEST_ID, "sk-test-secret").unwrap();
         assert!(!saved.keyring);
         let path = saved.key_file.clone().expect("key file");
         assert_eq!(
@@ -262,11 +266,11 @@ mod tests {
                 0o600
             );
         }
-        let loaded = load("voice-1", Some(path.to_string_lossy().as_ref()), false).unwrap();
+        let loaded = load(TEST_ID, Some(path.to_string_lossy().as_ref()), false).unwrap();
         assert_eq!(loaded.as_deref(), Some("sk-test-secret"));
-        assert_eq!(load("voice-1", None, false).unwrap(), None);
+        assert_eq!(load(TEST_ID, None, false).unwrap(), None);
 
-        delete("voice-1", Some(root.path()));
+        delete(TEST_ID, Some(root.path()));
         assert!(!path.exists());
     }
 
@@ -319,7 +323,7 @@ mod tests {
         let file = root.path().join("openai");
         let reference = format!("{{file:{}}}", file.display());
 
-        let saved = save("voice-1", &format!(" {reference} "), Some(root.path())).unwrap();
+        let saved = save(TEST_ID, &format!(" {reference} "), Some(root.path())).unwrap();
         assert!(!saved.keyring);
         assert_eq!(saved.key_file_string().as_deref(), Some(reference.as_str()));
         assert_eq!(
@@ -327,20 +331,20 @@ mod tests {
             0,
             "nothing is written for a reference"
         );
-        assert!(save("voice-1", "{file:key/openai}", Some(root.path())).is_err());
+        assert!(save(TEST_ID, "{file:key/openai}", Some(root.path())).is_err());
 
         // `keyring: true` must not matter: a reference has no fallback.
-        let error = load("voice-1", Some(&reference), true).unwrap_err();
+        let error = load(TEST_ID, Some(&reference), true).unwrap_err();
         assert!(error.contains("not found"), "{error}");
 
         fs::write(&file, " \n\n").unwrap();
-        let error = load("voice-1", Some(&reference), true).unwrap_err();
+        let error = load(TEST_ID, Some(&reference), true).unwrap_err();
         assert!(error.contains("is empty"), "{error}");
 
         for secret in ["sk-first", "sk-second"] {
             fs::write(&file, format!("  {secret} \r\n")).unwrap();
             assert_eq!(
-                load("voice-1", Some(&reference), true).unwrap().as_deref(),
+                load(TEST_ID, Some(&reference), true).unwrap().as_deref(),
                 Some(secret)
             );
         }
@@ -350,7 +354,7 @@ mod tests {
         );
 
         fs::write(&file, b"sk-secret\xff").unwrap();
-        let error = load("voice-1", Some(&reference), true).unwrap_err();
+        let error = load(TEST_ID, Some(&reference), true).unwrap_err();
         assert!(error.contains("Could not read"), "{error}");
         assert!(!error.contains("sk-secret"), "{error}");
     }
