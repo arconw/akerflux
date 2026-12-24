@@ -215,6 +215,7 @@ fn git_and_file_diff_panels() {
     i_slint_backend_testing::init_no_event_loop();
     selected_workspace_git_diff();
     file_link_reveals_a_line_in_unchanged_source();
+    unavailable_media_links_report_the_reason();
     file_diff_browser_lists_and_reveals_nested_files();
     file_diff_previews_images_and_highlights_source();
     issue_12_git_rows_selection_discard_and_scroll();
@@ -469,6 +470,30 @@ fn file_link_reveals_a_line_in_unchanged_source() {
         .expect("Ask appears over the source line")
         .mock_single_click(PointerEventButton::Left);
     assert!(ui.get_draft_text().contains("release notes.txt:72"));
+}
+
+fn unavailable_media_links_report_the_reason() {
+    use akerflux::ui::MarkdownSelection;
+
+    let dir = scratch();
+    let outside = scratch();
+    let sound = outside.path().canonicalize().unwrap().join("beep.wav");
+    std::fs::write(&sound, "").unwrap();
+    let missing = dir.path().canonicalize().unwrap().join("missing.wav");
+    let mut controller = Controller::load(None, fixture());
+    controller.create_thread(AgentId::OpenCode, dir.path());
+    let (ui, bridge) = window(controller);
+    let git = ui.global::<GitPanelModel>();
+    for (link, reason) in [
+        (missing.display().to_string(), "Could not find the file."),
+        (sound.display().to_string(), "The link must point to a file"),
+        (format!("akerflux-show-in-folder:{}", sound.display()), "The link must point to a file"),
+    ] {
+        ui.set_right_tab(0);
+        assert!(ui.global::<MarkdownSelection>().invoke_open_file_link(link.into()));
+        assert_eq!(ui.get_right_tab(), 2);
+        pump_until(&bridge, &ui, |_| git.get_diff_source_status().starts_with(reason));
+    }
 }
 
 #[cfg(unix)]

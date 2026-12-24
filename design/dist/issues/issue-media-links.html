@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open media links from the chat · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>Open media links from the chat</h1></header>
+    <style>
+  .mlink__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .mlink__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+  .mlink__chat { max-width: 760px; }
+  .mlink__table { max-width: 860px; }
+</style>
+
+<p class="mlink__note">A link to an audio or video file in the workspace opens the file in the system player. A second link, <b>Show in folder</b>, follows it and selects the file in the file manager. Both are normal text links in the message.</p>
+
+<h2 class="mlink__state">Media link in a reply</h2>
+<div class="card mlink__chat msg-agent">
+  <p>The sound is ready: <a href="#media">beep.wav</a> · <a href="#folder">Show in folder</a></p>
+  <p>The earlier take is in the hidden folder: <a href="#media">take-1.ogg</a> · <a href="#folder">Show in folder</a></p>
+</div>
+<p class="mlink__note">The right panel does not change when the file opens. A file inside a hidden folder such as <code>.history</code> works the same way.</p>
+
+<h2 class="mlink__state">Folder link</h2>
+<div class="card mlink__chat msg-agent">
+  <p>All takes are in <a href="#folder">.history</a>.</p>
+</div>
+<p class="mlink__note">A link to a folder, hidden or not, opens it in the file manager. It has no second link.</p>
+
+<h2 class="mlink__state">File is missing or outside the workspace</h2>
+<div class="card mlink__chat">
+  <span class="hint">Could not find the file. No such file or directory (os error 2)</span>
+  <span class="hint">The link must point to a file in this chat’s workspace.</span>
+</div>
+<p class="mlink__note">The File Diff tab opens with the existing message, as for any other file link. Nothing is started.</p>
+
+<h2 class="mlink__state">Rules</h2>
+<div class="row-list mlink__table">
+  <div class="row-list__row"><span class="row-list__main">wav, mp3, ogg, oga, opus, flac, m4a, aac, mp4, m4v, webm, mkv, mov, avi, ogv</span><span class="row-list__meta">System player, with Show in folder</span></div>
+  <div class="row-list__row"><span class="row-list__main">Folder</span><span class="row-list__meta">File manager</span></div>
+  <div class="row-list__row"><span class="row-list__main">Any other file</span><span class="row-list__meta">File Diff, as before</span></div>
+  <div class="row-list__row"><span class="row-list__main">Web address, also of a media file</span><span class="row-list__meta">Browser, as before</span></div>
+  <div class="row-list__row"><span class="row-list__main">Symbolic link</span><span class="row-list__meta">The target decides the type and must be in the workspace</span></div>
+</div>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

@@ -532,15 +532,26 @@ impl GitPanel {
     }
 
     fn open_file_link(&mut self, ui: &AppWindow, destination: &str) -> bool {
-        let Some((path, line)) = parse_file_link(destination) else {
+        let show_in_folder = destination.strip_prefix(crate::markdown::SHOW_IN_FOLDER);
+        let Some((path, line)) = parse_file_link(show_in_folder.unwrap_or(destination)) else {
             return false;
         };
+        let opened = self.context.as_ref().and_then(|context| {
+            super::diff_actions::open_link(&context.workspace, &path, show_in_folder.is_some())
+        });
+        if opened == Some(Ok(())) {
+            return true;
+        }
         let model = ui.global::<GitPanelModel>();
         self.clear_history(&model);
         self.reveal(&model, None);
         model.set_diff_source(true);
         ui.set_right_visible(true);
         ui.set_right_tab(2);
+        if let Some(Err(error)) = opened {
+            model.set_diff_source_status(format!("Could not open the file. {error}").into());
+            return true;
+        }
         let Some(context) = self.context.as_ref() else {
             model.set_diff_source_status("Select a chat to open its file.".into());
             return true;

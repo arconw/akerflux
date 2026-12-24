@@ -7,6 +7,9 @@
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
+/// Prefix of a link that shows a local file in the file manager.
+pub(crate) const SHOW_IN_FOLDER: &str = "akerflux-show-in-folder:";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alignment {
     None,
@@ -276,8 +279,12 @@ impl Renderer {
             self.append_inline("Image");
         }
         self.append_inline("](");
-        self.append_inline(&escape_destination(&link.destination));
+        let destination = escape_destination(&link.destination);
+        self.append_inline(&destination);
         self.append_inline(")");
+        if self.links.is_empty() && is_local_media(&link.destination) {
+            self.append_inline(&format!(" · [Show in folder]({SHOW_IN_FOLDER}{destination})"));
+        }
     }
 
     fn event(&mut self, event: Event<'_>) {
@@ -518,6 +525,12 @@ fn escape_destination(destination: &str) -> String {
         .replace(')', "%29")
 }
 
+fn is_local_media(destination: &str) -> bool {
+    !destination.starts_with("//")
+        && std::path::Path::new(destination).is_absolute()
+        && crate::git_panel::is_media_file(destination)
+}
+
 fn inline_code(code: &str) -> String {
     let mut longest = 0;
     let mut current = 0;
@@ -608,6 +621,25 @@ mod tests {
                 "Literal \\*stars\\* and [diagram](https://example.com/a.png)".into()
             )]
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn local_media_links_offer_show_in_folder() {
+        assert_eq!(
+            parse("Play [beep](</work/.history/my beep.WAV>) or [web](https://example.com/a.mp3)."),
+            [Block::Text(
+                concat!(
+                    "Play [beep](/work/.history/my%20beep.WAV)",
+                    " · [Show in folder](akerflux-show-in-folder:/work/.history/my%20beep.WAV)",
+                    " or [web](https://example.com/a.mp3)."
+                )
+                .into()
+            )]
+        );
+        for text in ["[code](/work/main.rs:4)", "[folder](/work/.history)", "[host](//host/a.mp3)"] {
+            assert_eq!(parse(text), [Block::Text(text.into())]);
+        }
     }
 
     #[test]

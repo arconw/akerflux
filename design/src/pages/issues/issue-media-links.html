@@ -1,0 +1,38 @@
+<!-- @title: Open media links from the chat -->
+<style>
+  .mlink__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .mlink__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+  .mlink__chat { max-width: 760px; }
+  .mlink__table { max-width: 860px; }
+</style>
+
+<p class="mlink__note">A link to an audio or video file in the workspace opens the file in the system player. A second link, <b>Show in folder</b>, follows it and selects the file in the file manager. Both are normal text links in the message.</p>
+
+<h2 class="mlink__state">Media link in a reply</h2>
+<div class="card mlink__chat msg-agent">
+  <p>The sound is ready: <a href="#media">beep.wav</a> · <a href="#folder">Show in folder</a></p>
+  <p>The earlier take is in the hidden folder: <a href="#media">take-1.ogg</a> · <a href="#folder">Show in folder</a></p>
+</div>
+<p class="mlink__note">The right panel does not change when the file opens. A file inside a hidden folder such as <code>.history</code> works the same way.</p>
+
+<h2 class="mlink__state">Folder link</h2>
+<div class="card mlink__chat msg-agent">
+  <p>All takes are in <a href="#folder">.history</a>.</p>
+</div>
+<p class="mlink__note">A link to a folder, hidden or not, opens it in the file manager. It has no second link.</p>
+
+<h2 class="mlink__state">File is missing or outside the workspace</h2>
+<div class="card mlink__chat">
+  <span class="hint">Could not find the file. No such file or directory (os error 2)</span>
+  <span class="hint">The link must point to a file in this chat’s workspace.</span>
+</div>
+<p class="mlink__note">The File Diff tab opens with the existing message, as for any other file link. Nothing is started.</p>
+
+<h2 class="mlink__state">Rules</h2>
+<div class="row-list mlink__table">
+  <div class="row-list__row"><span class="row-list__main">wav, mp3, ogg, oga, opus, flac, m4a, aac, mp4, m4v, webm, mkv, mov, avi, ogv</span><span class="row-list__meta">System player, with Show in folder</span></div>
+  <div class="row-list__row"><span class="row-list__main">Folder</span><span class="row-list__meta">File manager</span></div>
+  <div class="row-list__row"><span class="row-list__main">Any other file</span><span class="row-list__meta">File Diff, as before</span></div>
+  <div class="row-list__row"><span class="row-list__main">Web address, also of a media file</span><span class="row-list__meta">Browser, as before</span></div>
+  <div class="row-list__row"><span class="row-list__main">Symbolic link</span><span class="row-list__meta">The target decides the type and must be in the workspace</span></div>
+</div>

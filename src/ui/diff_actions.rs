@@ -4,7 +4,7 @@ use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-fn target(workspace: &Path, path: &str) -> Result<PathBuf, String> {
+fn target(workspace: &Path, path: impl AsRef<Path>) -> Result<PathBuf, String> {
     let workspace = workspace
         .canonicalize()
         .map_err(|error| error.to_string())?;
@@ -17,6 +17,37 @@ fn target(workspace: &Path, path: &str) -> Result<PathBuf, String> {
     } else {
         Err("The path is unavailable in the working tree.".into())
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum LinkAction {
+    Open(PathBuf),
+    Reveal(PathBuf),
+}
+
+/// What a chat link does outside the app. `None` leaves it to File Diff, which
+/// also reports a missing file or one outside the workspace.
+fn link_action(workspace: &Path, path: &Path, show_in_folder: bool) -> Option<LinkAction> {
+    let path = target(workspace, path).ok()?;
+    if show_in_folder || path.is_dir() {
+        Some(LinkAction::Reveal(path))
+    } else if crate::git_panel::is_media_file(&path.to_string_lossy()) {
+        Some(LinkAction::Open(path))
+    } else {
+        None
+    }
+}
+
+/// Opens media and folders from a chat link in a system app.
+pub(super) fn open_link(
+    workspace: &Path,
+    path: &Path,
+    show_in_folder: bool,
+) -> Option<Result<(), String>> {
+    Some(match link_action(workspace, path, show_in_folder)? {
+        LinkAction::Open(path) => desktop_open(&path),
+        LinkAction::Reveal(path) => reveal(&path),
+    })
 }
 
 fn script_command(path: &Path) -> Option<String> {
@@ -191,7 +222,8 @@ fn desktop_open(path: &Path) -> Result<(), String> {
 }
 
 fn reveal(path: &Path) -> Result<(), String> {
-    if path.is_dir() {
+    // `open` would launch a macOS bundle, so a folder with an extension is selected instead.
+    if path.is_dir() && !(cfg!(target_os = "macos") && path.extension().is_some()) {
         return desktop_open(path);
     }
     #[cfg(windows)]
@@ -298,5 +330,38 @@ fn external_terminal(folder: &Path, run: Option<&str>) -> Result<(), String> {
             return spawn(command);
         }
         Err("No supported external terminal is available.".into())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_links_open_media_and_folders_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("work");
+        let hidden = workspace.join(".history");
+        std::fs::create_dir_all(&hidden).unwrap();
+        let sound = hidden.join("beep.wav");
+        let script = workspace.join("run.sh");
+        let outside = root.join("outside.mp3");
+        for file in [&sound, &script, &outside] {
+            std::fs::write(file, "").unwrap();
+        }
+        let disguised = workspace.join("song.mp3");
+        std::os::unix::fs::symlink(&script, &disguised).unwrap();
+        let escaping = workspace.join("escaping.mp3");
+        std::os::unix::fs::symlink(&outside, &escaping).unwrap();
+
+        let action = |path: &Path, show| link_action(&workspace, path, show);
+        assert_eq!(action(&sound, false), Some(LinkAction::Open(sound.clone())));
+        assert_eq!(action(&sound, true), Some(LinkAction::Reveal(sound.clone())));
+        assert_eq!(action(&hidden, false), Some(LinkAction::Reveal(hidden.clone())));
+        for path in [&script, &disguised, &outside, &escaping, &hidden.join("missing.wav")] {
+            assert_eq!(action(path, false), None, "{}", path.display());
+        }
+        assert_eq!(action(&outside, true), None);
     }
 }

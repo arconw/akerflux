@@ -1014,6 +1014,17 @@ pub(crate) fn is_preview_image(path: &str) -> bool {
     })
 }
 
+/// Audio and video files that open in the system player.
+pub(crate) fn is_media_file(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "wav" | "mp3" | "ogg" | "oga" | "opus" | "flac" | "m4a" | "aac"
+                | "mp4" | "m4v" | "webm" | "mkv" | "mov" | "avi" | "ogv"
+        )
+    })
+}
+
 pub(crate) fn read_image_preview(path: &Path) -> Result<image::RgbaImage, String> {
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();

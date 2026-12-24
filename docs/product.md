@@ -11,6 +11,8 @@ File Diff highlights supported languages and previews PNG, JPEG, WebP and GIF.
 All files hides unchanged dotfiles until **Show hidden files** is enabled.
 Right-click a file or folder to open it in a system app or file manager. Runnable
 files and folders also offer the embedded and external terminals.
+Chat links to audio and video files in the workspace open in the system player, with
+**Show in folder** next to them. Links to folders open in the file manager.
 
 ## Features
 
