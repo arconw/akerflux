@@ -16,6 +16,9 @@ export global GitPanelModel {
     in-out property <bool> available;
     in-out property <bool> not-repository;
     in-out property <bool> loading;
+    // When the shown Git state and the shown diff were read.
+    in-out property <string> checked;
+    in-out property <string> diff-checked;
     in-out property <bool> busy;
     in-out property <bool> history-mode;
     in-out property <bool> selection-mode;
@@ -1070,7 +1073,9 @@ export component GitPane inherits Rectangle {
                     y: (parent.height - self.height) / 2;
                     background: GitPanelModel.busy || GitPanelModel.loading ? Theme.warning : Theme.success;
                 }
-                GitLabel { text: GitPanelModel.busy ? "Running…" : GitPanelModel.loading ? "Refreshing…" : "Local repository"; }
+                GitLabel { text: GitPanelModel.busy ? "Running…" : GitPanelModel.loading ? "Refreshing…"
+                    : GitPanelModel.checked == "" ? "Local repository"
+                    : root.width >= 245px ? "Local repository · " + GitPanelModel.checked : GitPanelModel.checked; }
                 Rectangle { horizontal-stretch: 1; }
                 if root.width >= 245px: GitActionIcon {
                     y: (parent.height - self.height) / 2;

@@ -1,0 +1,47 @@
+<!-- @title: Share the diff between chats of one folder -->
+<style>
+  .share__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .share__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+  .share__pane { max-width: 520px; border: 1px solid var(--c-border); border-radius: 8px; overflow: hidden; margin: 8px 0; }
+  .share__status { padding: 28px 0; text-align: center; color: var(--c-faint); font-size: var(--fs-md); }
+  .share__foot { display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; color: var(--c-muted); font-size: var(--fs-sm); background: var(--c-panel); }
+  .share__dot { width: 6px; height: 6px; border-radius: 3px; background: var(--c-success); }
+  .share__table { max-width: 860px; }
+</style>
+
+<p class="share__note">File Diff and the Git tab show the state of a folder, not of a chat. Chats of one folder now share that state, and switching between them keeps the files, the open sections and the scroll position on screen. Both tabs always show when the state was read.</p>
+
+<h2 class="share__state">Same folder, nothing changed: the state stays</h2>
+<div class="diff-pane share__pane">
+  <div class="diff-pane-head"><span class="diff-pane-head__title">Changes</span><span class="diff-pane-head__meta">8 files · checked 12:41</span><span class="diff-pane-head__branch">main</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Refresh">{{icon:refresh}}</button></div>
+  <div class="diff-file__head"><span class="diff-file__name">src/ui.rs</span><span class="git-file__stat" style="color:var(--c-add-fg)">+4</span><span class="git-file__stat" style="color:var(--c-del-fg)">−1</span></div>
+</div>
+<div class="share__pane"><div class="share__foot"><span class="share__dot"></span>Local repository · checked 12:41</div></div>
+<p class="share__note">The second example is the footer of the Git tab. A state read on an earlier day also shows the date: <code>checked Dec 23 18:05</code>. In a narrow panel the time stays, and the file count, the title and "Local repository" give way to it.</p>
+
+<h2 class="share__state">Same folder, files may have changed: the state is read again</h2>
+<div class="diff-pane share__pane">
+  <div class="diff-pane-head"><span class="diff-pane-head__title">Changes</span><span class="diff-pane-head__meta">8 files · updating…</span><span class="diff-pane-head__branch">main</span><button class="icon-btn icon-btn--sm" type="button" aria-label="Refresh">{{icon:refresh}}</button></div>
+  <div class="diff-file__head"><span class="diff-file__name">src/ui.rs</span><span class="git-file__stat" style="color:var(--c-add-fg)">+4</span><span class="git-file__stat" style="color:var(--c-del-fg)">−1</span></div>
+</div>
+
+<h2 class="share__state">Another folder: nothing old is shown</h2>
+<div class="diff-pane share__pane">
+  <div class="diff-pane-head"><span class="diff-pane-head__title">Changes</span><span class="diff-pane-head__meta">0 files</span><span class="diff-pane-head__branch"></span><button class="icon-btn icon-btn--sm" type="button" aria-label="Refresh">{{icon:refresh}}</button></div>
+  <div class="share__status">Loading changes…</div>
+</div>
+
+<h2 class="share__state">When the state is read again</h2>
+<div class="row-list share__table">
+  <div class="row-list__row"><span class="row-list__main">A turn of any chat in the same repository ends</span><span class="row-list__meta">At once</span></div>
+  <div class="row-list__row"><span class="row-list__main">A Git action of the Git tab ends</span><span class="row-list__meta">At once</span></div>
+  <div class="row-list__row"><span class="row-list__main">Refresh in File Diff or the Git tab, a file opened from the Git tab, <code>diff.refresh</code></span><span class="row-list__meta">At once</span></div>
+  <div class="row-list__row"><span class="row-list__main">The chat moves to another folder, a chat is deleted, a session is imported</span><span class="row-list__meta">At once</span></div>
+  <div class="row-list__row"><span class="row-list__main">The selected chat is in another folder than the one before</span><span class="row-list__meta">On the switch</span></div>
+  <div class="row-list__row"><span class="row-list__main">A turn is running in a chat of the same repository</span><span class="row-list__meta">On every switch</span></div>
+  <div class="row-list__row"><span class="row-list__main">A shell is open in the Terminal tab for the same repository</span><span class="row-list__meta">On every switch</span></div>
+  <div class="row-list__row"><span class="row-list__main">The Akerflux window was inactive since the last read, for example while you used an editor</span><span class="row-list__meta">On the next switch</span></div>
+  <div class="row-list__row"><span class="row-list__main">The last read failed</span><span class="row-list__meta">On the next switch</span></div>
+</div>
+<p class="share__note">Folders are compared by their canonical path, so a symbolic link and its target share one state. "The same repository" also covers a folder that contains the other one, because a turn in <code>/work</code> can edit <code>/work/app</code>.</p>
+<p class="share__note">A process that writes files in the background while the window stays active is not noticed. The time in the header shows how old the state is, and Refresh reads it again. A headless host has no window to watch, so it still reads the diff on every selection.</p>

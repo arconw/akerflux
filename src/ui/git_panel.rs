@@ -90,9 +90,12 @@ struct Running {
 #[derive(Default)]
 pub(super) struct GitPanel {
     context: Option<Context>,
+    /// The canonical folder the snapshot belongs to.
+    folder: Option<PathBuf>,
     revision: Option<u64>,
     snapshot: Option<Snapshot>,
     read: Option<Job<Snapshot>>,
+    read_at: Option<chrono::DateTime<chrono::Local>>,
     reload: bool,
     commit_files: Vec<Change>,
     commit_files_job: Option<CommitFilesJob>,
@@ -129,10 +132,18 @@ impl GitPanel {
                 );
             }
             self.context = context;
-            self.revision = None;
-            self.snapshot = None;
-            self.read = None;
-            self.reload = true;
+            let folder = self.context.as_ref()
+                .and_then(|context| controller.diff_folder(context.thread))
+                .map(Path::to_owned);
+            // Chats of one folder share its state. A new diff revision reloads it.
+            let shared = folder.is_some() && self.folder == folder && self.snapshot.is_some();
+            self.folder = folder;
+            if !shared {
+                self.revision = None;
+                self.snapshot = None;
+                self.read = None;
+                self.reload = true;
+            }
             self.working_selection = None;
             self.selected_files.clear();
             self.commit_files.clear();
@@ -174,6 +185,12 @@ impl GitPanel {
             model.set_selected_count(0);
             self.publish_history(&model);
             self.reveal(&model, None);
+            if shared {
+                model.set_loading(self.read.is_some());
+                self.publish_snapshot(&model);
+            } else {
+                model.set_checked("".into());
+            }
         }
 
         if let Some(result) = self
@@ -229,6 +246,7 @@ impl GitPanel {
             match result {
                 Ok(snapshot) => {
                     self.snapshot = Some(snapshot);
+                    self.read_at = Some(chrono::Local::now());
                     model.set_not_repository(false);
                     self.publish_snapshot(&model);
                 }
@@ -341,6 +359,11 @@ impl GitPanel {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn is_reading(&self) -> bool {
+        self.read.is_some()
+    }
+
     pub(super) fn refresh_workspace(&mut self, controller: &mut Controller) -> bool {
         let Some(context) = self.workspace_refresh.take() else {
             return false;
@@ -348,7 +371,7 @@ impl GitPanel {
         controller
             .thread(context.thread)
             .is_some_and(|thread| thread.workspace == context.workspace)
-            && controller.refresh_diff(context.thread)
+            && controller.note_workspace_change(context.thread)
     }
 
     fn publish_snapshot(&mut self, model: &GitPanelModel<'_>) {
@@ -368,6 +391,9 @@ impl GitPanel {
         {
             self.working_selection = None;
         }
+        model.set_checked(
+            self.read_at.map(|at| super::checked_at(at, chrono::Local::now())).unwrap_or_default().into(),
+        );
         model.set_available(true);
         model.set_not_repository(false);
         model.set_branch(branch_label(snapshot).into());
@@ -680,6 +706,9 @@ impl GitPanel {
         match command {
             "refresh" => {
                 self.reload = true;
+                if let Some(context) = &self.context {
+                    controller.refresh_diff(context.thread);
+                }
                 return;
             }
             "show-changes" => {

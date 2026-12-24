@@ -5348,6 +5348,30 @@ fn completed_agent_work_refreshes_the_selected_diff() {
 }
 
 #[test]
+fn completed_work_of_another_chat_refreshes_the_shared_diff() {
+    let dir = temp_dir();
+    let repo = git_repo(&dir, "diff-shared");
+    let mut controller = Controller::load(None, fixture("paced"));
+    let working = controller.create_thread(AgentId::OpenCode, repo.clone());
+    let shown = controller.create_thread(AgentId::OpenCode, repo.clone());
+    controller.show_diff(Some(shown));
+    pump_until(&mut controller, TIMEOUT, |controller| diff_ready(controller, shown));
+    // The turn can only end in a later poll, so its end is what reads this file.
+    assert!(controller.send(working, "hello"));
+    std::fs::write(repo.join("during-turn.txt"), "created during the turn\n")
+        .expect("change during turn");
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(working) == "idle"
+            && controller.diff_snapshot(shown).is_some_and(|snapshot| {
+                !snapshot.loading
+                    && snapshot.files.iter().any(|file| file.path == "during-turn.txt")
+            })
+    });
+    assert_eq!(controller.selection(), Some(shown));
+    controller.shutdown();
+}
+
+#[test]
 fn importing_a_session_starts_and_refreshes_its_workspace_diff() {
     let dir = temp_dir();
     let repo = git_repo(&dir, "import-diff");
