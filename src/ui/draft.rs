@@ -269,8 +269,8 @@ impl Draft {
                         }
                     }
                 }
-                AttachmentContent::Text(text) => {
-                    let label = text_marker_label(text);
+                AttachmentContent::Text(pasted) => {
+                    let label = text_marker_label(pasted);
                     self.unique_marker(&label, text)
                 }
             };
@@ -959,6 +959,24 @@ mod tests {
         assert_eq!(markers[1], "[Lorem ipsum dolor sit am… 2]");
         assert!(text.contains(&markers[0]));
         assert!(text.contains(&markers[1]));
+    }
+
+    #[test]
+    fn pasted_text_marker_differs_from_the_same_words_in_the_draft() {
+        let typed = "see [Long context] ";
+        let end = typed.len() as i32;
+        let pasted = "Long context\nbody";
+        let mut draft = Draft::default();
+        let (text, _, _) = draft
+            .insert(
+                typed,
+                end,
+                end,
+                vec![NewAttachment::text(pasted.to_owned())],
+                None,
+            )
+            .expect("insert text attachment");
+        assert_eq!(text, "see [Long context] [Long context 2] ");
     }
 
     #[test]
