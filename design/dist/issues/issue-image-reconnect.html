@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Send an image after the agent stopped · Akerflux design</title>
+<link rel="stylesheet" href="../assets/app.css">
+</head>
+<body>
+<div class="design">
+  <nav class="design-nav" aria-label="Design pages">
+    <div class="design-nav__brand">Akerflux <span>design</span></div>
+    <div class="design-nav__group"><a href="../index.html">Overview</a><a href="../colors.html">Colors</a><a href="../typography.html">Typography</a><a href="../components.html">Components</a><a href="../app.html">App</a><a href="../settings.html">Settings</a><a href="../dialogs.html">Dialogs</a></div>
+    <div class="design-nav__tools">
+      <div class="design-nav__label">Theme</div>
+      <div class="segmented" role="group" aria-label="Theme" data-segmented data-store="theme">
+        <button type="button" data-value="midnight">Midnight</button>
+        <button type="button" data-value="daylight">Daylight</button>
+        <button type="button" data-value="ember">Ember</button>
+      </div>
+    </div>
+  </nav>
+  <main class="design-main">
+    <header class="page-head"><h1>Send an image after the agent stopped</h1></header>
+    <style>
+  .imgre__state { margin: 24px 0 8px; font-size: var(--fs-md); }
+  .imgre__note { max-width: 72ch; color: var(--c-muted); font-size: var(--fs-md); }
+  .imgre__card { max-width: 760px; }
+  .imgre__message { max-width: 760px; margin: 0 0 8px; font-size: var(--fs-sm); color: var(--c-danger); }
+  .imgre__table { max-width: 860px; }
+</style>
+
+<p class="imgre__note">Akerflux stops the agent of a chat that was idle for 10 minutes. The next message reopens the same session. A message with an image now does this too, as a text message already did.</p>
+
+<h2 class="imgre__state">Before</h2>
+<p class="imgre__message">Connect to the agent before sending screenshots.</p>
+<p class="imgre__note">The message stayed in the composer. The open chat had no action to connect, so every new try gave the same error. This message is removed.</p>
+
+<h2 class="imgre__state">Now</h2>
+<div class="card imgre__card">
+  <p>[image 1] The hand looks odd, please fix it.</p>
+</div>
+<p class="imgre__note">The message goes to the chat at once and the chat shows the normal running state while the session reopens. There is no new control or status.</p>
+
+<h2 class="imgre__state">The agent does not accept images</h2>
+<p class="imgre__message">This agent does not accept images.</p>
+<p class="imgre__note">With a connected agent, the message stays in the composer, as before. If the agent was stopped, Akerflux learns this only after it reconnects, so the turn fails and the same text appears in the chat.</p>
+
+<h2 class="imgre__state">Rules</h2>
+<div class="row-list imgre__table">
+  <div class="row-list__row"><span class="row-list__main">Agent stopped for being idle, disconnected or failed to start</span><span class="row-list__meta">The message reopens the session</span></div>
+  <div class="row-list__row"><span class="row-list__main">Agent still connecting</span><span class="row-list__meta">The message is sent when the session is ready</span></div>
+  <div class="row-list__row"><span class="row-list__main">Images over the size limit</span><span class="row-list__meta">Refused in the composer, as before</span></div>
+</div>
+
+  </main>
+</div>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

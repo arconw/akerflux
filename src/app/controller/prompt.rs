@@ -284,18 +284,12 @@ impl Controller {
                     "These screenshots are too large to send together.",
                 ));
             }
-            match self.supports_screenshots(id) {
-                Some(true) => {}
-                Some(false) => {
-                    return Err(SendRejection::ScreenshotUnavailable(
-                        "This agent does not accept images.",
-                    ));
-                }
-                None => {
-                    return Err(SendRejection::ScreenshotUnavailable(
-                        "Connect to the agent before sending screenshots.",
-                    ));
-                }
+            // Without a live adapter the prompt reopens the session, and the
+            // worker checks image support once it is connected.
+            if self.supports_screenshots(id) == Some(false) {
+                return Err(SendRejection::ScreenshotUnavailable(
+                    "This agent does not accept images.",
+                ));
             }
         }
         {

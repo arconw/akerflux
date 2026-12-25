@@ -5745,6 +5745,85 @@ fn idle_chat_releases_its_adapter_and_reopens_the_same_session_with_its_settings
     controller.shutdown();
 }
 
+fn small_screenshot() -> Screenshot {
+    use image::ImageEncoder as _;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+        .expect("encode synthetic screenshot");
+    Screenshot::from_png(&png)
+}
+
+#[test]
+fn screenshot_reopens_a_chat_released_for_being_idle() {
+    let dir = temp_dir();
+    let marker = dir.path().join("release-image.marker");
+    let mut controller = Controller::load(None, fixture_with_marker("cancel", marker.clone()));
+    let chat = controller.create_thread(AgentId::OpenCode, workspace(&dir, "release-image"));
+    assert!(controller.send(chat, "first"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        outcomes(controller, chat).len() == 1
+    });
+
+    controller.set_worker_idle(Duration::from_millis(1));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.agent_released(chat)
+    });
+    controller.set_worker_idle(Duration::from_secs(600));
+
+    assert_eq!(
+        controller.send_with_screenshots(chat, "look".into(), vec![small_screenshot()]),
+        Ok(true)
+    );
+    wait_for_marker(&marker, "session/resume", TIMEOUT);
+    pump_until(&mut controller, TIMEOUT, |_| {
+        std::fs::read_to_string(&marker)
+            .is_ok_and(|log| log.lines().any(|line| line == "prompt-image:image/png"))
+    });
+    controller.shutdown();
+}
+
+#[test]
+fn screenshot_reopens_a_disconnected_chat() {
+    let dir = temp_dir();
+    let marker = dir.path().join("exit-image.marker");
+    let mut controller = Controller::load(None, fixture_with_marker("exit", marker.clone()));
+    let chat = controller.create_thread(AgentId::OpenCode, workspace(&dir, "exit-image"));
+    assert!(controller.send(chat, "exit"));
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(chat) == "disconnected"
+    });
+
+    assert_eq!(
+        controller.send_with_screenshots(chat, "look".into(), vec![small_screenshot()]),
+        Ok(true)
+    );
+    pump_until(&mut controller, TIMEOUT, |_| {
+        std::fs::read_to_string(&marker)
+            .is_ok_and(|log| log.lines().any(|line| line == "prompt-image:image/png"))
+    });
+    controller.shutdown();
+}
+
+#[test]
+fn screenshot_to_an_unconnected_agent_without_images_fails_the_turn() {
+    let dir = temp_dir();
+    let mut controller = controller(&dir, "no-images");
+    let chat = controller.create_thread(AgentId::OpenCode, workspace(&dir, "no-images"));
+    assert_eq!(
+        controller.send_with_screenshots(chat, "look".into(), vec![small_screenshot()]),
+        Ok(true)
+    );
+    pump_until(&mut controller, TIMEOUT, |controller| {
+        controller.thread_state(chat) == "failed"
+    });
+    assert!(
+        joined(&controller, chat, MessageKind::Error)
+            .contains("This agent does not accept images.")
+    );
+    controller.shutdown();
+}
+
 #[test]
 fn restarted_app_reopens_a_chat_with_its_chosen_model() {
     let dir = temp_dir();
