@@ -7,7 +7,9 @@ use slint::winit_030::winit::{
 #[derive(Default)]
 pub(crate) struct EditingShortcuts {
     modifiers: ModifiersState,
-    alt_graph: bool,
+    /// The held AltGr key. A layout switch can change the symbol its release
+    /// reports, so the release is matched by position.
+    alt_graph: Option<PhysicalKey>,
 }
 
 impl EditingShortcuts {
@@ -20,10 +22,11 @@ impl EditingShortcuts {
                 is_synthetic,
                 ..
             } => {
-                if event.logical_key == Key::Named(NamedKey::AltGraph) {
-                    self.alt_graph = event.state.is_pressed();
-                } else if !is_synthetic {
-                    let text = self.command_key(event.physical_key)?.into();
+                self.track_alt_graph(&event.logical_key, event.physical_key, event.state);
+                if !is_synthetic {
+                    let text = self
+                        .command_key(&event.logical_key, event.physical_key)?
+                        .into();
                     return Some(match event.state {
                         ElementState::Pressed if event.repeat => {
                             WindowEvent::KeyPressRepeated { text }
@@ -54,7 +57,7 @@ impl EditingShortcuts {
         };
         voice_shortcut_matches(
             self.modifiers,
-            self.alt_graph,
+            self.alt_graph.is_some(),
             code,
             event.state == ElementState::Pressed,
             event.repeat,
@@ -62,22 +65,35 @@ impl EditingShortcuts {
         )
     }
 
-    fn command_key(&self, key: PhysicalKey) -> Option<&'static str> {
+    fn track_alt_graph(&mut self, key: &Key, position: PhysicalKey, state: ElementState) {
+        if state.is_pressed() {
+            if *key == Key::Named(NamedKey::AltGraph) {
+                self.alt_graph = Some(position);
+            }
+        } else if self.alt_graph == Some(position) {
+            self.alt_graph = None;
+        }
+    }
+
+    /// The Latin letter of an editing shortcut typed in a non-Latin layout.
+    /// Latin layouts keep the letter they produce, wherever the key is.
+    fn command_key(&self, key: &Key, position: PhysicalKey) -> Option<&'static str> {
         // Slint maps Command to Control on Apple platforms.
         let primary = if i_slint_core::is_apple_platform() {
             self.modifiers.super_key() && !self.modifiers.control_key()
         } else {
             self.modifiers.control_key() && !self.modifiers.super_key()
         };
-        if !primary || self.modifiers.alt_key() || self.alt_graph {
+        if !primary
+            || self.modifiers.alt_key()
+            || self.alt_graph.is_some()
+            || !is_non_latin(key)
+        {
             return None;
         }
-        let PhysicalKey::Code(code) = key else {
+        let PhysicalKey::Code(code) = position else {
             return None;
         };
-        if self.modifiers.shift_key() && code != KeyCode::KeyZ {
-            return None;
-        }
         // Normalize only editing shortcuts. Text entry still uses the layout
         // and IME through the native backend.
         match code {
@@ -90,6 +106,16 @@ impl EditingShortcuts {
             _ => None,
         }
     }
+}
+
+fn is_non_latin(key: &Key) -> bool {
+    let Key::Character(text) = key else {
+        return false;
+    };
+    // Greek starts at U+0370; the later block holds accented Latin letters.
+    text.chars()
+        .next()
+        .is_some_and(|c| c >= '\u{370}' && !('\u{1e00}'..='\u{1eff}').contains(&c))
 }
 
 fn voice_shortcut_matches(
@@ -155,41 +181,111 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            shortcuts.command_key(PhysicalKey::Code(KeyCode::Space)),
+            shortcuts.command_key(
+                &Key::Named(NamedKey::Space),
+                PhysicalKey::Code(KeyCode::Space)
+            ),
             None,
             "the editing shortcut normalizer must ignore Ctrl+Shift+Space"
         );
     }
 
-    #[test]
-    fn editing_shortcuts_use_physical_keys_only_for_command_chords() {
-        let primary = if i_slint_core::is_apple_platform() {
+    fn primary() -> ModifiersState {
+        if i_slint_core::is_apple_platform() {
             ModifiersState::SUPER
         } else {
             ModifiersState::CONTROL
-        };
+        }
+    }
+
+    fn letter(text: &str) -> Key {
+        Key::Character(text.into())
+    }
+
+    #[test]
+    fn non_latin_editing_shortcuts_use_the_key_position() {
         let mut shortcuts = EditingShortcuts::default();
         let key = PhysicalKey::Code;
-        assert_eq!(shortcuts.command_key(key(KeyCode::KeyC)), None);
-        shortcuts.modifiers = primary;
-        for (code, expected) in [
-            (KeyCode::KeyA, "a"),
-            (KeyCode::KeyC, "c"),
-            (KeyCode::KeyV, "v"),
-            (KeyCode::KeyX, "x"),
-            (KeyCode::KeyY, "y"),
-            (KeyCode::KeyZ, "z"),
-        ] {
-            assert_eq!(shortcuts.command_key(key(code)), Some(expected));
+        assert_eq!(
+            shortcuts.command_key(&letter("с"), key(KeyCode::KeyC)),
+            None,
+            "plain typing is not a shortcut"
+        );
+        // A layout switch often leaves Shift held; Latin layouts accept that too.
+        for modifiers in [primary(), primary() | ModifiersState::SHIFT] {
+            shortcuts.modifiers = modifiers;
+            for (text, code, expected) in [
+                ("ф", KeyCode::KeyA, "a"),
+                ("с", KeyCode::KeyC, "c"),
+                ("С", KeyCode::KeyC, "c"),
+                ("м", KeyCode::KeyV, "v"),
+                ("ч", KeyCode::KeyX, "x"),
+                ("н", KeyCode::KeyY, "y"),
+                ("я", KeyCode::KeyZ, "z"),
+                ("ψ", KeyCode::KeyC, "c"),
+                ("ב", KeyCode::KeyC, "c"),
+            ] {
+                assert_eq!(
+                    shortcuts.command_key(&letter(text), key(code)),
+                    Some(expected),
+                    "{text} with {modifiers:?}"
+                );
+            }
         }
-        assert_eq!(shortcuts.command_key(key(KeyCode::KeyF)), None);
-        shortcuts.modifiers = primary | ModifiersState::SHIFT;
-        assert_eq!(shortcuts.command_key(key(KeyCode::KeyZ)), Some("z"));
-        assert_eq!(shortcuts.command_key(key(KeyCode::KeyV)), None);
-        shortcuts.modifiers = primary | ModifiersState::ALT;
-        assert_eq!(shortcuts.command_key(key(KeyCode::KeyC)), None);
-        shortcuts.modifiers = primary;
-        shortcuts.alt_graph = true;
-        assert_eq!(shortcuts.command_key(key(KeyCode::KeyC)), None);
+        assert_eq!(
+            shortcuts.command_key(&letter("а"), key(KeyCode::KeyF)),
+            None
+        );
+        shortcuts.modifiers = primary() | ModifiersState::ALT;
+        assert_eq!(
+            shortcuts.command_key(&letter("с"), key(KeyCode::KeyC)),
+            None
+        );
+    }
+
+    #[test]
+    fn latin_editing_shortcuts_keep_the_produced_letter() {
+        let shortcuts = EditingShortcuts {
+            modifiers: primary(),
+            ..Default::default()
+        };
+        for (layout, text, code) in [
+            ("QWERTY", "c", KeyCode::KeyC),
+            ("QWERTZ undo", "z", KeyCode::KeyY),
+            ("AZERTY", "q", KeyCode::KeyA),
+            ("Dvorak", "q", KeyCode::KeyX),
+            ("Turkish F", "ö", KeyCode::KeyX),
+        ] {
+            assert_eq!(
+                shortcuts.command_key(&letter(text), PhysicalKey::Code(code)),
+                None,
+                "{layout}"
+            );
+        }
+    }
+
+    #[test]
+    fn alt_graph_is_released_after_a_layout_switch() {
+        let mut shortcuts = EditingShortcuts {
+            modifiers: primary(),
+            ..Default::default()
+        };
+        let (c, right_alt) = (
+            PhysicalKey::Code(KeyCode::KeyC),
+            PhysicalKey::Code(KeyCode::AltRight),
+        );
+        shortcuts.track_alt_graph(
+            &Key::Named(NamedKey::AltGraph),
+            right_alt,
+            ElementState::Pressed,
+        );
+        assert_eq!(shortcuts.command_key(&letter("с"), c), None);
+        // Switching with AltGr+Shift changes what the same key reports.
+        shortcuts.track_alt_graph(
+            &Key::Named(NamedKey::GroupNext),
+            right_alt,
+            ElementState::Released,
+        );
+        assert_eq!(shortcuts.command_key(&letter("с"), c), Some("c"));
     }
 }
